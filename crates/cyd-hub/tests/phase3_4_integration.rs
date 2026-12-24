@@ -16,15 +16,15 @@ use cyd_agent::{
     AgentExecutor, Capability, CapabilityPolicy, MediaCmd, MockEvent, MockOsBackend, TargetOs,
 };
 use cyd_hub::{
-    ApiToken, HubConfig, HubLuaBridge, HubState, LocalAgentTarget, PairedDevice, TargetAgent,
-    TargetRegistry, build_router_with_options, default_phase1b_scene, run_deck_session,
-    spawn_telemetry_patch_loop,
+    ApiToken, HubConfig, HubLuaBridge, HubState, LocalAgentTarget, PairedDevice,
+    SPA_CONTENT_SECURITY_POLICY, TargetAgent, TargetRegistry, build_router_with_options,
+    default_phase1b_scene, run_deck_session, spawn_telemetry_patch_loop,
 };
 use cyd_lua::{InteractionMeta, LuaRuntimeConfig, LuaSupervisor};
 use cyd_protocol::{
     ActiveTransport, AuthResponse, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope,
-    HandshakeTranscript, Hello, HelloAck, PROTOCOL_VERSION, Payload, Psk, UsbCobsCodec,
-    compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
+    HandshakeTranscript, Hello, HelloAck, PROTOCOL_VERSION, Payload, Psk, SceneApplied,
+    UsbCobsCodec, compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::DuplexStream;
@@ -139,11 +139,17 @@ impl MockDeck {
         };
         assert!(ack.authenticated);
 
-        loop {
-            if matches!(self.recv_envelope().await.payload, Payload::SceneCommit(_)) {
-                break;
+        let committed_rev = loop {
+            if let Payload::SceneCommit(commit) = self.recv_envelope().await.payload {
+                break commit.rev;
             }
-        }
+        };
+        self.send_payload(Payload::SceneApplied(SceneApplied {
+            rev: committed_rev,
+            ok: true,
+            err: None,
+        }))
+        .await;
         ack
     }
 }
@@ -185,7 +191,7 @@ async fn test_1_static_spa_serves_without_token_enforces_loopback_host_and_prote
     let state = make_hub_state(targets);
     let router = build_router_with_options(state, Some(4170), Some(dir.clone()));
 
-    // 1. `GET /` succeeds WITHOUT Bearer token on valid loopback Host
+    // 1. `GET /` succeeds WITHOUT Bearer token on valid loopback Host and sets strict CSP + nosniff
     let resp = send_get(&router, "/", "127.0.0.1:4170", None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -193,6 +199,18 @@ async fn test_1_static_spa_serves_without_token_enforces_loopback_host_and_prote
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some(SPA_CONTENT_SECURITY_POLICY)
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
     );
 
     // 2. `GET /assets/app.js` serves JS without Bearer token
@@ -204,6 +222,13 @@ async fn test_1_static_spa_serves_without_token_enforces_loopback_host_and_prote
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
         Some("application/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some(SPA_CONTENT_SECURITY_POLICY)
     );
 
     // 2b. Path traversal under `/assets/` MUST be rejected (403 Forbidden).

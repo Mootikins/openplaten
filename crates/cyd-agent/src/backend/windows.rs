@@ -355,6 +355,9 @@ where
 }
 
 fn scalar_to_level(scalar: f32) -> u16 {
+    if !scalar.is_finite() {
+        return 0;
+    }
     let clamped = scalar.clamp(0.0, 1.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rounded = (clamped * f32::from(MAX_VOLUME_LEVEL)).round() as u16;
@@ -650,6 +653,11 @@ impl OsBackend for WindowsBackend {
                     unsafe { endpoint.GetMasterVolumeLevelScalar() }.map_err(|err| {
                         AgentError::Platform(format!("GetMasterVolumeLevelScalar failed: {err}"))
                     })?;
+                if !current_scalar.is_finite() {
+                    return Err(AgentError::Platform(
+                        "GetMasterVolumeLevelScalar returned non-finite value".to_owned(),
+                    ));
+                }
                 let current_level = i32::from(scalar_to_level(current_scalar));
                 let next_level =
                     (current_level + i32::from(delta)).clamp(0, i32::from(MAX_VOLUME_LEVEL)) as u16;
@@ -675,6 +683,25 @@ impl OsBackend for WindowsBackend {
                 ),
             }),
         }
+    }
+
+    fn get_master_volume(&self) -> Result<(f32, bool), AgentError> {
+        with_master_endpoint(|endpoint| {
+            // SAFETY: `endpoint` is a live COM `IAudioEndpointVolume` pointer initialized on
+            // this blocking thread via `ComGuard`.
+            let scalar = unsafe { endpoint.GetMasterVolumeLevelScalar() }.map_err(|err| {
+                AgentError::Platform(format!("GetMasterVolumeLevelScalar failed: {err}"))
+            })?;
+            if !scalar.is_finite() {
+                return Err(AgentError::Platform(
+                    "GetMasterVolumeLevelScalar returned non-finite value".to_owned(),
+                ));
+            }
+            let muted = unsafe { endpoint.GetMute() }
+                .map_err(|err| AgentError::Platform(format!("GetMute failed: {err}")))?
+                .as_bool();
+            Ok((scalar.clamp(0.0, 1.0), muted))
+        })
     }
 
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {

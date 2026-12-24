@@ -116,14 +116,82 @@ void LvglSceneUi::disp_invalidate_cb(lv_event_t* /*e*/) {
     (void)lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, nullptr);
 }
 
+void LvglSceneUi::touch_read_wrapper_cb(lv_indev_t* indev, lv_indev_data_t* data) {
+    auto* self = static_cast<LvglSceneUi*>(lv_indev_get_user_data(indev));
+    if (self == nullptr || self->orig_touch_read_cb_ == nullptr) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    self->orig_touch_read_cb_(indev, data);
+
+    if (data->state == LV_INDEV_STATE_PRESSED) {
+        // Check display_blanked_ and latch suppressing_wake_touch_ BEFORE calling
+        // record_touch_now() so Core 0 cannot clear display_blanked_ mid-race!
+        if (self->display_blanked_.load(std::memory_order_acquire)) {
+            self->suppressing_wake_touch_ = true;
+        }
+        self->record_touch_now();
+        if (self->suppressing_wake_touch_) {
+            // Consume first wake touch so underlying buttons/sliders never fire!
+            data->state = LV_INDEV_STATE_RELEASED;
+        }
+    } else {
+        self->suppressing_wake_touch_ = false;
+    }
+}
+
 // ============================================================================
 // Initialization (Core 1 LVGL Port + Direct RGB Display + GT911 Touch)
 // ============================================================================
+
+LvglSceneUi::~LvglSceneUi() noexcept {
+    deinit();
+}
+
+void LvglSceneUi::deinit() noexcept {
+    if (!initialized_) {
+        return;
+    }
+    lvgl_port_lock(0);
+    unpin_all_rendered_assets_locked();
+    for (int attempt = 0; attempt < 5 && deferred_unpin_count_ > 0u; ++attempt) {
+        flush_deferred_unpins_locked(pdMS_TO_TICKS(50));
+    }
+    if (grid_panel_ != nullptr) {
+        lv_obj_clean(grid_panel_);
+    }
+    rendered_widget_count_ = 0;
+    if (drain_timer_ != nullptr) {
+        lv_timer_delete(drain_timer_);
+        drain_timer_ = nullptr;
+    }
+    if (clock_timer_ != nullptr) {
+        lv_timer_delete(clock_timer_);
+        clock_timer_ = nullptr;
+    }
+    if (toast_timer_ != nullptr) {
+        lv_timer_delete(toast_timer_);
+        toast_timer_ = nullptr;
+    }
+    if (disp_ != nullptr) {
+        lv_display_delete(disp_);
+        disp_ = nullptr;
+    }
+    if (partial_draw_buf_ != nullptr) {
+        heap_caps_free(partial_draw_buf_);
+        partial_draw_buf_ = nullptr;
+    }
+    lvgl_port_unlock();
+    initialized_ = false;
+}
 
 esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
                             esp_lcd_touch_handle_t touch_handle,
                             TransactionalSceneReceiver* scene_rx,
                             SemaphoreHandle_t scene_mutex,
+                            RefCountedAssetCache* asset_cache,
+                            SemaphoreHandle_t asset_mutex,
                             std::string_view device_id) noexcept {
     namespace b = board::active;
 
@@ -138,6 +206,8 @@ esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
     display_     = display;
     scene_rx_    = scene_rx;
     scene_mutex_ = scene_mutex;
+    asset_cache_ = asset_cache;
+    asset_mutex_ = asset_mutex;
     (void)device_id_.assign(device_id);
 
     notif_queue_       = xQueueCreate(16, sizeof(UiNotification));
@@ -214,6 +284,11 @@ esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
         } else {
             lvgl_port_lock(0);
             lv_indev_set_long_press_time(indev_, 500u);
+            orig_touch_read_cb_ = lv_indev_get_read_cb(indev_);
+            if (orig_touch_read_cb_ != nullptr) {
+                lv_indev_set_user_data(indev_, this);
+                lv_indev_set_read_cb(indev_, &LvglSceneUi::touch_read_wrapper_cb);
+            }
             lvgl_port_unlock();
         }
     }
@@ -264,15 +339,19 @@ void LvglSceneUi::notify_toast(std::string_view message, uint32_t duration_ms) n
 }
 
 void LvglSceneUi::notify_status(bool connected,
+                                ActiveTransportCode active_transport,
                                 bool usb_active,
+                                bool wifi_connected,
                                 std::string_view device_id,
                                 uint64_t utc_epoch_secs) noexcept {
     if (notif_queue_ == nullptr) return;
     UiNotification n{};
-    n.kind           = UiNotifKind::UpdateStatus;
-    n.connected      = connected;
-    n.usb_active     = usb_active;
-    n.utc_epoch_secs = utc_epoch_secs;
+    n.kind             = UiNotifKind::UpdateStatus;
+    n.connected        = connected;
+    n.active_transport = active_transport;
+    n.usb_active       = usb_active;
+    n.wifi_connected   = wifi_connected;
+    n.utc_epoch_secs   = utc_epoch_secs;
     copy_cstr(n.text, sizeof(n.text), device_id);
     (void)xQueueSend(notif_queue_, &n, 0);
 }
@@ -537,8 +616,9 @@ void LvglSceneUi::widget_button_cb(lv_event_t* e) {
 
     RenderedWidget& rw         = self->rendered_widgets_[ctx->widget_index];
     const lv_event_code_t code = lv_event_get_code(e);
-    auto* target               = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    const bool is_disabled     = (target != nullptr && lv_obj_has_state(target, LV_STATE_DISABLED));
+    // Use current_target (the card container) rather than bubbled child target (e.g. MediaCard text_col).
+    lv_obj_t* card_obj         = lv_event_get_current_target_obj(e);
+    const bool is_disabled     = (card_obj != nullptr && lv_obj_has_state(card_obj, LV_STATE_DISABLED));
 
     if (code == LV_EVENT_PRESSED) {
         if (is_disabled) return;
@@ -618,11 +698,131 @@ void LvglSceneUi::emit_synthetic_releases_locked() noexcept {
     }
 }
 
+void LvglSceneUi::flush_deferred_unpins_locked(TickType_t lock_wait) noexcept {
+    if (deferred_unpin_count_ == 0u || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(asset_mutex_, lock_wait) == pdTRUE) {
+        for (size_t i = 0; i < deferred_unpin_count_; ++i) {
+            (void)asset_cache_->unpin(deferred_unpins_[i]);
+        }
+        deferred_unpin_count_ = 0u;
+        xSemaphoreGive(asset_mutex_);
+    }
+}
+
+void LvglSceneUi::unpin_widget_asset_locked(RenderedWidget& rw) noexcept {
+    // Always detach the LVGL image source & drop cached descriptor BEFORE unpinning PSRAM bytes!
+    if (rw.image_obj != nullptr) {
+        lv_image_set_src(rw.image_obj, nullptr);
+        lv_image_cache_drop(&rw.image_dsc);
+        lv_obj_add_flag(rw.image_obj, LV_OBJ_FLAG_HIDDEN);
+    } else if (rw.has_pinned_asset) {
+        lv_image_cache_drop(&rw.image_dsc);
+    }
+    rw.image_dsc = lv_image_dsc_t{};
+
+    if (rw.has_pinned_asset &&
+        rw.pinned_slot != kInvalidAssetSlot &&
+        asset_cache_ != nullptr &&
+        asset_mutex_ != nullptr) {
+        // Bounded wait prevents ever stalling Core 1; if busy, defer unpin to next 16ms tick.
+        if (xSemaphoreTake(asset_mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+            for (size_t i = 0; i < deferred_unpin_count_; ++i) {
+                (void)asset_cache_->unpin(deferred_unpins_[i]);
+            }
+            deferred_unpin_count_ = 0u;
+            (void)asset_cache_->unpin(rw.pinned_slot);
+            xSemaphoreGive(asset_mutex_);
+        } else if (deferred_unpin_count_ < deferred_unpins_.size()) {
+            deferred_unpins_[deferred_unpin_count_++] = rw.pinned_slot;
+        }
+    }
+    rw.pinned_slot      = kInvalidAssetSlot;
+    rw.has_pinned_asset = false;
+    rw.pinned_hash16.fill(0u);
+}
+
+void LvglSceneUi::unpin_all_rendered_assets_locked() noexcept {
+    for (size_t i = 0; i < rendered_widget_count_; ++i) {
+        unpin_widget_asset_locked(rendered_widgets_[i]);
+    }
+    flush_deferred_unpins_locked(pdMS_TO_TICKS(20));
+}
+
+void LvglSceneUi::sync_widget_image_locked(
+    RenderedWidget& rw,
+    const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
+    if (rw.image_obj == nullptr || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
+        return;
+    }
+
+    if (!target_hash.has_value()) {
+        unpin_widget_asset_locked(rw);
+        return;
+    }
+
+    // Already pinned and bound to this exact hash16: idempotent (never double-pin!).
+    if (rw.has_pinned_asset &&
+        std::memcmp(rw.pinned_hash16.data(), target_hash->data(), 16u) == 0) {
+        return;
+    }
+
+    // Pin the new asset slot first and parse its validated 12-byte LVGL v9.3 header.
+    std::optional<uint8_t> new_slot;
+    ParsedLvglImageHeader hdr{};
+    const uint8_t* pixel_data = nullptr;
+
+    if (xSemaphoreTake(asset_mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+        new_slot = asset_cache_->pin(*target_hash);
+        if (new_slot.has_value()) {
+            const std::span<const uint8_t> bytes = asset_cache_->slot_bytes(*new_slot);
+            if (parse_lvgl_v9_header(bytes, hdr) &&
+                (hdr.cf == kLvglCfRgb565 || hdr.cf == kLvglCfRgb565A8)) {
+                pixel_data = bytes.data() + kLvglImageHeaderSize;
+            } else {
+                (void)asset_cache_->unpin(*new_slot);
+                new_slot.reset();
+            }
+        }
+        xSemaphoreGive(asset_mutex_);
+    }
+
+    // If the new asset is not cached yet, retain the existing pinned image visible until
+    // AssetPutCommit triggers a refresh (avoids a blank flash during live artwork swaps!).
+    if (!new_slot.has_value() || pixel_data == nullptr) {
+        return;
+    }
+
+    // Detach & unpin the previous asset cleanly before switching to the new descriptor.
+    unpin_widget_asset_locked(rw);
+
+    rw.image_dsc                   = lv_image_dsc_t{};
+    rw.image_dsc.header.magic      = LV_IMAGE_HEADER_MAGIC;  // 0x19
+    rw.image_dsc.header.cf         = hdr.cf;                 // 0x12 RGB565 or 0x14 RGB565A8
+    rw.image_dsc.header.flags      = hdr.flags;
+    rw.image_dsc.header.w          = hdr.width;
+    rw.image_dsc.header.h          = hdr.height;
+    rw.image_dsc.header.stride     = hdr.stride;
+    rw.image_dsc.header.reserved_2 = 0u;
+    rw.image_dsc.data_size         = hdr.data_size;
+    rw.image_dsc.data              = pixel_data;
+
+    rw.pinned_slot      = *new_slot;
+    rw.pinned_hash16    = *target_hash;
+    rw.has_pinned_asset = true;
+
+    lv_image_set_src(rw.image_obj, &rw.image_dsc);
+    lv_obj_remove_flag(rw.image_obj, LV_OBJ_FLAG_HIDDEN);
+}
+
 void LvglSceneUi::apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept {
+    const bool is_clickable_card =
+        (rw.kind == WireWidgetKind::Button || rw.kind == WireWidgetKind::MediaCard);
     if (rw.card != nullptr) {
         if (enabled) {
             lv_obj_remove_state(rw.card, LV_STATE_DISABLED);
-            if (rw.kind == WireWidgetKind::Button) {
+            if (is_clickable_card) {
                 lv_obj_add_flag(rw.card, LV_OBJ_FLAG_CLICKABLE);
             }
         } else {
@@ -704,8 +904,10 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                 }
             }
 
-            // Emit synthetic Release / SliderEnd for any active touch before destroying old widgets
+            // Emit synthetic Release / SliderEnd and unpin ALL previous assets BEFORE
+            // destroying old LVGL widget objects (prevents dangling image pointers & pin leaks).
             emit_synthetic_releases_locked();
+            unpin_all_rendered_assets_locked();
 
             // Rebuild dynamic grid for active tab
             lv_obj_clean(grid_panel_);
@@ -775,6 +977,14 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER,
                                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
                         lv_obj_set_style_pad_row(card, 6, 0);
+
+                        lv_obj_t* img = lv_image_create(card);
+                        lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+                        lv_obj_add_flag(img, LV_OBJ_FLAG_EVENT_BUBBLE);
+                        lv_obj_set_style_radius(img, 8, 0);
+                        lv_obj_set_style_clip_corner(img, true, 0);
+                        rw.image_obj = img;
+                        sync_widget_image_locked(rw, w.img_hash16);
 
                         lv_obj_t* lbl = lv_label_create(card);
                         lv_label_set_text(lbl, lbl_buf);
@@ -909,6 +1119,68 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         rw.sub_label = time_lbl;
                         break;
                     }
+                    case WireWidgetKind::MediaCard: {
+                        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+                        lv_obj_set_style_bg_color(
+                            card, lv_color_hex(brighten_rgb24(w.bg_rgb, 24)), LV_STATE_PRESSED);
+                        lv_obj_set_style_border_color(
+                            card, lv_color_hex(kColBorderAccent), LV_STATE_PRESSED);
+                        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+                        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START,
+                                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                        lv_obj_set_style_pad_column(card, 12, 0);
+
+                        // Left-aligned album art image
+                        lv_obj_t* art = lv_image_create(card);
+                        lv_obj_add_flag(art, LV_OBJ_FLAG_HIDDEN);
+                        lv_obj_add_flag(art, LV_OBJ_FLAG_EVENT_BUBBLE);
+                        lv_obj_set_style_radius(art, 10, 0);
+                        lv_obj_set_style_clip_corner(art, true, 0);
+                        rw.image_obj = art;
+                        sync_widget_image_locked(rw, w.img_hash16);
+
+                        // Right-aligned title / artist column
+                        lv_obj_t* text_col = lv_obj_create(card);
+                        lv_obj_remove_flag(text_col, LV_OBJ_FLAG_SCROLLABLE);
+                        lv_obj_add_flag(text_col, LV_OBJ_FLAG_EVENT_BUBBLE);
+                        lv_obj_set_style_bg_opa(text_col, LV_OPA_TRANSP, 0);
+                        lv_obj_set_style_border_width(text_col, 0, 0);
+                        lv_obj_set_style_pad_all(text_col, 0, 0);
+                        lv_obj_set_flex_grow(text_col, 1);
+                        lv_obj_set_height(text_col, LV_SIZE_CONTENT);
+                        lv_obj_set_flex_flow(text_col, LV_FLEX_FLOW_COLUMN);
+                        lv_obj_set_flex_align(text_col, LV_FLEX_ALIGN_CENTER,
+                                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
+                        lv_obj_set_style_pad_row(text_col, 4, 0);
+
+                        lv_obj_t* title_lbl = lv_label_create(text_col);
+                        lv_label_set_text(title_lbl, lbl_buf);
+                        lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
+                        lv_obj_set_width(title_lbl, lv_pct(100));
+                        lv_obj_set_style_text_align(title_lbl, LV_TEXT_ALIGN_LEFT, 0);
+                        lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_20, 0);
+                        lv_obj_set_style_text_color(title_lbl, lv_color_hex(w.fg_rgb), 0);
+                        rw.primary_label = title_lbl;
+
+                        lv_obj_t* artist_lbl = lv_label_create(text_col);
+                        lv_label_set_text(artist_lbl, sub_buf);
+                        lv_label_set_long_mode(artist_lbl, LV_LABEL_LONG_MODE_DOTS);
+                        lv_obj_set_width(artist_lbl, lv_pct(100));
+                        lv_obj_set_style_text_align(artist_lbl, LV_TEXT_ALIGN_LEFT, 0);
+                        lv_obj_set_style_text_font(artist_lbl, &lv_font_montserrat_14, 0);
+                        lv_obj_set_style_text_color(artist_lbl, lv_color_hex(kColTextMuted), 0);
+                        if (!w.sublabel.has_value() || w.sublabel->empty()) {
+                            lv_obj_add_flag(artist_lbl, LV_OBJ_FLAG_HIDDEN);
+                        }
+                        rw.sub_label = artist_lbl;
+
+                        auto* wctx = &widget_ctxs_[rendered_widget_count_];
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESSED, wctx);
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_LONG_PRESSED, wctx);
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_RELEASED, wctx);
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESS_LOST, wctx);
+                        break;
+                    }
                 }
 
                 apply_widget_enabled_locked(rw, w.enabled);
@@ -956,9 +1228,11 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
 
             // Colors & active highlight border
             lv_obj_set_style_bg_color(rw.card, lv_color_hex(w->bg_rgb), 0);
-            if (rw.kind == WireWidgetKind::Button) {
+            if (rw.kind == WireWidgetKind::Button || rw.kind == WireWidgetKind::MediaCard) {
                 lv_obj_set_style_bg_color(
                     rw.card, lv_color_hex(brighten_rgb24(w->bg_rgb, 28)), LV_STATE_PRESSED);
+                // Live img_hash16 swap: pins new asset & unpins previous asset cleanly!
+                sync_widget_image_locked(rw, w->img_hash16);
             }
             lv_obj_set_style_border_width(rw.card, w->active ? 2 : 1, 0);
             lv_obj_set_style_border_color(
@@ -973,7 +1247,8 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                 lv_obj_set_style_text_color(rw.primary_label, lv_color_hex(w->fg_rgb), 0);
             }
 
-            if (rw.kind == WireWidgetKind::Button && rw.sub_label != nullptr) {
+            if ((rw.kind == WireWidgetKind::Button || rw.kind == WireWidgetKind::MediaCard) &&
+                rw.sub_label != nullptr) {
                 if (w->sublabel.has_value() && !w->sublabel->empty()) {
                     char sub_buf[kMaxLabelLen + 1]{};
                     copy_cstr(sub_buf, sizeof(sub_buf), w->sublabel->view());
@@ -1022,7 +1297,7 @@ void LvglSceneUi::show_toast_locked(const char* text, uint32_t duration_ms) noex
     lv_obj_move_foreground(toast_pill_);
 
     uint32_t ms = duration_ms;
-    if (ms < 500u) ms = 500u;
+    if (ms < 250u) ms = 250u;
     if (ms > 10000u) ms = 10000u;
 
     if (toast_timer_ != nullptr) {
@@ -1064,13 +1339,23 @@ void LvglSceneUi::update_status_locked(const UiNotification& notif) noexcept {
 
     if (status_pill_ != nullptr && status_label_ != nullptr) {
         if (notif.connected) {
-            lv_label_set_text(status_label_, "Connected · USB");
+            const char* xport_str =
+                (notif.active_transport == ActiveTransportCode::Wifi) ? "Connected · Wi-Fi"
+                                                                      : "Connected · USB";
+            lv_label_set_text(status_label_, xport_str);
             lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusOk), 0);
             lv_obj_set_style_border_color(status_pill_, lv_color_hex(kColStatusOk), 0);
             lv_obj_set_style_bg_color(status_pill_, lv_color_hex(0x0B2920u), 0);
         } else {
-            lv_label_set_text(status_label_,
-                              notif.usb_active ? "Waiting for Hub · USB" : "Offline · No USB");
+            const char* wait_str = "Offline · Standby";
+            if (notif.usb_active && notif.wifi_connected) {
+                wait_str = "Waiting for Hub · USB/Wi-Fi";
+            } else if (notif.usb_active) {
+                wait_str = "Waiting for Hub · USB";
+            } else if (notif.wifi_connected) {
+                wait_str = "Waiting for Hub · Wi-Fi";
+            }
+            lv_label_set_text(status_label_, wait_str);
             lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusWait), 0);
             lv_obj_set_style_border_color(status_pill_, lv_color_hex(kColStatusWait), 0);
             lv_obj_set_style_bg_color(status_pill_, lv_color_hex(0x2B2110u), 0);
@@ -1109,6 +1394,9 @@ void LvglSceneUi::update_clocks_locked() noexcept {
 }
 
 void LvglSceneUi::drain_notifications_locked() noexcept {
+    // 0. Flush any deferred asset unpins from previous busy ticks (bounded, non-blocking)
+    flush_deferred_unpins_locked(pdMS_TO_TICKS(5));
+
     // 1. Drain bounded toast / status notifications
     if (notif_queue_ != nullptr) {
         UiNotification notif{};

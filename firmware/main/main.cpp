@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <span>
 
 #include "driver/gpio.h"
@@ -17,11 +18,9 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "soc/rtc_cntl_reg.h"
@@ -32,12 +31,15 @@
 #include "cyd/auth.hpp"
 #include "cyd/cbor_codec.hpp"
 #include "cyd/cobs.hpp"
+#include "cyd/improv.hpp"
 #include "cyd/scene_store.hpp"
 #include "cyd/state_machines.hpp"
 #include "hal/display_rgb.hpp"
 #include "hal/io_expander.hpp"
 #include "hal/power_telemetry.hpp"
 #include "hal/touch_gt911.hpp"
+#include "transport/net_config.hpp"
+#include "transport/wifi_wss.hpp"
 #include "ui/lvgl_scene.hpp"
 
 // Compile-time Phase 0B stress test toggle (set -DCYD_PHASE0B_STRESS_ENABLE=1 for 8h soak)
@@ -59,17 +61,25 @@
 namespace {
 
 constexpr const char* kTag       = "cyd_main";
-constexpr const char* kFwVersion = "0.1.0-phase1b";
+constexpr const char* kFwVersion = "0.2.0-phase23";
 
-constexpr uint32_t kDeviceCapabilities    = 0x07u;  // USB + RGB + Touch
+constexpr uint32_t kDeviceCapabilities    = 0x0Fu;  // USB + RGB + Touch + Wi-Fi WSS
 constexpr uint64_t kHelloRetryIntervalMs  = 2000u;
+constexpr uint64_t kUsbPriorityGraceMs    = 4000u;  // Wait 4s on boot/plug for USB Hub before dialing WSS
 constexpr uint64_t kLivenessSuspectMs     = 10'000u;
 constexpr uint64_t kLivenessDisconnectMs  = 20'000u;
+constexpr uint64_t kImprovConnectTimeoutMs = 15'000u;
 constexpr uint32_t kRxControlGrantThresh  = 8u;
 constexpr uint32_t kRxBulkGrantThresh     = 4u;
 constexpr size_t   kPsramAssetPoolBytes   = 1024u * 1024u;  // 1 MiB ephemeral PSRAM asset cache
 
 namespace board = cyd::board::active;
+
+enum class LinkKind : uint8_t {
+    None = 0,
+    Usb  = 1,
+    Wifi = 2,
+};
 
 // Static global instances (zero heap allocation on hot paths)
 cyd::hal::IoExpander g_io_expander{};
@@ -79,11 +89,16 @@ cyd::hal::PowerStateOnlySource g_power_source{};
 cyd::DevicePowerDisplayController g_power_ctrl{};
 cyd::SerialModeMux g_serial_mux{};
 cyd::CreditWindow g_credits{16u, 8u};
+cyd::transport::NetConfig g_net_config{};
+cyd::transport::WifiWssManager g_wifi_wss{};
 cyd::ui::LvglSceneUi g_ui{};
 
-// Mutex protecting short reads/writes on g_scene_rx between Core 0 (USB) and Core 1 (LVGL).
+// Mutexes synchronizing Core 0 (transport) and Core 1 (LVGL).
+// STRICT LOCK ORDER: always acquire g_scene_mutex BEFORE g_asset_mutex if both are needed.
 StaticSemaphore_t g_scene_mutex_buf{};
 SemaphoreHandle_t g_scene_mutex = nullptr;
+StaticSemaphore_t g_asset_mutex_buf{};
+SemaphoreHandle_t g_asset_mutex = nullptr;
 
 // PSRAM-allocated arenas initialized via heap_caps_aligned_alloc + placement new in app_main().
 cyd::WireSceneDocument* g_scene_slot_a     = nullptr;
@@ -106,13 +121,12 @@ std::atomic<bool> g_hub_hello_verified{false};
 std::atomic<bool> g_scene_applied_once{false};
 std::atomic<bool> g_ota_marked_valid{false};
 std::atomic<bool> g_ioexp_ready{false};
+// Must be armed explicitly by local physical confirmation (e.g. Settings -> Setup) to allow
+// re-provisioning Wi-Fi over USB once credentials are already stored in NVS.
+std::atomic<bool> g_physical_improv_armed{false};
 
 uint64_t g_boot_id = 0;
 cyd::FixedString<cyd::kMaxDeviceIdLen> g_device_id{};
-
-// Pre-shared pairing key loaded from NVS ("cyd_auth"/"psk")
-std::array<uint8_t, 64> g_psk_buf{};
-size_t g_psk_len = 0;
 
 template <typename T>
 T* alloc_psram_object() noexcept {
@@ -126,7 +140,8 @@ T* alloc_psram_object() noexcept {
 
 bool init_psram_arenas() noexcept {
     g_scene_mutex = xSemaphoreCreateMutexStatic(&g_scene_mutex_buf);
-    if (g_scene_mutex == nullptr) {
+    g_asset_mutex = xSemaphoreCreateMutexStatic(&g_asset_mutex_buf);
+    if (g_scene_mutex == nullptr || g_asset_mutex == nullptr) {
         return false;
     }
 
@@ -177,33 +192,6 @@ void init_device_identity() noexcept {
 
     g_boot_id = (static_cast<uint64_t>(esp_random()) << 32u) |
                 static_cast<uint64_t>(esp_random());
-}
-
-void load_psk_from_nvs() noexcept {
-    nvs_handle_t handle = 0;
-    if (nvs_open("cyd_auth", NVS_READONLY, &handle) == ESP_OK) {
-        size_t len = g_psk_buf.size();
-        if (nvs_get_blob(handle, "psk", g_psk_buf.data(), &len) == ESP_OK &&
-            len >= cyd::kMinPskLen && len <= g_psk_buf.size()) {
-            g_psk_len = len;
-            ESP_LOGI(kTag, "Loaded %u-byte device PSK from NVS", static_cast<unsigned>(g_psk_len));
-        } else {
-            cyd::secure_zero(g_psk_buf.data(), g_psk_buf.size());
-            g_psk_len = 0;
-        }
-        nvs_close(handle);
-    }
-
-#if CONFIG_CYD_DEV_BENCH_PSK_ENABLE
-    if (g_psk_len == 0u) {
-        constexpr std::string_view kBenchPsk{CONFIG_CYD_DEV_BENCH_PSK};
-        if (kBenchPsk.size() >= cyd::kMinPskLen && kBenchPsk.size() <= g_psk_buf.size()) {
-            std::memcpy(g_psk_buf.data(), kBenchPsk.data(), kBenchPsk.size());
-            g_psk_len = kBenchPsk.size();
-            ESP_LOGW(kTag, "Using Kconfig CYD_DEV_BENCH_PSK fallback (Phase 1B dev builds only)");
-        }
-    }
-#endif
 }
 
 void generate_nonzero_nonce(std::array<uint8_t, 32>& out) noexcept {
@@ -310,24 +298,6 @@ bool probe_gt911_info(i2c_master_bus_handle_t bus, uint8_t addr7) noexcept {
     return true;
 }
 
-/// Configure Wi-Fi storage to RAM ONLY so the Wi-Fi driver never writes NVS silently
-/// during RGB display refresh (ARCHITECTURE.md Section 3.3).
-void configure_wifi_ram_storage() noexcept {
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_wifi_init(&cfg);
-    if (err == ESP_OK) {
-        err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
-        if (err != ESP_OK) {
-            ESP_LOGE(kTag, "esp_wifi_set_storage(WIFI_STORAGE_RAM) failed: %s",
-                     esp_err_to_name(err));
-        } else {
-            ESP_LOGI(kTag, "Wi-Fi initialized with WIFI_STORAGE_RAM (zero silent NVS writes)");
-        }
-    } else {
-        ESP_LOGW(kTag, "esp_wifi_init skipped/failed (%s)", esp_err_to_name(err));
-    }
-}
-
 void maybe_confirm_ota_valid(bool display_ok,
                              bool touch_ok,
                              bool session_and_scene_ok) noexcept {
@@ -357,46 +327,20 @@ void maybe_confirm_ota_valid(bool display_ok,
 }
 
 // ============================================================================
-// Core 0: USB-Serial-JTAG COBS+CBOR Session, 2-Round Mutual Auth & Flow Control
+// Core 0: Unified USB (COBS+CBOR) + Wi-Fi (Pinned WSS CBOR) + Improv Arbiter
 // ============================================================================
 
-struct UsbSessionState {
-    cyd::UsbFrameDecoder decoder{};
-    std::array<uint8_t, cyd::kMaxCborPayload> cbor_tx{};
-    std::array<uint8_t, cyd::kMaxWireUsbFrame> wire_tx{};
-    std::array<uint8_t, 256> rx_chunk{};
-
-    uint64_t tx_seq           = 0;
-    uint64_t input_event_id   = 0;
-    uint64_t active_session   = 0;
-    uint64_t applied_rev      = 0;
-    uint64_t last_hello_tx_ms = 0;
-    uint64_t last_hub_rx_ms   = 0;
-    uint64_t last_ping_tx_ms  = 0;
-    bool has_sent_first_hello = false;
-    bool last_notified_usb    = false;
-
-    // Pending 2-round challenge-response handshake state
-    bool has_pending_nonce    = false;
-    bool awaiting_hello_ack   = false;
-    uint64_t pending_session  = 0;
+struct LinkHandshake {
+    bool has_pending_nonce        = false;
+    bool awaiting_hello_ack       = false;
+    bool has_sent_first_hello     = false;
+    uint64_t pending_session      = 0;
+    uint64_t last_hello_tx_ms     = 0;
+    uint64_t backoff_until_ms     = 0;
+    uint32_t superseded_attempts  = 0;
     std::array<uint8_t, 32> pending_device_nonce{};
 
-    // Inbound credit accounting (replenish Hub via CreditGrant)
-    uint32_t rx_control_since_grant = 0;
-    uint32_t rx_bulk_since_grant    = 0;
-
-    // Deferred SceneApplied retry slot (prevents dropping SceneApplied at 0 credits)
-    std::optional<cyd::ui::SceneRenderResult> pending_scene_applied{};
-
-    // Hardware backlight sync cache
-    bool last_applied_backlight = true;
-
-#if CYD_PHASE0A_BENCH_RESPONDER
-    uint64_t bench_session_counter = 1;
-#endif
-
-    void clear_handshake() noexcept {
+    void clear_pending() noexcept {
         has_pending_nonce  = false;
         awaiting_hello_ack = false;
         pending_session    = 0;
@@ -404,7 +348,67 @@ struct UsbSessionState {
     }
 };
 
-UsbSessionState g_usb_state{};
+struct ProtocolRuntimeState {
+    cyd::UsbFrameDecoder usb_decoder{};
+    cyd::ImprovStreamDecoder improv_decoder{};
+    std::array<uint8_t, cyd::kMaxCborPayload> cbor_tx{};
+    std::array<uint8_t, cyd::kMaxWireUsbFrame> wire_tx{};
+    std::array<uint8_t, cyd::kImprovMaxPacketBytes> improv_tx{};
+    std::array<uint8_t, 256> usb_rx_chunk{};
+
+    LinkKind active_link      = LinkKind::None;
+    uint64_t tx_seq           = 0;
+    uint64_t input_event_id   = 0;
+    uint64_t active_session   = 0;
+    uint64_t applied_rev      = 0;
+    uint64_t last_hub_rx_ms   = 0;
+    uint64_t last_ping_tx_ms  = 0;
+    uint64_t usb_seen_since_ms = 0;
+
+    LinkHandshake usb_hs{};
+    LinkHandshake wifi_hs{};
+
+    // Inbound credit accounting (replenish Hub via CreditGrant)
+    uint32_t rx_control_since_grant = 0;
+    uint32_t rx_bulk_since_grant    = 0;
+
+    // Deferred SceneApplied retry slot (prevents dropping SceneApplied at 0 credits)
+    std::optional<cyd::ui::SceneRenderResult> pending_scene_applied{};
+    // 1-slot retry buffer for discrete InputEvents (Press/Release/LongPress/SliderEnd/TabSelect)
+    std::optional<cyd::InputEvent> pending_discrete_input{};
+
+    // Improv Wi-Fi STA connection wait state (non-blocking; NVS written ONLY after STA gets IP!)
+    bool improv_connecting          = false;
+    bool improv_had_prev_wifi       = false;
+    uint64_t improv_connect_start_ms = 0;
+    cyd::transport::CStringBuf<cyd::transport::kMaxWifiSsidLen> improv_pending_ssid{};
+    cyd::transport::CStringBuf<cyd::transport::kMaxWifiPassLen> improv_pending_pass{};
+
+    void clear_improv_pending() noexcept {
+        improv_connecting       = false;
+        improv_had_prev_wifi    = false;
+        improv_connect_start_ms = 0;
+        cyd::secure_zero(improv_pending_ssid.data.data(), improv_pending_ssid.data.size());
+        improv_pending_ssid.len = 0;
+        cyd::secure_zero(improv_pending_pass.data.data(), improv_pending_pass.data.size());
+        improv_pending_pass.len = 0;
+    }
+
+    // UI status & backlight sync cache
+    bool last_notified_usb      = false;
+    bool last_notified_wifi     = false;
+    bool last_applied_backlight = true;
+
+#if CYD_PHASE0A_BENCH_RESPONDER
+    uint64_t bench_session_counter = 1;
+#endif
+};
+
+ProtocolRuntimeState g_proto{};
+
+LinkHandshake& handshake_for(LinkKind link) noexcept {
+    return (link == LinkKind::Wifi) ? g_proto.wifi_hs : g_proto.usb_hs;
+}
 
 [[nodiscard]] bool is_credit_exempt(cyd::MsgType type) noexcept {
     switch (type) {
@@ -418,6 +422,7 @@ UsbSessionState g_usb_state{};
         case cyd::MsgType::Ping:
         case cyd::MsgType::Pong:
         case cyd::MsgType::ReleaseAll:
+        case cyd::MsgType::AssetAck:
             return true;
         default:
             return false;
@@ -441,20 +446,21 @@ UsbSessionState g_usb_state{};
     }
 }
 
-void write_usb_frame_bounded(std::span<const uint8_t> wire_frame) noexcept {
+[[nodiscard]] bool write_usb_raw_bounded(std::span<const uint8_t> bytes,
+                                         bool send_cobs_resync_on_trunc) noexcept {
     constexpr uint64_t kTxDeadlineMs = 100u;
     const uint64_t deadline          = monotonic_ms() + kTxDeadlineMs;
     size_t sent                      = 0;
 
-    while (sent < wire_frame.size()) {
+    while (sent < bytes.size()) {
         const uint64_t now = monotonic_ms();
         if (now >= deadline) {
             break;
         }
         const uint64_t rem_ms = deadline - now;
         const int n = usb_serial_jtag_write_bytes(
-            wire_frame.data() + sent,
-            wire_frame.size() - sent,
+            bytes.data() + sent,
+            bytes.size() - sent,
             pdMS_TO_TICKS(rem_ms > 20u ? 20u : rem_ms));
         if (n > 0) {
             sent += static_cast<size_t>(n);
@@ -463,50 +469,100 @@ void write_usb_frame_bounded(std::span<const uint8_t> wire_frame) noexcept {
         }
     }
 
-    if (sent > 0u && sent < wire_frame.size()) {
+    if (sent == bytes.size()) {
+        return true;
+    }
+    if (send_cobs_resync_on_trunc && sent > 0u) {
         const uint8_t resync = 0x00u;
         (void)usb_serial_jtag_write_bytes(&resync, 1u, pdMS_TO_TICKS(10));
     }
+    return false;
 }
 
 template <typename PayloadT>
-bool send_usb_message(cyd::MsgType type,
-                      std::optional<uint64_t> ack,
-                      const PayloadT& payload) noexcept {
-    if (!is_credit_exempt(type)) {
-        if (!g_credits.try_consume(lane_for_msg(type))) {
+bool send_message_on_link(LinkKind link,
+                          cyd::MsgType type,
+                          std::optional<uint64_t> ack,
+                          const PayloadT& payload) noexcept {
+    if (link == LinkKind::None) {
+        return false;
+    }
+    const bool exempt           = is_credit_exempt(type);
+    const cyd::CreditLane lane  = lane_for_msg(type);
+    if (!exempt) {
+        if (link != g_proto.active_link || !g_credits.try_consume(lane)) {
             return false;  // Respect peer flow-control window
         }
     }
 
+    auto refund_if_needed = [&]() noexcept {
+        if (!exempt) {
+            g_credits.grant(lane, 1u);
+        }
+    };
+
     cyd::EnvelopeHeader hdr{};
-    hdr.seq      = ++g_usb_state.tx_seq;
+    hdr.seq      = ++g_proto.tx_seq;
     hdr.ack      = ack;
     hdr.msg_type = static_cast<uint32_t>(type);
 
     size_t cbor_len = 0;
-    if (cyd::encode_envelope(hdr, payload, g_usb_state.cbor_tx, cbor_len) != cyd::CborError::Ok) {
+    if (cyd::encode_envelope(hdr, payload, g_proto.cbor_tx, cbor_len) != cyd::CborError::Ok) {
+        refund_if_needed();
         return false;
     }
 
-    const auto wire_len = cyd::usb_frame_encode(
-        std::span<const uint8_t>(g_usb_state.cbor_tx.data(), cbor_len),
-        g_usb_state.wire_tx);
-    if (!wire_len.has_value()) {
-        return false;
+    const std::span<const uint8_t> cbor_span(g_proto.cbor_tx.data(), cbor_len);
+    bool ok = false;
+    if (link == LinkKind::Wifi) {
+        // ARCHITECTURE.md §3.4 / §4.1: Raw CBOR directly over binary WebSocket frame (no COBS/CRC-16)
+        ok = g_wifi_wss.send_cbor_frame(cbor_span);
+    } else {
+        const auto wire_len = cyd::usb_frame_encode(cbor_span, g_proto.wire_tx);
+        if (wire_len.has_value()) {
+            ok = write_usb_raw_bounded(
+                std::span<const uint8_t>(g_proto.wire_tx.data(), *wire_len), true);
+        }
     }
-
-    write_usb_frame_bounded(std::span<const uint8_t>(g_usb_state.wire_tx.data(), *wire_len));
-    return true;
+    if (!ok) {
+        refund_if_needed();
+    }
+    return ok;
 }
 
-void initiate_device_hello(uint64_t now) noexcept {
-    generate_nonzero_nonce(g_usb_state.pending_device_nonce);
-    g_usb_state.has_pending_nonce    = true;
-    g_usb_state.awaiting_hello_ack   = false;
-    g_usb_state.pending_session      = 0;
-    g_usb_state.last_hello_tx_ms     = now;
-    g_usb_state.has_sent_first_hello = true;
+template <typename PayloadT>
+bool send_active_message(cyd::MsgType type,
+                         std::optional<uint64_t> ack,
+                         const PayloadT& payload) noexcept {
+    return send_message_on_link(g_proto.active_link, type, ack, payload);
+}
+
+void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
+    const bool connected = (g_proto.active_link != LinkKind::None);
+    const cyd::ActiveTransportCode xport =
+        (g_proto.active_link == LinkKind::Usb)
+            ? cyd::ActiveTransportCode::Usb
+            : ((g_proto.active_link == LinkKind::Wifi) ? cyd::ActiveTransportCode::Wifi
+                                                       : cyd::ActiveTransportCode::None);
+    g_ui.notify_status(connected,
+                       xport,
+                       usb_serial_jtag_is_connected(),
+                       g_wifi_wss.has_ip(),
+                       g_device_id.view(),
+                       utc_epoch_secs);
+}
+
+void initiate_hello_on_link(LinkKind link, uint64_t now) noexcept {
+    if (link == LinkKind::None) {
+        return;
+    }
+    LinkHandshake& hs = handshake_for(link);
+    generate_nonzero_nonce(hs.pending_device_nonce);
+    hs.has_pending_nonce    = true;
+    hs.awaiting_hello_ack   = false;
+    hs.pending_session      = 0;
+    hs.last_hello_tx_ms     = now;
+    hs.has_sent_first_hello = true;
 
     cyd::Hello hello{};
     hello.protocol_version = cyd::kProtocolVersion;
@@ -524,73 +580,286 @@ void initiate_device_hello(uint64_t now) noexcept {
         }
         xSemaphoreGive(g_scene_mutex);
     }
-    hello.auth_nonce = g_usb_state.pending_device_nonce;
+    hello.auth_nonce = hs.pending_device_nonce;
 
-    (void)send_usb_message(cyd::MsgType::Hello, std::nullopt, hello);
+    (void)send_message_on_link(link, cyd::MsgType::Hello, std::nullopt, hello);
 }
 
-void drop_usb_session(uint64_t now,
-                      const char* reason,
-                      bool backoff_before_retry = false) noexcept {
-    ESP_LOGW(kTag, "Dropping USB session (%s)", reason);
-    g_usb_state.active_session         = 0;
-    g_usb_state.input_event_id         = 0;
-    g_usb_state.rx_control_since_grant = 0;
-    g_usb_state.rx_bulk_since_grant    = 0;
-    g_usb_state.pending_scene_applied.reset();
-    if (backoff_before_retry) {
-        g_usb_state.last_hello_tx_ms     = monotonic_ms();
-        g_usb_state.has_sent_first_hello = true;
-    } else {
-        g_usb_state.has_sent_first_hello = false;
+void drop_active_session(uint64_t now,
+                         const char* reason,
+                         bool superseded_backoff = false) noexcept {
+    const LinkKind prev_link = g_proto.active_link;
+    if (prev_link == LinkKind::None) {
+        return;
     }
-    g_usb_state.clear_handshake();
+    ESP_LOGW(kTag, "Dropping %s session (%s)",
+             prev_link == LinkKind::Usb ? "USB" : "Wi-Fi", reason);
+
+    g_proto.active_link            = LinkKind::None;
+    g_proto.active_session         = 0;
+    g_proto.input_event_id         = 0;
+    g_proto.rx_control_since_grant = 0;
+    g_proto.rx_bulk_since_grant    = 0;
+    g_proto.pending_scene_applied.reset();
+    g_proto.pending_discrete_input.reset();
+
+    LinkHandshake& hs = handshake_for(prev_link);
+    hs.clear_pending();
+    if (superseded_backoff) {
+        const uint32_t delay = cyd::DevicePowerDisplayController::reconnect_backoff_ms(
+            hs.superseded_attempts++, 2000u, 30'000u);
+        hs.backoff_until_ms     = now + delay;
+        hs.last_hello_tx_ms     = now;
+        hs.has_sent_first_hello = true;
+        if (prev_link == LinkKind::Wifi) {
+            g_wifi_wss.disconnect_wss_with_backoff(now, delay);
+        }
+    } else {
+        hs.has_sent_first_hello = false;
+        if (prev_link == LinkKind::Wifi) {
+            g_wifi_wss.disconnect_wss_with_backoff(now, 1000u);
+        }
+    }
+
     if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         g_scene_rx->abort_staging();
         xSemaphoreGive(g_scene_mutex);
     }
-    g_asset_rx->abort();
+    if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        g_asset_rx->abort();
+        xSemaphoreGive(g_asset_mutex);
+    }
+
     g_hub_hello_verified.store(false, std::memory_order_relaxed);
-    g_serial_mux.on_session_closed();
+    if (prev_link == LinkKind::Usb) {
+        g_serial_mux.on_session_closed();
+    }
     (void)g_power_ctrl.transition_transport(cyd::TransportState::Disconnected, now, true);
-    g_ui.notify_status(false, usb_serial_jtag_is_connected(), g_device_id.view(), 0u);
+    notify_ui_transport_status(0u);
 }
 
-void maybe_replenish_peer_credits(cyd::MsgType received_type) noexcept {
-    if (g_serial_mux.mode() != cyd::SerialMode::Connected || is_credit_exempt(received_type)) {
+void maybe_replenish_peer_credits(LinkKind link, cyd::MsgType received_type) noexcept {
+    if (link != g_proto.active_link || g_proto.active_link == LinkKind::None ||
+        is_credit_exempt(received_type)) {
         return;
     }
     if (lane_for_msg(received_type) == cyd::CreditLane::Bulk) {
-        if (++g_usb_state.rx_bulk_since_grant >= kRxBulkGrantThresh) {
+        if (++g_proto.rx_bulk_since_grant >= kRxBulkGrantThresh) {
             cyd::CreditGrant grant{static_cast<uint8_t>(cyd::CreditLane::Bulk),
-                                   g_usb_state.rx_bulk_since_grant};
-            g_usb_state.rx_bulk_since_grant = 0;
-            (void)send_usb_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
+                                   g_proto.rx_bulk_since_grant};
+            g_proto.rx_bulk_since_grant = 0;
+            (void)send_active_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
         }
     } else {
-        if (++g_usb_state.rx_control_since_grant >= kRxControlGrantThresh) {
+        if (++g_proto.rx_control_since_grant >= kRxControlGrantThresh) {
             cyd::CreditGrant grant{static_cast<uint8_t>(cyd::CreditLane::Control),
-                                   g_usb_state.rx_control_since_grant};
-            g_usb_state.rx_control_since_grant = 0;
-            (void)send_usb_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
+                                   g_proto.rx_control_since_grant};
+            g_proto.rx_control_since_grant = 0;
+            (void)send_active_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
         }
     }
 }
 
 void sync_hardware_backlight() noexcept {
+    const bool want_on = g_power_ctrl.is_backlight_on();
+    g_ui.set_display_blanked(!want_on);
     if (!g_ioexp_ready.load(std::memory_order_relaxed)) {
         return;
     }
-    const bool want_on = g_power_ctrl.is_backlight_on();
-    if (want_on != g_usb_state.last_applied_backlight) {
+    if (want_on != g_proto.last_applied_backlight) {
         if (g_io_expander.set_backlight(want_on) == ESP_OK) {
-            g_usb_state.last_applied_backlight = want_on;
+            g_proto.last_applied_backlight = want_on;
         }
     }
 }
 
-void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
-    if (!g_serial_mux.accepts_binary_frames()) {
+// ============================================================================
+// Improv Wi-Fi Serial RPC Handlers (Active ONLY in Discovery / Provisioning)
+// ============================================================================
+
+void send_improv_current_state(cyd::ImprovState state) noexcept {
+    size_t len = 0;
+    if (cyd::encode_improv_current_state(state, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+        (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
+    }
+}
+
+void send_improv_error(cyd::ImprovError err) noexcept {
+    size_t len = 0;
+    if (cyd::encode_improv_error_state(err, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+        (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
+    }
+}
+
+void send_improv_rpc_result(cyd::ImprovRpcCommand cmd,
+                            std::span<const std::string_view> strings) noexcept {
+    size_t len = 0;
+    if (cyd::encode_improv_rpc_result(cmd, strings, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+        (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
+    }
+}
+
+[[nodiscard]] bool improv_provisioning_permitted() noexcept {
+    return !g_net_config.has_wifi_credentials() ||
+           g_physical_improv_armed.load(std::memory_order_acquire);
+}
+
+void restore_prior_wifi_if_any() noexcept {
+    if (g_proto.improv_had_prev_wifi && g_net_config.has_wifi_credentials()) {
+        ESP_LOGI(kTag, "Restoring prior provisioned Wi-Fi STA credentials");
+        (void)g_wifi_wss.connect_wifi_sta(g_net_config.wifi_ssid.view(),
+                                          g_net_config.wifi_pass.view());
+    }
+}
+
+void finish_improv_to_discovery() noexcept {
+    g_proto.clear_improv_pending();
+    g_proto.improv_decoder.reset();
+    g_serial_mux.exit_provisioning();
+}
+
+void handle_improv_packet(const cyd::ImprovPacket& pkt, uint64_t now) noexcept {
+    if (pkt.type != cyd::ImprovPacketType::RpcCommand) {
+        if (!g_proto.improv_connecting) {
+            finish_improv_to_discovery();
+        }
+        return;
+    }
+
+    switch (pkt.command) {
+        case cyd::ImprovRpcCommand::RequestCurrentState: {
+            if (g_wifi_wss.has_ip()) {
+                send_improv_current_state(cyd::ImprovState::Provisioned);
+                char ip_buf[24]{};
+                char url_buf[40]{};
+                if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
+                    std::snprintf(url_buf, sizeof(url_buf), "http://%s", ip_buf);
+                    const std::array<std::string_view, 1> urls{url_buf};
+                    send_improv_rpc_result(cyd::ImprovRpcCommand::RequestCurrentState, urls);
+                } else {
+                    send_improv_rpc_result(cyd::ImprovRpcCommand::RequestCurrentState, {});
+                }
+            } else if (g_proto.improv_connecting) {
+                send_improv_current_state(cyd::ImprovState::Provisioning);
+            } else {
+                send_improv_current_state(cyd::ImprovState::Ready);
+            }
+            if (!g_proto.improv_connecting) {
+                finish_improv_to_discovery();
+            }
+            break;
+        }
+        case cyd::ImprovRpcCommand::RequestDeviceInfo: {
+            const std::array<std::string_view, 4> info = {
+                "cyd-deck",
+                kFwVersion,
+                "ESP32-S3",
+                g_device_id.view(),
+            };
+            send_improv_rpc_result(cyd::ImprovRpcCommand::RequestDeviceInfo, info);
+            if (!g_proto.improv_connecting) {
+                finish_improv_to_discovery();
+            }
+            break;
+        }
+        case cyd::ImprovRpcCommand::SendWifiSettings: {
+            if (!improv_provisioning_permitted()) {
+                ESP_LOGW(kTag, "Rejecting unauthenticated Improv SendWifiSettings (already provisioned)");
+                send_improv_error(cyd::ImprovError::NotAuthorized);
+                finish_improv_to_discovery();
+                break;
+            }
+            const std::string_view ssid = pkt.wifi.ssid.view();
+            const std::string_view pass = pkt.wifi.password.view();
+            ESP_LOGI(kTag, "Improv SendWifiSettings received (ssid_len=%u); testing STA before NVS write",
+                     static_cast<unsigned>(ssid.size()));
+
+            // Hold candidate credentials in RAM only — NEVER overwrite NVS until STA gets IP!
+            if (!g_proto.improv_pending_ssid.assign(ssid) ||
+                !g_proto.improv_pending_pass.assign(pass)) {
+                send_improv_error(cyd::ImprovError::InvalidRpcPacket);
+                send_improv_current_state(cyd::ImprovState::Ready);
+                finish_improv_to_discovery();
+                break;
+            }
+            g_proto.improv_had_prev_wifi = g_net_config.has_wifi_credentials();
+
+            send_improv_error(cyd::ImprovError::NoError);
+            send_improv_current_state(cyd::ImprovState::Provisioning);
+
+            if (g_wifi_wss.connect_wifi_sta(ssid, pass) != ESP_OK) {
+                send_improv_error(cyd::ImprovError::UnableToConnect);
+                send_improv_current_state(cyd::ImprovState::Ready);
+                restore_prior_wifi_if_any();
+                finish_improv_to_discovery();
+                break;
+            }
+
+            g_proto.improv_connecting       = true;
+            g_proto.improv_connect_start_ms = now;
+            break;
+        }
+        default: {
+            send_improv_error(cyd::ImprovError::UnknownRpcCommand);
+            finish_improv_to_discovery();
+            break;
+        }
+    }
+}
+
+void tick_improv_provisioning(uint64_t now) noexcept {
+    if (!g_proto.improv_connecting) {
+        return;
+    }
+    if (g_wifi_wss.has_ip()) {
+        // Persist candidate credentials to NVS ONLY after Wi-Fi STA successfully gets an IP!
+        const std::string_view ssid = g_proto.improv_pending_ssid.view();
+        const std::string_view pass = g_proto.improv_pending_pass.view();
+        if (cyd::transport::save_wifi_credentials(ssid, pass) != ESP_OK ||
+            !g_net_config.wifi_ssid.assign(ssid) ||
+            !g_net_config.wifi_pass.assign(pass)) {
+            ESP_LOGE(kTag, "Failed to persist validated Improv Wi-Fi credentials to NVS");
+            send_improv_error(cyd::ImprovError::UnknownError);
+            send_improv_current_state(cyd::ImprovState::Ready);
+            restore_prior_wifi_if_any();
+            finish_improv_to_discovery();
+            return;
+        }
+        g_physical_improv_armed.store(false, std::memory_order_release);
+
+        send_improv_error(cyd::ImprovError::NoError);
+        send_improv_current_state(cyd::ImprovState::Provisioned);
+        char ip_buf[24]{};
+        char url_buf[40]{};
+        if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
+            std::snprintf(url_buf, sizeof(url_buf), "http://%s", ip_buf);
+            const std::array<std::string_view, 1> urls{url_buf};
+            send_improv_rpc_result(cyd::ImprovRpcCommand::SendWifiSettings, urls);
+        } else {
+            send_improv_rpc_result(cyd::ImprovRpcCommand::SendWifiSettings, {});
+        }
+        ESP_LOGI(kTag, "Improv Wi-Fi provisioning persisted & succeeded (IP=%s); returning to Discovery",
+                 ip_buf);
+        finish_improv_to_discovery();
+        return;
+    }
+
+    if (now >= g_proto.improv_connect_start_ms &&
+        (now - g_proto.improv_connect_start_ms) >= kImprovConnectTimeoutMs) {
+        ESP_LOGW(kTag, "Improv Wi-Fi STA connection timed out; keeping prior NVS credentials");
+        send_improv_error(cyd::ImprovError::UnableToConnect);
+        send_improv_current_state(cyd::ImprovState::Ready);
+        restore_prior_wifi_if_any();
+        finish_improv_to_discovery();
+    }
+}
+
+// ============================================================================
+// Shared CBOR Frame Handler (Identical Protocol Over USB & Pinned-TLS WSS!)
+// ============================================================================
+
+void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_frame) noexcept {
+    if (link == LinkKind::Usb && !g_serial_mux.accepts_binary_frames()) {
         return;
     }
 
@@ -600,15 +869,18 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
         err.code = static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame);
         (void)err.message.emplace(
             cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("bad envelope"));
-        (void)send_usb_message(cyd::MsgType::Error, std::nullopt, err);
+        (void)send_message_on_link(link, cyd::MsgType::Error, std::nullopt, err);
         return;
     }
 
     const uint64_t now = monotonic_ms();
-    if (g_serial_mux.mode() == cyd::SerialMode::Connected) {
-        g_usb_state.last_hub_rx_ms = now;
+    if (link == g_proto.active_link && g_proto.active_link != LinkKind::None) {
+        g_proto.last_hub_rx_ms = now;
         if (g_power_ctrl.transport_state() == cyd::TransportState::Suspect) {
-            (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+            const cyd::TransportState active_state =
+                (link == LinkKind::Usb) ? cyd::TransportState::ActiveUsb
+                                        : cyd::TransportState::ActiveWifi;
+            (void)g_power_ctrl.transition_transport(active_state, now, true);
         }
     }
 
@@ -617,7 +889,7 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
         case cyd::MsgType::Ping: {
             cyd::PingPong ping{};
             if (cyd::decode_payload(env.payload_cbor, ping, 1u) == cyd::CborError::Ok) {
-                (void)send_usb_message(cyd::MsgType::Pong, env.header.seq, ping);
+                (void)send_message_on_link(link, cyd::MsgType::Pong, env.header.seq, ping);
             }
             break;
         }
@@ -625,6 +897,7 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         case cyd::MsgType::CreditGrant: {
+            if (link != g_proto.active_link) break;
             cyd::CreditGrant grant{};
             if (cyd::decode_payload(env.payload_cbor, grant, 1u) == cyd::CborError::Ok) {
                 g_credits.grant(static_cast<cyd::CreditLane>(grant.lane), grant.credits);
@@ -632,8 +905,8 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         case cyd::MsgType::Superseded: {
-            if (g_serial_mux.mode() == cyd::SerialMode::Connected) {
-                drop_usb_session(now, "superseded by hub", /*backoff_before_retry=*/true);
+            if (link == g_proto.active_link && g_proto.active_link != LinkKind::None) {
+                drop_active_session(now, "superseded by hub", /*superseded_backoff=*/true);
             }
             break;
         }
@@ -645,13 +918,14 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 ch.negotiated_caps > 0xFFFFFFFFull) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            if (!g_usb_state.has_pending_nonce || g_psk_len < cyd::kMinPskLen) {
+            LinkHandshake& hs = handshake_for(link);
+            if (!hs.has_pending_nonce || g_net_config.psk_len < cyd::kMinPskLen) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
 
@@ -663,16 +937,17 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             transcript.session_id       = ch.session_id;
             transcript.device_caps      = kDeviceCapabilities;
             transcript.negotiated_caps  = static_cast<uint32_t>(ch.negotiated_caps);
-            transcript.device_nonce     = g_usb_state.pending_device_nonce;
+            transcript.device_nonce     = hs.pending_device_nonce;
             transcript.hub_nonce        = ch.hub_nonce;
 
-            const std::span<const uint8_t> psk(g_psk_buf.data(), g_psk_len);
+            const std::span<const uint8_t> psk = g_net_config.psk_span();
             if (!cyd::verify_transcript_mac(psk, cyd::kDomainHubTranscript, transcript, ch.hub_mac)) {
-                ESP_LOGW(kTag, "AuthChallenge hub_mac verification FAILED");
-                g_usb_state.clear_handshake();
+                ESP_LOGW(kTag, "AuthChallenge hub_mac verification FAILED on %s",
+                         link == LinkKind::Usb ? "USB" : "Wi-Fi");
+                hs.clear_pending();
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
 
@@ -680,14 +955,14 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             resp.session_id = ch.session_id;
             if (!cyd::compute_transcript_mac(psk, cyd::kDomainDeviceTranscript,
                                              transcript, resp.device_mac)) {
-                g_usb_state.clear_handshake();
+                hs.clear_pending();
                 break;
             }
 
-            g_usb_state.pending_session    = ch.session_id;
-            g_usb_state.awaiting_hello_ack = true;
-            g_usb_state.last_hello_tx_ms   = now;
-            (void)send_usb_message(cyd::MsgType::AuthResponse, env.header.seq, resp);
+            hs.pending_session    = ch.session_id;
+            hs.awaiting_hello_ack = true;
+            hs.last_hello_tx_ms   = now;
+            (void)send_message_on_link(link, cyd::MsgType::AuthResponse, env.header.seq, resp);
             break;
         }
         case cyd::MsgType::HelloAck: {
@@ -695,51 +970,97 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             if (cyd::decode_payload(env.payload_cbor, ack, 1u) != cyd::CborError::Ok) {
                 break;
             }
+            LinkHandshake& hs = handshake_for(link);
             if (ack.authenticated &&
-                g_usb_state.awaiting_hello_ack &&
+                hs.awaiting_hello_ack &&
                 ack.session_id != 0u &&
-                ack.session_id == g_usb_state.pending_session) {
-                g_usb_state.active_session         = ack.session_id;
-                g_usb_state.input_event_id         = 0;
-                g_usb_state.last_hub_rx_ms         = now;
-                g_usb_state.rx_control_since_grant = 0;
-                g_usb_state.rx_bulk_since_grant    = 0;
-                g_usb_state.clear_handshake();
+                ack.session_id == hs.pending_session) {
+                // Cleanly supersede any prior Wi-Fi session if USB just authenticated!
+                if (link == LinkKind::Usb && g_proto.active_link == LinkKind::Wifi) {
+                    ESP_LOGI(kTag, "USB authenticated takeover over active Wi-Fi session");
+                    g_proto.wifi_hs.clear_pending();
+                    g_proto.pending_scene_applied.reset();
+                    g_proto.pending_discrete_input.reset();
+                    if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        g_scene_rx->abort_staging();
+                        xSemaphoreGive(g_scene_mutex);
+                    }
+                    if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        g_asset_rx->abort();
+                        xSemaphoreGive(g_asset_mutex);
+                    }
+                    g_wifi_wss.stop_wss_cleanly();
+                } else if (link == LinkKind::Wifi && g_proto.active_link == LinkKind::Usb) {
+                    // USB always has strict priority over Wi-Fi; ignore late Wi-Fi HelloAck
+                    hs.clear_pending();
+                    g_wifi_wss.stop_wss_cleanly();
+                    break;
+                }
+
+                g_proto.active_link            = link;
+                g_proto.active_session         = ack.session_id;
+                g_proto.input_event_id         = 0;
+                g_proto.last_hub_rx_ms         = now;
+                g_proto.rx_control_since_grant = 0;
+                g_proto.rx_bulk_since_grant    = 0;
+                hs.superseded_attempts         = 0;
+                hs.backoff_until_ms            = 0;
+                hs.clear_pending();
 
                 g_credits.reset(ack.initial_control_credits, ack.initial_bulk_credits);
-                (void)g_serial_mux.on_authenticated_session();
-                (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+                if (link == LinkKind::Usb) {
+                    if (g_proto.improv_connecting) {
+                        restore_prior_wifi_if_any();
+                    }
+                    g_proto.clear_improv_pending();
+                    g_proto.improv_decoder.reset();
+                    (void)g_serial_mux.on_authenticated_session();
+                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+                } else {
+                    if (!g_proto.improv_connecting) {
+                        g_proto.improv_decoder.reset();
+                        if (g_serial_mux.mode() == cyd::SerialMode::Provisioning) {
+                            g_serial_mux.exit_provisioning();
+                        }
+                    }
+                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveWifi, now, true);
+                }
                 g_hub_hello_verified.store(true, std::memory_order_relaxed);
-                g_ui.notify_status(true, true, g_device_id.view(), ack.utc_epoch_secs);
-                ESP_LOGI(kTag, "Authenticated USB session established (session_id=%llu)",
+                notify_ui_transport_status(ack.utc_epoch_secs);
+                ESP_LOGI(kTag, "Authenticated %s session established (session_id=%llu)",
+                         link == LinkKind::Usb ? "USB" : "Wi-Fi",
                          static_cast<unsigned long long>(ack.session_id));
             } else {
-                ESP_LOGW(kTag, "HelloAck rejected or mismatched session_id");
-                g_usb_state.clear_handshake();
+                ESP_LOGW(kTag, "HelloAck rejected or mismatched session_id on %s",
+                         link == LinkKind::Usb ? "USB" : "Wi-Fi");
+                hs.clear_pending();
             }
             break;
         }
         case cyd::MsgType::Hello: {
 #if CYD_PHASE0A_BENCH_RESPONDER
-            cyd::Hello hello{};
-            if (cyd::decode_payload(env.payload_cbor, hello, 1u) == cyd::CborError::Ok) {
-                cyd::HelloAck ack{};
-                ack.protocol_version        = cyd::kProtocolVersion;
-                ack.session_id              = g_usb_state.bench_session_counter++;
-                ack.negotiated_caps         = hello.capabilities;
-                ack.authenticated           = true;
-                ack.initial_control_credits = 16u;
-                ack.initial_bulk_credits    = 8u;
-                ack.utc_epoch_secs          = 0u;
+            if (link == LinkKind::Usb) {
+                cyd::Hello hello{};
+                if (cyd::decode_payload(env.payload_cbor, hello, 1u) == cyd::CborError::Ok) {
+                    cyd::HelloAck ack{};
+                    ack.protocol_version        = cyd::kProtocolVersion;
+                    ack.session_id              = g_proto.bench_session_counter++;
+                    ack.negotiated_caps         = hello.capabilities;
+                    ack.authenticated           = true;
+                    ack.initial_control_credits = 16u;
+                    ack.initial_bulk_credits    = 8u;
+                    ack.utc_epoch_secs          = 0u;
 
-                g_usb_state.active_session = ack.session_id;
-                g_usb_state.last_hub_rx_ms = now;
-                g_credits.reset(ack.initial_control_credits, ack.initial_bulk_credits);
-                (void)g_serial_mux.on_authenticated_session();
-                (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
-                g_hub_hello_verified.store(true, std::memory_order_relaxed);
-                g_ui.notify_status(true, true, g_device_id.view(), ack.utc_epoch_secs);
-                (void)send_usb_message(cyd::MsgType::HelloAck, env.header.seq, ack);
+                    g_proto.active_link    = LinkKind::Usb;
+                    g_proto.active_session = ack.session_id;
+                    g_proto.last_hub_rx_ms = now;
+                    g_credits.reset(ack.initial_control_credits, ack.initial_bulk_credits);
+                    (void)g_serial_mux.on_authenticated_session();
+                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+                    g_hub_hello_verified.store(true, std::memory_order_relaxed);
+                    notify_ui_transport_status(ack.utc_epoch_secs);
+                    (void)send_message_on_link(link, cyd::MsgType::HelloAck, env.header.seq, ack);
+                }
             }
 #else
             cyd::HelloAck ack{};
@@ -747,19 +1068,17 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             ack.authenticated    = false;
             ack.reject_reason =
                 cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("pairing_required");
-            (void)send_usb_message(cyd::MsgType::HelloAck, env.header.seq, ack);
+            (void)send_message_on_link(link, cyd::MsgType::HelloAck, env.header.seq, ack);
 #endif
             break;
         }
         case cyd::MsgType::SceneBegin: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::SceneBegin begin{};
             if (cyd::decode_payload(env.payload_cbor, begin, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
@@ -771,18 +1090,16 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 cyd::SceneApplied applied{
                     begin.rev, false,
                     cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
         case cyd::MsgType::SceneChunk: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             if (cyd::decode_payload(env.payload_cbor, *g_scene_chunk_rx, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
@@ -794,19 +1111,17 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 cyd::SceneApplied applied{
                     g_scene_chunk_rx->rev, false,
                     cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
         case cyd::MsgType::SceneCommit: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::SceneCommit commit{};
             if (cyd::decode_payload(env.payload_cbor, commit, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
@@ -817,15 +1132,13 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 xSemaphoreGive(g_scene_mutex);
             }
             if (res == cyd::SceneResult::Ok) {
-                // Hand off to Core 1 LVGL task; Core 0 sends SceneApplied & sets
-                // g_scene_applied_once ONLY after LVGL completes rendering!
                 if (g_ui.is_initialized()) {
                     g_ui.notify_render_scene(active_rev);
                 } else {
-                    g_usb_state.applied_rev = active_rev;
+                    g_proto.applied_rev = active_rev;
                     g_scene_applied_once.store(true, std::memory_order_relaxed);
                     cyd::SceneApplied applied{commit.rev, true, std::nullopt};
-                    (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                    (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
                 }
             } else {
                 ESP_LOGW(kTag, "SceneCommit rev=%llu failed (%s); retained rev=%llu",
@@ -835,18 +1148,16 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 cyd::SceneApplied applied{
                     commit.rev, false,
                     cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
         case cyd::MsgType::WidgetPatch: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             if (cyd::decode_payload(env.payload_cbor, *g_widget_patch_rx, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
@@ -860,14 +1171,12 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 g_ui.notify_dirty_widgets(active_rev);
             } else if (res == cyd::SceneResult::StaleRevision) {
                 cyd::ResyncRequired req{active_rev};
-                (void)send_usb_message(cyd::MsgType::ResyncRequired, env.header.seq, req);
+                (void)send_active_message(cyd::MsgType::ResyncRequired, env.header.seq, req);
             }
             break;
         }
         case cyd::MsgType::Toast: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::Toast toast{};
             if (cyd::decode_payload(env.payload_cbor, toast, 1u) == cyd::CborError::Ok) {
                 g_ui.notify_toast(toast.message.view(), toast.duration_ms);
@@ -875,83 +1184,103 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         case cyd::MsgType::AssetPutStart: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::AssetPutStart start{};
             if (cyd::decode_payload(env.payload_cbor, start, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             uint32_t next_offset = 0;
-            const auto res       = g_asset_rx->on_put_start(start, next_offset);
+            cyd::AssetError res  = cyd::AssetError::InvalidState;
+            if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                res = g_asset_rx->on_put_start(start, next_offset);
+                xSemaphoreGive(g_asset_mutex);
+            }
             cyd::AssetAck ack{start.hash16, next_offset, res == cyd::AssetError::Ok, std::nullopt};
             if (res != cyd::AssetError::Ok) {
                 ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
                     cyd::asset_error_str(res));
             }
-            (void)send_usb_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
             break;
         }
         case cyd::MsgType::AssetPutChunk: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             if (cyd::decode_payload(env.payload_cbor, *g_asset_chunk_rx, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             uint32_t next_offset = 0;
-            const auto res       = g_asset_rx->on_put_chunk(*g_asset_chunk_rx, next_offset);
+            cyd::AssetError res  = cyd::AssetError::InvalidState;
+            if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                res = g_asset_rx->on_put_chunk(*g_asset_chunk_rx, next_offset);
+                xSemaphoreGive(g_asset_mutex);
+            }
             cyd::AssetAck ack{g_asset_chunk_rx->hash16, next_offset,
                               res == cyd::AssetError::Ok, std::nullopt};
             if (res != cyd::AssetError::Ok) {
                 ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
                     cyd::asset_error_str(res));
             }
-            (void)send_usb_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
             break;
         }
         case cyd::MsgType::AssetPutCommit: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                break;
-            }
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::AssetPutCommit commit{};
             if (cyd::decode_payload(env.payload_cbor, commit, 1u) != cyd::CborError::Ok) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            const auto res = g_asset_rx->on_put_commit(commit);
-            cyd::AssetAck ack{commit.hash16, 0u, res == cyd::AssetError::Ok, std::nullopt};
+            uint32_t committed_len = 0u;
+            cyd::AssetError res    = cyd::AssetError::InvalidState;
+            if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                res = g_asset_rx->on_put_commit(commit, committed_len);
+                xSemaphoreGive(g_asset_mutex);
+            }
+            cyd::AssetAck ack{commit.hash16, committed_len, res == cyd::AssetError::Ok, std::nullopt};
             if (res != cyd::AssetError::Ok) {
                 ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
                     cyd::asset_error_str(res));
             }
-            (void)send_usb_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            // Refresh rendered widgets using authoritative active_revision() (strict lock order:
+            // g_asset_mutex is already released before acquiring g_scene_mutex).
+            if (res == cyd::AssetError::Ok) {
+                uint64_t active_rev = 0u;
+                if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    active_rev = g_scene_rx->active_revision();
+                    xSemaphoreGive(g_scene_mutex);
+                }
+                if (active_rev > 0u) {
+                    g_ui.notify_dirty_widgets(active_rev);
+                }
+            }
             break;
         }
         case cyd::MsgType::EnterBootloader: {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
+            const bool over_usb = (link == LinkKind::Usb);
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
             cyd::EnterBootloader req{};
             if (cyd::decode_payload(env.payload_cbor, req, 1u) != cyd::CborError::Ok ||
-                !g_serial_mux.request_bootloader(req.confirm_magic, /*over_usb=*/true, false)) {
+                !g_serial_mux.request_bootloader(req.confirm_magic, over_usb, false)) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            ESP_LOGW(kTag, "Entering ESP32-S3 ROM USB download mode on authorized request");
+            ESP_LOGW(kTag, "Entering ESP32-S3 ROM USB download mode on authorized USB request");
             vTaskDelay(pdMS_TO_TICKS(50));
             REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
             esp_restart();
@@ -961,10 +1290,69 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
     }
 
-    maybe_replenish_peer_credits(msg_type);
+    maybe_replenish_peer_credits(link, msg_type);
 }
 
-void usb_protocol_task(void* /*arg*/) {
+void process_usb_rx_bytes(std::span<const uint8_t> bytes, uint64_t now) noexcept {
+    cyd::ImprovPacket improv_pkt{};
+    std::span<const uint8_t> cobs_payload{};
+
+    for (uint8_t b : bytes) {
+        // STRICT INVARIANT (ARCHITECTURE.md §4.2):
+        // Re-check SerialMode::Connected on EVERY byte so bytes immediately following
+        // HelloAck inside the same 256-byte read chunk NEVER reach improv_decoder!
+        // Also gate Improv strictly to unprovisioned first-boot OR explicit physical confirmation
+        // (and never while actively connected over Wi-Fi with existing credentials).
+        const bool allow_improv =
+            (g_serial_mux.mode() != cyd::SerialMode::Connected) &&
+            (g_proto.active_link != LinkKind::Wifi || !g_net_config.has_wifi_credentials()) &&
+            improv_provisioning_permitted();
+
+        if (!allow_improv) {
+            if (g_serial_mux.accepts_binary_frames() &&
+                g_proto.usb_decoder.feed_byte(b, cobs_payload) == cyd::UsbDecodeEvent::FrameReady) {
+                handle_inbound_cbor_frame(LinkKind::Usb, cobs_payload);
+            }
+            continue;
+        }
+
+        const auto ev = g_proto.improv_decoder.feed_byte(b, improv_pkt);
+        if (g_proto.improv_decoder.in_frame() && g_serial_mux.mode() == cyd::SerialMode::Discovery) {
+            (void)g_serial_mux.enter_provisioning(now, improv_provisioning_permitted());
+        }
+
+        if (ev == cyd::ImprovDecodeEvent::PacketReady) {
+            g_proto.usb_decoder.reset();
+            handle_improv_packet(improv_pkt, now);
+            improv_pkt.reset();
+            continue;
+        }
+        if (ev == cyd::ImprovDecodeEvent::HeaderError) {
+            if (g_serial_mux.mode() == cyd::SerialMode::Provisioning && !g_proto.improv_connecting) {
+                finish_improv_to_discovery();
+            }
+            continue;
+        }
+        if (ev == cyd::ImprovDecodeEvent::ChecksumError ||
+            ev == cyd::ImprovDecodeEvent::PayloadError) {
+            if (g_serial_mux.mode() == cyd::SerialMode::Provisioning) {
+                send_improv_error(cyd::ImprovError::InvalidRpcPacket);
+                if (!g_proto.improv_connecting) {
+                    finish_improv_to_discovery();
+                }
+            }
+            continue;
+        }
+
+        if (!g_proto.improv_decoder.in_frame() && g_serial_mux.accepts_binary_frames()) {
+            if (g_proto.usb_decoder.feed_byte(b, cobs_payload) == cyd::UsbDecodeEvent::FrameReady) {
+                handle_inbound_cbor_frame(LinkKind::Usb, cobs_payload);
+            }
+        }
+    }
+}
+
+void transport_protocol_task(void* /*arg*/) {
     constexpr size_t kUsjRingSize = 9216u;
     static_assert(kUsjRingSize >= 2u * cyd::kMaxWireUsbFrame,
                   "USJ ring buffers must fit at least 2 full wire frames");
@@ -979,19 +1367,29 @@ void usb_protocol_task(void* /*arg*/) {
         vTaskDelete(nullptr);
         return;
     }
-    ESP_LOGI(kTag, "USB-Serial-JTAG COBS+CBOR task active on Core %d (RX/TX=%u B)",
+    ESP_LOGI(kTag, "Unified USB + Wi-Fi WSS + Improv protocol task active on Core %d (USJ=%u B)",
              xPortGetCoreID(), static_cast<unsigned>(kUsjRingSize));
 
     uint64_t last_telemetry_ms = monotonic_ms();
 
     while (true) {
         const int n = usb_serial_jtag_read_bytes(
-            g_usb_state.rx_chunk.data(),
-            g_usb_state.rx_chunk.size(),
+            g_proto.usb_rx_chunk.data(),
+            g_proto.usb_rx_chunk.size(),
             pdMS_TO_TICKS(20));
 
         const uint64_t now       = monotonic_ms();
         const bool usb_connected = usb_serial_jtag_is_connected();
+        const bool wifi_has_ip   = g_wifi_wss.has_ip();
+
+        if (usb_connected) {
+            if (g_proto.usb_seen_since_ms == 0u) {
+                g_proto.usb_seen_since_ms = now;
+            }
+        } else {
+            g_proto.usb_seen_since_ms = 0u;
+            g_proto.usb_hs.clear_pending();
+        }
 
         if (const uint64_t touch_ts = g_ui.take_last_touch_ms(); touch_ts > 0u) {
             (void)g_power_ctrl.on_touch_activity(touch_ts);
@@ -999,115 +1397,198 @@ void usb_protocol_task(void* /*arg*/) {
 
         g_power_ctrl.tick(now);
         g_power_ctrl.set_usb_bus_active(usb_connected);
+        const auto prev_serial_mode = g_serial_mux.mode();
         g_serial_mux.tick(now);
+        if (prev_serial_mode == cyd::SerialMode::Provisioning &&
+            g_serial_mux.mode() != cyd::SerialMode::Provisioning) {
+            if (g_proto.improv_connecting) {
+                restore_prior_wifi_if_any();
+            }
+            g_proto.clear_improv_pending();
+            g_proto.improv_decoder.reset();
+        }
         sync_hardware_backlight();
 
-        if (g_serial_mux.mode() != cyd::SerialMode::Connected &&
-            usb_connected != g_usb_state.last_notified_usb) {
-            g_usb_state.last_notified_usb = usb_connected;
-            g_ui.notify_status(false, usb_connected, g_device_id.view(), 0u);
+        if (g_proto.active_link == LinkKind::None &&
+            (usb_connected != g_proto.last_notified_usb ||
+             wifi_has_ip != g_proto.last_notified_wifi)) {
+            g_proto.last_notified_usb  = usb_connected;
+            g_proto.last_notified_wifi = wifi_has_ip;
+            notify_ui_transport_status(0u);
         }
 
-        if (n > 0 && g_serial_mux.accepts_binary_frames()) {
-            (void)g_usb_state.decoder.feed(
-                std::span<const uint8_t>(g_usb_state.rx_chunk.data(), static_cast<size_t>(n)),
-                [](std::span<const uint8_t> payload) noexcept {
-                    handle_usb_cbor_frame(payload);
-                });
+        // 1. Process USB-Serial-JTAG bytes (Improv in Discovery/Provisioning; COBS+CBOR in Discovery/Connected)
+        if (n > 0) {
+            process_usb_rx_bytes(
+                std::span<const uint8_t>(g_proto.usb_rx_chunk.data(), static_cast<size_t>(n)),
+                now);
         }
 
-        // Drain Core 1 LVGL scene render completions -> send SceneApplied + satisfy OTA gate!
+        // 2. Tick Improv STA connect completion/timeout
+        tick_improv_provisioning(now);
+
+        // 3. Transport arbitration: USB has priority; bring up WSS when USB is absent or
+        //    hasn't authenticated within kUsbPriorityGraceMs (dumb charger / Wi-Fi-only desk mode).
+        //    Never drop an active Wi-Fi session just because USB was plugged into a PC without Hub!
+        const bool usb_grace_active =
+            (g_proto.active_link != LinkKind::Wifi) &&
+            usb_connected &&
+            g_proto.usb_seen_since_ms > 0u &&
+            now >= g_proto.usb_seen_since_ms &&
+            (now - g_proto.usb_seen_since_ms) < kUsbPriorityGraceMs;
+        const bool want_wss =
+            (g_proto.active_link != LinkKind::Usb) &&
+            !g_proto.improv_connecting &&
+            !usb_grace_active &&
+            wifi_has_ip &&
+            g_net_config.has_hub_wss_config() &&
+            now >= g_proto.wifi_hs.backoff_until_ms;
+
+        g_wifi_wss.tick(now, want_wss, g_power_ctrl.recommended_wifi_ps());
+
+        if (g_wifi_wss.take_wss_just_connected()) {
+            g_proto.wifi_hs.clear_pending();
+            g_proto.wifi_hs.has_sent_first_hello = false;
+            initiate_hello_on_link(LinkKind::Wifi, monotonic_ms());
+        }
+        if (g_wifi_wss.take_wss_just_disconnected()) {
+            g_proto.wifi_hs.clear_pending();
+            if (g_proto.active_link == LinkKind::Wifi) {
+                drop_active_session(monotonic_ms(), "wss disconnected");
+            }
+        }
+
+        // 4. Drain inbound binary CBOR frames from pinned-TLS WSS (identical protocol handler!)
+        std::span<const uint8_t> ws_frame{};
+        uint8_t ws_slot = 0xFFu;
+        while (g_wifi_wss.poll_rx_frame(ws_frame, ws_slot)) {
+            handle_inbound_cbor_frame(LinkKind::Wifi, ws_frame);
+            g_wifi_wss.release_rx_slot(ws_slot);
+        }
+
+        // 5. Drain Core 1 LVGL scene render completions -> send SceneApplied + satisfy OTA gate!
         cyd::ui::SceneRenderResult render_res{};
         while (g_ui.poll_render_done(render_res)) {
             if (render_res.ok) {
-                g_usb_state.applied_rev = render_res.rev;
+                g_proto.applied_rev = render_res.rev;
                 g_scene_applied_once.store(true, std::memory_order_relaxed);
                 ESP_LOGI(kTag, "LVGL rendered scene rev=%llu; queuing SceneApplied",
                          static_cast<unsigned long long>(render_res.rev));
             }
-            g_usb_state.pending_scene_applied = render_res;
+            g_proto.pending_scene_applied = render_res;
         }
 
-        // Flush pending SceneApplied only when Connected; retry on next tick if 0 credits.
-        if (g_usb_state.pending_scene_applied.has_value() &&
-            g_serial_mux.mode() == cyd::SerialMode::Connected) {
-            const auto& pending = *g_usb_state.pending_scene_applied;
+        if (g_proto.pending_scene_applied.has_value() && g_proto.active_link != LinkKind::None) {
+            const auto& pending = *g_proto.pending_scene_applied;
             cyd::SceneApplied applied{pending.rev, pending.ok, std::nullopt};
             if (!pending.ok) {
                 applied.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
                     "lvgl_render_failed");
             }
-            if (send_usb_message(cyd::MsgType::SceneApplied, std::nullopt, applied)) {
-                g_usb_state.pending_scene_applied.reset();
+            if (send_active_message(cyd::MsgType::SceneApplied, std::nullopt, applied)) {
+                g_proto.pending_scene_applied.reset();
             }
         }
 
-        // Drain Core 1 LVGL touch InputEvents -> send over USB when Connected
-        cyd::ui::UiInputItem ui_ev{};
-        while (g_ui.poll_input_event(ui_ev)) {
-            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
-                continue;
+        // 6. Drain Core 1 LVGL touch InputEvents -> send over active transport (USB or Wi-Fi).
+        //    Retry any stashed discrete event (Press/Release/LongPress/SliderEnd) first so a
+        //    transient 0-credit window or truncated USB write NEVER silently drops Release/SliderEnd!
+        if (g_proto.pending_discrete_input.has_value() && g_proto.active_link != LinkKind::None) {
+            if (send_active_message(cyd::MsgType::InputEvent, std::nullopt,
+                                    *g_proto.pending_discrete_input)) {
+                g_proto.pending_discrete_input.reset();
             }
-            // Drop SliderMove when Control credits are low so Press/Release/SliderEnd/SceneApplied
-            // always retain headroom.
-            if (ui_ev.kind == cyd::InputKind::SliderMove &&
-                g_credits.available(cyd::CreditLane::Control) <= 4u) {
-                continue;
-            }
-            cyd::InputEvent ev{};
-            ev.event_id       = ++g_usb_state.input_event_id;
-            ev.scene_revision = ui_ev.scene_rev;
-            (void)ev.widget_id.assign(ui_ev.widget_id);
-            ev.kind = ui_ev.kind;
-            if (ui_ev.has_value) {
-                ev.value = ui_ev.value;
-            }
-            (void)send_usb_message(cyd::MsgType::InputEvent, std::nullopt, ev);
         }
 
-        // Resample monotonic clock AFTER inbound frame handling so last_hello_tx_ms updates
-        // inside AuthChallenge/Superseded handlers can never underflow unsigned subtraction.
+        if (!g_proto.pending_discrete_input.has_value()) {
+            cyd::ui::UiInputItem ui_ev{};
+            while (g_ui.poll_input_event(ui_ev)) {
+                if (g_proto.active_link == LinkKind::None) {
+                    continue;
+                }
+                if (ui_ev.kind == cyd::InputKind::SliderMove &&
+                    g_credits.available(cyd::CreditLane::Control) <= 4u) {
+                    continue;
+                }
+                cyd::InputEvent ev{};
+                ev.event_id       = ++g_proto.input_event_id;
+                ev.scene_revision = ui_ev.scene_rev;
+                (void)ev.widget_id.assign(ui_ev.widget_id);
+                ev.kind = ui_ev.kind;
+                if (ui_ev.has_value) {
+                    ev.value = ui_ev.value;
+                }
+                if (!send_active_message(cyd::MsgType::InputEvent, std::nullopt, ev)) {
+                    if (ui_ev.kind != cyd::InputKind::SliderMove) {
+                        g_proto.pending_discrete_input = ev;
+                        break;  // Preserve strict event ordering until retried on next tick
+                    }
+                }
+            }
+        }
+
+        // 7. Resample monotonic clock after RX handlers for safe unsigned elapsed math
         const uint64_t now_post_rx = monotonic_ms();
 
-        // Actively initiate first Hello immediately on boot in Discovery mode, then retry every 2 s.
-        if (g_serial_mux.mode() == cyd::SerialMode::Discovery &&
+        // USB Discovery probing (runs both when offline AND while on Wi-Fi so USB can take over!)
+        if (g_proto.active_link != LinkKind::Usb &&
+            g_serial_mux.mode() == cyd::SerialMode::Discovery &&
             usb_connected &&
-            (!g_usb_state.has_sent_first_hello ||
-             (now_post_rx >= g_usb_state.last_hello_tx_ms &&
-              (now_post_rx - g_usb_state.last_hello_tx_ms) >= kHelloRetryIntervalMs))) {
-            initiate_device_hello(now_post_rx);
+            now_post_rx >= g_proto.usb_hs.backoff_until_ms &&
+            (!g_proto.usb_hs.has_sent_first_hello ||
+             (now_post_rx >= g_proto.usb_hs.last_hello_tx_ms &&
+              (now_post_rx - g_proto.usb_hs.last_hello_tx_ms) >= kHelloRetryIntervalMs))) {
+            initiate_hello_on_link(LinkKind::Usb, now_post_rx);
         }
 
-        // Liveness supervision while Connected (ActiveUsb -> Suspect -> Disconnected).
-        if (g_serial_mux.mode() == cyd::SerialMode::Connected) {
+        // Wi-Fi WSS Hello retry while WSS socket is connected but not yet authenticated
+        if (g_proto.active_link == LinkKind::None &&
+            g_wifi_wss.is_wss_connected() &&
+            now_post_rx >= g_proto.wifi_hs.backoff_until_ms &&
+            (!g_proto.wifi_hs.has_sent_first_hello ||
+             (now_post_rx >= g_proto.wifi_hs.last_hello_tx_ms &&
+              (now_post_rx - g_proto.wifi_hs.last_hello_tx_ms) >= kHelloRetryIntervalMs))) {
+            initiate_hello_on_link(LinkKind::Wifi, now_post_rx);
+        }
+
+        // 8. Active session liveness supervision (USB or Wi-Fi)
+        if (g_proto.active_link != LinkKind::None) {
             const uint64_t silent_ms =
-                (now_post_rx >= g_usb_state.last_hub_rx_ms)
-                    ? (now_post_rx - g_usb_state.last_hub_rx_ms)
+                (now_post_rx >= g_proto.last_hub_rx_ms)
+                    ? (now_post_rx - g_proto.last_hub_rx_ms)
                     : 0u;
-            if (!usb_connected || silent_ms >= kLivenessDisconnectMs) {
-                drop_usb_session(now_post_rx,
-                                 usb_connected ? "liveness timeout" : "usb disconnected");
+            const bool link_physically_up =
+                (g_proto.active_link == LinkKind::Usb) ? usb_connected
+                                                       : g_wifi_wss.is_wss_connected();
+
+            if (!link_physically_up || silent_ms >= kLivenessDisconnectMs) {
+                drop_active_session(now_post_rx,
+                                    link_physically_up ? "liveness timeout" : "link lost");
             } else if (silent_ms >= kLivenessSuspectMs) {
-                if (g_power_ctrl.transport_state() == cyd::TransportState::ActiveUsb) {
+                if (g_power_ctrl.transport_state() == cyd::TransportState::ActiveUsb ||
+                    g_power_ctrl.transport_state() == cyd::TransportState::ActiveWifi) {
                     (void)g_power_ctrl.transition_transport(
                         cyd::TransportState::Suspect, now_post_rx, true);
                 }
-                if (now_post_rx >= g_usb_state.last_ping_tx_ms &&
-                    (now_post_rx - g_usb_state.last_ping_tx_ms) >= 2000u) {
-                    g_usb_state.last_ping_tx_ms = now_post_rx;
-                    (void)send_usb_message(cyd::MsgType::Ping, std::nullopt,
-                                           cyd::PingPong{now_post_rx});
+                if (now_post_rx >= g_proto.last_ping_tx_ms &&
+                    (now_post_rx - g_proto.last_ping_tx_ms) >= 2000u) {
+                    g_proto.last_ping_tx_ms = now_post_rx;
+                    (void)send_active_message(cyd::MsgType::Ping, std::nullopt,
+                                              cyd::PingPong{now_post_rx});
                 }
             }
         }
 
-        // Emit periodic telemetry every 5 s while connected over USB (respects credits).
-        if (g_power_ctrl.is_usb_session_active() &&
+        // 9. Periodic telemetry every 5 s while connected (populates live Wi-Fi RSSI!)
+        if (g_proto.active_link != LinkKind::None &&
             now_post_rx >= last_telemetry_ms &&
             (now_post_rx - last_telemetry_ms) >= 5000u) {
             last_telemetry_ms = now_post_rx;
             cyd::Telemetry tel{};
-            tel.power                    = g_power_source.sample(now_post_rx);
+            tel.power = g_power_source.sample(now_post_rx);
+            if (const auto rssi = g_wifi_wss.sample_rssi_dbm(); rssi.has_value()) {
+                tel.wifi_rssi_dbm = static_cast<int32_t>(*rssi);
+            }
             tel.free_internal_sram_bytes = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
             tel.largest_dma_block_bytes  = static_cast<uint32_t>(
                 heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
@@ -1116,7 +1597,7 @@ void usb_protocol_task(void* /*arg*/) {
             tel.display_state            = g_power_ctrl.telemetry_display_code();
             tel.rgb_underrun_count       = g_display.underrun_count();
             tel.uptime_ms                = now_post_rx;
-            (void)send_usb_message(cyd::MsgType::Telemetry, std::nullopt, tel);
+            (void)send_active_message(cyd::MsgType::Telemetry, std::nullopt, tel);
         }
     }
 }
@@ -1133,7 +1614,7 @@ extern "C" void app_main(void) {
              esp_get_idf_version(),
              board::kHardwareVerifiedPhase0A ? "YES" : "NO-REFERENCE-PROFILE");
 
-    // 1. NVS init + identity & pairing PSK load
+    // 1. NVS init + identity & network/pairing config load
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1142,7 +1623,7 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(err);
 
     init_device_identity();
-    load_psk_from_nvs();
+    cyd::transport::load_net_config(g_net_config);
     log_heap_report("boot");
 
     // 2. Allocate PSRAM arenas (scene slots, staging, RX scratch, 1 MiB asset pool)
@@ -1189,7 +1670,7 @@ extern "C" void app_main(void) {
     disp_cfg.pinned_core = board::kCoreDisplayUi;
     const bool display_ok = (g_display.init_pinned(disp_cfg) == ESP_OK);
 
-    // 8. Start LVGL 9.3 interactive scene renderer on Core 1 + attach GT911 touch
+    // 8. Start LVGL 9.3 interactive scene renderer on Core 1 + attach GT911 touch & asset cache
     bool lvgl_ok = false;
     if (display_ok) {
 #if !CYD_PHASE0B_STRESS_ENABLE
@@ -1197,6 +1678,8 @@ extern "C" void app_main(void) {
                              touch_ok ? g_touch.handle() : nullptr,
                              g_scene_rx,
                              g_scene_mutex,
+                             g_asset_cache,
+                             g_asset_mutex,
                              g_device_id.view()) == ESP_OK);
 #else
         (void)g_display.render_test_pattern(0u, 0u);
@@ -1204,20 +1687,22 @@ extern "C" void app_main(void) {
 #endif
         if (ioexp_ok) {
             (void)g_io_expander.set_backlight(true);
-            g_usb_state.last_applied_backlight = true;
+            g_proto.last_applied_backlight = true;
         }
     }
     log_heap_report("post-rgb-lvgl");
 
-    // 9. Initialize Wi-Fi with RAM-only storage (prevents silent NVS flash writes)
-    configure_wifi_ram_storage();
+    // 9. Initialize Wi-Fi STA + Pinned-TLS WSS manager (strictly WIFI_STORAGE_RAM)
+    if (g_wifi_wss.init(&g_net_config) != ESP_OK) {
+        ESP_LOGW(kTag, "Wi-Fi WSS manager init degraded (USB transport still available)");
+    }
     log_heap_report("post-wifi-init");
 
-    // 10. Start USB-Serial-JTAG COBS+CBOR session task on Core 0 (8 KiB stack)
+    // 10. Start unified Core 0 USB + Wi-Fi WSS + Improv protocol task (10 KiB stack)
     xTaskCreatePinnedToCore(
-        &usb_protocol_task,
-        "usb_proto",
-        8192,
+        &transport_protocol_task,
+        "cyd_xport",
+        10240,
         nullptr,
         5,
         nullptr,

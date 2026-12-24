@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "esp_err.h"
@@ -12,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "lvgl.h"
 
+#include "cyd/asset_cache.hpp"
 #include "cyd/cbor_codec.hpp"
 #include "cyd/scene_store.hpp"
 #include "hal/display_rgb.hpp"
@@ -24,11 +26,13 @@ enum class UiNotifKind : uint8_t {
 };
 
 struct UiNotification {
-    UiNotifKind kind        = UiNotifKind::UpdateStatus;
-    uint64_t utc_epoch_secs = 0;
-    uint32_t duration_ms    = 0;
-    bool connected          = false;
-    bool usb_active         = false;
+    UiNotifKind kind                     = UiNotifKind::UpdateStatus;
+    uint64_t utc_epoch_secs              = 0;
+    uint32_t duration_ms                 = 0;
+    ActiveTransportCode active_transport = ActiveTransportCode::None;
+    bool connected                       = false;
+    bool usb_active                      = false;
+    bool wifi_connected                  = false;
     char text[129]{};
 };
 
@@ -47,39 +51,55 @@ struct SceneRenderResult {
 
 /// Core 1 Exclusive LVGL 9.3 Scene Renderer & GT911 Touch UI Controller.
 ///
-/// Threading contract (ARCHITECTURE.md §3.3):
+/// Threading contract (ARCHITECTURE.md §3.3 & §5.2):
 ///   - Core 1 (esp_lvgl_port task) owns ALL LVGL objects and calls.
-///   - Core 0 (`usb_protocol_task`) NEVER calls `lvgl_port_lock()`. It communicates
+///   - Core 0 (`transport_protocol_task`) NEVER calls `lvgl_port_lock()`. It communicates
 ///     strictly via bounded FreeRTOS queues (`notify_*`, `poll_*`).
+///   - Lock ordering when both mutexes are used: ALWAYS `scene_mutex_` before `asset_mutex_`.
+///   - Every rendered widget image is strictly pinned in `RefCountedAssetCache` while
+///     bound to an LVGL `lv_image` and unpinned before widget swap, scene rebuild, or teardown.
 class LvglSceneUi {
 public:
     LvglSceneUi() noexcept = default;
-    ~LvglSceneUi() noexcept = default;
+    ~LvglSceneUi() noexcept;
 
     LvglSceneUi(const LvglSceneUi&)            = delete;
     LvglSceneUi& operator=(const LvglSceneUi&) = delete;
 
     /// Initialize esp_lvgl_port on Core 1, directly register the IRAM-safe RGB display
     /// (bypassing lvgl_port_add_disp_rgb) + GT911 touch, and render the Standby screen.
-    /// Call from `app_main()` BEFORE starting `usb_protocol_task`.
+    /// Call from `app_main()` BEFORE starting Core 0 transport task.
     [[nodiscard]] esp_err_t init(hal::DisplayRgb* display,
                                  esp_lcd_touch_handle_t touch_handle,
                                  TransactionalSceneReceiver* scene_rx,
                                  SemaphoreHandle_t scene_mutex,
+                                 RefCountedAssetCache* asset_cache,
+                                 SemaphoreHandle_t asset_mutex,
                                  std::string_view device_id) noexcept;
+
+    /// Cleanly detach LVGL image sources and unpin all currently pinned assets.
+    void deinit() noexcept;
 
     // --- Core 0 Safe Queue Producers (Non-blocking, Zero LVGL Locks) ---
     void notify_render_scene(uint64_t rev) noexcept;
     void notify_dirty_widgets(uint64_t rev) noexcept;
     void notify_toast(std::string_view message, uint32_t duration_ms) noexcept;
     void notify_status(bool connected,
+                       ActiveTransportCode active_transport,
                        bool usb_active,
+                       bool wifi_connected,
                        std::string_view device_id,
                        uint64_t utc_epoch_secs) noexcept;
 
     // --- Core 0 Safe Queue Consumers (Non-blocking) ---
     [[nodiscard]] bool poll_input_event(UiInputItem& out) noexcept;
     [[nodiscard]] bool poll_render_done(SceneRenderResult& out) noexcept;
+
+    /// Core 0 -> Core 1 blanked state mirror used to consume the first wake touch
+    /// before any underlying LVGL widget can be pressed (ARCHITECTURE.md §3.5).
+    void set_display_blanked(bool blanked) noexcept {
+        display_blanked_.store(blanked, std::memory_order_release);
+    }
 
     /// Returns monotonic timestamp (ms) of most recent touch activity and clears it,
     /// or 0 if no new touch occurred since last call.
@@ -94,9 +114,14 @@ private:
         FixedString<kMaxWidgetIdLen> id{};
         WireWidgetKind kind      = WireWidgetKind::Button;
         lv_obj_t* card           = nullptr;
+        lv_obj_t* image_obj      = nullptr;
         lv_obj_t* primary_label  = nullptr;
         lv_obj_t* sub_label      = nullptr;
         lv_obj_t* control        = nullptr;  // lv_slider or lv_bar
+        lv_image_dsc_t image_dsc{};          // Persistent descriptor (never stack temporary!)
+        uint8_t pinned_slot      = kInvalidAssetSlot;
+        std::array<uint8_t, 16> pinned_hash16{};
+        bool has_pinned_asset    = false;
         int32_t min_val          = 0;
         int32_t max_val          = 1000;
         uint64_t last_emit_ms    = 0;
@@ -117,6 +142,7 @@ private:
     // Core 1 LVGL callbacks (invoked strictly on Core 1 LVGL task)
     static void disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map);
     static void disp_invalidate_cb(lv_event_t* e);
+    static void touch_read_wrapper_cb(lv_indev_t* indev, lv_indev_data_t* data);
     static void drain_timer_cb(lv_timer_t* timer);
     static void clock_timer_cb(lv_timer_t* timer);
     static void toast_hide_timer_cb(lv_timer_t* timer);
@@ -129,6 +155,11 @@ private:
     void build_standby_locked() noexcept;
     void drain_notifications_locked() noexcept;
     void emit_synthetic_releases_locked() noexcept;
+    void unpin_widget_asset_locked(RenderedWidget& rw) noexcept;
+    void unpin_all_rendered_assets_locked() noexcept;
+    void flush_deferred_unpins_locked(TickType_t lock_wait = pdMS_TO_TICKS(10)) noexcept;
+    void sync_widget_image_locked(RenderedWidget& rw,
+                                  const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
     void apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept;
     void render_committed_scene_locked(uint64_t expected_rev, bool emit_render_done) noexcept;
     void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
@@ -146,8 +177,13 @@ private:
     void* partial_draw_buf_               = nullptr;
     TransactionalSceneReceiver* scene_rx_ = nullptr;
     SemaphoreHandle_t scene_mutex_        = nullptr;
+    RefCountedAssetCache* asset_cache_    = nullptr;
+    SemaphoreHandle_t asset_mutex_        = nullptr;
     lv_display_t* disp_                   = nullptr;
     lv_indev_t* indev_                    = nullptr;
+    lv_indev_read_cb_t orig_touch_read_cb_ = nullptr;
+    bool suppressing_wake_touch_          = false;
+    std::atomic<bool> display_blanked_{false};
 
     QueueHandle_t notif_queue_       = nullptr;
     QueueHandle_t input_queue_       = nullptr;
@@ -186,6 +222,10 @@ private:
     std::array<TabButtonCtx, kMaxTabsPerScene> tab_ctxs_{};
     std::array<lv_obj_t*, kMaxTabsPerScene> tab_btns_{};
     size_t tab_btn_count_         = 0;
+
+    // Deferred unpin queue (prevents ever blocking Core 1 with portMAX_DELAY if asset_mutex_ is busy)
+    std::array<uint8_t, kMaxCachedAssets> deferred_unpins_{};
+    size_t deferred_unpin_count_  = 0;
 
     // Clock & standby status (Core 1 only)
     bool has_utc_sync_           = false;

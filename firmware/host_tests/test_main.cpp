@@ -1418,7 +1418,14 @@ void test_asset_cache() noexcept {
                 CHECK(next_off == off);
             }
         }
-        return rx.on_put_commit(cyd::AssetPutCommit{out_h16});
+        uint32_t committed_len = 0u;
+        const auto commit_err  = rx.on_put_commit(cyd::AssetPutCommit{out_h16}, committed_len);
+        if (commit_err == cyd::AssetError::Ok) {
+            CHECK(committed_len == data.size());
+        } else {
+            CHECK(committed_len == 0u);
+        }
+        return commit_err;
     };
 
     auto upload_asset = [&](uint8_t fill_byte,
@@ -1498,7 +1505,9 @@ void test_asset_cache() noexcept {
         CHECK(rx.on_put_start(dup_ok, next_off) == cyd::AssetError::Ok);
         CHECK(next_off == 396u);
         CHECK(cache.slot_info(*slotC)->last_used_tick > prev_tick);
-        CHECK(rx.on_put_commit(cyd::AssetPutCommit{hC}) == cyd::AssetError::Ok);
+        uint32_t committed_len = 0u;
+        CHECK(rx.on_put_commit(cyd::AssetPutCommit{hC}, committed_len) == cyd::AssetError::Ok);
+        CHECK(committed_len == 396u);
     }
 
     // Dedup integrity: mismatched sha256_full tail OR mismatched dimensions MUST reject
@@ -1605,7 +1614,9 @@ void test_asset_cache() noexcept {
         ch.offset = 0u;
         CHECK(ch.data.assign(std::span<const uint8_t>(data.data(), 140u)));
         CHECK(aligned_rx.on_put_chunk(ch, next_off) == cyd::AssetError::Ok);
-        CHECK(aligned_rx.on_put_commit(cyd::AssetPutCommit{h16}) == cyd::AssetError::Ok);
+        uint32_t committed_len = 0u;
+        CHECK(aligned_rx.on_put_commit(cyd::AssetPutCommit{h16}, committed_len) == cyd::AssetError::Ok);
+        CHECK(committed_len == 140u);
 
         const auto slot = aligned_cache.pin(h16);
         CHECK(slot.has_value());

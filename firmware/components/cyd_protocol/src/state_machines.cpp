@@ -273,6 +273,12 @@ void SerialModeMux::tick(uint64_t now_ms, uint32_t provisioning_timeout_ms) noex
     }
 }
 
+void SerialModeMux::exit_provisioning() noexcept {
+    if (mode_ == SerialMode::Provisioning) {
+        mode_ = SerialMode::Discovery;
+    }
+}
+
 bool SerialModeMux::on_authenticated_session() noexcept {
     if (mode_ == SerialMode::Bootloader) {
         return false;

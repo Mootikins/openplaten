@@ -1,8 +1,28 @@
 /**
  * Strict TypeScript interfaces matching `crates/cyd-hub/src/api.rs`,
+ * `crates/cyd-hub/src/scene.rs`, `crates/cyd-hub/src/assets.rs`,
  * `crates/cyd-hub/src/session.rs`, `crates/cyd-hub/src/router.rs`,
- * `crates/cyd-protocol/src/types.rs`, and `crates/cyd-agent/src/capabilities.rs` 1:1.
+ * `crates/cyd-protocol/src/types.rs`, and `crates/cyd-agent/src/actions.rs` 1:1.
  */
+
+// --- Scene & Protocol Limits (matching crates/cyd-hub/src/scene.rs & cyd-protocol) ---
+
+export const MAX_TABS_PER_SCENE = 8;
+export const MAX_WIDGETS_PER_TAB = 24;
+export const MAX_COLS_PER_TAB = 16;
+export const MAX_ROWS_PER_TAB = 12;
+export const MAX_WIDGET_ID_LEN = 64;
+export const MAX_LABEL_LEN = 128;
+export const MAX_MESSAGE_LEN = 128;
+export const MAX_RGB_COLOR = 0x00ff_ffff;
+export const DEFAULT_SCREEN_W = 1024;
+export const DEFAULT_SCREEN_H = 600;
+export const DEFAULT_LONG_PRESS_MS = 500;
+
+/** Client-side asset upload cap (1.4 MiB raw -> ~1.87 MiB base64 JSON, safely under Hub's 2 MiB limit). */
+export const MAX_CLIENT_ASSET_BYTES = Math.floor(1.4 * 1024 * 1024);
+
+// --- Device Telemetry & Control API Types ---
 
 export type ActiveTransport = "None" | "Usb" | "Wifi";
 
@@ -150,9 +170,396 @@ export interface ApiErrorBody {
   readonly message: string;
 }
 
-// --- Visual Scene Preview Types (matching crates/cyd-hub/src/scene.rs) ---
+// --- Assets, Toast & Hub Pairing API Types ---
 
-export type WidgetKind = "button" | "slider" | "gauge" | "clock";
+export type AssetFormat = "rgb565" | "rgb565a8";
+export type AssetTarget = "flash" | "psram";
+
+export interface AssetMetadata {
+  readonly hash16: string;
+  readonly width: number;
+  readonly height: number;
+  readonly format: string;
+  readonly byte_len: number;
+}
+
+export interface AssetsListResponse {
+  readonly assets: readonly AssetMetadata[];
+}
+
+export interface UploadAssetRequest {
+  readonly data_base64: string;
+  readonly max_width: number;
+  readonly max_height: number;
+  readonly mime: string;
+  readonly format?: AssetFormat;
+  readonly target?: AssetTarget;
+}
+
+export interface ToastRequest {
+  readonly message: string;
+  readonly duration_ms?: number;
+  readonly device_id?: string | null;
+}
+
+export interface ToastResponse {
+  readonly sent: boolean;
+  readonly delivered_devices: number;
+}
+
+export interface HubPairingInfo {
+  readonly wss_port: number | null;
+  readonly cert_sha256_hex: string | null;
+  readonly cert_pem: string | null;
+}
+
+// --- Live Scene Document & Hub-Side Action Bindings (matching scene.rs & actions.rs 1:1) ---
+
+export type WidgetKind = "button" | "slider" | "gauge" | "clock" | "media_card";
+
+export type TabScope = "global" | "target_bound";
+
+export interface WidgetDef {
+  id: string;
+  kind: WidgetKind;
+  label: string;
+  sublabel: string | null;
+  row: number;
+  col: number;
+  row_span: number;
+  col_span: number;
+  bg_rgb: number | null;
+  fg_rgb: number | null;
+  min_value: number | null;
+  max_value: number | null;
+  value: number | null;
+  long_press_ms: number | null;
+  img_hash16?: string | null;
+}
+
+export interface TabDef {
+  id: string;
+  title: string;
+  scope: TabScope;
+  cols: number;
+  rows: number;
+  widgets: WidgetDef[];
+}
+
+export type Modifier = "ctrl" | "shift" | "alt" | "meta" | "mod";
+
+export type MediaCmd =
+  | "play_pause"
+  | "play"
+  | "pause"
+  | "stop"
+  | "next"
+  | "previous"
+  | "mute_toggle";
+
+export type VolumeTarget = "master" | { app: string };
+
+export type HotkeyMode =
+  | "tap"
+  | {
+      press: {
+        lease_id: string;
+        ttl_ms?: number | null;
+      };
+    };
+
+export type NamedPhysicalKey =
+  | "key_a"
+  | "key_b"
+  | "key_c"
+  | "key_d"
+  | "key_e"
+  | "key_f"
+  | "key_g"
+  | "key_h"
+  | "key_i"
+  | "key_j"
+  | "key_k"
+  | "key_l"
+  | "key_m"
+  | "key_n"
+  | "key_o"
+  | "key_p"
+  | "key_q"
+  | "key_r"
+  | "key_s"
+  | "key_t"
+  | "key_u"
+  | "key_v"
+  | "key_w"
+  | "key_x"
+  | "key_y"
+  | "key_z"
+  | "digit0"
+  | "digit1"
+  | "digit2"
+  | "digit3"
+  | "digit4"
+  | "digit5"
+  | "digit6"
+  | "digit7"
+  | "digit8"
+  | "digit9"
+  | "f1"
+  | "f2"
+  | "f3"
+  | "f4"
+  | "f5"
+  | "f6"
+  | "f7"
+  | "f8"
+  | "f9"
+  | "f10"
+  | "f11"
+  | "f12"
+  | "f13"
+  | "f14"
+  | "f15"
+  | "f16"
+  | "f17"
+  | "f18"
+  | "f19"
+  | "f20"
+  | "f21"
+  | "f22"
+  | "f23"
+  | "f24"
+  | "escape"
+  | "tab"
+  | "caps_lock"
+  | "space"
+  | "enter"
+  | "backspace"
+  | "insert"
+  | "delete"
+  | "home"
+  | "end"
+  | "page_up"
+  | "page_down"
+  | "arrow_up"
+  | "arrow_down"
+  | "arrow_left"
+  | "arrow_right"
+  | "print_screen"
+  | "scroll_lock"
+  | "pause"
+  | "minus"
+  | "equal"
+  | "bracket_left"
+  | "bracket_right"
+  | "backslash"
+  | "semicolon"
+  | "quote"
+  | "backquote"
+  | "comma"
+  | "period"
+  | "slash"
+  | "num_lock"
+  | "numpad0"
+  | "numpad1"
+  | "numpad2"
+  | "numpad3"
+  | "numpad4"
+  | "numpad5"
+  | "numpad6"
+  | "numpad7"
+  | "numpad8"
+  | "numpad9"
+  | "numpad_divide"
+  | "numpad_multiply"
+  | "numpad_subtract"
+  | "numpad_add"
+  | "numpad_enter"
+  | "numpad_decimal"
+  | "left_control"
+  | "right_control"
+  | "left_shift"
+  | "right_shift"
+  | "left_alt"
+  | "right_alt"
+  | "left_meta"
+  | "right_meta"
+  | "media_play_pause"
+  | "media_stop"
+  | "media_next_track"
+  | "media_prev_track"
+  | "audio_volume_mute"
+  | "audio_volume_down"
+  | "audio_volume_up";
+
+export type PhysicalKey =
+  | NamedPhysicalKey
+  | {
+      raw_scancode: {
+        code: number;
+        extended: boolean;
+      };
+    };
+
+export type NamedLogicalKey =
+  | "escape"
+  | "tab"
+  | "enter"
+  | "backspace"
+  | "space"
+  | "insert"
+  | "delete"
+  | "home"
+  | "end"
+  | "page_up"
+  | "page_down"
+  | "arrow_up"
+  | "arrow_down"
+  | "arrow_left"
+  | "arrow_right"
+  | "f1"
+  | "f2"
+  | "f3"
+  | "f4"
+  | "f5"
+  | "f6"
+  | "f7"
+  | "f8"
+  | "f9"
+  | "f10"
+  | "f11"
+  | "f12"
+  | "f13"
+  | "f14"
+  | "f15"
+  | "f16"
+  | "f17"
+  | "f18"
+  | "f19"
+  | "f20"
+  | "f21"
+  | "f22"
+  | "f23"
+  | "f24";
+
+export type LogicalKey = { char: string } | { named: NamedLogicalKey };
+
+export type KeyCode = { physical: PhysicalKey } | { logical: LogicalKey };
+
+export type AgentCommand =
+  | {
+      type: "hotkey";
+      data: {
+        physical_or_logical: KeyCode;
+        mods?: Modifier[];
+        press_or_tap: HotkeyMode;
+      };
+    }
+  | {
+      type: "named_hotkey";
+      data: {
+        id: string;
+        press_or_tap: HotkeyMode;
+      };
+    }
+  | {
+      type: "key_hold";
+      data: {
+        lease_id: string;
+        keys: KeyCode[];
+        mods?: Modifier[];
+        ttl_ms?: number | null;
+      };
+    }
+  | {
+      type: "key_release";
+      data: {
+        lease_id: string;
+      };
+    }
+  | { type: "release_all" }
+  | {
+      type: "type_text";
+      data: {
+        text: string;
+      };
+    }
+  | {
+      type: "launch_app";
+      data: {
+        id_or_name: string;
+      };
+    }
+  | {
+      type: "run_process";
+      data: {
+        executable: string;
+        args?: string[];
+      };
+    }
+  | {
+      type: "run_shell";
+      data: {
+        command: string;
+      };
+    }
+  | {
+      type: "media";
+      data: MediaCmd;
+    }
+  | {
+      type: "volume_set";
+      data: {
+        target: VolumeTarget;
+        level_0_to_1000: number;
+      };
+    }
+  | {
+      type: "volume_step";
+      data: {
+        target: VolumeTarget;
+        delta: number;
+      };
+    }
+  | { type: "get_master_volume" }
+  | { type: "get_stats" }
+  | { type: "get_idle_ms" }
+  | { type: "get_foreground_app" };
+
+export type ButtonAction =
+  | ({ action: "agent" } & AgentCommand)
+  | {
+      action: "hold_key";
+      keys: KeyCode[];
+      mods?: Modifier[];
+      ttl_ms?: number | null;
+    }
+  | {
+      action: "volume_slider";
+      target: VolumeTarget;
+    }
+  | {
+      action: "switch_target";
+      target_id: string;
+    }
+  | {
+      action: "cycle_target";
+    }
+  | {
+      action: "switch_tab";
+      tab_id: string;
+    };
+
+export interface SceneDocument {
+  revision: number;
+  name: string;
+  screen_w: number;
+  screen_h: number;
+  long_press_ms: number;
+  active_tab: string;
+  tabs: TabDef[];
+  actions: Record<string, ButtonAction>;
+}
 
 export type DisplayProfileId = "1024x600" | "800x480";
 
@@ -162,35 +569,4 @@ export interface DisplayProfileSpec {
   readonly boardName: string;
   readonly width: number;
   readonly height: number;
-  readonly chromeHeightPx: number;
-  readonly aspectRatioCss: string;
-}
-
-export interface ScenePreviewWidget {
-  readonly id: string;
-  readonly kind: WidgetKind;
-  readonly label: string;
-  readonly sublabel: string | null;
-  readonly row: number;
-  readonly col: number;
-  readonly rowSpan: number;
-  readonly colSpan: number;
-  readonly bgHex: string;
-  readonly fgHex: string;
-  readonly minValue: number | null;
-  readonly maxValue: number | null;
-  readonly value: number | null;
-  readonly longPressMs: number | null;
-  readonly actionSummary: string;
-  readonly capabilityHint: string;
-}
-
-export interface ScenePreviewLayout {
-  readonly name: string;
-  readonly tabId: string;
-  readonly tabTitle: string;
-  readonly cols: number;
-  readonly rows: number;
-  readonly defaultLongPressMs: number;
-  readonly widgets: readonly ScenePreviewWidget[];
 }

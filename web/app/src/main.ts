@@ -9,20 +9,21 @@ import {
   normalizeHubBaseUrl,
   persistCredentials,
 } from "./api.ts";
+import { cloneScene, DeckEditorView, scenesEqual } from "./editor.ts";
+import { createDefaultSceneDocument, tickPreviewClocks } from "./scenePreview.ts";
 import {
-  DEFAULT_PHASE1B_LAYOUT,
-  renderScenePreview,
-  tickPreviewClocks,
-} from "./scenePreview.ts";
-import type {
-  Capability,
-  CapabilityState,
-  DeviceSummary,
-  DisplayProfileId,
-  HealthResponse,
-  MeasurementSource,
-  PowerTelemetry,
-  TargetSummary,
+  MAX_MESSAGE_LEN,
+  type AssetMetadata,
+  type Capability,
+  type CapabilityState,
+  type DeviceSummary,
+  type HealthResponse,
+  type HubPairingInfo,
+  type MeasurementSource,
+  type PowerTelemetry,
+  type SceneDocument,
+  type TargetSummary,
+  type UploadAssetRequest,
 } from "./types.ts";
 
 type ConnectionState = "idle" | "connecting" | "connected" | "error";
@@ -30,6 +31,7 @@ type ConnectionState = "idle" | "connecting" | "connected" | "error";
 interface NoticeBanner {
   readonly variant: "info" | "ok" | "error";
   readonly text: string;
+  readonly fromPoll?: boolean;
 }
 
 interface AppState {
@@ -43,16 +45,64 @@ interface AppState {
   devices: readonly DeviceSummary[];
   targets: readonly TargetSummary[];
   activeTarget: string | null;
+  pairing: HubPairingInfo | null;
+  pairingFetched: boolean;
+  assets: AssetMetadata[];
+  savedScene: SceneDocument;
+  draftScene: SceneDocument;
+  sceneLoadedFromHub: boolean;
+  activeTabId: string;
+  selectedWidgetId: string | null;
+  pushBusy: boolean;
+  uploadBusy: boolean;
+  toastBusy: boolean;
+  editorError: string | null;
   notice: NoticeBanner | null;
   busyDevices: Set<string>;
   busyTargetId: string | null;
-  profileId: DisplayProfileId;
-  selectedWidgetId: string;
-  previewSliderValue: number;
   resyncDeviceId: string;
 }
 
 const POLL_INTERVAL_MS = 5000;
+const MIN_TOAST_DURATION_MS = 250;
+const MAX_TOAST_DURATION_MS = 10000;
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assetsEqual(a: readonly AssetMetadata[], b: readonly AssetMetadata[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      !x ||
+      !y ||
+      x.hash16 !== y.hash16 ||
+      x.byte_len !== y.byte_len ||
+      x.width !== y.width ||
+      x.height !== y.height ||
+      x.format !== y.format
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const CAPABILITY_ORDER: readonly Capability[] = [
   "health_telemetry",
@@ -107,11 +157,8 @@ function formatUptime(ms: number): string {
   return `${secs}s`;
 }
 
-function formatLatencyUs(us: number): string {
-  if (us >= 1000) {
-    return `${(us / 1000).toFixed(2)} ms`;
-  }
-  return `${us} µs`;
+function formatLatencyMs(us: number): string {
+  return (us / 1000).toFixed(2);
 }
 
 function formatMeasurementSource(src: MeasurementSource): string {
@@ -143,6 +190,18 @@ function formatErrorMessage(err: unknown): string {
   return String(err);
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 class HubConsoleApp {
   private readonly state: AppState;
   private readonly api: HubApiClient;
@@ -150,7 +209,7 @@ class HubConsoleApp {
   private clockTimer: number | null = null;
   private refreshInFlight = false;
 
-  // Persistent DOM mounts (keeps auth inputs focused across state updates)
+  // Persistent DOM mounts (keeps form inputs focused across polls & updates)
   private readonly connBadge: HTMLSpanElement;
   private readonly connBadgeText: HTMLSpanElement;
   private readonly lastSyncEl: HTMLSpanElement;
@@ -158,12 +217,24 @@ class HubConsoleApp {
   private readonly tokenInput: HTMLInputElement;
   private readonly noticeMount: HTMLDivElement;
   private readonly metricsMount: HTMLElement;
+  private readonly sceneMount: HTMLDivElement;
   private readonly devicesMount: HTMLDivElement;
   private readonly targetsMount: HTMLDivElement;
-  private readonly sceneMount: HTMLDivElement;
+  private readonly pairingMount: HTMLDivElement;
+
+  // Persistent Toast controls (never torn down on 5s poll)
+  private readonly toastMsgInput: HTMLInputElement;
+  private readonly toastDurInput: HTMLInputElement;
+  private readonly toastDeviceSelect: HTMLSelectElement;
+  private readonly toastSendBtn: HTMLButtonElement;
+  private readonly toastStatusEl: HTMLDivElement;
+
+  // Interactive Scene Editor view
+  private readonly editorView: DeckEditorView;
 
   constructor(root: HTMLElement) {
     const initialCreds = bootstrapCredentialsFromSession();
+    const fallbackScene = createDefaultSceneDocument();
 
     this.state = {
       baseUrl: initialCreds.baseUrl,
@@ -176,6 +247,18 @@ class HubConsoleApp {
       devices: [],
       targets: [],
       activeTarget: null,
+      pairing: null,
+      pairingFetched: false,
+      assets: [],
+      savedScene: cloneScene(fallbackScene),
+      draftScene: cloneScene(fallbackScene),
+      sceneLoadedFromHub: false,
+      activeTabId: fallbackScene.active_tab,
+      selectedWidgetId: fallbackScene.tabs[0]?.widgets[0]?.id ?? null,
+      pushBusy: false,
+      uploadBusy: false,
+      toastBusy: false,
+      editorError: null,
       notice: initialCreds.token
         ? null
         : {
@@ -184,9 +267,6 @@ class HubConsoleApp {
           },
       busyDevices: new Set<string>(),
       busyTargetId: null,
-      profileId: "1024x600",
-      selectedWidgetId: "btn_play_pause",
-      previewSliderValue: 500,
       resyncDeviceId: "",
     };
 
@@ -203,8 +283,8 @@ class HubConsoleApp {
     mark.setAttribute("aria-hidden", "true");
     const brandText = el("div");
     brandText.append(
-      el("h1", undefined, "cyd-deck Hub Console"),
-      el("p", undefined, "Authenticated Loopback Control API · Multi-Computer Deck Manager")
+      el("h1", undefined, "cyd-deck Editor & Hub Console"),
+      el("p", undefined, "Live Scene Editor · Asset Transcoder · Multi-Computer Deck Telemetry")
     );
     brand.append(mark, brandText);
 
@@ -273,11 +353,16 @@ class HubConsoleApp {
       this.state.devices = [];
       this.state.targets = [];
       this.state.activeTarget = null;
+      this.state.pairing = null;
+      this.state.pairingFetched = false;
+      this.state.assets = [];
+      this.state.sceneLoadedFromHub = false;
       this.state.notice = {
         variant: "info",
         text: "Bearer token cleared from this browser session.",
       };
-      this.render();
+      this.renderTelemetryAndStatus();
+      this.renderEditorFull();
     });
 
     tokenRow.append(this.tokenInput, toggleVisBtn, clearTokenBtn);
@@ -309,9 +394,29 @@ class HubConsoleApp {
     this.metricsMount = el("section", "metrics-strip");
     this.metricsMount.setAttribute("aria-label", "Hub Overview Metrics");
 
-    // --- 4. Devices & Multi-Computer Targets Two-Column Grid ---
+    // --- 4. Interactive Deck Layout Editor Panel ---
+    const scenePanel = el("section", "panel");
+    const sceneHead = el("div", "panel-head");
+    const sceneHeadText = el("div");
+    sceneHeadText.append(
+      el("h2", undefined, "Interactive Deck Layout Editor"),
+      el(
+        "p",
+        "panel-sub",
+        "Edit tabs, grid widgets, colors, LVGL icons, and Hub-side action bindings — then Push to Deck via PUT /api/v1/scene."
+      )
+    );
+    sceneHead.appendChild(sceneHeadText);
+    this.sceneMount = el("div");
+    scenePanel.append(sceneHead, this.sceneMount);
+
+    // --- 5. Two-Column Operations Grid: Devices + Toast (left) | Targets + Hub WSS Pairing (right) ---
     const dashGrid = el("div", "dashboard-grid");
 
+    const leftCol = el("div", "col-stack");
+    const rightCol = el("div", "col-stack");
+
+    // 5a. Devices & Telemetry Panel
     const devicesPanel = el("section", "panel");
     const devicesHead = el("div", "panel-head");
     const devicesHeadText = el("div");
@@ -320,7 +425,7 @@ class HubConsoleApp {
       el(
         "p",
         "panel-sub",
-        "Active USB/Wi-Fi transports, honest battery reporting, SRAM/PSRAM health, and WebSerial COM release."
+        "Active USB/Wi-Fi transports, honest battery reporting, SRAM/PSRAM health, latency percentiles, and WebSerial COM release."
       )
     );
     const releaseAllBtn = el("button", "btn btn-warn btn-sm", "Release All COM (5m)");
@@ -330,6 +435,70 @@ class HubConsoleApp {
     this.devicesMount = el("div", "device-list");
     devicesPanel.append(devicesHead, this.devicesMount);
 
+    // 5b. Quick Test Toast Panel (persistent inputs!)
+    const toastPanel = el("section", "panel");
+    const toastHead = el("div", "panel-head");
+    const toastHeadText = el("div");
+    toastHeadText.append(
+      el("h2", undefined, "Quick Deck Toast"),
+      el(
+        "p",
+        "panel-sub",
+        "Send a live transient notification to connected decks via POST /api/v1/toast to verify end-to-end communication."
+      )
+    );
+    toastHead.appendChild(toastHeadText);
+
+    const toastForm = el("form", "toast-form");
+    toastForm.addEventListener("submit", (evt) => {
+      evt.preventDefault();
+      void this.handleSendToast();
+    });
+
+    const msgField = el("div", "field toast-msg-field");
+    const msgLbl = el("label", undefined, "Toast Message");
+    msgLbl.htmlFor = "toast-msg-input";
+    this.toastMsgInput = el("input");
+    this.toastMsgInput.id = "toast-msg-input";
+    this.toastMsgInput.type = "text";
+    this.toastMsgInput.maxLength = MAX_MESSAGE_LEN;
+    this.toastMsgInput.value = "Hello from cyd-hub!";
+    this.toastMsgInput.placeholder = "Message to show on deck screen…";
+    msgField.append(msgLbl, this.toastMsgInput);
+
+    const durField = el("div", "field toast-dur-field");
+    const durLbl = el("label", undefined, "Duration (ms)");
+    durLbl.htmlFor = "toast-dur-input";
+    this.toastDurInput = el("input");
+    this.toastDurInput.id = "toast-dur-input";
+    this.toastDurInput.type = "number";
+    this.toastDurInput.min = String(MIN_TOAST_DURATION_MS);
+    this.toastDurInput.max = String(MAX_TOAST_DURATION_MS);
+    this.toastDurInput.step = "250";
+    this.toastDurInput.value = "2500";
+    durField.append(durLbl, this.toastDurInput);
+
+    const devField = el("div", "field toast-dev-field");
+    const devLbl = el("label", undefined, "Recipient");
+    devLbl.htmlFor = "toast-device-select";
+    this.toastDeviceSelect = el("select", "inspector-select");
+    this.toastDeviceSelect.id = "toast-device-select";
+    const allOpt = el("option", undefined, "All connected decks");
+    allOpt.value = "";
+    this.toastDeviceSelect.appendChild(allOpt);
+    devField.append(devLbl, this.toastDeviceSelect);
+
+    this.toastSendBtn = el("button", "btn btn-primary", "Send Test Toast");
+    this.toastSendBtn.type = "submit";
+
+    this.toastStatusEl = el("div", "toast-status mono-val");
+
+    toastForm.append(msgField, durField, devField, this.toastSendBtn);
+    toastPanel.append(toastHead, toastForm, this.toastStatusEl);
+
+    leftCol.append(devicesPanel, toastPanel);
+
+    // 5c. Multi-Computer Targets Panel
     const targetsPanel = el("section", "panel");
     const targetsHead = el("div", "panel-head");
     const targetsHeadText = el("div");
@@ -341,38 +510,118 @@ class HubConsoleApp {
         "Switch active_target for new interactions without disrupting in-flight holds or macros."
       )
     );
-    targetsHead.append(targetsHeadText);
+    targetsHead.appendChild(targetsHeadText);
     this.targetsMount = el("div", "target-list");
     targetsPanel.append(targetsHead, this.targetsMount);
 
-    dashGrid.append(devicesPanel, targetsPanel);
-
-    // --- 5. Proportional Deck Layout Canvas Preview ---
-    const scenePanel = el("section", "panel");
-    const sceneHead = el("div", "panel-head");
-    const sceneHeadText = el("div");
-    sceneHeadText.append(
-      el("h2", undefined, "Deck Layout Canvas Preview"),
+    // 5d. Hub Wi-Fi WSS Pairing Info Panel
+    const pairingPanel = el("section", "panel");
+    const pairingHead = el("div", "panel-head");
+    const pairingHeadText = el("div");
+    pairingHeadText.append(
+      el("h2", undefined, "Hub Wi-Fi Pairing (wss:// TLS Pin)"),
       el(
         "p",
         "panel-sub",
-        "Proportional 1024×600 (16:9.375) / 800×480 visual grid · Click any widget to inspect its metadata and Hub-side action."
+        "Public TLS listener port and ECDSA P-256 certificate fingerprint from GET /api/v1/hub/pairing."
       )
     );
-    sceneHead.append(sceneHeadText);
-    this.sceneMount = el("div");
-    scenePanel.append(sceneHead, this.sceneMount);
+    pairingHead.appendChild(pairingHeadText);
+    this.pairingMount = el("div", "pairing-body");
+    pairingPanel.append(pairingHead, this.pairingMount);
 
-    shell.append(authBar, this.noticeMount, this.metricsMount, dashGrid, scenePanel);
+    rightCol.append(targetsPanel, pairingPanel);
+
+    dashGrid.append(leftCol, rightCol);
+
+    shell.append(authBar, this.noticeMount, this.metricsMount, scenePanel, dashGrid);
     root.replaceChildren(shell);
 
-    this.render();
+    // Mount Interactive Editor View
+    this.editorView = new DeckEditorView(
+      this.sceneMount,
+      this.buildEditorProps(),
+      {
+        onPushScene: (scene) => this.handlePushScene(scene),
+        onRevertScene: () => this.handleRevertScene(),
+        onUploadAsset: (req) => this.handleUploadAsset(req),
+        onResyncDevice: (deviceId) => {
+          void this.handleResyncScene(deviceId);
+        },
+      }
+    );
+
+    this.renderTelemetryAndStatus();
     this.startClockTimer();
     this.syncPollTimer();
 
     if (this.state.token) {
-      void this.refreshAll();
+      void this.refreshAll(false, true);
     }
+  }
+
+  private buildEditorProps() {
+    const resyncBusy =
+      this.state.resyncDeviceId !== "" && this.state.busyDevices.has(this.state.resyncDeviceId);
+    return {
+      savedScene: this.state.savedScene,
+      draftScene: this.state.draftScene,
+      activeTabId: this.state.activeTabId,
+      selectedWidgetId: this.state.selectedWidgetId,
+      assets: this.state.assets,
+      devices: this.state.devices,
+      targets: this.state.targets,
+      activeTarget: this.state.activeTarget,
+      connected: this.state.connectionState === "connected",
+      pushBusy: this.state.pushBusy,
+      uploadBusy: this.state.uploadBusy,
+      editorError: this.state.editorError,
+      resyncDeviceId: this.state.resyncDeviceId,
+      resyncBusy,
+      onDraftMutated: () => {
+        this.renderMetrics();
+      },
+      onSelectTab: (tabId: string) => {
+        this.state.activeTabId = tabId;
+        const tab = this.state.draftScene.tabs.find((t) => t.id === tabId);
+        if (tab) {
+          const stillExists =
+            this.state.selectedWidgetId !== null &&
+            tab.widgets.some((w) => w.id === this.state.selectedWidgetId);
+          if (!stillExists) {
+            this.state.selectedWidgetId = tab.widgets[0]?.id ?? null;
+          }
+        }
+        this.renderEditorFull();
+      },
+      onSelectWidget: (widgetId: string | null) => {
+        this.state.selectedWidgetId = widgetId;
+        this.renderEditorFull();
+      },
+      onSelectedWidgetRenamed: (nextId: string) => {
+        this.state.selectedWidgetId = nextId;
+      },
+      onSelectResyncDevice: (deviceId: string) => {
+        this.state.resyncDeviceId = deviceId;
+        this.syncEditorTelemetryOnly();
+      },
+      onSetEditorError: (msg: string | null) => {
+        this.state.editorError = msg;
+      },
+    };
+  }
+
+  private syncEditorTelemetryOnly(): void {
+    const resyncBusy =
+      this.state.resyncDeviceId !== "" && this.state.busyDevices.has(this.state.resyncDeviceId);
+    this.editorView.updateTelemetryOnly(
+      this.state.devices,
+      this.state.targets,
+      this.state.activeTarget,
+      this.state.connectionState === "connected",
+      this.state.resyncDeviceId,
+      resyncBusy
+    );
   }
 
   private startClockTimer(): void {
@@ -392,7 +641,7 @@ class HubConsoleApp {
     if (this.state.autoPoll) {
       this.pollTimer = window.setInterval(() => {
         if (this.state.token && !document.hidden) {
-          void this.refreshAll(true);
+          void this.refreshAll(true, false);
         }
       }, POLL_INTERVAL_MS);
     }
@@ -405,6 +654,7 @@ class HubConsoleApp {
       this.urlInput.value = normalizedUrl;
       this.state.baseUrl = normalizedUrl;
       this.state.token = token;
+      this.state.pairingFetched = false;
       this.api.setCredentials(normalizedUrl, token);
       persistCredentials({ baseUrl: normalizedUrl, token });
 
@@ -415,11 +665,12 @@ class HubConsoleApp {
           variant: "error",
           text: "Bearer token is required for all Hub Control API endpoints.",
         };
-        this.render();
+        this.renderTelemetryAndStatus();
+        this.renderEditorFull();
         return;
       }
 
-      void this.refreshAll(false);
+      void this.refreshAll(false, true);
     } catch (err) {
       this.state.connectionState = "error";
       this.state.connectionDetail = "Invalid URL";
@@ -427,11 +678,11 @@ class HubConsoleApp {
         variant: "error",
         text: formatErrorMessage(err),
       };
-      this.render();
+      this.renderTelemetryAndStatus();
     }
   }
 
-  private async refreshAll(silent = false): Promise<void> {
+  private async refreshAll(silent = false, forceFetchSceneAndMeta = false): Promise<void> {
     if (this.refreshInFlight || !this.api.hasToken()) {
       return;
     }
@@ -443,11 +694,14 @@ class HubConsoleApp {
       this.renderStatusBar();
     }
 
+    let needsEditorFullRender = false;
+    const wasConnected = this.state.connectionState === "connected";
+
     try {
       const [health, devicesResp, targetsResp] = await Promise.all([
         this.api.getHealth(),
-        this.api.getDevices(),
-        this.api.getTargets(),
+        this.api.listDevices(),
+        this.api.listTargets(),
       ]);
 
       this.state.health = health;
@@ -457,6 +711,10 @@ class HubConsoleApp {
       this.state.lastSyncedAt = new Date();
       this.state.connectionState = "connected";
       this.state.connectionDetail = `Connected · ${health.hub_id}`;
+
+      if (!wasConnected) {
+        needsEditorFullRender = true;
+      }
 
       const firstConnected = devicesResp.devices.find((d) => d.connected);
       if (firstConnected) {
@@ -468,7 +726,48 @@ class HubConsoleApp {
         }
       }
 
-      if (!silent && this.state.notice?.variant === "error") {
+      // Fetch live scene on initial connect, forced refresh, or when Hub revision changed & no local unsaved edits.
+      const isDirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+      const shouldFetchScene =
+        !this.state.sceneLoadedFromHub ||
+        forceFetchSceneAndMeta ||
+        (!isDirty && health.scene_revision !== this.state.savedScene.revision);
+
+      const shouldFetchAssets = !this.state.sceneLoadedFromHub || forceFetchSceneAndMeta;
+      const shouldFetchPairing = !this.state.pairingFetched || forceFetchSceneAndMeta;
+
+      if (shouldFetchScene || shouldFetchAssets || shouldFetchPairing) {
+        const [sceneRes, assetsRes, pairingRes] = await Promise.all([
+          shouldFetchScene ? this.api.getScene() : Promise.resolve(null),
+          shouldFetchAssets ? this.api.listAssets().catch(() => null) : Promise.resolve(null),
+          shouldFetchPairing ? this.api.getHubPairing().catch(() => null) : Promise.resolve(null),
+        ]);
+
+        if (sceneRes) {
+          const prevDirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+          this.state.savedScene = cloneScene(sceneRes);
+          if (!this.state.sceneLoadedFromHub || !prevDirty) {
+            this.state.draftScene = cloneScene(sceneRes);
+            this.syncValidSelection();
+            needsEditorFullRender = true;
+          }
+          this.state.sceneLoadedFromHub = true;
+        }
+
+        if (assetsRes !== null && !assetsEqual(this.state.assets, assetsRes)) {
+          this.state.assets = assetsRes;
+          needsEditorFullRender = true;
+        }
+
+        if (shouldFetchPairing) {
+          this.state.pairingFetched = true;
+          if (pairingRes !== null) {
+            this.state.pairing = pairingRes;
+          }
+        }
+      }
+
+      if (this.state.notice?.variant === "error" && (!silent || this.state.notice.fromPoll)) {
         this.state.notice = null;
       }
     } catch (err) {
@@ -478,23 +777,196 @@ class HubConsoleApp {
       this.state.notice = {
         variant: "error",
         text: formatErrorMessage(err),
+        fromPoll: silent,
       };
+      if (wasConnected) {
+        needsEditorFullRender = true;
+      }
     } finally {
       this.refreshInFlight = false;
-      this.render();
+      this.renderTelemetryAndStatus();
+      if (needsEditorFullRender) {
+        this.renderEditorFull();
+      } else {
+        this.syncEditorTelemetryOnly();
+      }
+    }
+  }
+
+  private syncValidSelection(): void {
+    const tabs = this.state.draftScene.tabs;
+    let activeTab = tabs.find((t) => t.id === this.state.activeTabId);
+    if (!activeTab) {
+      activeTab = tabs.find((t) => t.id === this.state.draftScene.active_tab) ?? tabs[0];
+    }
+    if (activeTab) {
+      this.state.activeTabId = activeTab.id;
+      const widgetExists =
+        this.state.selectedWidgetId !== null &&
+        activeTab.widgets.some((w) => w.id === this.state.selectedWidgetId);
+      if (!widgetExists) {
+        this.state.selectedWidgetId = activeTab.widgets[0]?.id ?? null;
+      }
+    } else {
+      this.state.selectedWidgetId = null;
+    }
+  }
+
+  private async handlePushScene(scene: SceneDocument): Promise<void> {
+    const pushedScene = cloneScene(scene);
+    this.state.pushBusy = true;
+    this.state.editorError = null;
+    this.editorView.syncPushState(this.state.savedScene, true, null);
+    let shouldRebuildEditor = false;
+    try {
+      const updated = await this.api.putScene(pushedScene);
+      this.state.savedScene = cloneScene(updated);
+      this.state.sceneLoadedFromHub = true;
+
+      if (scenesEqual(this.state.draftScene, pushedScene)) {
+        this.state.draftScene = cloneScene(updated);
+        this.syncValidSelection();
+        shouldRebuildEditor = true;
+        this.state.notice = {
+          variant: "ok",
+          text: `Scene "${updated.name}" pushed to Hub (rev ${updated.revision}) and broadcast to connected decks.`,
+        };
+      } else {
+        // User edited draftScene while PUT was in flight: preserve newer edits and sync revision.
+        this.state.draftScene.revision = updated.revision;
+        this.state.notice = {
+          variant: "ok",
+          text: `Scene pushed to Hub (rev ${updated.revision}). Your newer local edits were preserved — click "Push to Deck" again when ready.`,
+        };
+      }
+      await this.refreshAll(true, false);
+    } catch (err) {
+      const msg = formatErrorMessage(err);
+      this.state.editorError = msg;
+      this.state.notice = {
+        variant: "error",
+        text: `Push scene failed: ${msg}`,
+      };
+    } finally {
+      this.state.pushBusy = false;
+      this.renderTelemetryAndStatus();
+      if (shouldRebuildEditor) {
+        this.renderEditorFull();
+      } else {
+        this.editorView.syncPushState(
+          this.state.savedScene,
+          false,
+          this.state.editorError
+        );
+      }
+    }
+  }
+
+  private handleRevertScene(): void {
+    this.state.draftScene = cloneScene(this.state.savedScene);
+    this.state.editorError = null;
+    this.syncValidSelection();
+    this.state.notice = {
+      variant: "info",
+      text: `Reverted local edits to Hub scene revision ${this.state.savedScene.revision}.`,
+    };
+    this.renderTelemetryAndStatus();
+    this.renderEditorFull();
+  }
+
+  private async handleUploadAsset(req: UploadAssetRequest): Promise<AssetMetadata> {
+    this.state.uploadBusy = true;
+    this.state.editorError = null;
+    this.renderEditorFull();
+    try {
+      const meta = await this.api.uploadAsset(req);
+      const updatedList = await this.api.listAssets().catch(() => {
+        const filtered = this.state.assets.filter((a) => a.hash16 !== meta.hash16);
+        return [meta, ...filtered];
+      });
+      this.state.assets = updatedList;
+      this.state.notice = {
+        variant: "ok",
+        text: `Icon transcoded (${meta.width}×${meta.height} ${meta.format}, ${formatKiB(meta.byte_len)}, hash ${meta.hash16.slice(0, 12)}…). Click "Push to Deck" to apply.`,
+      };
+      return meta;
+    } catch (err) {
+      const msg = formatErrorMessage(err);
+      this.state.editorError = `Icon upload failed: ${msg}`;
+      this.state.notice = {
+        variant: "error",
+        text: `Icon upload failed: ${msg}`,
+      };
+      throw err;
+    } finally {
+      this.state.uploadBusy = false;
+      this.renderTelemetryAndStatus();
+      this.renderEditorFull();
+    }
+  }
+
+  private async handleSendToast(): Promise<void> {
+    const message = this.toastMsgInput.value.trim();
+    if (!message) {
+      this.toastStatusEl.textContent = "Enter a toast message first.";
+      this.toastStatusEl.className = "toast-status mono-val warn-text";
+      return;
+    }
+    if (utf8ByteLength(message) > MAX_MESSAGE_LEN) {
+      this.toastStatusEl.textContent = `Toast message exceeds ${MAX_MESSAGE_LEN} UTF-8 bytes (${utf8ByteLength(message)} bytes).`;
+      this.toastStatusEl.className = "toast-status mono-val danger-text";
+      return;
+    }
+    if (hasControlChars(message)) {
+      this.toastStatusEl.textContent = "Toast message cannot contain control characters.";
+      this.toastStatusEl.className = "toast-status mono-val danger-text";
+      return;
+    }
+    const rawDur = this.toastDurInput.value.trim();
+    const parsedDur = Number.parseInt(rawDur, 10);
+    if (
+      !/^\d+$/.test(rawDur) ||
+      !Number.isInteger(parsedDur) ||
+      parsedDur < MIN_TOAST_DURATION_MS ||
+      parsedDur > MAX_TOAST_DURATION_MS
+    ) {
+      this.toastStatusEl.textContent = `Duration must be between ${MIN_TOAST_DURATION_MS} and ${MAX_TOAST_DURATION_MS} ms.`;
+      this.toastStatusEl.className = "toast-status mono-val danger-text";
+      return;
+    }
+    const durationMs = parsedDur;
+    const deviceId = this.toastDeviceSelect.value || null;
+
+    this.state.toastBusy = true;
+    this.syncToastControls();
+    try {
+      const res = await this.api.sendToast(message, durationMs, deviceId);
+      if (res.delivered_devices > 0) {
+        this.toastStatusEl.textContent = `Delivered to ${res.delivered_devices} deck(s) (${durationMs} ms).`;
+        this.toastStatusEl.className = "toast-status mono-val ok-text";
+      } else {
+        this.toastStatusEl.textContent = "No connected decks received the toast (0 delivered).";
+        this.toastStatusEl.className = "toast-status mono-val warn-text";
+      }
+    } catch (err) {
+      this.toastStatusEl.textContent = `Toast failed: ${formatErrorMessage(err)}`;
+      this.toastStatusEl.className = "toast-status mono-val danger-text";
+    } finally {
+      this.state.toastBusy = false;
+      this.syncToastControls();
     }
   }
 
   private async handleReleaseSerial(deviceId: string): Promise<void> {
     this.state.busyDevices.add(deviceId);
-    this.render();
+    this.renderTelemetryAndStatus();
     try {
       const res = await this.api.releaseSerial(deviceId, DEFAULT_RELEASE_TTL_SECS);
       this.state.notice = {
         variant: res.all_handles_closed ? "ok" : "info",
         text: `COM released for "${res.device_id}" (TTL ${res.ttl_secs}s · closed ${res.closed_sessions} session(s) · all_handles_closed=${String(res.all_handles_closed)}). Ready for WebSerial flashing.`,
       };
-      await this.refreshAll(true);
+      await this.refreshAll(true, false);
     } catch (err) {
       this.state.notice = {
         variant: "error",
@@ -502,20 +974,20 @@ class HubConsoleApp {
       };
     } finally {
       this.state.busyDevices.delete(deviceId);
-      this.render();
+      this.renderTelemetryAndStatus();
     }
   }
 
   private async handleReclaimSerial(deviceId: string): Promise<void> {
     this.state.busyDevices.add(deviceId);
-    this.render();
+    this.renderTelemetryAndStatus();
     try {
       const res = await this.api.reclaimSerial(deviceId);
       this.state.notice = {
         variant: "ok",
         text: `COM reclaimed for "${res.device_id}" (had_lease=${String(res.had_lease)}). Hub USB scanner will reconnect automatically.`,
       };
-      await this.refreshAll(true);
+      await this.refreshAll(true, false);
     } catch (err) {
       this.state.notice = {
         variant: "error",
@@ -523,20 +995,21 @@ class HubConsoleApp {
       };
     } finally {
       this.state.busyDevices.delete(deviceId);
-      this.render();
+      this.renderTelemetryAndStatus();
     }
   }
 
   private async handleResyncScene(deviceId: string): Promise<void> {
     this.state.busyDevices.add(deviceId);
-    this.render();
+    this.renderTelemetryAndStatus();
+    this.syncEditorTelemetryOnly();
     try {
       const res = await this.api.resyncScene(deviceId);
       this.state.notice = {
         variant: "ok",
         text: `Scene revision ${res.scene_revision} resync queued for "${res.device_id}".`,
       };
-      await this.refreshAll(true);
+      await this.refreshAll(true, false);
     } catch (err) {
       this.state.notice = {
         variant: "error",
@@ -544,13 +1017,14 @@ class HubConsoleApp {
       };
     } finally {
       this.state.busyDevices.delete(deviceId);
-      this.render();
+      this.renderTelemetryAndStatus();
+      this.syncEditorTelemetryOnly();
     }
   }
 
   private async handleSwitchTarget(targetId: string): Promise<void> {
     this.state.busyTargetId = targetId;
-    this.render();
+    this.renderTelemetryAndStatus();
     try {
       const res = await this.api.setActiveTarget(targetId);
       this.state.activeTarget = res.active_target;
@@ -558,7 +1032,7 @@ class HubConsoleApp {
         variant: "ok",
         text: `Active target switched to "${res.active_target}" (applies to new interactions only).`,
       };
-      await this.refreshAll(true);
+      await this.refreshAll(true, false);
     } catch (err) {
       this.state.notice = {
         variant: "error",
@@ -566,17 +1040,22 @@ class HubConsoleApp {
       };
     } finally {
       this.state.busyTargetId = null;
-      this.render();
+      this.renderTelemetryAndStatus();
     }
   }
 
-  private render(): void {
+  private renderEditorFull(): void {
+    this.editorView.update(this.buildEditorProps());
+  }
+
+  private renderTelemetryAndStatus(): void {
     this.renderStatusBar();
     this.renderNotice();
     this.renderMetrics();
     this.renderDevices();
+    this.syncToastControls();
     this.renderTargets();
-    this.renderScene();
+    this.renderPairing();
   }
 
   private renderStatusBar(): void {
@@ -614,13 +1093,20 @@ class HubConsoleApp {
   private renderMetrics(): void {
     this.metricsMount.replaceChildren();
     const h = this.state.health;
+    const dirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+
+    const revText = h
+      ? dirty
+        ? `rev ${h.scene_revision} (edited)`
+        : `rev ${h.scene_revision}`
+      : "—";
 
     const items: ReadonlyArray<readonly [string, string]> = [
       ["Hub Identity", h ? h.hub_id : "—"],
       ["Active Devices", h ? `${h.active_devices} / ${this.state.devices.length}` : "—"],
       ["Targets", h ? String(h.target_count) : "—"],
       ["Active Target", this.state.activeTarget ?? "None"],
-      ["Scene Revision", h ? `rev ${h.scene_revision}` : "—"],
+      ["Scene Revision", revText],
     ];
 
     items.forEach(([label, value]) => {
@@ -628,6 +1114,39 @@ class HubConsoleApp {
       card.append(el("span", "metric-label", label), el("span", "metric-value", value));
       this.metricsMount.appendChild(card);
     });
+  }
+
+  private syncToastControls(): void {
+    const connected = this.state.connectionState === "connected";
+    this.toastSendBtn.disabled = !connected || this.state.toastBusy;
+    this.toastSendBtn.textContent = this.state.toastBusy ? "Sending…" : "Send Test Toast";
+
+    // Update recipient options only when the device list changes to avoid disturbing selection
+    const prevValue = this.toastDeviceSelect.value;
+    const connectedDevs = this.state.devices.filter((d) => d.connected);
+    const expectedIds = ["", ...connectedDevs.map((d) => d.device_id)];
+    const currentIds = Array.from(this.toastDeviceSelect.options).map((o) => o.value);
+
+    const optionsChanged =
+      expectedIds.length !== currentIds.length ||
+      expectedIds.some((id, idx) => currentIds[idx] !== id);
+
+    if (optionsChanged) {
+      this.toastDeviceSelect.replaceChildren();
+      const allOpt = el(
+        "option",
+        undefined,
+        `All connected decks (${connectedDevs.length})`
+      );
+      allOpt.value = "";
+      this.toastDeviceSelect.appendChild(allOpt);
+      connectedDevs.forEach((dev) => {
+        const opt = el("option", undefined, `${dev.name} (${dev.device_id})`);
+        opt.value = dev.device_id;
+        this.toastDeviceSelect.appendChild(opt);
+      });
+      this.toastDeviceSelect.value = expectedIds.includes(prevValue) ? prevValue : "";
+    }
   }
 
   private renderPowerBox(power: PowerTelemetry | null): HTMLElement {
@@ -644,13 +1163,11 @@ class HubConsoleApp {
     box.appendChild(head);
 
     if (!power) {
-      box.appendChild(
-        el("span", "panel-sub", "Waiting for device Telemetry frame…")
-      );
+      box.appendChild(el("span", "panel-sub", "Waiting for device Telemetry frame…"));
       return box;
     }
 
-    // Honest PowerTelemetry rule (§3.4): ONLY show battery % when state_of_charge is non-null!
+    // Honest PowerTelemetry rule (§3.4): ONLY show battery % when state_of_charge is non-null.
     if (power.state_of_charge !== null) {
       const soc = Math.max(0, Math.min(100, power.state_of_charge));
       const wrap = el("div", "soc-bar-wrap");
@@ -671,10 +1188,7 @@ class HubConsoleApp {
       addKv("Charge", `${power.state_of_charge}%`);
     }
 
-    addKv(
-      "USB Bus",
-      power.usb_bus_active ? "USB Host Active" : "USB Bus Idle"
-    );
+    addKv("USB Bus", power.usb_bus_active ? "USB Host Active" : "USB Bus Idle");
     addKv("Measurement", formatMeasurementSource(power.measurement_source));
 
     if (power.battery_present !== null) {
@@ -703,7 +1217,7 @@ class HubConsoleApp {
     const t = device.latest_telemetry;
     const head = el("div", "sub-box-title");
     head.append(
-      el("span", undefined, "SRAM / PSRAM / RGB Health"),
+      el("span", undefined, "SRAM / PSRAM / Latency"),
       el("span", "mono-val", t ? `Display: ${t.display_state}` : "Idle")
     );
     box.appendChild(head);
@@ -734,9 +1248,11 @@ class HubConsoleApp {
 
     if (device.latency.sample_count > 0) {
       addKv(
-        "Touch→Agent p50/p95",
-        `${formatLatencyUs(device.latency.p50_us)} / ${formatLatencyUs(device.latency.p95_us)} (n=${device.latency.sample_count})`
+        "p50 / p95 / p99",
+        `${formatLatencyMs(device.latency.p50_us)} / ${formatLatencyMs(device.latency.p95_us)} / ${formatLatencyMs(device.latency.p99_us)} ms (n=${device.latency.sample_count})`
       );
+    } else {
+      addKv("p50 / p95 / p99", "— (no events yet)");
     }
 
     const totalErrs = device.framing_errors + device.protocol_errors;
@@ -745,10 +1261,7 @@ class HubConsoleApp {
       `${device.framing_errors} / ${device.protocol_errors}`,
       totalErrs > 0 ? "warn-text" : undefined
     );
-    addKv(
-      "Events (Deduped)",
-      `${device.events_processed} (${device.events_deduplicated})`
-    );
+    addKv("Events (Deduped)", `${device.events_processed} (${device.events_deduplicated})`);
 
     box.appendChild(dl);
     return box;
@@ -927,40 +1440,89 @@ class HubConsoleApp {
     });
   }
 
-  private renderScene(): void {
-    const resyncBusy =
-      this.state.resyncDeviceId !== "" && this.state.busyDevices.has(this.state.resyncDeviceId);
+  private renderPairing(): void {
+    this.pairingMount.replaceChildren();
+    const p = this.state.pairing;
 
-    renderScenePreview(this.sceneMount, {
-      layout: DEFAULT_PHASE1B_LAYOUT,
-      profileId: this.state.profileId,
-      selectedWidgetId: this.state.selectedWidgetId,
-      previewSliderValue: this.state.previewSliderValue,
-      sceneRevision: this.state.health?.scene_revision ?? null,
-      activeTarget: this.state.activeTarget,
-      devices: this.state.devices,
-      resyncDeviceId: this.state.resyncDeviceId,
-      resyncBusy,
-      onSelectProfile: (profileId: DisplayProfileId) => {
-        this.state.profileId = profileId;
-        this.renderScene();
-      },
-      onSelectWidget: (widgetId: string) => {
-        this.state.selectedWidgetId = widgetId;
-        this.renderScene();
-      },
-      onPreviewSliderChange: (value: number) => {
-        this.state.previewSliderValue = value;
-        this.renderScene();
-      },
-      onSelectResyncDevice: (deviceId: string) => {
-        this.state.resyncDeviceId = deviceId;
-        this.renderScene();
-      },
-      onResyncScene: (deviceId: string) => {
-        void this.handleResyncScene(deviceId);
-      },
-    });
+    if (!p) {
+      const empty = el("div", "empty-state");
+      empty.append(
+        el(
+          "strong",
+          undefined,
+          this.state.connectionState === "connected"
+            ? "Pairing Info Unavailable"
+            : "Connect to Inspect Hub TLS Pin"
+        ),
+        el(
+          "span",
+          undefined,
+          "Authenticate above to load the Hub's wss:// port and leaf certificate SHA-256 fingerprint for Wi-Fi deck provisioning."
+        )
+      );
+      this.pairingMount.appendChild(empty);
+      return;
+    }
+
+    const metaRow = el("div", "pairing-meta-row");
+    const portBadge = el(
+      "span",
+      p.wss_port !== null ? "tag ok" : "tag warn",
+      p.wss_port !== null ? `wss:// listening on TCP ${p.wss_port}` : "wss:// Listener Disabled"
+    );
+    metaRow.appendChild(portBadge);
+    this.pairingMount.appendChild(metaRow);
+
+    if (p.cert_sha256_hex) {
+      const fpBox = el("div", "sub-box");
+      const fpHead = el("div", "sub-box-title");
+      fpHead.appendChild(el("span", undefined, "Cert SHA-256 Fingerprint"));
+      const copyFpBtn = el("button", "btn btn-ghost btn-xs", "Copy SHA-256");
+      copyFpBtn.type = "button";
+      const fpValue = p.cert_sha256_hex;
+      copyFpBtn.addEventListener("click", () => {
+        void copyTextToClipboard(fpValue).then((ok) => {
+          copyFpBtn.textContent = ok ? "Copied!" : "Copy failed";
+          window.setTimeout(() => {
+            copyFpBtn.textContent = "Copy SHA-256";
+          }, 1800);
+        });
+      });
+      fpHead.appendChild(copyFpBtn);
+
+      const fpCode = el("code", "pairing-fingerprint", fpValue);
+      fpBox.append(fpHead, fpCode);
+      this.pairingMount.appendChild(fpBox);
+    }
+
+    if (p.cert_pem) {
+      const details = el("details", "pairing-pem-details");
+      const summary = el("summary", "pairing-pem-summary", "Show Public Hub Certificate (PEM)");
+      const pemActions = el("div", "pairing-pem-actions");
+      const copyPemBtn = el("button", "btn btn-ghost btn-xs", "Copy PEM");
+      copyPemBtn.type = "button";
+      const pemValue = p.cert_pem;
+      copyPemBtn.addEventListener("click", () => {
+        void copyTextToClipboard(pemValue).then((ok) => {
+          copyPemBtn.textContent = ok ? "Copied!" : "Copy failed";
+          window.setTimeout(() => {
+            copyPemBtn.textContent = "Copy PEM";
+          }, 1800);
+        });
+      });
+      pemActions.appendChild(copyPemBtn);
+      const pre = el("pre", "pairing-pem-pre", pemValue);
+      details.append(summary, pemActions, pre);
+      this.pairingMount.appendChild(details);
+    }
+
+    this.pairingMount.appendChild(
+      el(
+        "p",
+        "pairing-security-note",
+        "Public TLS pinning metadata only — device PSKs and Control API Bearer tokens are never exposed by /api/v1/hub/pairing."
+      )
+    );
   }
 }
 

@@ -252,6 +252,9 @@ public:
     /// Check provisioning timeout and revert to Discovery when expired.
     void tick(uint64_t now_ms, uint32_t provisioning_timeout_ms = kDefaultProvisioningTimeoutMs) noexcept;
 
+    /// Explicitly return from Provisioning back to Discovery (e.g. after Improv RPC finishes).
+    void exit_provisioning() noexcept;
+
     /// Promote Discovery -> Connected after authenticated Hello/HelloAck completes.
     bool on_authenticated_session() noexcept;
 

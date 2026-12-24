@@ -50,11 +50,11 @@ const char* asset_error_str(AssetError err) noexcept {
     }
 }
 
-bool validate_lvgl_v9_header(std::span<const uint8_t> bytes,
-                             AssetFormat fmt,
-                             uint16_t expected_w,
-                             uint16_t expected_h) noexcept {
-    if (bytes.size() < kLvglImageHeaderSize || expected_w == 0u || expected_h == 0u) {
+bool parse_lvgl_v9_header(std::span<const uint8_t> bytes,
+                          ParsedLvglImageHeader& out) noexcept {
+    out = ParsedLvglImageHeader{};
+    if (bytes.size() <= kLvglImageHeaderSize ||
+        bytes.size() > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
 
@@ -63,39 +63,77 @@ bool validate_lvgl_v9_header(std::span<const uint8_t> bytes,
                                      (static_cast<uint16_t>(p[1]) << 8u));
     };
 
-    const uint8_t magic  = bytes[0];
-    const uint8_t cf     = bytes[1];
-    const uint16_t flags = read_u16_le(bytes.data() + 2u);
-    const uint16_t w     = read_u16_le(bytes.data() + 4u);
-    const uint16_t h     = read_u16_le(bytes.data() + 6u);
-    const uint16_t stride = read_u16_le(bytes.data() + 8u);
+    const uint8_t magic      = bytes[0];
+    const uint8_t cf         = bytes[1];
+    const uint16_t flags     = read_u16_le(bytes.data() + 2u);
+    const uint16_t w         = read_u16_le(bytes.data() + 4u);
+    const uint16_t h         = read_u16_le(bytes.data() + 6u);
+    const uint16_t stride    = read_u16_le(bytes.data() + 8u);
+    const uint16_t reserved2 = read_u16_le(bytes.data() + 10u);
 
-    if (magic != kLvglImageMagic) return false;
-    if (flags != 0u) return false;
-    if (w != expected_w || h != expected_h) return false;
+    if (magic != kLvglImageMagic || flags != 0u || reserved2 != 0u || w == 0u || h == 0u) {
+        return false;
+    }
 
     const uint32_t min_stride = static_cast<uint32_t>(w) * 2u;
-    if (static_cast<uint32_t>(stride) < min_stride) return false;
-
-    if (fmt == AssetFormat::Rgb565) {
-        if (cf != kLvglCfRgb565) return false;
-        const uint64_t expected_bytes =
-            static_cast<uint64_t>(kLvglImageHeaderSize) +
-            static_cast<uint64_t>(h) * static_cast<uint64_t>(stride);
-        return static_cast<uint64_t>(bytes.size()) == expected_bytes;
+    if (static_cast<uint32_t>(stride) < min_stride) {
+        return false;
     }
 
-    if (fmt == AssetFormat::Rgb565A8) {
-        if (cf != kLvglCfRgb565A8) return false;
-        if ((stride & 1u) != 0u) return false;
+    uint64_t expected_bytes = 0u;
+    if (cf == kLvglCfRgb565) {
+        expected_bytes = static_cast<uint64_t>(kLvglImageHeaderSize) +
+                         static_cast<uint64_t>(h) * static_cast<uint64_t>(stride);
+    } else if (cf == kLvglCfRgb565A8) {
+        if ((stride & 1u) != 0u) {
+            return false;
+        }
         const uint64_t row_total = static_cast<uint64_t>(stride) +
                                    (static_cast<uint64_t>(stride) / 2ull);
-        const uint64_t expected_bytes =
-            static_cast<uint64_t>(kLvglImageHeaderSize) +
-            static_cast<uint64_t>(h) * row_total;
-        return static_cast<uint64_t>(bytes.size()) == expected_bytes;
+        expected_bytes = static_cast<uint64_t>(kLvglImageHeaderSize) +
+                         static_cast<uint64_t>(h) * row_total;
+    } else {
+        return false;
     }
 
+    if (static_cast<uint64_t>(bytes.size()) != expected_bytes) {
+        return false;
+    }
+
+    out.magic     = magic;
+    out.cf        = cf;
+    out.flags     = flags;
+    out.width     = w;
+    out.height    = h;
+    out.stride    = stride;
+    out.data_size = static_cast<uint32_t>(bytes.size() - kLvglImageHeaderSize);
+    return true;
+}
+
+bool validate_lvgl_v9_header(std::span<const uint8_t> bytes,
+                             AssetFormat fmt,
+                             uint16_t expected_w,
+                             uint16_t expected_h) noexcept {
+    if (expected_w == 0u || expected_h == 0u) {
+        return false;
+    }
+    if (fmt != AssetFormat::Rgb565 && fmt != AssetFormat::Rgb565A8) {
+        return bytes.size() >= kLvglImageHeaderSize;
+    }
+
+    ParsedLvglImageHeader hdr{};
+    if (!parse_lvgl_v9_header(bytes, hdr)) {
+        return false;
+    }
+    if (hdr.width != expected_w || hdr.height != expected_h) {
+        return false;
+    }
+    if (fmt == AssetFormat::Rgb565 && hdr.cf != kLvglCfRgb565) {
+        return false;
+    }
+    if (fmt == AssetFormat::Rgb565A8 && hdr.cf != kLvglCfRgb565A8) {
+        return false;
+    }
     return true;
 }
 
@@ -325,9 +363,11 @@ AssetError RefCountedAssetCache::reserve_for_upload(const AssetPutStart& start,
     if (start.total_len > storage_len_) {
         return AssetError::OutOfMemory;
     }
-    // Never create a shadowed duplicate hash16 entry!
-    if (find(start.hash16).has_value()) {
-        return AssetError::HashMismatch;
+    // Never create a shadowed duplicate hash16 entry (across both valid AND uploading slots)!
+    for (const AssetSlot& s : slots_) {
+        if (s.in_use && hash16_eq(s.hash16, start.hash16)) {
+            return AssetError::HashMismatch;
+        }
     }
 
     // Feasibility pre-check BEFORE evicting any unpinned slot: avoids thrashing the
@@ -434,6 +474,7 @@ void AssetReceiver::abort() noexcept {
     active_hash16_.fill(0u);
     expected_sha256_.fill(0u);
     write_buf_      = {};
+    sha256_ctx_.reset();
 }
 
 AssetError AssetReceiver::on_put_start(const AssetPutStart& start,
@@ -491,6 +532,7 @@ AssetError AssetReceiver::on_put_start(const AssetPutStart& start,
     expected_len_    = start.total_len;
     received_len_    = 0u;
     write_buf_       = buf;
+    sha256_ctx_.reset();
     out_next_offset  = 0u;
     return AssetError::Ok;
 }
@@ -517,12 +559,16 @@ AssetError AssetReceiver::on_put_chunk(const AssetPutChunk& chunk,
     }
 
     std::memcpy(write_buf_.data() + received_len_, chunk.data.data.data(), chunk.data.size());
+    // Hash incrementally per <=2 KiB chunk so commit-time verification never stalls Core 1!
+    sha256_ctx_.update(chunk.data.span());
     received_len_ += static_cast<uint32_t>(chunk.data.size());
     out_next_offset = received_len_;
     return AssetError::Ok;
 }
 
-AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit) noexcept {
+AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit,
+                                        uint32_t& out_committed_len) noexcept {
+    out_committed_len = 0u;
     if (!active_) {
         return AssetError::InvalidState;
     }
@@ -531,7 +577,9 @@ AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit) noexcept {
         return AssetError::HashMismatch;
     }
     if (already_cached_) {
+        const uint32_t committed = expected_len_;
         abort();
+        out_committed_len = committed;
         return AssetError::Ok;
     }
     if (received_len_ != expected_len_) {
@@ -540,7 +588,8 @@ AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit) noexcept {
     }
 
     const std::span<const uint8_t> uploaded(write_buf_.data(), expected_len_);
-    const auto actual_sha = sha256(uploaded);
+    std::array<uint8_t, 32> actual_sha{};
+    sha256_ctx_.finalize(actual_sha);
     if (!ct_eq_32(actual_sha, expected_sha256_)) {
         abort();
         return AssetError::DigestMismatch;
@@ -555,6 +604,7 @@ AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit) noexcept {
     }
 
     const uint8_t committed_slot = active_slot_;
+    const uint32_t committed_len = expected_len_;
     active_slot_                 = kInvalidAssetSlot;
     active_                      = false;
     already_cached_              = false;
@@ -567,7 +617,11 @@ AssetError AssetReceiver::on_put_commit(const AssetPutCommit& commit) noexcept {
     active_hash16_.fill(0u);
     expected_sha256_.fill(0u);
 
-    return cache_.commit_upload(committed_slot) ? AssetError::Ok : AssetError::InvalidState;
+    if (!cache_.commit_upload(committed_slot)) {
+        return AssetError::InvalidState;
+    }
+    out_committed_len = committed_len;
+    return AssetError::Ok;
 }
 
 }  // namespace cyd

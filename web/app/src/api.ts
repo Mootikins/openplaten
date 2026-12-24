@@ -1,14 +1,21 @@
 import type {
   ApiErrorBody,
+  AssetMetadata,
+  AssetsListResponse,
   DevicesResponse,
   HealthResponse,
+  HubPairingInfo,
   ReclaimSerialResponse,
   ReleaseSerialRequest,
   ReleaseSerialResponse,
+  SceneDocument,
   SceneResyncResponse,
   SetActiveTargetRequest,
   SetActiveTargetResponse,
   TargetsResponse,
+  ToastRequest,
+  ToastResponse,
+  UploadAssetRequest,
 } from "./types.ts";
 
 export const DEFAULT_HUB_URL = "http://127.0.0.1:4170";
@@ -178,6 +185,10 @@ export function bootstrapCredentialsFromSession(): HubCredentials {
           // Reject non-loopback or malformed #hub= unconditionally and refuse to attach #token=.
           rejectedHashHub = true;
         }
+      } else if (hashToken !== null) {
+        // Fresh #token= without #hub= MUST bind strictly to the current loopback origin,
+        // never to a stale loopback URL left over in sessionStorage.
+        baseUrl = inferDefaultHubUrl();
       }
 
       if (!rejectedHashHub && hashToken) {
@@ -261,7 +272,7 @@ export class HubApiClient {
   }
 
   private async requestJson<TResponse>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     body?: unknown
   ): Promise<TResponse> {
@@ -284,7 +295,7 @@ export class HubApiClient {
       cache: "no-store",
     };
 
-    if (method === "POST") {
+    if (method === "POST" || method === "PUT") {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body ?? {});
     }
@@ -334,8 +345,12 @@ export class HubApiClient {
     return this.requestJson<HealthResponse>("GET", "/api/v1/health");
   }
 
-  getDevices(): Promise<DevicesResponse> {
+  listDevices(): Promise<DevicesResponse> {
     return this.requestJson<DevicesResponse>("GET", "/api/v1/devices");
+  }
+
+  getDevices(): Promise<DevicesResponse> {
+    return this.listDevices();
   }
 
   releaseSerial(
@@ -364,8 +379,12 @@ export class HubApiClient {
     );
   }
 
-  getTargets(): Promise<TargetsResponse> {
+  listTargets(): Promise<TargetsResponse> {
     return this.requestJson<TargetsResponse>("GET", "/api/v1/targets");
+  }
+
+  getTargets(): Promise<TargetsResponse> {
+    return this.listTargets();
   }
 
   setActiveTarget(targetId: string): Promise<SetActiveTargetResponse> {
@@ -380,5 +399,41 @@ export class HubApiClient {
       `/api/v1/devices/${encodedId}/scene/resync`,
       {}
     );
+  }
+
+  getScene(): Promise<SceneDocument> {
+    return this.requestJson<SceneDocument>("GET", "/api/v1/scene");
+  }
+
+  putScene(scene: SceneDocument): Promise<SceneDocument> {
+    return this.requestJson<SceneDocument>("PUT", "/api/v1/scene", scene);
+  }
+
+  async listAssets(): Promise<AssetMetadata[]> {
+    const resp = await this.requestJson<AssetsListResponse>("GET", "/api/v1/assets");
+    return [...resp.assets];
+  }
+
+  uploadAsset(req: UploadAssetRequest): Promise<AssetMetadata> {
+    return this.requestJson<AssetMetadata>("POST", "/api/v1/assets", req);
+  }
+
+  sendToast(
+    message: string,
+    duration_ms?: number,
+    device_id?: string | null
+  ): Promise<ToastResponse> {
+    const payload: ToastRequest = {
+      message,
+      ...(duration_ms !== undefined ? { duration_ms } : {}),
+      ...(device_id !== undefined && device_id !== null && device_id !== ""
+        ? { device_id }
+        : {}),
+    };
+    return this.requestJson<ToastResponse>("POST", "/api/v1/toast", payload);
+  }
+
+  getHubPairing(): Promise<HubPairingInfo> {
+    return this.requestJson<HubPairingInfo>("GET", "/api/v1/hub/pairing");
   }
 }

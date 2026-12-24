@@ -93,6 +93,13 @@ impl OsBackend for StubBackend {
         })
     }
 
+    fn get_master_volume(&self) -> Result<(f32, bool), AgentError> {
+        Err(AgentError::Unsupported {
+            capability: Capability::HealthTelemetry,
+            reason: "native master volume query not implemented for this OS yet".to_owned(),
+        })
+    }
+
     fn launch_app(&self, _app: &ApprovedApp) -> Result<(), AgentError> {
         Err(AgentError::Unsupported {
             capability: Capability::ApprovedAppLaunch,

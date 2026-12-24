@@ -195,6 +195,15 @@ impl<B: OsBackend> AgentExecutor<B> {
         policy.effective_capability_map(&raw_caps, desktop_locked)
     }
 
+    /// Read-only query of the host's master volume scalar (`0.0..=1.0`) and mute state
+    /// executed safely off the async reactor via `spawn_blocking`.
+    pub async fn get_master_volume(&self) -> Result<(f32, bool), AgentError> {
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.get_master_volume())
+            .await
+            .map_err(|err| AgentError::Platform(format!("get_master_volume task failed: {err}")))?
+    }
+
     /// Executes a typed [`AgentCommand`] under immutable [`ActionContext`].
     ///
     /// Enforces deadline, local [`CapabilityPolicy`] (checked both before dispatch and inside
@@ -579,6 +588,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                     "volume step delta {delta} outside valid range -{MAX_VOLUME_LEVEL}..={MAX_VOLUME_LEVEL}"
                 ),
             }),
+            AgentCommand::GetMasterVolume => Ok(PreparedCommand::GetMasterVolume),
             AgentCommand::GetStats => Ok(PreparedCommand::GetStats),
             AgentCommand::GetIdleMs => Ok(PreparedCommand::GetIdleMs),
             AgentCommand::GetForegroundApp => Ok(PreparedCommand::GetForegroundApp),
@@ -666,6 +676,7 @@ impl<B: OsBackend> AgentExecutor<B> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_non_key(
         &self,
         required_cap: Capability,
@@ -726,6 +737,26 @@ impl<B: OsBackend> AgentExecutor<B> {
                     })
                     .await?;
                 Ok(AgentResponse::Volume(state))
+            }
+            PreparedCommand::GetMasterVolume => {
+                let (scalar, muted) = self
+                    .run_blocking_checked(
+                        "get_master_volume",
+                        required_cap,
+                        started,
+                        OsBackend::get_master_volume,
+                    )
+                    .await?;
+                if !scalar.is_finite() {
+                    return Err(AgentError::Platform(
+                        "master volume scalar is non-finite".to_owned(),
+                    ));
+                }
+                let level = (scalar.clamp(0.0, 1.0) * f32::from(MAX_VOLUME_LEVEL)).round() as u16;
+                Ok(AgentResponse::Volume(crate::actions::VolumeState {
+                    level_0_to_1000: Some(level.min(MAX_VOLUME_LEVEL)),
+                    muted: Some(muted),
+                }))
             }
             PreparedCommand::GetStats => {
                 let stats = self
@@ -1181,6 +1212,7 @@ enum PreparedCommand {
         target: crate::actions::VolumeTarget,
         delta: i16,
     },
+    GetMasterVolume,
     GetStats,
     GetIdleMs,
     GetForegroundApp,
@@ -1221,7 +1253,9 @@ const fn required_capability(cmd: &AgentCommand) -> Capability {
         AgentCommand::VolumeSet { .. } | AgentCommand::VolumeStep { .. } => {
             Capability::VolumeControl
         }
-        AgentCommand::GetStats | AgentCommand::GetIdleMs => Capability::HealthTelemetry,
+        AgentCommand::GetMasterVolume | AgentCommand::GetStats | AgentCommand::GetIdleMs => {
+            Capability::HealthTelemetry
+        }
         AgentCommand::GetForegroundApp => Capability::WindowMetadata,
     }
 }

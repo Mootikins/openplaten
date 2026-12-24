@@ -23,16 +23,28 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::assets::{
+    AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, IngestAssetOptions, parse_asset_format,
+    parse_asset_target,
+};
 use crate::router::TargetInfo;
+use crate::scene::SceneDocument;
 use crate::serial::{
     DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
 };
-use crate::session::{DeviceSnapshot, HubState, SessionControlError};
+use crate::session::{
+    DeviceSnapshot, HubPairingInfo, HubState, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS,
+    SceneUpdateError, SessionControlError,
+};
 
-/// Maximum allowed HTTP request body size (64 KiB).
+/// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed HTTP request body size on `POST /api/v1/assets` (2 MiB JSON ≈ 1.5 MiB raw image).
+pub const MAX_ASSET_API_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 struct ApiMiddlewareState {
@@ -91,7 +103,7 @@ pub fn build_router_with_options(
         expected_port,
     };
 
-    let api_router = Router::new()
+    let standard_api = Router::new()
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/devices", get(handle_list_devices))
         .route(
@@ -108,7 +120,20 @@ pub fn build_router_with_options(
         )
         .route("/api/v1/targets", get(handle_list_targets))
         .route("/api/v1/targets/active", post(handle_set_active_target))
-        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .route("/api/v1/scene", get(handle_get_scene).put(handle_put_scene))
+        .route("/api/v1/toast", post(handle_toast))
+        .route("/api/v1/hub/pairing", get(handle_hub_pairing))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
+
+    let asset_api = Router::new()
+        .route(
+            "/api/v1/assets",
+            get(handle_list_assets).post(handle_upload_asset),
+        )
+        .layer(DefaultBodyLimit::max(MAX_ASSET_API_BODY_BYTES));
+
+    let api_router = standard_api
+        .merge(asset_api)
         .layer(middleware::from_fn_with_state(
             mw_state,
             security_middleware,
@@ -174,6 +199,9 @@ async fn handle_spa_asset(
     serve_safe_static_file(root, &rel, false).await
 }
 
+/// Defense-in-depth Content-Security-Policy applied to embedded static Config SPA responses.
+pub const SPA_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 async fn serve_safe_static_file(root: &Path, rel: &Path, is_html: bool) -> Response {
     if rel.is_absolute()
         || rel.components().any(|c| {
@@ -213,6 +241,7 @@ async fn serve_safe_static_file(root: &Path, rel: &Path, is_html: bool) -> Respo
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
+        .header("content-security-policy", SPA_CONTENT_SECURITY_POLICY)
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
         .body(Body::from(bytes))
@@ -706,6 +735,242 @@ async fn handle_scene_resync(
             err.to_string(),
         ),
     }
+}
+
+async fn handle_get_scene(State(state): State<Arc<HubState>>) -> Json<SceneDocument> {
+    let scene = state.scene_snapshot();
+    Json((*scene).clone())
+}
+
+async fn handle_put_scene(
+    State(state): State<Arc<HubState>>,
+    Json(scene): Json<SceneDocument>,
+) -> Response {
+    match state.update_scene_and_broadcast(scene).await {
+        Ok(updated) => (StatusCode::OK, Json((*updated).clone())).into_response(),
+        Err(SceneUpdateError::Invalid(err)) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_scene", err.to_string())
+        }
+        Err(SceneUpdateError::Persist(err)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persist_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+const fn default_asset_max_dim() -> u16 {
+    DEFAULT_ASSET_MAX_DIM
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadAssetRequest {
+    pub data_base64: String,
+    #[serde(default = "default_asset_max_dim")]
+    pub max_width: u16,
+    #[serde(default = "default_asset_max_dim")]
+    pub max_height: u16,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AssetsListResponse {
+    pub assets: Vec<AssetMetadata>,
+}
+
+async fn handle_list_assets(State(state): State<Arc<HubState>>) -> Json<AssetsListResponse> {
+    Json(AssetsListResponse {
+        assets: state.assets().list_metadata(),
+    })
+}
+
+async fn handle_upload_asset(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<UploadAssetRequest>,
+) -> Response {
+    let format = match body.format.as_deref() {
+        Some(raw) => match parse_asset_format(raw) {
+            Ok(fmt) => Some(fmt),
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_asset", err.to_string());
+            }
+        },
+        None => None,
+    };
+    let target = match body.target.as_deref() {
+        Some(raw) => match parse_asset_target(raw) {
+            Ok(t) => t,
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_asset", err.to_string());
+            }
+        },
+        None => cyd_protocol::AssetTarget::Flash,
+    };
+
+    let raw_bytes = match base64::engine::general_purpose::STANDARD.decode(body.data_base64.trim())
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_base64",
+                format!("invalid data_base64 payload: {err}"),
+            );
+        }
+    };
+
+    let opts = IngestAssetOptions {
+        max_width: body.max_width,
+        max_height: body.max_height,
+        mime: body.mime,
+        format,
+        target,
+        ..IngestAssetOptions::default()
+    };
+
+    let Ok(permit) = state.acquire_transcode_permit().await else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transcoder_unavailable",
+            "asset transcoder unavailable",
+        );
+    };
+
+    let assets = Arc::clone(state.assets());
+    let disk_store = state.store().cloned();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let meta = assets.ingest(&raw_bytes, &opts)?;
+        if let Some(ref store) = disk_store
+            && let Ok(hash16) = crate::assets::parse_hash16_hex(&meta.hash16_hex)
+            && let Some(encoded) = assets.get_by_hash16(&hash16)
+            && let Err(err) = store.save_asset_blob(&encoded)
+        {
+            tracing::warn!(
+                hash16 = %meta.hash16_hex,
+                error = %err,
+                "failed persisting uploaded LVGL asset blob to disk"
+            );
+        }
+        Ok::<AssetMetadata, HubAssetError>(meta)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(meta)) => (StatusCode::OK, Json(meta)).into_response(),
+        Ok(Err(err @ HubAssetError::UploadTooLarge { .. })) => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "asset_too_large",
+            err.to_string(),
+        ),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, "invalid_asset", err.to_string()),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "transcode_task_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+const fn default_toast_duration_ms() -> u32 {
+    2000
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToastRequest {
+    pub message: String,
+    #[serde(default = "default_toast_duration_ms")]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToastResponse {
+    pub sent: bool,
+    pub delivered_devices: usize,
+}
+
+async fn handle_toast(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<ToastRequest>,
+) -> Response {
+    if body.message.trim().is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_toast",
+            "toast message cannot be empty",
+        );
+    }
+    if body.message.len() > cyd_protocol::MAX_MESSAGE_LEN {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_toast",
+            format!(
+                "toast message length {} exceeds maximum {} bytes",
+                body.message.len(),
+                cyd_protocol::MAX_MESSAGE_LEN
+            ),
+        );
+    }
+    if body.message.chars().any(char::is_control) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_toast",
+            "toast message cannot contain control characters",
+        );
+    }
+    if !(MIN_TOAST_DURATION_MS..=MAX_TOAST_DURATION_MS).contains(&body.duration_ms) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_toast",
+            format!(
+                "toast duration_ms must be in {MIN_TOAST_DURATION_MS}..={MAX_TOAST_DURATION_MS}"
+            ),
+        );
+    }
+
+    if let Some(ref device_id) = body.device_id {
+        match state.send_toast_to_device(device_id, body.message, body.duration_ms) {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(ToastResponse {
+                    sent: true,
+                    delivered_devices: 1,
+                }),
+            )
+                .into_response(),
+            Err(SessionControlError::DeviceOffline(dev)) => json_error(
+                StatusCode::NOT_FOUND,
+                "device_offline",
+                format!("device `{dev}` is not currently connected"),
+            ),
+            Err(err) => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_busy",
+                err.to_string(),
+            ),
+        }
+    } else {
+        let delivered = state.broadcast_toast(body.message, body.duration_ms);
+        (
+            StatusCode::OK,
+            Json(ToastResponse {
+                sent: delivered > 0,
+                delivered_devices: delivered,
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn handle_hub_pairing(State(state): State<Arc<HubState>>) -> Json<HubPairingInfo> {
+    Json(state.pairing_info())
 }
 
 #[cfg(test)]

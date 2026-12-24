@@ -90,7 +90,7 @@ CborError decode_wire_widget(CborReader& r, WireWidget& out, uint8_t depth) noex
                 break;
             case 1: {
                 uint8_t k = 0;
-                if (auto e = read_u<uint8_t>(r, k, 3u); e != CborError::Ok) return e;
+                if (auto e = read_u<uint8_t>(r, k, 4u); e != CborError::Ok) return e;
                 out.kind = static_cast<WireWidgetKind>(k);
                 break;
             }
@@ -139,6 +139,15 @@ CborError decode_wire_widget(CborReader& r, WireWidget& out, uint8_t depth) noex
                 int32_t v = 0;
                 if (auto e = read_i(r, v); e != CborError::Ok) return e;
                 out.max_value = v;
+                break;
+            }
+            case 13: {
+                std::span<const uint8_t> raw{};
+                if (auto e = r.read_bytes(raw); e != CborError::Ok) return e;
+                if (raw.size() != 16u) return CborError::InvalidLength;
+                std::array<uint8_t, 16> h{};
+                std::memcpy(h.data(), raw.data(), 16u);
+                out.img_hash16 = h;
                 break;
             }
             default:
@@ -255,7 +264,7 @@ CborError validate_unique_ids(const WireSceneDocument& doc) noexcept {
 
 CborError encode_wire_widget(CborWriter& w, const WireWidget& v) noexcept {
     if (v.id.empty()) return CborError::InvalidLength;
-    if (static_cast<uint8_t>(v.kind) > 3u) return CborError::OutOfRange;
+    if (static_cast<uint8_t>(v.kind) > 4u) return CborError::OutOfRange;
     if (v.col_span == 0u || v.row_span == 0u) return CborError::OutOfRange;
     if (v.bg_rgb > kMaxSceneRgb24 || v.fg_rgb > kMaxSceneRgb24) return CborError::OutOfRange;
     if (v.min_value.has_value() && v.max_value.has_value() && *v.min_value > *v.max_value) {
@@ -266,7 +275,8 @@ CborError encode_wire_widget(CborWriter& w, const WireWidget& v) noexcept {
                      (v.sublabel.has_value() ? 1u : 0u) +
                      (v.initial_value.has_value() ? 1u : 0u) +
                      (v.min_value.has_value() ? 1u : 0u) +
-                     (v.max_value.has_value() ? 1u : 0u);
+                     (v.max_value.has_value() ? 1u : 0u) +
+                     (v.img_hash16.has_value() ? 1u : 0u);
     if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
     if (auto e = w.write_text(v.id.view()); e != CborError::Ok) return e;
@@ -301,6 +311,10 @@ CborError encode_wire_widget(CborWriter& w, const WireWidget& v) noexcept {
     if (v.max_value.has_value()) {
         if (auto e = w.write_uint(12); e != CborError::Ok) return e;
         if (auto e = w.write_int(*v.max_value); e != CborError::Ok) return e;
+    }
+    if (v.img_hash16.has_value()) {
+        if (auto e = w.write_uint(13); e != CborError::Ok) return e;
+        if (auto e = w.write_bytes(*v.img_hash16); e != CborError::Ok) return e;
     }
     return CborError::Ok;
 }

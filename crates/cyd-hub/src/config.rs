@@ -438,6 +438,7 @@ pub struct HubFileConfig {
     pub wss_bind_addr: Option<SocketAddr>,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub api_token: Option<String>,
     pub serial_scan_enabled: Option<bool>,
     pub posix_tz: Option<String>,
@@ -455,6 +456,20 @@ impl HubFileConfig {
         Ok(parsed)
     }
 
+    /// Zeroize all raw secret strings (`api_token`, `psk_hex`) held in this config struct.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut tok) = self.api_token {
+            tok.zeroize();
+        }
+        self.api_token = None;
+        for dev in &mut self.paired_devices {
+            dev.psk_hex.zeroize();
+        }
+        for agent in &mut self.paired_agents {
+            agent.psk_hex.zeroize();
+        }
+    }
+
     /// Decode and validate paired device records (decoding hex PSKs into zeroizing [`Psk`]s).
     pub fn parse_paired_devices(&self) -> Result<Vec<PairedDevice>, ConfigError> {
         let mut out = Vec::with_capacity(self.paired_devices.len());
@@ -464,7 +479,21 @@ impl HubFileConfig {
                     device_id: entry.device_id.clone(),
                     reason: err.to_string(),
                 })?;
-            let psk = Psk::new(std::mem::take(&mut raw))?;
+            if raw.len() < cyd_protocol::MIN_PSK_LEN {
+                let len = raw.len();
+                raw.zeroize();
+                return Err(ConfigError::Auth(AuthError::PskTooShort {
+                    len,
+                    min: cyd_protocol::MIN_PSK_LEN,
+                }));
+            }
+            let psk = match Psk::new(std::mem::take(&mut raw)) {
+                Ok(psk) => psk,
+                Err(err) => {
+                    raw.zeroize();
+                    return Err(ConfigError::Auth(err));
+                }
+            };
             out.push(PairedDevice::new(&entry.device_id, psk, &entry.name)?);
         }
         Ok(out)
@@ -479,7 +508,21 @@ impl HubFileConfig {
                     device_id: entry.agent_id.clone(),
                     reason: err.to_string(),
                 })?;
-            let psk = Psk::new(std::mem::take(&mut raw))?;
+            if raw.len() < cyd_protocol::MIN_PSK_LEN {
+                let len = raw.len();
+                raw.zeroize();
+                return Err(ConfigError::Auth(AuthError::PskTooShort {
+                    len,
+                    min: cyd_protocol::MIN_PSK_LEN,
+                }));
+            }
+            let psk = match Psk::new(std::mem::take(&mut raw)) {
+                Ok(psk) => psk,
+                Err(err) => {
+                    raw.zeroize();
+                    return Err(ConfigError::Auth(err));
+                }
+            };
             out.push(PairedAgent::new(&entry.agent_id, psk)?);
         }
         Ok(out)

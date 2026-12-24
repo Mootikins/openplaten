@@ -353,6 +353,14 @@ impl<T> PriorityScheduler<T> {
         self.bulk.clear();
         self.consecutive_control_sends = 0;
     }
+
+    /// Retain only Bulk-lane frames matching `predicate`, leaving Control-lane queues untouched.
+    pub fn retain_bulk<F>(&mut self, predicate: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.bulk.retain(predicate);
+    }
 }
 
 impl PriorityScheduler<Envelope> {

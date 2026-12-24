@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 
+#include "cyd/auth.hpp"
 #include "cyd/cbor_codec.hpp"
 
 namespace cyd {
@@ -36,6 +37,22 @@ enum class AssetError : uint8_t {
 /// Compute minimum valid LVGL v9.3 binary byte length for an asset header + pixel payload.
 /// Uses 64-bit arithmetic to prevent integer overflow on large dimensions.
 [[nodiscard]] uint64_t min_lvgl_asset_bytes(AssetFormat fmt, uint16_t width, uint16_t height) noexcept;
+
+/// Parsed & validated 12-byte LVGL v9.3 `lv_image_header_t` metadata.
+struct ParsedLvglImageHeader {
+    uint8_t magic      = 0;
+    uint8_t cf         = 0;
+    uint16_t flags     = 0;
+    uint16_t width     = 0;
+    uint16_t height    = 0;
+    uint16_t stride    = 0;
+    uint32_t data_size = 0;  // bytes.size() - kLvglImageHeaderSize
+};
+
+/// Parse and strictly validate the 12-byte little-endian LVGL v9.3 `lv_image_header_t`
+/// for uncompressed `RGB565` (0x12) and planar `RGB565A8` (0x14) assets.
+[[nodiscard]] bool parse_lvgl_v9_header(std::span<const uint8_t> bytes,
+                                        ParsedLvglImageHeader& out) noexcept;
 
 /// Strictly validate the 12-byte little-endian LVGL v9.3 `lv_image_header_t` and exact
 /// stride-accounted payload length for uncompressed `Rgb565` and planar `Rgb565A8` assets.
@@ -134,7 +151,8 @@ public:
     [[nodiscard]] AssetError on_put_chunk(const AssetPutChunk& chunk,
                                           uint32_t& out_next_offset) noexcept;
 
-    [[nodiscard]] AssetError on_put_commit(const AssetPutCommit& commit) noexcept;
+    [[nodiscard]] AssetError on_put_commit(const AssetPutCommit& commit,
+                                           uint32_t& out_committed_len) noexcept;
 
     void abort() noexcept;
 
@@ -153,6 +171,7 @@ private:
     std::array<uint8_t, 16> active_hash16_{};
     std::array<uint8_t, 32> expected_sha256_{};
     std::span<uint8_t> write_buf_{};
+    Sha256 sha256_ctx_{};
 };
 
 }  // namespace cyd

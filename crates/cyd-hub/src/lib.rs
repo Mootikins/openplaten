@@ -4,6 +4,7 @@
 //! Architecture reference: `docs/ARCHITECTURE.md` (§2, §4, §5, §7, §8.2, §9, §10).
 
 pub mod api;
+pub mod assets;
 pub mod config;
 pub mod lua_bridge;
 pub mod remote_agent;
@@ -11,6 +12,7 @@ pub mod router;
 pub mod scene;
 pub mod serial;
 pub mod session;
+pub mod store;
 pub mod tls;
 pub mod ws_deck;
 
@@ -24,7 +26,15 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub use api::{build_router, build_router_with_options, build_router_with_port};
+pub use api::{
+    MAX_API_BODY_BYTES, MAX_ASSET_API_BODY_BYTES, SPA_CONTENT_SECURITY_POLICY, build_router,
+    build_router_with_options, build_router_with_port,
+};
+pub use assets::{
+    AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, HubAssetStore, IngestAssetOptions,
+    MAX_ENCODED_ASSET_BYTES, MAX_HUB_ASSET_UPLOAD_BYTES, parse_asset_format, parse_asset_target,
+    parse_hash16_hex,
+};
 pub use config::{
     ApiToken, ConfigError, DEFAULT_BIND_ADDR, DEFAULT_DECK_IDLE_READ_TIMEOUT,
     DEFAULT_DECK_PING_INTERVAL, HubConfig, HubFileConfig, PairedAgent, PairedAgentFileEntry,
@@ -56,12 +66,20 @@ pub use serial::{
 };
 pub use session::{
     DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeviceSnapshot, HUB_SUPPORTED_CAPS,
-    HubState, LatencyStats, SLIDER_IDLE_TIMEOUT, SessionControlError, SessionError, SessionOutcome,
-    UNIFORM_AUTH_REJECT_REASON, run_deck_session, run_deck_session_with_port,
+    HubPairingInfo, HubState, LatencyStats, MAX_CONCURRENT_TRANSCODES,
+    MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS,
+    MIN_TOAST_DURATION_MS, SLIDER_IDLE_TIMEOUT, SceneUpdateError, SessionControlError,
+    SessionError, SessionOutcome, UNIFORM_AUTH_REJECT_REASON, run_deck_session,
+    run_deck_session_with_port,
+};
+pub use store::{
+    ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
+    MAX_PERSISTED_ASSETS_TOTAL_BYTES, MAX_STORE_FILE_BYTES, PairedDeviceMeta, SCENE_FILE_NAME,
+    StoreError, atomic_write_bytes, atomic_write_json,
 };
 pub use tls::{
-    HubTlsIdentity, TlsError, build_pinned_client_config, format_fingerprint_colon_hex,
-    parse_fingerprint_hex,
+    HubTlsIdentity, TlsError, build_pinned_client_config, detect_lan_san_hosts,
+    encode_leaf_cert_pem, format_fingerprint_colon_hex, parse_fingerprint_hex,
 };
 pub use ws_deck::{
     MAX_CONCURRENT_WSS_CONNS, WSS_AGENT_PATH, WSS_DECK_PATH, accept_wss_deck_connection,
@@ -71,8 +89,13 @@ pub use ws_deck::{
 /// Default polling interval for the USB serial candidate scanner.
 pub const USB_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Default interval for pushing live host CPU/RAM telemetry `WidgetPatch` updates to decks.
+/// Default interval for pushing live host CPU/RAM telemetry & bidirectional volume `WidgetPatch`
+/// updates to connected decks.
 pub const DEFAULT_TELEMETRY_PATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Window after a user drags a master volume slider during which telemetry polling skips
+/// patching the slider so the Hub never fights the user's finger.
+pub const VOLUME_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Hardcoded insecure PSK used ONLY when `--dev-bench-device <id>` is explicitly passed
 /// for local hardware bench bring-up (never enabled by default).
@@ -107,10 +130,12 @@ pub async fn serve_control_api_with_web_dir(
         .await
 }
 
-/// Spawn a lightweight background loop that queries `AgentCommand::GetStats` on the active target
-/// every `interval` and pushes coalesced `gauge_cpu` / `gauge_ram` [`cyd_protocol::WidgetPatch`]
-/// updates to every connected authenticated deck session.
+/// Spawn a lightweight background loop that queries `AgentCommand::GetStats` and
+/// `AgentCommand::GetMasterVolume` on the active target every `interval`, pushing coalesced
+/// `gauge_cpu` / `gauge_ram` and change-only bidirectional `vol_master` (plus any scene master
+/// volume slider) / `btn_mute` [`cyd_protocol::WidgetPatch`] updates to every connected deck.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn spawn_telemetry_patch_loop(
     state: Arc<HubState>,
     interval: Duration,
@@ -122,15 +147,24 @@ pub fn spawn_telemetry_patch_loop(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip immediate tick at t=0
 
+        let mut last_vol_permille: Option<i32> = None;
+        let mut last_muted: Option<bool> = None;
+        let mut last_target_id: Option<String> = None;
+        let mut last_scene_rev: Option<u64> = None;
+        let mut last_applied_sessions: Vec<(u64, Option<u64>)> = Vec::new();
+
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if state.active_device_count() == 0 {
+                    let current_applied_sessions = state.active_applied_sessions();
+                    if current_applied_sessions.is_empty() {
+                        last_applied_sessions.clear();
                         continue;
                     }
-                    let scene_rev = state.scene_snapshot().revision;
+                    let scene_doc = state.scene_snapshot();
+                    let scene_rev = scene_doc.revision;
                     let deadline = Some(SystemTime::now() + Duration::from_secs(2));
                     let Ok(ctx) = state.targets().resolve_action_context(
                         "hub-telemetry",
@@ -140,10 +174,26 @@ pub fn spawn_telemetry_patch_loop(
                     ) else {
                         continue;
                     };
+
+                    if current_applied_sessions != last_applied_sessions
+                        || last_target_id.as_deref() != Some(ctx.target_id.as_str())
+                        || last_scene_rev != Some(scene_rev)
+                    {
+                        last_vol_permille = None;
+                        last_muted = None;
+                        last_target_id = Some(ctx.target_id.clone());
+                        last_scene_rev = Some(scene_rev);
+                        last_applied_sessions = current_applied_sessions;
+                    }
+
                     if let Ok(AgentResponse::Stats(stats)) =
                         state.targets().dispatch(&ctx, AgentCommand::GetStats).await
                     {
-                        let cpu_pct = stats.cpu_usage_percent.clamp(0.0, 100.0);
+                        let cpu_pct = if stats.cpu_usage_percent.is_finite() {
+                            stats.cpu_usage_percent.clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
                         let cpu_val = (cpu_pct * 10.0).round() as i32;
 
                         let (ram_val, ram_sub) = if stats.memory_total_bytes > 0 {
@@ -196,6 +246,70 @@ pub fn spawn_telemetry_patch_loop(
                             },
                         ];
                         let _ = state.broadcast_widget_patch(&deltas);
+                    }
+
+                    // Bidirectional master volume & mute sync (change-only + 1.5s drag suppression).
+                    if let Ok(AgentResponse::Volume(vol)) = state
+                        .targets()
+                        .dispatch(&ctx, AgentCommand::GetMasterVolume)
+                        .await
+                    {
+                        let mut vol_deltas: Vec<WidgetDelta> = Vec::new();
+
+                        if let Some(level) = vol.level_0_to_1000 {
+                            let val = i32::from(level.min(1000));
+                            if state.master_volume_recently_dragged(VOLUME_DRAG_SUPPRESS_WINDOW) {
+                                // Clear cached level so the very first tick after the 1.5s window
+                                // always reconciles failed/reverted drags back to OS truth.
+                                last_vol_permille = None;
+                            } else if last_vol_permille != Some(val) {
+                                let pct = (val + 5) / 10;
+                                let sublabel = format!("{pct}%");
+                                let mut slider_ids = scene_doc.master_volume_widget_ids();
+                                if !slider_ids.iter().any(|id| id == "vol_master") {
+                                    slider_ids.insert(0, "vol_master".to_owned());
+                                }
+                                for widget_id in slider_ids {
+                                    vol_deltas.push(WidgetDelta {
+                                        widget_id,
+                                        label: None,
+                                        sublabel: Some(sublabel.clone()),
+                                        bg_rgb: None,
+                                        fg_rgb: None,
+                                        value: Some(val),
+                                        sparkline_push: None,
+                                        img_hash16: None,
+                                        active: None,
+                                        visible: None,
+                                        enabled: None,
+                                    });
+                                }
+                                last_vol_permille = Some(val);
+                            }
+                        }
+
+                        if let Some(muted) = vol.muted
+                            && last_muted != Some(muted)
+                        {
+                            vol_deltas.push(WidgetDelta {
+                                widget_id: "btn_mute".to_owned(),
+                                label: None,
+                                sublabel: None,
+                                bg_rgb: None,
+                                fg_rgb: None,
+                                value: None,
+                                sparkline_push: None,
+                                img_hash16: None,
+                                active: Some(muted),
+                                visible: None,
+                                enabled: None,
+                            });
+                            last_muted = Some(muted);
+                        }
+
+                        if !vol_deltas.is_empty() {
+                            let _ = state.broadcast_widget_patch(&vol_deltas);
+                        }
                     }
                 }
             }

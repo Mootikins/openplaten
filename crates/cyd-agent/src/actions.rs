@@ -854,6 +854,9 @@ pub enum AgentCommand {
     },
     /// Adjust volume relatively on the `-1000..=1000` scale (requires `Capability::VolumeControl`).
     VolumeStep { target: VolumeTarget, delta: i16 },
+    /// Read-only query of master audio volume scalar (`0..=1000`) and mute state
+    /// (requires `Capability::HealthTelemetry`).
+    GetMasterVolume,
     /// Query host CPU/RAM/uptime telemetry (requires `Capability::HealthTelemetry`).
     GetStats,
     /// Query milliseconds since last local user keyboard/mouse input (requires `Capability::HealthTelemetry`).

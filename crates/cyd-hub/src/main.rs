@@ -13,8 +13,9 @@ use cyd_agent::{
 };
 use cyd_hub::{
     ApiToken, DEFAULT_BIND_ADDR, DEFAULT_TELEMETRY_PATCH_INTERVAL, DEV_BENCH_PSK, HubConfig,
-    HubFileConfig, HubLuaBridge, HubState, HubTlsIdentity, LocalAgentTarget, PairedDevice,
-    TargetAgent, TargetRegistry, default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor,
+    HubFileConfig, HubLuaBridge, HubPairingInfo, HubState, HubStore, HubTlsIdentity,
+    LocalAgentTarget, PairedDevice, PairedDeviceMeta, TargetAgent, TargetRegistry,
+    default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor,
     serve_control_api_with_web_dir, serve_wss_hub_listener, spawn_telemetry_patch_loop,
 };
 use cyd_lua::{LuaRuntimeConfig, LuaSupervisor};
@@ -22,6 +23,7 @@ use cyd_protocol::Psk;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroize as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
@@ -47,6 +49,11 @@ struct Cli {
     #[arg(long)]
     wss_bind: Option<SocketAddr>,
 
+    /// Additional DNS hostname or IP Subject Alternative Name(s) embedded in the Hub's generated
+    /// ECDSA P-256 TLS certificate (repeatable; wildcard `0.0.0.0`/`::` binds also auto-detect LAN SANs).
+    #[arg(long = "wss-san")]
+    wss_sans: Vec<String>,
+
     /// Path to persisted TLS certificate PEM file (defaults to `<tls-dir>/hub.crt`).
     #[arg(long)]
     tls_cert: Option<PathBuf>,
@@ -66,6 +73,11 @@ struct Cli {
     /// Path to a JSON configuration file (paired devices, agent policy, flasher origins).
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Directory used for atomic JSON persistence of `scene.json` and paired devices metadata
+    /// (defaults to the per-user app data directory, e.g. `%LOCALAPPDATA%/cyd-deck`).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 
     /// Directory containing built Config SPA assets (`index.html`, `assets/*`).
     /// Auto-detects `web/app/dist` if omitted and present.
@@ -126,11 +138,15 @@ fn resolve_web_dir(explicit: Option<&PathBuf>) -> Option<PathBuf> {
 
 fn build_hub_config(
     cli: &Cli,
-    file_cfg: Option<&HubFileConfig>,
+    file_cfg: Option<&mut HubFileConfig>,
 ) -> Result<HubConfig, Box<dyn std::error::Error>> {
     let api_token = match std::env::var("CYD_HUB_API_TOKEN") {
-        Ok(val) if !val.is_empty() => ApiToken::new(val)?,
-        _ => match file_cfg.and_then(|f| f.api_token.as_ref()) {
+        Ok(mut val) if !val.is_empty() => {
+            let res = ApiToken::new(val.clone());
+            val.zeroize();
+            res?
+        }
+        _ => match file_cfg.as_deref().and_then(|f| f.api_token.as_ref()) {
             Some(tok) if !tok.is_empty() => ApiToken::new(tok.clone())?,
             _ => ApiToken::generate(),
         },
@@ -138,7 +154,7 @@ fn build_hub_config(
 
     let bind_addr = cli
         .bind
-        .or_else(|| file_cfg.and_then(|f| f.bind_addr))
+        .or_else(|| file_cfg.as_deref().and_then(|f| f.bind_addr))
         .unwrap_or(DEFAULT_BIND_ADDR);
 
     if !bind_addr.ip().is_loopback() {
@@ -153,7 +169,7 @@ fn build_hub_config(
     if let Some(hub_id) = cli
         .hub_id
         .clone()
-        .or_else(|| file_cfg.and_then(|f| f.hub_id.clone()))
+        .or_else(|| file_cfg.as_deref().and_then(|f| f.hub_id.clone()))
     {
         config.hub_id = hub_id;
     }
@@ -169,6 +185,8 @@ fn build_hub_config(
             .clone_from(&fcfg.allowed_flasher_origins);
         config.paired_devices = fcfg.parse_paired_devices()?;
         config.paired_agents = fcfg.parse_paired_agents()?;
+        // Immediately wipe raw api_token and hex PSK copies from the parsed file config.
+        fcfg.zeroize_secrets();
     }
     if let Some(ref dev_id) = cli.dev_bench_device {
         tracing::warn!(
@@ -201,9 +219,18 @@ async fn spawn_wss_listener_if_configured(
     let Some(wss_addr) = wss_bind_addr else {
         return Ok(None);
     };
-    let mut san_hosts = Vec::new();
-    if !wss_addr.ip().is_unspecified() {
-        san_hosts.push(wss_addr.ip().to_string());
+    let mut san_hosts: Vec<String> = cli.wss_sans.clone();
+    if wss_addr.ip().is_unspecified() {
+        for detected in cyd_hub::detect_lan_san_hosts() {
+            if !san_hosts.iter().any(|existing| existing == &detected) {
+                san_hosts.push(detected);
+            }
+        }
+    } else {
+        let ip_str = wss_addr.ip().to_string();
+        if !san_hosts.iter().any(|existing| existing == &ip_str) {
+            san_hosts.push(ip_str);
+        }
     }
 
     let tls_identity = if cli.ephemeral_tls {
@@ -232,6 +259,11 @@ async fn spawn_wss_listener_if_configured(
 
     let wss_listener = TcpListener::bind(wss_addr).await?;
     let wss_local = wss_listener.local_addr()?;
+    state.set_pairing_info(HubPairingInfo {
+        wss_port: Some(wss_local.port()),
+        cert_sha256_hex: Some(hex::encode(tls_identity.fingerprint_sha256())),
+        cert_pem: Some(tls_identity.cert_pem().to_owned()),
+    });
     eprintln!(
         "[WSS TLS IDENTITY] Listening on wss://{wss_local} | ECDSA P-256 SHA-256: {}",
         tls_identity.fingerprint_colon_hex()
@@ -273,6 +305,50 @@ async fn start_lua_if_configured(
     Ok(Some(supervisor))
 }
 
+fn init_store_and_scene(
+    cli: &Cli,
+    file_cfg: Option<&HubFileConfig>,
+    config: &HubConfig,
+) -> Result<(Arc<HubStore>, cyd_hub::SceneDocument), Box<dyn std::error::Error>> {
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .or_else(|| file_cfg.and_then(|f| f.data_dir.clone()))
+        .unwrap_or_else(HubStore::default_data_dir);
+    let store = Arc::new(HubStore::new(data_dir)?);
+
+    let initial_scene = match store.load_scene() {
+        Ok(Some(persisted)) => {
+            tracing::info!(
+                data_dir = %store.data_dir().display(),
+                revision = persisted.revision,
+                "loaded persisted scene document"
+            );
+            persisted
+        }
+        Ok(None) => default_phase1b_scene(),
+        Err(err) => {
+            tracing::warn!(
+                data_dir = %store.data_dir().display(),
+                error = %err,
+                "failed loading persisted scene.json; falling back to default scene"
+            );
+            default_phase1b_scene()
+        }
+    };
+
+    let device_meta: Vec<PairedDeviceMeta> = config
+        .paired_devices
+        .iter()
+        .map(PairedDeviceMeta::from)
+        .collect();
+    if let Err(err) = store.save_paired_devices(&device_meta) {
+        tracing::warn!(error = %err, "failed persisting paired devices metadata");
+    }
+
+    Ok((store, initial_scene))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -282,11 +358,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    let file_cfg = match cli.config.as_deref() {
+    let mut file_cfg = match cli.config.as_deref() {
         Some(path) => Some(HubFileConfig::load_from_path(path)?),
         None => None,
     };
-    let config = build_hub_config(&cli, file_cfg.as_ref())?;
+    let config = build_hub_config(&cli, file_cfg.as_mut())?;
     let bind_addr = config.bind_addr;
 
     let targets = Arc::new(TargetRegistry::new());
@@ -313,7 +389,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("registered local standalone OS agent target `local`");
     }
 
-    let state = Arc::new(HubState::new(config, targets, default_phase1b_scene())?);
+    let (store, initial_scene) = init_store_and_scene(&cli, file_cfg.as_ref(), &config)?;
+
+    let state = Arc::new(HubState::with_store(
+        config,
+        targets,
+        initial_scene,
+        Some(store),
+    )?);
     let cancel = CancellationToken::new();
 
     let listener = TcpListener::bind(bind_addr).await?;

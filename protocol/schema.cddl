@@ -310,18 +310,19 @@ wire_tab = {
 
 wire_widget = {
   0: tstr .size (1..64),    ; id
-  1: uint,                  ; kind: 0=button, 1=slider, 2=gauge, 3=clock
+  1: uint,                  ; kind: 0=button, 1=slider, 2=gauge, 3=clock, 4=media_card
   2: uint,                  ; col
   3: uint,                  ; row
   4: uint,                  ; col_span
   5: uint,                  ; row_span
   6: tstr .size (0..128),   ; label
-  ? 7: tstr .size (0..128), ; sublabel
+  ? 7: tstr .size (0..128), ; sublabel (empty string allowed)
   8: uint,                  ; bg_rgb (<= 0x00FFFFFF)
   9: uint,                  ; fg_rgb (<= 0x00FFFFFF)
   ? 10: int,                ; initial_value
   ? 11: int,                ; min_value
   ? 12: int,                ; max_value
+  ? 13: bstr .size 16,      ; img_hash16 (optional LVGL v9.3 cached asset key)
 }
 
 payload = any

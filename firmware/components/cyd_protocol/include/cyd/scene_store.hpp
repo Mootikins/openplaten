@@ -21,10 +21,11 @@ inline constexpr uint8_t  kMaxRowsPerTab          = 12u;
 inline constexpr uint32_t kMaxSceneRgb24          = 0x00FFFFFFu;
 
 enum class WireWidgetKind : uint8_t {
-    Button = 0,
-    Slider = 1,
-    Gauge  = 2,
-    Clock  = 3,
+    Button    = 0,
+    Slider    = 1,
+    Gauge     = 2,
+    Clock     = 3,
+    MediaCard = 4,
 };
 
 /// Visual widget descriptor matching `wire_widget` in protocol/schema.cddl,

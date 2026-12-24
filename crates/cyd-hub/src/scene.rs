@@ -96,6 +96,9 @@ pub enum WidgetKind {
     /// RTC clock display widget.
     #[n(3)]
     Clock = 3,
+    /// Compound Now-Playing media card widget.
+    #[n(4)]
+    MediaCard = 4,
 }
 
 /// Declarative widget definition stored in [`SceneDocument`].
@@ -136,6 +139,9 @@ pub struct WidgetDef {
     /// Optional local long-press threshold in milliseconds.
     #[serde(default)]
     pub long_press_ms: Option<u32>,
+    /// Optional 16-byte LVGL asset cache key as 32 lowercase hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_hash16: Option<String>,
 }
 
 /// Scope of a scene tab (`docs/ARCHITECTURE.md` §5.1).
@@ -196,6 +202,7 @@ pub enum ButtonAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneDocument {
     /// Monotonic committed scene revision (`>= 1`).
+    #[serde(default)]
     pub revision: u64,
     /// Human-readable profile/scene name.
     pub name: String,
@@ -259,6 +266,9 @@ pub struct WireWidget {
     pub min_value: Option<i32>,
     #[n(12)]
     pub max_value: Option<i32>,
+    #[n(13)]
+    #[cbor(with = "minicbor::bytes")]
+    pub img_hash16: Option<[u8; 16]>,
 }
 
 /// Canonical wire tab descriptor matching `wire_tab` in `protocol/schema.cddl`.
@@ -303,13 +313,62 @@ impl SceneDocument {
         self.actions.get(widget_id)
     }
 
-    /// Validate structural, grid-bounds, RGB, value-range, and protocol length invariants.
+    /// Collect all unique, valid 16-byte asset hashes referenced by widgets in this scene
+    /// in deterministic tab/widget traversal order.
+    #[must_use]
+    pub fn referenced_asset_hashes(&self) -> Vec<[u8; 16]> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            for widget in &tab.widgets {
+                if let Some(ref hex_str) = widget.img_hash16
+                    && let Ok(hash16) = crate::assets::parse_hash16_hex(hex_str)
+                    && seen.insert(hash16)
+                {
+                    out.push(hash16);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect widget IDs in this scene representing master volume sliders (widgets named
+    /// `"vol_master"` or `"slider_master"`, or bound to `VolumeSlider { target: Master }`).
+    #[must_use]
+    pub fn master_volume_widget_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            for widget in &tab.widgets {
+                let is_master = widget.id == "vol_master"
+                    || widget.id == "slider_master"
+                    || matches!(
+                        self.actions.get(&widget.id),
+                        Some(ButtonAction::VolumeSlider {
+                            target: VolumeTarget::Master
+                        })
+                    );
+                if is_master && !out.contains(&widget.id) {
+                    out.push(widget.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate structural, grid-bounds, RGB, value-range, NUL-safety, and protocol length invariants.
     pub fn validate(&self) -> Result<(), SceneError> {
         if self.revision == 0 {
             return Err(SceneError::Validation("scene revision must be >= 1"));
         }
-        if self.name.is_empty() || self.name.len() > MAX_LABEL_LEN {
-            return Err(SceneError::Validation("scene name length out of bounds"));
+        if self.name.is_empty() || self.name.len() > MAX_LABEL_LEN || self.name.contains('\0') {
+            return Err(SceneError::Validation(
+                "scene name invalid or out of bounds",
+            ));
+        }
+        if self.active_tab.contains('\0') {
+            return Err(SceneError::Validation(
+                "active_tab cannot contain embedded NUL bytes",
+            ));
         }
         if self.screen_w == 0 || self.screen_h == 0 {
             return Err(SceneError::Validation("screen dimensions must be >= 1"));
@@ -329,6 +388,15 @@ impl SceneDocument {
             return Err(SceneError::Validation(
                 "active_tab does not match any tab id",
             ));
+        }
+
+        for (widget_id, action) in &self.actions {
+            if widget_id.contains('\0') {
+                return Err(SceneError::Validation(
+                    "action widget_id cannot contain embedded NUL bytes",
+                ));
+            }
+            validate_action_no_nul(action)?;
         }
 
         Ok(())
@@ -362,6 +430,10 @@ impl SceneDocument {
                         initial_value: w.value,
                         min_value: w.min_value,
                         max_value: w.max_value,
+                        img_hash16: w
+                            .img_hash16
+                            .as_deref()
+                            .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
                     })
                     .collect(),
             })
@@ -378,16 +450,65 @@ impl SceneDocument {
     }
 }
 
+fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneError> {
+    let check_volume_target = |target: &VolumeTarget| -> Result<(), SceneError> {
+        if let VolumeTarget::App(app) = target
+            && app.contains('\0')
+        {
+            return Err(SceneError::Validation(
+                "action volume app target cannot contain embedded NUL bytes",
+            ));
+        }
+        Ok(())
+    };
+
+    match action {
+        ButtonAction::SwitchTarget { target_id } if target_id.contains('\0') => Err(
+            SceneError::Validation("action target_id cannot contain embedded NUL bytes"),
+        ),
+        ButtonAction::SwitchTab { tab_id } if tab_id.contains('\0') => Err(SceneError::Validation(
+            "action tab_id cannot contain embedded NUL bytes",
+        )),
+        ButtonAction::VolumeSlider { target } => check_volume_target(target),
+        ButtonAction::Agent(cmd) => match cmd {
+            AgentCommand::NamedHotkey { id, .. } if id.contains('\0') => Err(
+                SceneError::Validation("named hotkey id cannot contain embedded NUL bytes"),
+            ),
+            AgentCommand::LaunchApp { id_or_name } if id_or_name.contains('\0') => Err(
+                SceneError::Validation("launch_app id cannot contain embedded NUL bytes"),
+            ),
+            AgentCommand::TypeText { text } if text.contains('\0') => Err(SceneError::Validation(
+                "type_text payload cannot contain embedded NUL bytes",
+            )),
+            AgentCommand::RunShell { command } if command.contains('\0') => Err(
+                SceneError::Validation("run_shell command cannot contain embedded NUL bytes"),
+            ),
+            AgentCommand::RunProcess { executable, args }
+                if executable.contains('\0') || args.iter().any(|a| a.contains('\0')) =>
+            {
+                Err(SceneError::Validation(
+                    "run_process executable/args cannot contain embedded NUL bytes",
+                ))
+            }
+            AgentCommand::VolumeSet { target, .. } | AgentCommand::VolumeStep { target, .. } => {
+                check_volume_target(target)
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 fn validate_tab<'a>(
     tab: &'a TabDef,
     tab_ids: &mut HashSet<&'a str>,
     widget_ids: &mut HashSet<&'a str>,
 ) -> Result<(), SceneError> {
-    if tab.id.is_empty() || tab.id.len() > MAX_WIDGET_ID_LEN {
-        return Err(SceneError::Validation("tab id length out of bounds"));
+    if tab.id.is_empty() || tab.id.len() > MAX_WIDGET_ID_LEN || tab.id.contains('\0') {
+        return Err(SceneError::Validation("tab id invalid or out of bounds"));
     }
-    if tab.title.is_empty() || tab.title.len() > MAX_WIDGET_ID_LEN {
-        return Err(SceneError::Validation("tab title length out of bounds"));
+    if tab.title.is_empty() || tab.title.len() > MAX_WIDGET_ID_LEN || tab.title.contains('\0') {
+        return Err(SceneError::Validation("tab title invalid or out of bounds"));
     }
     if tab.cols == 0 || tab.cols > MAX_COLS_PER_TAB {
         return Err(SceneError::Validation("tab cols must be in 1..=16"));
@@ -416,15 +537,20 @@ fn validate_widget<'a>(
     rows: u8,
     widget_ids: &mut HashSet<&'a str>,
 ) -> Result<(), SceneError> {
-    if w.id.is_empty() || w.id.len() > MAX_WIDGET_ID_LEN {
-        return Err(SceneError::Validation("widget id length out of bounds"));
+    if w.id.is_empty() || w.id.len() > MAX_WIDGET_ID_LEN || w.id.contains('\0') {
+        return Err(SceneError::Validation("widget id invalid or out of bounds"));
     }
-    if w.label.len() > MAX_LABEL_LEN {
-        return Err(SceneError::Validation("widget label exceeds MAX_LABEL_LEN"));
-    }
-    if w.sublabel.as_ref().is_some_and(|s| s.len() > MAX_LABEL_LEN) {
+    if w.label.len() > MAX_LABEL_LEN || w.label.contains('\0') {
         return Err(SceneError::Validation(
-            "widget sublabel exceeds MAX_LABEL_LEN",
+            "widget label invalid or exceeds MAX_LABEL_LEN",
+        ));
+    }
+    if w.sublabel
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_LABEL_LEN || s.contains('\0'))
+    {
+        return Err(SceneError::Validation(
+            "widget sublabel invalid or exceeds MAX_LABEL_LEN",
         ));
     }
     if w.row_span == 0 || w.col_span == 0 {
@@ -447,6 +573,13 @@ fn validate_widget<'a>(
     {
         return Err(SceneError::Validation(
             "widget min_value cannot exceed max_value",
+        ));
+    }
+    if let Some(ref hex_str) = w.img_hash16
+        && crate::assets::parse_hash16_hex(hex_str).is_err()
+    {
+        return Err(SceneError::Validation(
+            "widget img_hash16 must be 32 valid hex characters",
         ));
     }
     if !widget_ids.insert(w.id.as_str()) {
@@ -561,6 +694,7 @@ fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDe
         max_value: None,
         value: None,
         long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
+        img_hash16: None,
     }
 }
 
@@ -604,6 +738,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             max_value: Some(1000),
             value: Some(500),
             long_press_ms: None,
+            img_hash16: None,
         },
         // Row 3: Live Telemetry & Clock strip (0..=1000 per-mille gauge scale)
         WidgetDef {
@@ -621,6 +756,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             max_value: Some(1000),
             value: Some(0),
             long_press_ms: None,
+            img_hash16: None,
         },
         WidgetDef {
             id: "gauge_ram".to_owned(),
@@ -637,6 +773,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             max_value: Some(1000),
             value: Some(0),
             long_press_ms: None,
+            img_hash16: None,
         },
         WidgetDef {
             id: "clock_main".to_owned(),
@@ -653,6 +790,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             max_value: None,
             value: None,
             long_press_ms: None,
+            img_hash16: None,
         },
     ];
 
@@ -889,6 +1027,81 @@ mod tests {
             .collect();
         assert!(matches!(
             encode_scene_cbor(&too_many_widgets),
+            Err(SceneError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_embedded_nul_bytes_in_scene_and_action_strings() {
+        let mut bad_name = default_phase1b_scene();
+        bad_name.name = "Deck\0Hidden".to_owned();
+        assert!(matches!(
+            bad_name.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_active_tab = default_phase1b_scene();
+        bad_active_tab.active_tab = "main\0x".to_owned();
+        assert!(matches!(
+            bad_active_tab.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_tab_id = default_phase1b_scene();
+        bad_tab_id.tabs[0].id = "main\0x".to_owned();
+        bad_tab_id.active_tab = "main\0x".to_owned();
+        assert!(matches!(
+            bad_tab_id.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_tab_title = default_phase1b_scene();
+        bad_tab_title.tabs[0].title = "Main\0Title".to_owned();
+        assert!(matches!(
+            bad_tab_title.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_widget_id = default_phase1b_scene();
+        bad_widget_id.tabs[0].widgets[0].id = "btn_a\0b".to_owned();
+        assert!(matches!(
+            bad_widget_id.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_widget_label = default_phase1b_scene();
+        bad_widget_label.tabs[0].widgets[0].label = "Play\0Inject".to_owned();
+        assert!(matches!(
+            bad_widget_label.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_widget_sublabel = default_phase1b_scene();
+        bad_widget_sublabel.tabs[0].widgets[0].sublabel = Some("50%\0".to_owned());
+        assert!(matches!(
+            bad_widget_sublabel.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_action_key = default_phase1b_scene();
+        bad_action_key
+            .actions
+            .insert("btn\0evil".to_owned(), ButtonAction::CycleTarget);
+        assert!(matches!(
+            bad_action_key.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_action_id = default_phase1b_scene();
+        bad_action_id.actions.insert(
+            "btn_hotkey_copy".to_owned(),
+            ButtonAction::Agent(AgentCommand::NamedHotkey {
+                id: "edit.copy\0extra".to_owned(),
+                press_or_tap: HotkeyMode::Tap,
+            }),
+        );
+        assert!(matches!(
+            bad_action_id.validate(),
             Err(SceneError::Validation(_))
         ));
     }

@@ -1483,10 +1483,10 @@ async fn post_start_timeout_on_side_effect_returns_outcome_unknown() {
     let executor = AgentExecutor::new(MockOsBackend::new(TargetOs::Windows), policy);
     executor
         .backend()
-        .set_side_effect_delay(Some(Duration::from_millis(80)));
+        .set_side_effect_delay(Some(Duration::from_millis(200)));
 
     let mut ctx = test_ctx(202);
-    ctx.deadline = Some(SystemTime::now() + Duration::from_millis(25));
+    ctx.deadline = Some(SystemTime::now() + Duration::from_millis(60));
 
     let err = executor
         .execute(&ctx, AgentCommand::Media(MediaCmd::PlayPause))
@@ -1496,7 +1496,7 @@ async fn post_start_timeout_on_side_effect_returns_outcome_unknown() {
     assert!(matches!(err, AgentError::OutcomeUnknown { .. }));
 
     let mut ctx2 = test_ctx(202);
-    ctx2.deadline = Some(SystemTime::now() + Duration::from_millis(25));
+    ctx2.deadline = Some(SystemTime::now() + Duration::from_millis(60));
     let err2 = executor
         .execute(
             &ctx2,
@@ -1756,4 +1756,44 @@ fn serde_json_roundtrip_all_agent_responses_and_errors() {
             .unwrap_or_else(|e| panic!("failed to deserialize AgentError `{json}`: {e}"));
         assert_eq!(decoded, err);
     }
+}
+
+#[tokio::test]
+async fn get_master_volume_reports_scalar_mute_and_is_stubbed_on_non_windows() {
+    let backend = MockOsBackend::new(TargetOs::Windows);
+    backend.set_master_volume(735, true);
+
+    let (scalar, muted) = backend.get_master_volume().expect("mock get_master_volume");
+    assert!((scalar - 0.735).abs() < 0.001);
+    assert!(muted);
+
+    // Read-only GetMasterVolume is permitted under default HealthTelemetry policy.
+    let executor = AgentExecutor::new(backend, CapabilityPolicy::default());
+    let ctx = test_ctx(55);
+    let resp = executor
+        .execute(&ctx, AgentCommand::GetMasterVolume)
+        .await
+        .expect("GetMasterVolume should succeed");
+    assert_eq!(
+        resp,
+        AgentResponse::Volume(VolumeState {
+            level_0_to_1000: Some(735),
+            muted: Some(true),
+        })
+    );
+
+    // Serde roundtrip for GetMasterVolume.
+    let json = serde_json::to_string(&AgentCommand::GetMasterVolume).expect("serialize");
+    let decoded: AgentCommand = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded, AgentCommand::GetMasterVolume);
+
+    // StubBackend returns Unsupported cleanly under HealthTelemetry (matching GetMasterVolume).
+    let stub = StubBackend::for_os(TargetOs::Linux);
+    assert!(matches!(
+        stub.get_master_volume(),
+        Err(AgentError::Unsupported {
+            capability: Capability::HealthTelemetry,
+            ..
+        })
+    ));
 }

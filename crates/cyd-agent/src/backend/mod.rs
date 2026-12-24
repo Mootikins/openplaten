@@ -66,6 +66,9 @@ pub trait OsBackend: Send + Sync + 'static {
     /// Adjusts volume on `target` relatively by `delta` on the `0..=1000` scale.
     fn volume_step(&self, target: &VolumeTarget, delta: i16) -> Result<VolumeState, AgentError>;
 
+    /// Read-only query of the system master audio volume scalar (`0.0..=1.0`) and mute state.
+    fn get_master_volume(&self) -> Result<(f32, bool), AgentError>;
+
     /// Spawns an approved application directly without shell interpolation.
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError>;
 
@@ -244,6 +247,14 @@ impl MockOsBackend {
         if let Ok(mut guard) = self.state.lock() {
             guard.desktop_locked = locked;
             guard.stats.desktop_locked = locked;
+        }
+    }
+
+    /// Sets the mock system master volume (`0..=1000`) and mute state for bidirectional sync tests.
+    pub fn set_master_volume(&self, level_0_to_1000: u16, muted: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.master_volume = level_0_to_1000.min(1000);
+            guard.muted = muted;
         }
     }
 
@@ -453,6 +464,14 @@ impl OsBackend for MockOsBackend {
             level_0_to_1000: Some(next),
             muted: Some(guard.muted),
         })
+    }
+
+    fn get_master_volume(&self) -> Result<(f32, bool), AgentError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        Ok((f32::from(guard.master_volume) / 1000.0, guard.muted))
     }
 
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {

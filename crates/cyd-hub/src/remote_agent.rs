@@ -65,6 +65,13 @@ pub const MAX_AGENT_WS_MESSAGE: usize = 64 * 1024;
 /// Maximum concurrent in-flight RPCs per remote agent connection.
 pub const MAX_INFLIGHT_RPCS: usize = 32;
 
+/// Dedicated cap on concurrent per-lease/per-session release tasks on the outbound client side,
+/// matching Hub's `RELEASE_RPC_HEADROOM = 64`. Emergency `ReleaseAll` is never rejected.
+const MAX_INFLIGHT_RELEASE_RPCS: usize = 64;
+
+/// Maximum wire action deadline budget accepted from the Hub (1 hour; prevents `SystemTime` overflow).
+const MAX_WIRE_ACTION_BUDGET_MS: u64 = 3_600_000;
+
 /// Handshake timeout for remote agent connections (covers connect, TLS, WS upgrade, and auth).
 pub const REMOTE_AGENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -161,7 +168,8 @@ impl WireActionContext {
         })
     }
 
-    /// Reconstruct a local [`ActionContext`] relative to the receiving host's current clock.
+    /// Reconstruct a local [`ActionContext`] relative to the receiving host's current clock,
+    /// clamping extreme wire budgets to prevent `SystemTime` overflow panics.
     #[must_use]
     pub fn into_action_context(self) -> ActionContext {
         ActionContext {
@@ -170,9 +178,10 @@ impl WireActionContext {
             scene_revision: self.scene_revision,
             target_id: self.target_id,
             target_session: self.target_session,
-            deadline: self
-                .remaining_budget_ms
-                .map(|ms| SystemTime::now() + Duration::from_millis(ms)),
+            deadline: self.remaining_budget_ms.and_then(|ms| {
+                SystemTime::now()
+                    .checked_add(Duration::from_millis(ms.min(MAX_WIRE_ACTION_BUDGET_MS)))
+            }),
         }
     }
 }
@@ -941,6 +950,7 @@ pub async fn connect_remote_agent<B: OsBackend>(
     }));
 
     let mut in_flight: JoinSet<()> = JoinSet::new();
+    let mut in_flight_releases: JoinSet<()> = JoinSet::new();
     let mut ping_interval = tokio::time::interval(REMOTE_AGENT_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
@@ -956,6 +966,11 @@ pub async fn connect_remote_agent<B: OsBackend>(
             () = &mut read_timeout => {
                 tracing::warn!(%agent_id, "hub connection read timeout; releasing keys");
                 break;
+            }
+            res = in_flight_releases.join_next(), if !in_flight_releases.is_empty() => {
+                if let Some(Err(join_err)) = res {
+                    tracing::error!(error = %join_err, "remote agent release task panicked");
+                }
             }
             res = in_flight.join_next(), if !in_flight.is_empty() => {
                 if let Some(Err(join_err)) = res {
@@ -975,23 +990,38 @@ pub async fn connect_remote_agent<B: OsBackend>(
                 match inbound {
                     Ok(Some(AgentWireMsg::Execute { req_id, ctx, cmd })) => {
                         let local_ctx = ctx.into_action_context();
-                        let is_release = matches!(
-                            cmd,
-                            AgentCommand::KeyRelease { .. } | AgentCommand::ReleaseAll
-                        );
-                        if !is_release && in_flight.len() >= MAX_INFLIGHT_RPCS {
+                        let is_release_all = matches!(cmd, AgentCommand::ReleaseAll);
+                        let is_key_release = matches!(cmd, AgentCommand::KeyRelease { .. });
+                        if is_release_all || is_key_release {
+                            if !is_release_all
+                                && in_flight_releases.len() >= MAX_INFLIGHT_RELEASE_RPCS
+                            {
+                                let _ = out_tx.try_send(AgentWireMsg::ExecuteResult {
+                                    req_id,
+                                    result: Err(AgentError::Platform(
+                                        "agent in-flight release limit reached".to_owned(),
+                                    )),
+                                });
+                                continue;
+                            }
+                            let exec = executor.clone();
                             let tx = out_tx.clone();
-                            in_flight.spawn(async move {
+                            in_flight_releases.spawn(async move {
+                                let result = exec.execute(&local_ctx, cmd).await;
                                 let _ = tokio::time::timeout(
                                     REMOTE_SEND_TIMEOUT,
-                                    tx.send(AgentWireMsg::ExecuteResult {
-                                        req_id,
-                                        result: Err(AgentError::Platform(
-                                            "agent in-flight execution limit reached".to_owned(),
-                                        )),
-                                    }),
+                                    tx.send(AgentWireMsg::ExecuteResult { req_id, result }),
                                 )
                                 .await;
+                            });
+                            continue;
+                        }
+                        if in_flight.len() >= MAX_INFLIGHT_RPCS {
+                            let _ = out_tx.try_send(AgentWireMsg::ExecuteResult {
+                                req_id,
+                                result: Err(AgentError::Platform(
+                                    "agent in-flight execution limit reached".to_owned(),
+                                )),
                             });
                             continue;
                         }
@@ -1007,9 +1037,18 @@ pub async fn connect_remote_agent<B: OsBackend>(
                         });
                     }
                     Ok(Some(AgentWireMsg::ReleaseSession { req_id, session_id })) => {
+                        if in_flight_releases.len() >= MAX_INFLIGHT_RELEASE_RPCS {
+                            let _ = out_tx.try_send(AgentWireMsg::ReleaseResult {
+                                req_id,
+                                result: Err(AgentError::Platform(
+                                    "agent in-flight release limit reached".to_owned(),
+                                )),
+                            });
+                            continue;
+                        }
                         let exec = executor.clone();
                         let tx = out_tx.clone();
-                        in_flight.spawn(async move {
+                        in_flight_releases.spawn(async move {
                             let result = exec.release_session(session_id).await;
                             let _ = tokio::time::timeout(
                                 REMOTE_SEND_TIMEOUT,
@@ -1019,9 +1058,10 @@ pub async fn connect_remote_agent<B: OsBackend>(
                         });
                     }
                     Ok(Some(AgentWireMsg::ReleaseAll { req_id })) => {
+                        // Emergency ReleaseAll is NEVER rejected even when per-session releases hit cap.
                         let exec = executor.clone();
                         let tx = out_tx.clone();
-                        in_flight.spawn(async move {
+                        in_flight_releases.spawn(async move {
                             let result = exec.release_all().await;
                             let _ = tokio::time::timeout(
                                 REMOTE_SEND_TIMEOUT,
@@ -1042,7 +1082,9 @@ pub async fn connect_remote_agent<B: OsBackend>(
 
     // Abort in-flight executions and unconditionally release all held keys on disconnect!
     in_flight.abort_all();
+    in_flight_releases.abort_all();
     while in_flight.join_next().await.is_some() {}
+    while in_flight_releases.join_next().await.is_some() {}
     let _ = executor.release_all().await;
     drop(out_tx);
     drop(writer_task);
@@ -1228,6 +1270,21 @@ mod tests {
             WireActionContext::from_action_context(&expired),
             Err(AgentError::Timeout { .. })
         ));
+
+        // u64::MAX remaining_budget_ms must clamp cleanly without panicking!
+        let max_budget = WireActionContext {
+            deck_id: "deck-1".to_owned(),
+            interaction_id: Uuid::new_v4(),
+            scene_revision: 1,
+            target_id: "macbook".to_owned(),
+            target_session: 7,
+            remaining_budget_ms: Some(u64::MAX),
+        };
+        let clamped_ctx = max_budget.into_action_context();
+        assert!(
+            clamped_ctx.remaining_budget().expect("clamped")
+                <= Duration::from_millis(MAX_WIRE_ACTION_BUDGET_MS)
+        );
     }
 
     #[test]

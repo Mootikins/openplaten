@@ -5,6 +5,8 @@ idf_component_register(
         "hal/power_telemetry.cpp"
         "hal/display_rgb.cpp"
         "hal/touch_gt911.cpp"
+        "transport/net_config.cpp"
+        "transport/wifi_wss.cpp"
         "ui/lvgl_scene.cpp"
     INCLUDE_DIRS
         "."
@@ -16,6 +18,8 @@ idf_component_register(
         esp_driver_usb_serial_jtag
         esp_lcd
         esp_wifi
+        esp_netif
+        esp_event
         nvs_flash
         app_update
         esp_timer
@@ -24,6 +28,7 @@ idf_component_register(
         espressif__esp_lvgl_port
         espressif__esp_lcd_touch
         espressif__esp_lcd_touch_gt911
+        espressif__esp_websocket_client
         lvgl__lvgl
 )
 

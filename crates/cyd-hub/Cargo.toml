@@ -7,9 +7,11 @@ description = "cyd-deck Hub daemon, USB/WSS session actor, remote agent server, 
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 bytes.workspace = true
 clap = { version = "4", features = ["derive"] }
-cyd-agent = { path = "../cyd-agent" }
+cyd-agent = { path = "../cyd-agent", default-features = false }
+cyd-assets = { path = "../cyd-assets" }
 cyd-lua = { path = "../cyd-lua" }
 cyd-protocol = { path = "../cyd-protocol" }
 futures-util = { version = "0.3", features = ["sink"] }
@@ -34,6 +36,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+cyd-agent = { path = "../cyd-agent", features = ["cli"] }
 
 [lints]
 workspace = true

@@ -12,9 +12,11 @@
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -107,7 +109,7 @@ impl HubTlsIdentity {
 
         let cert_der_bytes = cert.der().to_vec();
         let cert_sha256: [u8; 32] = Sha256::digest(&cert_der_bytes).into();
-        let cert_pem = cert.pem();
+        let cert_pem = encode_leaf_cert_pem(&cert_der_bytes);
         let key_pem = Zeroizing::new(key_pair.serialize_pem());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
@@ -136,13 +138,17 @@ impl HubTlsIdentity {
 
         match (cert_exists, key_exists) {
             (true, true) => {
-                let cert_pem = fs::read_to_string(cert_path)?;
+                let raw_cert_pem = Zeroizing::new(fs::read(cert_path)?);
                 let key_pem_bytes = Zeroizing::new(fs::read(key_path)?);
-                let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                let cert_der = CertificateDer::from_pem_slice(raw_cert_pem.as_slice())
                     .map_err(|err| TlsError::Pem(format!("certificate PEM: {err}")))?;
                 let key_der = PrivateKeyDer::from_pem_slice(key_pem_bytes.as_slice())
                     .map_err(|err| TlsError::Pem(format!("private key PEM: {err}")))?;
                 let cert_sha256: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+                // SECURITY: Always re-encode ONLY the parsed leaf DER certificate into a clean
+                // single-cert PEM so a combined cert+key file or multi-cert chain can NEVER leak
+                // private key material or fail ESP32 single-cert validation!
+                let cert_pem = encode_leaf_cert_pem(cert_der.as_ref());
 
                 let identity = Self {
                     cert_der,
@@ -219,6 +225,81 @@ impl HubTlsIdentity {
             .map_err(|err| TlsError::Rustls(err.to_string()))?;
         Ok(Arc::new(cfg))
     }
+}
+
+/// Re-encode raw leaf certificate DER bytes into a canonical single-certificate PEM block
+/// (64-char base64 lines), guaranteeing no private keys, comments, or trailing chain certs leak.
+#[must_use]
+pub fn encode_leaf_cert_pem(cert_der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(cert_der);
+    let mut out = String::with_capacity(b64.len() + (b64.len() / 64) + 64);
+    out.push_str("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// Auto-detect local machine hostname and active LAN IPv4/IPv6 addresses (using non-transmitting
+/// UDP route probes — zero external dependencies) for wildcard `0.0.0.0` / `::` WSS SANs.
+#[must_use]
+pub fn detect_lan_san_hosts() -> Vec<String> {
+    let mut sans = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !sans.iter().any(|existing| existing == trimmed) {
+            sans.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(host) = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+    {
+        let clean = host.trim();
+        if !clean.is_empty()
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            push_unique(clean.to_owned());
+            if !clean.contains('.') {
+                push_unique(format!("{clean}.local"));
+            }
+        }
+    }
+
+    for probe in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            let ip = local.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                push_unique(ip.to_string());
+                break;
+            }
+        }
+    }
+
+    for probe in ["[2001:4860:4860::8888]:80", "[2606:4700:4700::1111]:80"] {
+        if let Ok(sock) = UdpSocket::bind("[::]:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            let ip = local.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                push_unique(ip.to_string());
+                break;
+            }
+        }
+    }
+
+    sans
 }
 
 fn write_private_key_file(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
@@ -403,6 +484,53 @@ mod tests {
             HubTlsIdentity::load_or_generate(&cert_path, &key_path, "cyd-hub-persist", &[]),
             Err(TlsError::Pem(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_combined_cert_and_key_pem_never_leaks_private_key_or_extra_certs() {
+        let dir = std::env::temp_dir().join(format!("cyd-hub-tls-san-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cert_path = dir.join("hub.crt");
+        let key_path = dir.join("hub.key");
+
+        let created =
+            HubTlsIdentity::load_or_generate(&cert_path, &key_path, "cyd-hub-sanitize", &[])
+                .expect("generate & persist");
+        let key_pem = fs::read_to_string(&key_path).expect("read key");
+        let extra = HubTlsIdentity::generate_ephemeral("cyd-hub-extra", &[]).expect("extra cert");
+
+        // Overwrite hub.crt with a combined leaf cert + second cert + PRIVATE KEY PEM!
+        let combined = format!("{}\n{}\n{}", created.cert_pem(), extra.cert_pem(), key_pem);
+        fs::write(&cert_path, combined).expect("write combined pem");
+
+        let reloaded =
+            HubTlsIdentity::load_or_generate(&cert_path, &key_path, "cyd-hub-sanitize", &[])
+                .expect("reload sanitized leaf cert");
+
+        assert!(
+            !reloaded.cert_pem().contains("PRIVATE KEY"),
+            "cert_pem MUST NEVER leak private key material"
+        );
+        assert_eq!(
+            reloaded.cert_pem().matches("BEGIN CERTIFICATE").count(),
+            1,
+            "cert_pem must contain strictly one leaf certificate block"
+        );
+        assert_eq!(reloaded.fingerprint_sha256(), created.fingerprint_sha256());
+        let reparsed = CertificateDer::from_pem_slice(reloaded.cert_pem().as_bytes())
+            .expect("reparse sanitized leaf pem");
+        assert_eq!(reparsed.as_ref(), created.cert_der().as_ref());
+
+        // Verify LAN SAN helper and custom IP/DNS SAN generation succeed cleanly.
+        let detected = detect_lan_san_hosts();
+        let mut custom_sans = detected;
+        custom_sans.push("192.168.1.42".to_owned());
+        custom_sans.push("desk-hub.local".to_owned());
+        let with_sans =
+            HubTlsIdentity::generate_ephemeral("cyd-hub-lan", &custom_sans).expect("gen lan cert");
+        assert!(with_sans.server_config().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

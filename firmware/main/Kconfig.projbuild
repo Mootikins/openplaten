@@ -14,4 +14,32 @@ menu "cyd-deck Firmware Configuration"
         help
             Pre-shared key used for Phase 1B USB bring-up with cyd-hub when NVS has no key.
 
+    config CYD_DEV_WIFI_SSID
+        string "Development default Wi-Fi SSID (empty in production)"
+        default ""
+        help
+            Optional development fallback Wi-Fi SSID used ONLY when NVS cyd_net/wifi_ssid is unset.
+            Leave empty in production builds so credentials come strictly from Improv Wi-Fi Serial.
+
+    config CYD_DEV_WIFI_PASS
+        string "Development default Wi-Fi password (empty in production)"
+        default ""
+        help
+            Optional development fallback Wi-Fi password used ONLY when NVS cyd_net/wifi_ssid is unset.
+            Leave empty in production builds.
+
+    config CYD_DEV_HUB_WSS_URL
+        string "Development default Hub wss:// URL (empty in production)"
+        default ""
+        help
+            Optional development fallback Hub WebSocket URL (MUST begin with wss://; ws:// is rejected).
+            Used ONLY when NVS cyd_net/hub_url is unset. Leave empty in production builds.
+
+    config CYD_DEV_HUB_CERT_PEM
+        string "Development default pinned Hub TLS certificate PEM (empty in production)"
+        default ""
+        help
+            Optional development fallback pinned Hub ECDSA P-256 certificate PEM (use \n for line breaks).
+            Used ONLY when NVS cyd_net/cert_pem is unset. Leave empty in production builds.
+
 endmenu

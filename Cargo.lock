@@ -335,15 +335,28 @@ dependencies = [
 name = "cyd-agent"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "cyd-protocol",
+ "futures-util",
+ "hex",
+ "rand 0.8.8",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "sysinfo",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
  "windows 0.61.3",
+ "zeroize",
 ]
 
 [[package]]
@@ -363,9 +376,11 @@ name = "cyd-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "bytes",
  "clap",
  "cyd-agent",
+ "cyd-assets",
  "cyd-lua",
  "cyd-protocol",
  "futures-util",

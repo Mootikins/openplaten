@@ -8,6 +8,7 @@ if(DEFINED ESP_PLATFORM)
             "src/auth.cpp"
             "src/scene_store.cpp"
             "src/asset_cache.cpp"
+            "src/improv.cpp"
         INCLUDE_DIRS
             "include"
     )
@@ -30,6 +31,7 @@ else()
         src/auth.cpp
         src/scene_store.cpp
         src/asset_cache.cpp
+        src/improv.cpp
     )
 
     target_include_directories(cyd_protocol PUBLIC

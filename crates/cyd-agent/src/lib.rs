@@ -15,6 +15,8 @@
 pub mod actions;
 pub mod backend;
 pub mod capabilities;
+#[cfg(feature = "cli")]
+pub mod client;
 pub mod executor;
 pub mod lease;
 
@@ -24,7 +26,9 @@ pub use actions::{
     PhysicalKey, ResolvedModifier, TargetOs, VolumeState, VolumeTarget, WindowsScancode,
     resolve_modifiers,
 };
-pub use backend::{MockEvent, MockOsBackend, NativeBackend, OsBackend, SysinfoCollector};
+pub use backend::{
+    MockEvent, MockOsBackend, NativeBackend, OsBackend, OsBackend as AgentBackend, SysinfoCollector,
+};
 pub use capabilities::{
     AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityPolicy, CapabilityState,
     DEFAULT_MAX_TEXT_LEN,

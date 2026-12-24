@@ -13,14 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use cyd_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL};
+use cyd_assets::EncodedAsset;
 use cyd_protocol::{
-    ActiveTransport, AuthChallenge, AuthResponse, CreditGrant, CreditWindow,
-    DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope, FlowConfig, FrameError,
-    HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind, Lane, MAX_PATCHES_PER_FRAME,
-    MAX_WIRE_USB_FRAME, PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError,
-    ProtoErrorCode, ProtocolError, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec,
-    WidgetDelta, WidgetPatch, compute_transcript_mac, decode_envelope, encode_envelope,
-    verify_transcript_mac,
+    ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
+    AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
+    Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
+    Lane, MAX_ASSET_CHUNK, MAX_PATCHES_PER_FRAME, MAX_WIRE_USB_FRAME, PROTOCOL_VERSION, Payload,
+    PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ReleaseReason,
+    Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta, WidgetPatch, compute_transcript_mac,
+    decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -28,15 +29,19 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::codec::{Decoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::assets::HubAssetStore;
 use crate::config::{ConfigError, HubConfig};
 use crate::router::TargetRegistry;
-use crate::scene::{ButtonAction, SceneDocument, SceneError, build_scene_transfer};
+use crate::scene::{
+    ButtonAction, SceneDocument, SceneError, build_scene_transfer, encode_scene_cbor,
+};
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
+use crate::store::{HubStore, StoreError};
 
 /// Bitmask of protocol v1 capabilities supported by this Hub.
 pub const HUB_SUPPORTED_CAPS: u64 = 0x0000_FFFF;
@@ -63,6 +68,28 @@ const LATENCY_WINDOW_CAPACITY: usize = 256;
 /// Bounded outbound writer channel capacity.
 const WRITER_CHANNEL_CAPACITY: usize = 128;
 
+/// Dedicated lossless priority channel capacity for peer `CreditGrant` and `AssetAck` frames.
+const WRITER_ACK_CREDIT_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum concurrent `POST /api/v1/assets` decode/transcode jobs to bound peak RAM.
+pub const MAX_CONCURRENT_TRANSCODES: usize = 2;
+
+/// Minimum allowed toast banner duration in milliseconds.
+pub const MIN_TOAST_DURATION_MS: u32 = 250;
+
+/// Maximum allowed toast banner duration in milliseconds.
+pub const MAX_TOAST_DURATION_MS: u32 = 10_000;
+
+/// Per-session `known_assets` LRU entry cap matching firmware `kMaxCachedAssets = 32`.
+pub const MAX_DEVICE_KNOWN_ASSETS: usize = 32;
+
+/// Per-session `known_assets` LRU byte cap (`768 KiB`), mirroring firmware's 1 MiB PSRAM pool
+/// with headroom so evicted device assets are re-probed rather than assumed cached.
+pub const MAX_DEVICE_KNOWN_ASSET_BYTES: usize = 768 * 1024;
+
+/// Maximum in-flight chunk sequence numbers retained for strict `StreamingChunks` `AssetAck` correlation.
+const MAX_TRACKED_CHUNK_SEQS: usize = 64;
+
 /// Bounded session control channel capacity.
 const SESSION_CTRL_CHANNEL_CAPACITY: usize = 32;
 
@@ -72,6 +99,13 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bounded brief flush cap when terminating an authenticated session on `release-serial` / cancel
 /// so firmware receives `Superseded` before the OS COM handle drops.
 const CANCEL_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Maximum number of queued pending asset uploads per connected deck session.
+const MAX_PENDING_ASSETS_PER_SESSION: usize = 32;
+
+/// Timeout waiting for a device `AssetAck` after `AssetPutStart` or `AssetPutCommit` so an
+/// unresponsive device can never stall Bulk scene delivery forever.
+const ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by [`run_deck_session`].
 #[derive(Debug, Error)]
@@ -107,6 +141,31 @@ pub enum SessionControlError {
     /// Session control channel is full or closed.
     #[error("session control channel unavailable for `{0}`")]
     ChannelUnavailable(String),
+}
+
+/// Errors returned while validating, persisting, and publishing a live scene update.
+#[derive(Debug, Error)]
+pub enum SceneUpdateError {
+    /// Candidate scene failed validation or wire CBOR size bounds (`<= 16 KiB`).
+    #[error("invalid scene: {0}")]
+    Invalid(#[from] SceneError),
+
+    /// Atomic persistence to `--data-dir` failed.
+    #[error("failed to persist scene: {0}")]
+    Persist(#[from] StoreError),
+}
+
+/// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
+///
+/// Never contains PSKs or API bearer tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPairingInfo {
+    /// Bound `wss://` TCP port when the TLS WebSocket listener is active.
+    pub wss_port: Option<u16>,
+    /// Lowercase 64-char SHA-256 hex fingerprint of the Hub's ECDSA P-256 leaf DER cert.
+    pub cert_sha256_hex: Option<String>,
+    /// PEM-encoded public Hub certificate.
+    pub cert_pem: Option<String>,
 }
 
 /// Terminal reason reported when [`run_deck_session`] finishes cleanly.
@@ -256,12 +315,66 @@ impl EventDeduplicator {
     }
 }
 
+/// Bounded 32-entry / 768 KiB LRU tracking assets known to be cached on a single connected deck
+/// (matches firmware `kMaxCachedAssets = 32` and 1 MiB PSRAM eviction budget with headroom).
+#[derive(Debug, Default)]
+struct KnownAssetsLru {
+    entries: VecDeque<([u8; 16], usize)>,
+    total_bytes: usize,
+}
+
+impl KnownAssetsLru {
+    fn contains(&self, hash16: &[u8; 16]) -> bool {
+        self.entries.iter().any(|(h, _)| h == hash16)
+    }
+
+    fn mark_known(&mut self, hash16: [u8; 16], byte_len: usize) {
+        if byte_len > MAX_DEVICE_KNOWN_ASSET_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(h, _)| h == &hash16)
+            && let Some((_, prev_len)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_len);
+        }
+        while self.entries.len() >= MAX_DEVICE_KNOWN_ASSETS
+            || self.total_bytes.saturating_add(byte_len) > MAX_DEVICE_KNOWN_ASSET_BYTES
+        {
+            let Some((_, evicted_len)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_len);
+        }
+        self.entries.push_back((hash16, byte_len));
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 #[derive(Debug)]
 enum SessionControl {
     Supersede {
         new_session_id: u64,
         reason: Option<String>,
     },
+    /// Live scene edit broadcast (`PUT /api/v1/scene`): keeps the 32-entry `known_assets` LRU.
+    PushScene,
+    /// Explicit full resync (`POST /api/v1/devices/{id}/scene/resync`): clears `known_assets` LRU
+    /// so evicted device assets are cleanly re-probed/re-uploaded.
     ResyncScene,
     SendWidgetPatch(WidgetPatch),
     SendToast(Toast),
@@ -275,6 +388,7 @@ struct ActiveSessionHandle {
     fw_version: String,
     screen_w: u16,
     screen_h: u16,
+    applied_scene_rev: Option<u64>,
     ctrl_tx: mpsc::Sender<SessionControl>,
     cancel: CancellationToken,
 }
@@ -336,16 +450,23 @@ pub struct DeviceSnapshot {
 /// Central shared Hub state owned across session actors, the USB scanner, and the Control API.
 ///
 /// All internal locks are synchronous `std::sync::{Mutex, RwLock}` and are **never** held across
-/// `.await` points.
+/// `.await` points (except `scene_mutation_lock`, a dedicated async mutex serializing
+/// `PUT /api/v1/scene` disk persistence without blocking readers or deck sessions).
 pub struct HubState {
     config: HubConfig,
     targets: Arc<TargetRegistry>,
     serial_leases: Arc<SerialLeaseManager>,
+    assets: Arc<HubAssetStore>,
+    transcode_permits: Arc<Semaphore>,
+    store: Option<Arc<HubStore>>,
+    pairing_info: RwLock<HubPairingInfo>,
     scene: RwLock<Arc<SceneDocument>>,
+    scene_mutation_lock: tokio::sync::Mutex<()>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
     sessions: Mutex<SessionTable>,
     device_status: Mutex<HashMap<String, DeviceRuntimeState>>,
+    last_master_volume_drag: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for HubState {
@@ -359,22 +480,67 @@ impl std::fmt::Debug for HubState {
 }
 
 impl HubState {
-    /// Construct and validate shared [`HubState`].
+    /// Construct and validate shared [`HubState`] without disk persistence.
     pub fn new(
         config: HubConfig,
         targets: Arc<TargetRegistry>,
         scene: SceneDocument,
     ) -> Result<Self, ConfigError> {
+        Self::with_store(config, targets, scene, None)
+    }
+
+    /// Construct and validate shared [`HubState`] with optional atomic [`HubStore`] persistence.
+    ///
+    /// When `store` is `Some`, preloads valid persisted `.lvgl` asset blobs from
+    /// `<data_dir>/assets/` into [`HubAssetStore`] so `scene.json` icons survive Hub restarts.
+    pub fn with_store(
+        config: HubConfig,
+        targets: Arc<TargetRegistry>,
+        scene: SceneDocument,
+        store: Option<Arc<HubStore>>,
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
+        let assets = Arc::new(HubAssetStore::default());
+        if let Some(ref disk_store) = store {
+            match disk_store.load_asset_blobs() {
+                Ok(blobs) => {
+                    let mut loaded = 0usize;
+                    for blob in blobs {
+                        if assets.insert_encoded(blob).is_ok() {
+                            loaded += 1;
+                        }
+                    }
+                    if loaded > 0 {
+                        tracing::info!(
+                            count = loaded,
+                            dir = %disk_store.assets_dir().display(),
+                            "preloaded persisted LVGL assets into HubAssetStore"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted assets directory; starting with empty asset cache"
+                    );
+                }
+            }
+        }
         Ok(Self {
             config,
             targets,
             serial_leases: Arc::new(SerialLeaseManager::new()),
+            assets,
+            transcode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
+            store,
+            pairing_info: RwLock::new(HubPairingInfo::default()),
             scene: RwLock::new(Arc::new(scene)),
+            scene_mutation_lock: tokio::sync::Mutex::new(()),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
             sessions: Mutex::new(SessionTable::default()),
             device_status: Mutex::new(HashMap::new()),
+            last_master_volume_drag: Mutex::new(None),
         })
     }
 
@@ -396,6 +562,91 @@ impl HubState {
         &self.serial_leases
     }
 
+    /// Borrow the Hub's bounded LVGL asset store ([`HubAssetStore`]).
+    #[must_use]
+    pub fn assets(&self) -> &Arc<HubAssetStore> {
+        &self.assets
+    }
+
+    /// Acquire one bounded transcode concurrency permit to cap peak image/SVG decode RAM.
+    pub async fn acquire_transcode_permit(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.transcode_permits).acquire_owned().await
+    }
+
+    /// Return the sorted list of currently active authenticated deck `session_id`s.
+    #[must_use]
+    pub fn active_session_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.session_id).collect());
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Return the sorted list of `(session_id, applied_scene_rev)` for all connected decks
+    /// so telemetry loops can resync volume/mute immediately when `SceneApplied` arrives.
+    #[must_use]
+    pub fn active_applied_sessions(&self) -> Vec<(u64, Option<u64>)> {
+        let mut list: Vec<(u64, Option<u64>)> = self.sessions.lock().map_or_default(|g| {
+            g.active
+                .values()
+                .map(|h| (h.session_id, h.applied_scene_rev))
+                .collect()
+        });
+        list.sort_unstable_by_key(|(sid, _)| *sid);
+        list
+    }
+
+    fn set_session_applied_scene_rev(&self, device_id: &str, session_id: u64, rev: Option<u64>) {
+        if let Ok(mut guard) = self.sessions.lock()
+            && let Some(handle) = guard.active.get_mut(device_id)
+            && handle.session_id == session_id
+        {
+            handle.applied_scene_rev = rev;
+        }
+    }
+
+    /// Borrow the configured atomic disk store, if any.
+    #[must_use]
+    pub fn store(&self) -> Option<&Arc<HubStore>> {
+        self.store.as_ref()
+    }
+
+    /// Publish public `wss://` TLS pinning metadata for `GET /api/v1/hub/pairing`.
+    pub fn set_pairing_info(&self, info: HubPairingInfo) {
+        if let Ok(mut guard) = self.pairing_info.write() {
+            *guard = info;
+        }
+    }
+
+    /// Read current public `wss://` TLS pinning metadata.
+    #[must_use]
+    pub fn pairing_info(&self) -> HubPairingInfo {
+        self.pairing_info
+            .read()
+            .map_or_else(|_| HubPairingInfo::default(), |g| g.clone())
+    }
+
+    /// Record that a user actively dragged a master volume slider on a connected deck.
+    pub fn record_master_volume_drag(&self) {
+        if let Ok(mut guard) = self.last_master_volume_drag.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` if a user dragged a master volume slider within `within`.
+    #[must_use]
+    pub fn master_volume_recently_dragged(&self, within: Duration) -> bool {
+        self.last_master_volume_drag
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|ts| ts.elapsed() < within)
+    }
+
     /// Return a cheap `Arc` reference to the current authoritative [`SceneDocument`].
     #[must_use]
     pub fn scene_snapshot(&self) -> Arc<SceneDocument> {
@@ -408,10 +659,109 @@ impl HubState {
     /// Replace the authoritative [`SceneDocument`] after validating it.
     pub fn set_scene(&self, scene: SceneDocument) -> Result<(), SceneError> {
         scene.validate()?;
+        let _ = encode_scene_cbor(&scene)?;
         if let Ok(mut guard) = self.scene.write() {
             *guard = Arc::new(scene);
         }
         Ok(())
+    }
+
+    /// Validate a candidate scene (including `<= 16 KiB` wire CBOR size), atomically increment
+    /// `revision`, persist to `--data-dir` if configured, publish in-memory, and trigger missing
+    /// asset upload + `SceneBegin/Chunk/Commit` resync across all connected decks.
+    pub async fn update_scene_and_broadcast(
+        &self,
+        mut incoming: SceneDocument,
+    ) -> Result<Arc<SceneDocument>, SceneUpdateError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+        let next_rev = self.scene_snapshot().revision.saturating_add(1).max(1);
+        incoming.revision = next_rev;
+
+        // Validate all semantic, grid, img_hash16, and <= 16 KiB wire CBOR bounds BEFORE persisting.
+        incoming.validate()?;
+        let _ = encode_scene_cbor(&incoming)?;
+
+        let updated = Arc::new(incoming);
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let scene_to_save = Arc::clone(&updated);
+            tokio::task::spawn_blocking(move || store.save_scene(&scene_to_save))
+                .await
+                .map_err(|err| {
+                    SceneUpdateError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "scene persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.scene.write() {
+            *guard = Arc::clone(&updated);
+        }
+
+        let _ = self.broadcast_scene_push();
+        Ok(updated)
+    }
+
+    /// Push the current scene revision (preserving per-session `known_assets` LRU) to all
+    /// connected decks.
+    #[must_use]
+    pub fn broadcast_scene_push(&self) -> usize {
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx.try_send(SessionControl::PushScene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Queue a full scene resync (clearing per-session `known_assets` LRU so evicted assets are
+    /// re-probed) to every connected deck.
+    #[must_use]
+    pub fn broadcast_scene_resync(&self) -> usize {
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx.try_send(SessionControl::ResyncScene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Send a transient [`Toast`] notification to one specific connected device.
+    pub fn send_toast_to_device(
+        &self,
+        device_id: &str,
+        message: impl Into<String>,
+        duration_ms: u32,
+    ) -> Result<(), SessionControlError> {
+        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
+        let msg = truncate_utf8(cleaned, cyd_protocol::MAX_MESSAGE_LEN);
+        if msg.trim().is_empty() {
+            return Ok(());
+        }
+        let toast = Toast {
+            message: msg,
+            duration_ms: duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS),
+        };
+        let ctrl_tx = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.active.get(device_id).map(|h| h.ctrl_tx.clone()))
+            .ok_or_else(|| SessionControlError::DeviceOffline(device_id.to_owned()))?;
+
+        ctrl_tx
+            .try_send(SessionControl::SendToast(toast))
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))
     }
 
     /// Allocate the next monotonic Hub session identifier (`>= 1`).
@@ -515,15 +865,17 @@ impl HubState {
     }
 
     /// Broadcast a transient [`Toast`] notification to every connected authenticated deck session.
-    /// Truncates `message` safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
+    /// Sanitizes control characters, clamps duration to `250..=10_000 ms`, and truncates `message`
+    /// safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
     pub fn broadcast_toast(&self, message: impl Into<String>, duration_ms: u32) -> usize {
-        let msg = truncate_utf8(message.into(), cyd_protocol::MAX_MESSAGE_LEN);
-        if msg.is_empty() {
+        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
+        let msg = truncate_utf8(cleaned, cyd_protocol::MAX_MESSAGE_LEN);
+        if msg.trim().is_empty() {
             return 0;
         }
         let toast = Toast {
             message: msg,
-            duration_ms: duration_ms.max(250),
+            duration_ms: duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS),
         };
         let senders: Vec<mpsc::Sender<SessionControl>> = self
             .sessions
@@ -664,10 +1016,18 @@ impl HubState {
 #[derive(Debug)]
 enum WriterCommand {
     Enqueue(Payload),
+    QueueAsset(Arc<EncodedAsset>),
     QueueScene(Vec<Payload>),
-    PeerCreditGrant(CreditGrant),
     SendImmediateAndClose(Payload),
     Shutdown,
+}
+
+/// Lossless high-priority inbound feedback forwarded to the writer via a dedicated channel
+/// so `CreditGrant` and correlated `AssetAck` are NEVER silently dropped.
+#[derive(Debug)]
+enum WriterPriorityCommand {
+    PeerCreditGrant(CreditGrant),
+    AssetAck { ack_seq: Option<u64>, ack: AssetAck },
 }
 
 #[derive(Debug, Clone)]
@@ -769,15 +1129,20 @@ where
 
     let flow_config = FlowConfig::default();
     let last_rx_seq = Arc::new(AtomicU64::new(0));
+    let known_assets: Arc<Mutex<KnownAssetsLru>> = Arc::new(Mutex::new(KnownAssetsLru::default()));
     let (writer_tx, writer_rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+    let (ack_credit_tx, ack_credit_rx) =
+        mpsc::channel::<WriterPriorityCommand>(WRITER_ACK_CREDIT_CHANNEL_CAPACITY);
 
     // Single dedicated outbound writer task: `send_frame` is NEVER cancelled mid-frame
     // during normal operation, and wire `seq` is assigned at actual transmit time.
     let mut writer_handle = tokio::spawn(run_writer_loop(
         framed_write,
         writer_rx,
+        ack_credit_rx,
         flow_config,
         Arc::clone(&last_rx_seq),
+        Arc::clone(&known_assets),
         writer_cancel.clone(),
     ));
 
@@ -832,6 +1197,7 @@ where
         fw_version: authenticated.hello.fw_version.clone(),
         screen_w: authenticated.hello.screen_w,
         screen_h: authenticated.hello.screen_h,
+        applied_scene_rev: None,
         ctrl_tx,
         cancel: session_cancel.clone(),
     };
@@ -903,13 +1269,20 @@ where
     let _ = writer_tx.try_send(WriterCommand::Enqueue(hello_ack));
 
     // Push initial transactional scene if device revision/hash differs from Hub's authoritative scene.
+    // Track `applied_scene_rev` separately so Control-lane `WidgetPatch` frames are gated until
+    // the device confirms `SceneApplied { rev, ok: true }` (or already matched hash in `Hello`).
     let scene_doc = hub_state.scene_snapshot();
     let mut active_scene_rev = scene_doc.revision;
+    let mut applied_scene_rev: Option<u64> = None;
     match build_scene_transfer(&scene_doc) {
         Ok((sha256, payloads)) => {
-            if authenticated.hello.scene_revision != scene_doc.revision
-                || authenticated.hello.scene_hash != Some(sha256)
+            if authenticated.hello.scene_revision == scene_doc.revision
+                && authenticated.hello.scene_hash == Some(sha256)
             {
+                applied_scene_rev = Some(scene_doc.revision);
+                hub_state.set_session_applied_scene_rev(&device_id, session_id, applied_scene_rev);
+            } else {
+                queue_missing_scene_assets(&hub_state, &scene_doc, &known_assets, &writer_tx);
                 let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
             }
         }
@@ -959,11 +1332,52 @@ where
                         );
                         break SessionTermination::Superseded(new_session_id);
                     }
-                    Some(SessionControl::ResyncScene) => {
+                    Some(SessionControl::PushScene) => {
                         let doc = hub_state.scene_snapshot();
                         match build_scene_transfer(&doc) {
                             Ok((_hash, payloads)) => {
                                 active_scene_rev = doc.revision;
+                                if applied_scene_rev != Some(active_scene_rev) {
+                                    applied_scene_rev = None;
+                                    hub_state.set_session_applied_scene_rev(
+                                        &device_id,
+                                        session_id,
+                                        None,
+                                    );
+                                }
+                                queue_missing_scene_assets(
+                                    &hub_state,
+                                    &doc,
+                                    &known_assets,
+                                    &writer_tx,
+                                );
+                                let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
+                            }
+                            Err(err) => {
+                                tracing::error!(device_id = %device_id, error = %err, "scene push encode failed");
+                            }
+                        }
+                    }
+                    Some(SessionControl::ResyncScene) => {
+                        if let Ok(mut guard) = known_assets.lock() {
+                            guard.clear();
+                        }
+                        let doc = hub_state.scene_snapshot();
+                        match build_scene_transfer(&doc) {
+                            Ok((_hash, payloads)) => {
+                                active_scene_rev = doc.revision;
+                                applied_scene_rev = None;
+                                hub_state.set_session_applied_scene_rev(
+                                    &device_id,
+                                    session_id,
+                                    None,
+                                );
+                                queue_missing_scene_assets(
+                                    &hub_state,
+                                    &doc,
+                                    &known_assets,
+                                    &writer_tx,
+                                );
                                 let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
                             }
                             Err(err) => {
@@ -972,7 +1386,17 @@ where
                         }
                     }
                     Some(SessionControl::SendWidgetPatch(patch)) => {
-                        if patch.base_rev == active_scene_rev {
+                        // Gate WidgetPatch on confirmed `SceneApplied` for `base_rev` so Control
+                        // patches can never overtake Bulk scene chunks and trigger ResyncRequired loops.
+                        if patch.base_rev == active_scene_rev
+                            && applied_scene_rev == Some(patch.base_rev)
+                        {
+                            queue_missing_patch_assets(
+                                &hub_state,
+                                &patch,
+                                &known_assets,
+                                &writer_tx,
+                            );
                             let _ = writer_tx
                                 .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
                         }
@@ -1058,6 +1482,10 @@ where
                                     session_id,
                                     env,
                                     &writer_tx,
+                                    &ack_credit_tx,
+                                    &known_assets,
+                                    &mut active_scene_rev,
+                                    &mut applied_scene_rev,
                                     &mut dedup,
                                     &mut active_interactions,
                                 ).await;
@@ -1128,9 +1556,10 @@ where
 
     hub_state.unregister_active_session(&device_id, session_id);
 
-    // Drop ReadHalf and channel sender, drain/abort writer so WriteHalf drops, THEN drop usb_guard.
+    // Drop ReadHalf and channel senders, drain/abort writer so WriteHalf drops, THEN drop usb_guard.
     drop(framed_read);
     drop(writer_tx);
+    drop(ack_credit_tx);
     if !writer_already_exited {
         let drain_timeout = match termination {
             SessionTermination::Cancelled => CANCEL_WRITER_DRAIN_TIMEOUT,
@@ -1488,23 +1917,39 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_inbound_envelope(
     hub_state: &HubState,
     device_id: &str,
     session_id: u64,
     env: Envelope,
     writer_tx: &mpsc::Sender<WriterCommand>,
+    ack_credit_tx: &mpsc::Sender<WriterPriorityCommand>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    active_scene_rev: &mut u64,
+    applied_scene_rev: &mut Option<u64>,
     dedup: &mut EventDeduplicator,
     active_interactions: &mut HashMap<String, ActiveInteraction>,
 ) {
     let env_seq = env.seq;
+    let env_ack = env.ack;
     match env.payload {
         Payload::Ping(ping) => {
             let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Pong(ping)));
         }
         Payload::Pong(_) => {}
         Payload::CreditGrant(grant) => {
-            let _ = writer_tx.try_send(WriterCommand::PeerCreditGrant(grant));
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::PeerCreditGrant(grant))
+                .await;
+        }
+        Payload::AssetAck(ack) => {
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::AssetAck {
+                    ack_seq: env_ack,
+                    ack,
+                })
+                .await;
         }
         Payload::Telemetry(telemetry) => {
             hub_state.update_device_status(device_id, |st| {
@@ -1513,6 +1958,8 @@ async fn handle_inbound_envelope(
         }
         Payload::SceneApplied(applied) => {
             if applied.ok {
+                *applied_scene_rev = Some(applied.rev);
+                hub_state.set_session_applied_scene_rev(device_id, session_id, Some(applied.rev));
                 hub_state.update_device_status(device_id, |st| {
                     st.applied_scene_rev = Some(applied.rev);
                 });
@@ -1539,8 +1986,15 @@ async fn handle_inbound_envelope(
                 device_rev = req.cur_rev,
                 "device requested scene resync"
             );
+            if let Ok(mut guard) = known_assets.lock() {
+                guard.clear();
+            }
             let doc = hub_state.scene_snapshot();
             if let Ok((_hash, payloads)) = build_scene_transfer(&doc) {
+                *active_scene_rev = doc.revision;
+                *applied_scene_rev = None;
+                hub_state.set_session_applied_scene_rev(device_id, session_id, None);
+                queue_missing_scene_assets(hub_state, &doc, known_assets, writer_tx);
                 let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
             }
         }
@@ -1937,6 +2391,9 @@ async fn handle_slider_action(
 
     let raw = event.value.unwrap_or(0);
     let clamped = raw.clamp(0, i32::from(MAX_VOLUME_LEVEL)) as u16;
+    if *target == cyd_agent::VolumeTarget::Master {
+        hub_state.record_master_volume_drag();
+    }
     let cmd = AgentCommand::VolumeSet {
         target: target.clone(),
         level_0_to_1000: clamped,
@@ -2124,14 +2581,338 @@ fn enqueue_payload_to_scheduler(scheduler: &mut PriorityScheduler<Payload>, payl
     }
 }
 
-fn pump_coalesced_scene(
+fn queue_missing_asset_hashes(
+    hub_state: &HubState,
+    hashes: impl IntoIterator<Item = [u8; 16]>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let mut already_queued = HashSet::new();
+    for hash16 in hashes {
+        if !already_queued.insert(hash16) {
+            continue;
+        }
+        let is_known = known_assets
+            .lock()
+            .is_ok_and(|guard| guard.contains(&hash16));
+        if is_known {
+            continue;
+        }
+        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16) {
+            let _ = writer_tx.try_send(WriterCommand::QueueAsset(asset));
+        }
+    }
+}
+
+fn queue_missing_scene_assets(
+    hub_state: &HubState,
+    doc: &SceneDocument,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let hashes = doc.referenced_asset_hashes();
+    if !hashes.is_empty() {
+        queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
+    }
+}
+
+fn queue_missing_patch_assets(
+    hub_state: &HubState,
+    patch: &WidgetPatch,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let hashes: Vec<[u8; 16]> = patch.deltas.iter().filter_map(|d| d.img_hash16).collect();
+    if !hashes.is_empty() {
+        queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
+    }
+}
+
+#[derive(Debug)]
+enum AssetUploadPhase {
+    AwaitingStartAck,
+    StreamingChunks { next_offset: usize },
+    AwaitingCommitAck,
+}
+
+#[derive(Debug)]
+struct ActiveAssetUpload {
+    asset: Arc<EncodedAsset>,
+    phase: AssetUploadPhase,
+    /// Exact transmitted `Envelope.seq` of `AssetPutStart` (populated at transmit time).
+    start_seq: Option<u64>,
+    /// Bounded ring of transmitted `AssetPutChunk` `Envelope.seq`s for strict correlation.
+    chunk_seqs: VecDeque<u64>,
+    /// Exact transmitted `Envelope.seq` of `AssetPutCommit` (populated at transmit time).
+    commit_seq: Option<u64>,
+    /// Armed strictly at actual transmit time of `AssetPutStart` / `AssetPutCommit`.
+    ack_deadline: Option<tokio::time::Instant>,
+}
+
+fn enqueue_asset_if_needed(
+    pending_assets: &mut VecDeque<Arc<EncodedAsset>>,
+    active_asset: Option<&ActiveAssetUpload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    asset: Arc<EncodedAsset>,
+) {
+    let hash16 = asset.hash16;
+    if known_assets.lock().is_ok_and(|g| g.contains(&hash16)) {
+        return;
+    }
+    if active_asset.is_some_and(|u| u.asset.hash16 == hash16) {
+        return;
+    }
+    if pending_assets.iter().any(|a| a.hash16 == hash16) {
+        return;
+    }
+    if pending_assets.len() >= MAX_PENDING_ASSETS_PER_SESSION {
+        tracing::warn!("pending asset upload queue full; dropping oldest queued asset");
+        let _ = pending_assets.pop_front();
+    }
+    pending_assets.push_back(asset);
+}
+
+fn abort_active_asset(
+    active_asset: &mut Option<ActiveAssetUpload>,
     scheduler: &mut PriorityScheduler<Payload>,
+) {
+    *active_asset = None;
+    scheduler.retain_bulk(|payload| {
+        !matches!(
+            payload,
+            Payload::AssetPutStart(_) | Payload::AssetPutChunk(_) | Payload::AssetPutCommit(_)
+        )
+    });
+}
+
+/// Verify that `ack_seq` strictly correlates to the active upload's current phase.
+/// Must be checked BEFORE inspecting `next_offset` or mutating transfer state so stale or
+/// uncorrelated `AssetAck` frames can never abort an active upload or spoof commit completion.
+fn correlate_asset_ack(
+    upload: &mut ActiveAssetUpload,
+    ack_seq: Option<u64>,
+    ack: &AssetAck,
+) -> bool {
+    match &upload.phase {
+        AssetUploadPhase::AwaitingStartAck => {
+            if upload.start_seq.is_none() || ack_seq != upload.start_seq {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    expected_start_seq = ?upload.start_seq,
+                    "ignoring uncorrelated AssetAck while awaiting AssetPutStart ACK"
+                );
+                return false;
+            }
+            true
+        }
+        AssetUploadPhase::StreamingChunks { .. } => {
+            let Some(seq) = ack_seq.filter(|s| upload.chunk_seqs.contains(s)) else {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    "ignoring uncorrelated AssetAck during AssetPutChunk streaming"
+                );
+                return false;
+            };
+            while let Some(&front) = upload.chunk_seqs.front() {
+                if front <= seq {
+                    let _ = upload.chunk_seqs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            true
+        }
+        AssetUploadPhase::AwaitingCommitAck => {
+            if upload.commit_seq.is_none() || ack_seq != upload.commit_seq {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    expected_commit_seq = ?upload.commit_seq,
+                    "ignoring uncorrelated AssetAck while awaiting AssetPutCommit ACK"
+                );
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn handle_writer_asset_ack(
+    ack_seq: Option<u64>,
+    ack: &AssetAck,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    scheduler: &mut PriorityScheduler<Payload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+) {
+    let Some(upload) = active_asset.as_mut() else {
+        return;
+    };
+    if upload.asset.hash16 != ack.hash16 || !correlate_asset_ack(upload, ack_seq, ack) {
+        return;
+    }
+
+    let total_len = upload.asset.data.len();
+    if (ack.next_offset as usize) > total_len {
+        tracing::warn!(
+            hash16 = %hex::encode(ack.hash16),
+            next_offset = ack.next_offset,
+            total_len,
+            "rejecting correlated AssetAck with out-of-bounds next_offset; aborting upload"
+        );
+        abort_active_asset(active_asset, scheduler);
+        return;
+    }
+
+    match &mut upload.phase {
+        AssetUploadPhase::AwaitingStartAck => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutStart; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            upload.ack_deadline = None;
+            upload.phase = AssetUploadPhase::StreamingChunks {
+                next_offset: ack.next_offset as usize,
+            };
+        }
+        AssetUploadPhase::StreamingChunks { next_offset } => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutChunk; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            let reported = ack.next_offset as usize;
+            if reported > *next_offset {
+                *next_offset = reported;
+            }
+        }
+        AssetUploadPhase::AwaitingCommitAck => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutCommit; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            if ack.next_offset == 0 || (ack.next_offset as usize) == total_len {
+                if let Ok(mut guard) = known_assets.lock() {
+                    guard.mark_known(upload.asset.hash16, total_len);
+                }
+                tracing::debug!(
+                    hash16 = %hex::encode(upload.asset.hash16),
+                    bytes = total_len,
+                    "asset upload committed and marked known in 32-entry / 768 KiB LRU"
+                );
+                *active_asset = None;
+            } else {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    total_len,
+                    "unexpected next_offset in correlated commit AssetAck; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+            }
+        }
+    }
+}
+
+fn pump_bulk_transfers(
+    scheduler: &mut PriorityScheduler<Payload>,
+    pending_assets: &mut VecDeque<Arc<EncodedAsset>>,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
     active_scene: &mut Option<VecDeque<Payload>>,
     queued_scene: &mut Option<Vec<Payload>>,
 ) {
+    // Keep at most 1 Bulk frame queued inside PriorityScheduler so Control frames always
+    // preempt immediately and Bulk transfers strictly follow `Lane::Bulk` credit pacing.
     if scheduler.pending_len(Lane::Bulk) > 0 {
         return;
     }
+
+    // 1. Continue an active asset upload (`MAX_CONCURRENT_UPLOADS = 1`).
+    if let Some(upload) = active_asset.as_mut() {
+        match &mut upload.phase {
+            AssetUploadPhase::AwaitingStartAck | AssetUploadPhase::AwaitingCommitAck => {
+                // Waiting on device `AssetAck` (guarded by transmit-time `ack_deadline`).
+                return;
+            }
+            AssetUploadPhase::StreamingChunks { next_offset } => {
+                let total_len = upload.asset.data.len();
+                if *next_offset < total_len {
+                    let end = (*next_offset + MAX_ASSET_CHUNK).min(total_len);
+                    let chunk = AssetPutChunk {
+                        hash16: upload.asset.hash16,
+                        offset: u32::try_from(*next_offset).unwrap_or(u32::MAX),
+                        data: upload.asset.data[*next_offset..end].to_vec(),
+                    };
+                    *next_offset = end;
+                    enqueue_payload_to_scheduler(scheduler, Payload::AssetPutChunk(chunk));
+                } else {
+                    let commit = AssetPutCommit {
+                        hash16: upload.asset.hash16,
+                    };
+                    upload.phase = AssetUploadPhase::AwaitingCommitAck;
+                    // `commit_seq` and `ack_deadline` are armed at actual transmit time.
+                    upload.commit_seq = None;
+                    upload.ack_deadline = None;
+                    enqueue_payload_to_scheduler(scheduler, Payload::AssetPutCommit(commit));
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. Start next pending asset upload BEFORE sending SceneBegin/Chunk/Commit.
+    while let Some(asset) = pending_assets.pop_front() {
+        if known_assets.lock().is_ok_and(|g| g.contains(&asset.hash16)) {
+            continue;
+        }
+        let Ok(total_len) = u32::try_from(asset.data.len()) else {
+            continue;
+        };
+        if total_len == 0 {
+            continue;
+        }
+        let start = AssetPutStart {
+            hash16: asset.hash16,
+            fmt: asset.format,
+            width: asset.width,
+            height: asset.height,
+            total_len,
+            target: asset.target,
+            sha256_full: asset.sha256_full,
+        };
+        *active_asset = Some(ActiveAssetUpload {
+            asset,
+            phase: AssetUploadPhase::AwaitingStartAck,
+            // Armed strictly at actual transmit time so 0 Bulk credits never cause timeout.
+            start_seq: None,
+            chunk_seqs: VecDeque::with_capacity(16),
+            commit_seq: None,
+            ack_deadline: None,
+        });
+        enqueue_payload_to_scheduler(scheduler, Payload::AssetPutStart(start));
+        return;
+    }
+
+    // 3. No pending or active asset uploads -> pump coalesced scene transfer on Bulk lane.
     if active_scene.as_ref().is_none_or(VecDeque::is_empty) {
         *active_scene = queued_scene.take().map(VecDeque::from);
     }
@@ -2145,11 +2926,58 @@ fn pump_coalesced_scene(
     }
 }
 
+fn record_asset_frame_transmitted(
+    payload: &Payload,
+    seq: u64,
+    active_asset: &mut Option<ActiveAssetUpload>,
+) {
+    let Some(upload) = active_asset.as_mut() else {
+        return;
+    };
+    match payload {
+        Payload::AssetPutStart(start) if start.hash16 == upload.asset.hash16 => {
+            upload.start_seq = Some(seq);
+            upload.ack_deadline = Some(tokio::time::Instant::now() + ASSET_ACK_TIMEOUT);
+        }
+        Payload::AssetPutChunk(chunk) if chunk.hash16 == upload.asset.hash16 => {
+            if upload.chunk_seqs.len() >= MAX_TRACKED_CHUNK_SEQS {
+                let _ = upload.chunk_seqs.pop_front();
+            }
+            upload.chunk_seqs.push_back(seq);
+        }
+        Payload::AssetPutCommit(commit) if commit.hash16 == upload.asset.hash16 => {
+            upload.commit_seq = Some(seq);
+            upload.ack_deadline = Some(tokio::time::Instant::now() + ASSET_ACK_TIMEOUT);
+        }
+        _ => {}
+    }
+}
+
+fn handle_priority_cmd(
+    cmd: WriterPriorityCommand,
+    credits: &mut CreditWindow,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    scheduler: &mut PriorityScheduler<Payload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+) {
+    match cmd {
+        WriterPriorityCommand::PeerCreditGrant(grant) => {
+            credits.on_credit_grant(grant);
+        }
+        WriterPriorityCommand::AssetAck { ack_seq, ack } => {
+            handle_writer_asset_ack(ack_seq, &ack, active_asset, scheduler, known_assets);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_writer_loop<W>(
     mut framed_write: W,
     mut rx: mpsc::Receiver<WriterCommand>,
+    mut ack_credit_rx: mpsc::Receiver<WriterPriorityCommand>,
     flow_config: FlowConfig,
     last_rx_seq: Arc<AtomicU64>,
+    known_assets: Arc<Mutex<KnownAssetsLru>>,
     writer_cancel: CancellationToken,
 ) where
     W: FrameWriter,
@@ -2158,6 +2986,8 @@ async fn run_writer_loop<W>(
         return;
     };
     let mut scheduler: PriorityScheduler<Payload> = PriorityScheduler::new(128, 256);
+    let mut pending_assets: VecDeque<Arc<EncodedAsset>> = VecDeque::new();
+    let mut active_asset: Option<ActiveAssetUpload> = None;
     let mut active_scene: Option<VecDeque<Payload>> = None;
     let mut queued_scene: Option<Vec<Payload>> = None;
     let mut next_seq: u64 = 1;
@@ -2170,10 +3000,29 @@ async fn run_writer_loop<W>(
         let mut shutdown_requested = false;
         let mut immediate_final: Option<Payload> = None;
 
+        // Always drain lossless peer credit grants and correlated AssetAcks FIRST.
+        while let Ok(prio) = ack_credit_rx.try_recv() {
+            handle_priority_cmd(
+                prio,
+                &mut credits,
+                &mut active_asset,
+                &mut scheduler,
+                &known_assets,
+            );
+        }
+
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 WriterCommand::Enqueue(payload) => {
                     enqueue_payload_to_scheduler(&mut scheduler, payload);
+                }
+                WriterCommand::QueueAsset(asset) => {
+                    enqueue_asset_if_needed(
+                        &mut pending_assets,
+                        active_asset.as_ref(),
+                        &known_assets,
+                        asset,
+                    );
                 }
                 WriterCommand::QueueScene(payloads) => {
                     if active_scene.is_none() {
@@ -2183,9 +3032,6 @@ async fn run_writer_loop<W>(
                         // so Bulk queues never overflow or interleave chunks from two revisions.
                         queued_scene = Some(payloads);
                     }
-                }
-                WriterCommand::PeerCreditGrant(grant) => {
-                    credits.on_credit_grant(grant);
                 }
                 WriterCommand::SendImmediateAndClose(payload) => {
                     immediate_final = Some(payload);
@@ -2206,12 +3052,32 @@ async fn run_writer_loop<W>(
             break;
         }
 
-        pump_coalesced_scene(&mut scheduler, &mut active_scene, &mut queued_scene);
+        // Expire any hung AssetAck wait (only armed after actual transmission) and purge bulk.
+        if let Some(ref upload) = active_asset
+            && let Some(deadline) = upload.ack_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            tracing::warn!(
+                hash16 = %hex::encode(upload.asset.hash16),
+                "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
+            );
+            abort_active_asset(&mut active_asset, &mut scheduler);
+        }
+
+        pump_bulk_transfers(
+            &mut scheduler,
+            &mut pending_assets,
+            &mut active_asset,
+            &known_assets,
+            &mut active_scene,
+            &mut queued_scene,
+        );
 
         if let Some((_lane, payload)) = scheduler.pop_next_sendable(&mut credits) {
             // Assign wire `seq` strictly at actual transmit time so reordering/drops stay monotonic.
             let seq = next_seq;
             next_seq = next_seq.saturating_add(1);
+            record_asset_frame_transmitted(&payload, seq, &mut active_asset);
             let env = Envelope::new(seq, load_ack(&last_rx_seq), payload);
             if let Err(err) = send_envelope(&mut framed_write, &env).await {
                 tracing::debug!(error = %err, "outbound writer stopped on transport error");
@@ -2225,15 +3091,67 @@ async fn run_writer_loop<W>(
             break;
         }
 
-        let next_cmd = tokio::select! {
-            biased;
-            () = writer_cancel.cancelled() => break,
-            msg = rx.recv() => msg,
+        let ack_deadline = active_asset.as_ref().and_then(|u| u.ack_deadline);
+        let next_event = match ack_deadline {
+            Some(deadline) => {
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => break,
+                    Some(prio) = ack_credit_rx.recv() => {
+                        handle_priority_cmd(
+                            prio,
+                            &mut credits,
+                            &mut active_asset,
+                            &mut scheduler,
+                            &known_assets,
+                        );
+                        continue;
+                    }
+                    msg = rx.recv() => msg,
+                    () = &mut sleep => {
+                        if let Some(ref upload) = active_asset {
+                            tracing::warn!(
+                                hash16 = %hex::encode(upload.asset.hash16),
+                                "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
+                            );
+                        }
+                        abort_active_asset(&mut active_asset, &mut scheduler);
+                        continue;
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => break,
+                    Some(prio) = ack_credit_rx.recv() => {
+                        handle_priority_cmd(
+                            prio,
+                            &mut credits,
+                            &mut active_asset,
+                            &mut scheduler,
+                            &known_assets,
+                        );
+                        continue;
+                    }
+                    msg = rx.recv() => msg,
+                }
+            }
         };
 
-        match next_cmd {
+        match next_event {
             Some(WriterCommand::Enqueue(payload)) => {
                 enqueue_payload_to_scheduler(&mut scheduler, payload);
+            }
+            Some(WriterCommand::QueueAsset(asset)) => {
+                enqueue_asset_if_needed(
+                    &mut pending_assets,
+                    active_asset.as_ref(),
+                    &known_assets,
+                    asset,
+                );
             }
             Some(WriterCommand::QueueScene(payloads)) => {
                 if active_scene.is_none() {
@@ -2241,9 +3159,6 @@ async fn run_writer_loop<W>(
                 } else {
                     queued_scene = Some(payloads);
                 }
-            }
-            Some(WriterCommand::PeerCreditGrant(grant)) => {
-                credits.on_credit_grant(grant);
             }
             Some(WriterCommand::SendImmediateAndClose(payload)) => {
                 let env = Envelope::new(next_seq, load_ack(&last_rx_seq), payload);
@@ -2298,5 +3213,152 @@ mod tests {
             assert!(truncated.len() <= max);
             assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn known_assets_lru_caps_at_32_entries_and_768_kib_bytes() {
+        let mut lru = KnownAssetsLru::default();
+        for i in 0..MAX_DEVICE_KNOWN_ASSETS {
+            let mut h = [0u8; 16];
+            h[0] = i as u8;
+            lru.mark_known(h, 1024);
+        }
+        assert_eq!(lru.len(), MAX_DEVICE_KNOWN_ASSETS);
+        assert_eq!(lru.total_bytes(), MAX_DEVICE_KNOWN_ASSETS * 1024);
+        let h0 = [0u8; 16];
+        let mut h1 = [0u8; 16];
+        h1[0] = 1;
+        // Promote h0 so h1 becomes oldest
+        lru.mark_known(h0, 1024);
+        let mut h_new = [0u8; 16];
+        h_new[0] = 99;
+        lru.mark_known(h_new, 1024);
+
+        assert_eq!(lru.len(), MAX_DEVICE_KNOWN_ASSETS);
+        assert!(lru.contains(&h0));
+        assert!(lru.contains(&h_new));
+        assert!(!lru.contains(&h1));
+
+        // Now verify byte-cap eviction (<= 768 KiB): inserting two 400 KiB assets must evict the first!
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+        assert_eq!(lru.total_bytes(), 0);
+        let big_a = [0xA1; 16];
+        let big_b = [0xB2; 16];
+        lru.mark_known(big_a, 400 * 1024);
+        assert!(lru.contains(&big_a));
+        lru.mark_known(big_b, 400 * 1024);
+        assert!(!lru.contains(&big_a));
+        assert!(lru.contains(&big_b));
+        assert_eq!(lru.total_bytes(), 400 * 1024);
+    }
+
+    #[test]
+    fn asset_ack_correlation_rejects_spoofed_commit_uncorrelated_oob_and_purges_bulk() {
+        let asset = Arc::new(EncodedAsset {
+            hash16: [0xAB; 16],
+            sha256_full: [0xAB; 32],
+            format: cyd_protocol::AssetFormat::Rgb565,
+            target: cyd_protocol::AssetTarget::Flash,
+            width: 4,
+            height: 4,
+            data: vec![0u8; 100],
+        });
+        let known = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut active = Some(ActiveAssetUpload {
+            asset: Arc::clone(&asset),
+            phase: AssetUploadPhase::StreamingChunks { next_offset: 50 },
+            start_seq: Some(10),
+            chunk_seqs: VecDeque::from([11]),
+            commit_seq: None,
+            ack_deadline: None,
+        });
+
+        // Uncorrelated stale AssetAck during StreamingChunks (even with OOB next_offset & ok: false!)
+        // MUST be ignored without aborting the active transfer!
+        handle_writer_asset_ack(
+            Some(999),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 9999,
+                ok: false,
+                err: Some("stale".to_owned()),
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(
+            active.is_some(),
+            "uncorrelated OOB/error ACK during StreamingChunks must not abort upload"
+        );
+
+        // Transition to AwaitingCommitAck and enqueue an orphaned chunk + Control toast
+        let mut active = Some(ActiveAssetUpload {
+            asset: Arc::clone(&asset),
+            phase: AssetUploadPhase::AwaitingCommitAck,
+            start_seq: Some(10),
+            chunk_seqs: VecDeque::new(),
+            commit_seq: Some(15),
+            ack_deadline: None,
+        });
+        sched
+            .enqueue(
+                Lane::Bulk,
+                Payload::AssetPutChunk(AssetPutChunk {
+                    hash16: [0xAB; 16],
+                    offset: 0,
+                    data: vec![1, 2, 3],
+                }),
+            )
+            .expect("enqueue bulk");
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue control");
+
+        // Final-chunk ACK with seq=14 (!= commit_seq=15) MUST NOT spoof commit confirmation
+        // even if it also carries OOB next_offset!
+        handle_writer_asset_ack(
+            Some(14),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 100,
+                ok: true,
+                err: None,
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(
+            active.is_some(),
+            "uncorrelated chunk ACK must not complete commit"
+        );
+        assert!(!known.lock().unwrap().contains(&[0xAB; 16]));
+
+        // Correlated commit ACK with OOB next_offset (101 > 100) MUST abort & purge Bulk while keeping Control!
+        handle_writer_asset_ack(
+            Some(15),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 101,
+                ok: true,
+                err: None,
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(active.is_none());
+        assert!(!known.lock().unwrap().contains(&[0xAB; 16]));
+        assert_eq!(sched.pending_len(Lane::Bulk), 0);
+        assert_eq!(sched.pending_len(Lane::Control), 1);
     }
 }
