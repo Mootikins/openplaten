@@ -387,9 +387,117 @@ async fn test_3_telemetry_patch_loop_pushes_live_cpu_and_ram_gauges() {
     let ram = &patch.deltas[1];
     assert_eq!(ram.widget_id, "gauge_ram");
     assert_eq!(ram.value, Some(250));
-    assert_eq!(ram.sublabel.as_deref(), Some("8.0/32 GB"));
+    assert_eq!(ram.sublabel.as_deref(), Some("25%"));
 
     cancel.cancel();
     let _ = telemetry_task.await;
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+async fn test_4_pomodoro_starter_lua_script_loads_and_toggles_on_deck_press() {
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets);
+
+    let scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(scripts_dir.clone());
+    let bridge = Arc::new(HubLuaBridge::new(Arc::clone(&state)));
+    let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge).expect("spawn lua"));
+    let reports = cyd_hub::load_scripts_from_dir(&supervisor, &scripts_dir)
+        .await
+        .expect("load scripts dir");
+    assert!(
+        reports.iter().any(|r| r.script_id == "pomodoro"),
+        "expected scripts/pomodoro.lua to load cleanly: {reports:?}"
+    );
+    state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x49u8; 32]).await;
+
+    // 1. First press starts the 25-minute focus sprint.
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 1,
+        scene_revision: 1,
+        widget_id: "btn_focus_pomo".to_owned(),
+        kind: cyd_protocol::InputKind::Press,
+        value: None,
+    }))
+    .await;
+
+    let mut saw_start_patch = false;
+    let mut saw_start_toast = false;
+    for _ in 0..8 {
+        match deck.recv_envelope().await.payload {
+            Payload::WidgetPatch(p) => {
+                if p.deltas.iter().any(|d| {
+                    d.widget_id == "btn_focus_pomo"
+                        && d.label.as_deref() == Some("25:00")
+                        && d.sublabel.as_deref() == Some("Focusing")
+                        && d.active == Some(true)
+                }) {
+                    saw_start_patch = true;
+                }
+            }
+            Payload::Toast(t) if t.message.contains("Focus sprint started") => {
+                saw_start_toast = true;
+            }
+            _ => {}
+        }
+        if saw_start_patch && saw_start_toast {
+            break;
+        }
+    }
+    assert!(saw_start_patch && saw_start_toast);
+
+    // 2. Second press pauses the sprint and updates button color/sublabel + toast.
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 2,
+        scene_revision: 1,
+        widget_id: "btn_focus_pomo".to_owned(),
+        kind: cyd_protocol::InputKind::Press,
+        value: None,
+    }))
+    .await;
+
+    let mut saw_pause_patch = false;
+    let mut saw_pause_toast = false;
+    for _ in 0..8 {
+        match deck.recv_envelope().await.payload {
+            Payload::WidgetPatch(p) => {
+                if p.deltas.iter().any(|d| {
+                    d.widget_id == "btn_focus_pomo"
+                        && d.sublabel.as_deref() == Some("Paused")
+                        && d.active == Some(false)
+                }) {
+                    saw_pause_patch = true;
+                }
+            }
+            Payload::Toast(t) if t.message.contains("Pomodoro paused") => {
+                saw_pause_toast = true;
+            }
+            _ => {}
+        }
+        if saw_pause_patch && saw_pause_toast {
+            break;
+        }
+    }
+    assert!(saw_pause_patch && saw_pause_toast);
+
+    state.detach_lua_supervisor();
+    if let Ok(owned) = Arc::try_unwrap(supervisor) {
+        owned.shutdown().await;
+    }
+    cancel.cancel();
     let _ = session_task.await;
 }

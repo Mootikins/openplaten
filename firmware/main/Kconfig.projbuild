@@ -35,6 +35,16 @@ menu "cyd-deck Firmware Configuration"
             Optional development fallback Hub WebSocket URL (MUST begin with wss://; ws:// is rejected).
             Used ONLY when NVS cyd_net/hub_url is unset. Leave empty in production builds.
 
+    config CYD_LCD_PCLK_MHZ
+        int "RGB LCD pixel clock frequency override in MHz (0 = board profile default)"
+        range 0 24
+        default 0
+        help
+            Optional pixel clock override in MHz for the 16-bit parallel RGB565 panel.
+            0 = use active board profile default (20 MHz / ~22.9 Hz on 1024x600 LCD-5B;
+            14 MHz / ~34.1 Hz on 800x480 LCD-5 Rev 1.2). Non-zero overrides must be in
+            12..24 MHz.
+
     config CYD_DEV_HUB_CERT_PEM
         string "Development default pinned Hub TLS certificate PEM (empty in production)"
         default ""

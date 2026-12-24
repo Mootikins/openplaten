@@ -431,11 +431,13 @@ struct WidgetPatch {
     uint64_t base_rev = 0;
     uint64_t patch_seq = 0;
     FixedVec<WidgetDelta, kMaxPatchesPerFrame> deltas{};
+    std::optional<FixedString<kMaxWidgetIdLen>> active_tab_id;  // Optional key 3 (SwitchTab)
 
     void reset() noexcept {
         base_rev   = 0;
         patch_seq  = 0;
         deltas.len = 0;
+        active_tab_id.reset();
     }
 };
 

@@ -54,21 +54,31 @@ bool IRAM_ATTR DisplayRgb::on_bounce_frame_finish_isr(
     self->last_frame_us_ = now_us;
 
     BaseType_t high_task_awoken = pdFALSE;
-    if (self->vsync_sem_ != nullptr) {
-        xSemaphoreGiveFromISR(self->vsync_sem_, &high_task_awoken);
+    if (self->gui_ready_sem_ != nullptr && self->vsync_sem_ != nullptr) {
+        if (xSemaphoreTakeFromISR(self->gui_ready_sem_, &high_task_awoken) == pdTRUE) {
+            BaseType_t woke2 = pdFALSE;
+            xSemaphoreGiveFromISR(self->vsync_sem_, &woke2);
+            if (woke2 == pdTRUE) {
+                high_task_awoken = pdTRUE;
+            }
+        }
     }
     return (high_task_awoken == pdTRUE);
 }
 
-void DisplayRgb::clear_vsync() noexcept {
-    if (vsync_sem_ != nullptr) {
-        (void)xSemaphoreTake(vsync_sem_, 0);
+void DisplayRgb::arm_and_wait_vsync(uint32_t timeout_ms) noexcept {
+    if (gui_ready_sem_ == nullptr || vsync_sem_ == nullptr) {
+        return;
     }
-}
-
-void DisplayRgb::wait_for_vsync(uint32_t timeout_ms) noexcept {
-    if (vsync_sem_ != nullptr) {
-        (void)xSemaphoreTake(vsync_sem_, pdMS_TO_TICKS(timeout_ms));
+    // 1. Drain any stale token before arming so we always await a fresh post-draw VSYNC.
+    (void)xSemaphoreTake(vsync_sem_, 0);
+    // 2. Arm the bounce-frame-complete ISR AFTER esp_lcd_panel_draw_bitmap() has completed
+    //    PSRAM cache writeback and updated cur_fb_index (zero-tear handshake).
+    (void)xSemaphoreGive(gui_ready_sem_);
+    // 3. Wait for the ISR to consume gui_ready_sem_ and signal vsync_sem_.
+    if (xSemaphoreTake(vsync_sem_, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        // Disarm on timeout so a late ISR cannot leave an unconsumed vsync_sem_ token.
+        (void)xSemaphoreTake(gui_ready_sem_, 0);
     }
 }
 
@@ -121,6 +131,16 @@ esp_err_t DisplayRgb::init_pinned(const DisplayRgbConfig& cfg) noexcept {
 
 esp_err_t DisplayRgb::init_on_current_core() noexcept {
     namespace b = board::active;
+
+    constexpr uint32_t kMinSafePclkHz = 12'000'000u;
+    constexpr uint32_t kMaxSafePclkHz = 24'000'000u;
+    if (cfg_.pclk_hz < kMinSafePclkHz || cfg_.pclk_hz > kMaxSafePclkHz) {
+        ESP_LOGE(kTag, "Invalid LCD PCLK=%lu Hz (valid range: %lu..%lu Hz)",
+                 static_cast<unsigned long>(cfg_.pclk_hz),
+                 static_cast<unsigned long>(kMinSafePclkHz),
+                 static_cast<unsigned long>(kMaxSafePclkHz));
+        return ESP_ERR_INVALID_ARG;
+    }
 
     num_fbs_ = (cfg_.mode == DisplayRenderMode::Direct2Fb) ? 2u : 1u;
 
@@ -179,9 +199,18 @@ esp_err_t DisplayRgb::init_on_current_core() noexcept {
 
     panel_cfg.flags.fb_in_psram      = 1;
 
+    if (gui_ready_sem_ == nullptr) {
+        gui_ready_sem_ = xSemaphoreCreateBinaryStatic(&gui_ready_sem_buf_);
+        if (gui_ready_sem_ == nullptr) {
+            ESP_LOGE(kTag, "Failed to create GUI-ready VSYNC semaphore");
+            return ESP_ERR_NO_MEM;
+        }
+    }
     if (vsync_sem_ == nullptr) {
         vsync_sem_ = xSemaphoreCreateBinaryStatic(&vsync_sem_buf_);
         if (vsync_sem_ == nullptr) {
+            vSemaphoreDelete(gui_ready_sem_);
+            gui_ready_sem_ = nullptr;
             ESP_LOGE(kTag, "Failed to create VSYNC semaphore");
             return ESP_ERR_NO_MEM;
         }
@@ -236,6 +265,10 @@ void DisplayRgb::deinit() noexcept {
     if (panel_ != nullptr) {
         esp_lcd_panel_del(panel_);
         panel_ = nullptr;
+    }
+    if (gui_ready_sem_ != nullptr) {
+        vSemaphoreDelete(gui_ready_sem_);
+        gui_ready_sem_ = nullptr;
     }
     if (vsync_sem_ != nullptr) {
         vSemaphoreDelete(vsync_sem_);

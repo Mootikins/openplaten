@@ -1,5 +1,6 @@
 # Rust
 /target/
+/crates/cyd-gpui/target/
 **/*.rs.bk
 
 # ESP-IDF / CMake / C++

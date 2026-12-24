@@ -32,7 +32,7 @@ constexpr uint32_t kColTabInactive  = 0x1E293Bu;
 constexpr int32_t kChromeHeightPx   = 48;
 constexpr int32_t kGridPadPx        = 12;
 constexpr int32_t kGridGapPx        = 10;
-constexpr uint64_t kSliderThrottleMs = 33u;
+constexpr uint64_t kSliderThrottleMs = 20u;
 
 uint64_t now_ms() noexcept {
     return static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
@@ -84,9 +84,9 @@ void LvglSceneUi::disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8
     }
 
     if (self->display_->num_framebuffers() >= 2u) {
-        // 2-FB DIRECT mode: swap active framebuffer only on the final dirty area, then
-        // wait for DisplayRgb's IRAM-safe bounce-frame-complete ISR so LVGL never draws
-        // into the buffer currently scanning out.
+        // 2-FB DIRECT mode: finish PSRAM cache writeback + cur_fb_index flip FIRST, then
+        // arm the IRAM-safe bounce-frame-complete ISR and wait for the next VSYNC so LVGL
+        // never draws into the live scanning buffer prematurely (zero tearing).
         if (lv_display_flush_is_last(disp)) {
             (void)esp_lcd_panel_draw_bitmap(
                 self->display_->panel_handle(),
@@ -95,8 +95,7 @@ void LvglSceneUi::disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8
                 lv_display_get_horizontal_resolution(disp),
                 lv_display_get_vertical_resolution(disp),
                 px_map);
-            self->display_->clear_vsync();
-            self->display_->wait_for_vsync(120u);
+            self->display_->arm_and_wait_vsync(120u);
         }
     } else {
         // 1-FB PARTIAL mode: copy dirty area into single PSRAM framebuffer.
@@ -319,6 +318,9 @@ esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
 
 void LvglSceneUi::notify_render_scene(uint64_t rev) noexcept {
     if (rev > 0u) {
+        // Clear any coalesced pre-commit SwitchTab so an older scene's WidgetPatch
+        // cannot override the newly committed scene's active_tab_index.
+        pending_hub_tab_switch_.store(-1, std::memory_order_release);
         pending_render_rev_.store(rev, std::memory_order_release);
     }
 }
@@ -326,6 +328,12 @@ void LvglSceneUi::notify_render_scene(uint64_t rev) noexcept {
 void LvglSceneUi::notify_dirty_widgets(uint64_t rev) noexcept {
     if (rev > 0u) {
         pending_dirty_rev_.store(rev, std::memory_order_release);
+    }
+}
+
+void LvglSceneUi::notify_switch_tab(uint8_t tab_index) noexcept {
+    if (tab_index < kMaxTabsPerScene) {
+        pending_hub_tab_switch_.store(static_cast<int8_t>(tab_index), std::memory_order_release);
     }
 }
 
@@ -655,13 +663,18 @@ void LvglSceneUi::widget_slider_cb(lv_event_t* e) {
     if (code == LV_EVENT_PRESSED) {
         if (is_disabled) return;
         self->record_touch_now();
-        rw.dragging = true;
+        rw.dragging          = true;
+        rw.user_moved_slider = false;
+        rw.deferred_slider_val.reset();
     } else if (code == LV_EVENT_VALUE_CHANGED) {
         if (is_disabled) return;
         self->record_touch_now();
-        if (rw.sub_label != nullptr) {
-            lv_label_set_text_fmt(rw.sub_label, "%ld%%",
-                                  static_cast<long>(calc_percent(val, rw.min_val, rw.max_val)));
+        rw.user_moved_slider = true;
+        rw.deferred_slider_val.reset();
+        const int32_t pct = calc_percent(val, rw.min_val, rw.max_val);
+        if (rw.sub_label != nullptr && pct != rw.last_shown_pct) {
+            rw.last_shown_pct = pct;
+            lv_label_set_text_fmt(rw.sub_label, "%ld%%", static_cast<long>(pct));
         }
         const uint64_t t = now_ms();
         if (t >= rw.last_emit_ms && (t - rw.last_emit_ms) >= kSliderThrottleMs) {
@@ -671,14 +684,43 @@ void LvglSceneUi::widget_slider_cb(lv_event_t* e) {
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         self->record_touch_now();
         if (rw.dragging) {
-            rw.dragging     = false;
-            rw.last_emit_ms = now_ms();
-            if (rw.sub_label != nullptr) {
-                lv_label_set_text_fmt(rw.sub_label, "%ld%%",
-                                      static_cast<long>(calc_percent(val, rw.min_val, rw.max_val)));
+            const bool moved  = rw.user_moved_slider;
+            rw.dragging       = false;
+            rw.user_moved_slider = false;
+            rw.last_emit_ms   = now_ms();
+            if (!moved && rw.deferred_slider_val.has_value()) {
+                // User released without dragging; apply any non-polled Hub patch that arrived mid-press.
+                const int32_t target_val = *rw.deferred_slider_val;
+                rw.deferred_slider_val.reset();
+                if (lv_slider_get_value(rw.control) != target_val) {
+                    lv_slider_set_value(rw.control, target_val, LV_ANIM_OFF);
+                }
+                const int32_t pct = calc_percent(target_val, rw.min_val, rw.max_val);
+                if (rw.sub_label != nullptr && pct != rw.last_shown_pct) {
+                    rw.last_shown_pct = pct;
+                    lv_label_set_text_fmt(rw.sub_label, "%ld%%", static_cast<long>(pct));
+                }
+            } else {
+                rw.deferred_slider_val.reset();
+                const int32_t pct = calc_percent(val, rw.min_val, rw.max_val);
+                if (rw.sub_label != nullptr && pct != rw.last_shown_pct) {
+                    rw.last_shown_pct = pct;
+                    lv_label_set_text_fmt(rw.sub_label, "%ld%%", static_cast<long>(pct));
+                }
+                // Guaranteed final value delivery on release (ARCHITECTURE.md §4.3)
+                self->enqueue_input(rw.id.view(), InputKind::SliderEnd, true, val);
             }
-            // Guaranteed final value delivery on release (ARCHITECTURE.md §4.3)
-            self->enqueue_input(rw.id.view(), InputKind::SliderEnd, true, val);
+        } else if (rw.deferred_slider_val.has_value()) {
+            const int32_t target_val = *rw.deferred_slider_val;
+            rw.deferred_slider_val.reset();
+            if (lv_slider_get_value(rw.control) != target_val) {
+                lv_slider_set_value(rw.control, target_val, LV_ANIM_OFF);
+            }
+            const int32_t pct = calc_percent(target_val, rw.min_val, rw.max_val);
+            if (rw.sub_label != nullptr && pct != rw.last_shown_pct) {
+                rw.last_shown_pct = pct;
+                lv_label_set_text_fmt(rw.sub_label, "%ld%%", static_cast<long>(pct));
+            }
         }
     }
 }
@@ -691,7 +733,9 @@ void LvglSceneUi::emit_synthetic_releases_locked() noexcept {
             enqueue_input(rw.id.view(), InputKind::Release);
         }
         if (rw.dragging) {
-            rw.dragging       = false;
+            rw.dragging          = false;
+            rw.user_moved_slider = false;
+            rw.deferred_slider_val.reset();
             const int32_t val = (rw.control != nullptr) ? lv_slider_get_value(rw.control) : rw.min_val;
             enqueue_input(rw.id.view(), InputKind::SliderEnd, true, val);
         }
@@ -757,7 +801,15 @@ void LvglSceneUi::sync_widget_image_locked(
         return;
     }
 
-    if (!target_hash.has_value()) {
+    auto is_all_zero_hash16 = [](const std::array<uint8_t, 16>& h) noexcept -> bool {
+        uint8_t acc = 0u;
+        for (uint8_t b : h) {
+            acc |= b;
+        }
+        return acc == 0u;
+    };
+
+    if (!target_hash.has_value() || is_all_zero_hash16(*target_hash)) {
         unpin_widget_asset_locked(rw);
         return;
     }
@@ -842,7 +894,9 @@ void LvglSceneUi::apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) 
             lv_obj_add_state(rw.control, LV_STATE_DISABLED);
             lv_obj_remove_flag(rw.control, LV_OBJ_FLAG_CLICKABLE);
             if (rw.dragging) {
-                rw.dragging = false;
+                rw.dragging          = false;
+                rw.user_moved_slider = false;
+                rw.deferred_slider_val.reset();
                 enqueue_input(rw.id.view(), InputKind::SliderEnd, true, lv_slider_get_value(rw.control));
             }
         }
@@ -850,7 +904,8 @@ void LvglSceneUi::apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) 
 }
 
 void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
-                                                bool emit_render_done) noexcept {
+                                                bool emit_render_done,
+                                                bool preserve_active_tab) noexcept {
     namespace b = board::active;
 
     bool ok             = false;
@@ -859,7 +914,18 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
     if (xSemaphoreTake(scene_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
         const WireSceneDocument* doc = scene_rx_->active_scene();
         if (doc != nullptr && !doc->tabs.empty()) {
-            actual_rev = doc->revision;
+            actual_rev                 = doc->revision;
+            const bool is_first_render = (rendered_rev_ == 0u);
+            if (emit_render_done && !preserve_active_tab) {
+                if (doc->active_tab_index.has_value() &&
+                    *doc->active_tab_index < doc->tabs.size() &&
+                    (is_first_render ||
+                     active_tab_index_ >= doc->tabs.size() ||
+                     doc->active_tab_index != last_scene_startup_tab_)) {
+                    active_tab_index_ = *doc->active_tab_index;
+                }
+                last_scene_startup_tab_ = doc->active_tab_index;
+            }
             if (active_tab_index_ >= doc->tabs.size()) {
                 active_tab_index_ = 0;
             }
@@ -1016,25 +1082,41 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                     }
                     case WireWidgetKind::Slider: {
                         const bool is_vertical = (w.row_span > w.col_span) || (ch > cw);
+                        const bool compact_hor = (!is_vertical && ch < 110);
                         const int32_t init_val = w.initial_value.value_or(rw.min_val);
+                        const int32_t init_pct = calc_percent(init_val, rw.min_val, rw.max_val);
+                        rw.last_shown_pct      = init_pct;
 
                         lv_obj_t* lbl = lv_label_create(card);
                         lv_label_set_text(lbl, lbl_buf);
+                        lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
                         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
                         lv_obj_set_style_text_color(lbl, lv_color_hex(w.fg_rgb), 0);
-                        lv_obj_align(lbl, is_vertical ? LV_ALIGN_TOP_MID : LV_ALIGN_TOP_LEFT,
-                                     is_vertical ? 0 : 4, 2);
+                        if (compact_hor) {
+                            lv_obj_set_width(lbl, (cw - 76) > 40 ? (cw - 76) : 40);
+                            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_LEFT, 0);
+                            lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 2);
+                        } else {
+                            lv_obj_set_width(lbl, lv_pct(100));
+                            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+                            lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 2);
+                        }
                         rw.primary_label = lbl;
 
+                        // Fixed width (lv_pct(100)) + centered alignment prevents any card
+                        // relayout or bounding-box churn as "%ld%%" changes during drags.
                         lv_obj_t* val_lbl = lv_label_create(card);
-                        lv_label_set_text_fmt(
-                            val_lbl, "%ld%%",
-                            static_cast<long>(calc_percent(init_val, rw.min_val, rw.max_val)));
+                        lv_obj_set_width(val_lbl, lv_pct(100));
+                        lv_label_set_text_fmt(val_lbl, "%ld%%", static_cast<long>(init_pct));
                         lv_obj_set_style_text_font(val_lbl, &lv_font_montserrat_16, 0);
                         lv_obj_set_style_text_color(val_lbl, lv_color_hex(kColBorderAccent), 0);
-                        lv_obj_align(val_lbl,
-                                     is_vertical ? LV_ALIGN_BOTTOM_MID : LV_ALIGN_TOP_RIGHT,
-                                     is_vertical ? 0 : -4, is_vertical ? -2 : 2);
+                        if (compact_hor) {
+                            lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+                            lv_obj_align(val_lbl, LV_ALIGN_TOP_MID, -4, 2);
+                        } else {
+                            lv_obj_set_style_text_align(val_lbl, LV_TEXT_ALIGN_CENTER, 0);
+                            lv_obj_align(val_lbl, LV_ALIGN_BOTTOM_MID, 0, -2);
+                        }
                         rw.sub_label = val_lbl;
 
                         lv_obj_t* slider = lv_slider_create(card);
@@ -1047,7 +1129,9 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         } else {
                             const int32_t track_w = (cw - 48) > 64 ? (cw - 48) : 64;
                             lv_obj_set_size(slider, track_w, 20);
-                            lv_obj_align(slider, LV_ALIGN_BOTTOM_MID, 0, -14);
+                            lv_obj_align(slider,
+                                         compact_hor ? LV_ALIGN_BOTTOM_MID : LV_ALIGN_CENTER,
+                                         0, compact_hor ? -14 : 0);
                         }
                         lv_obj_set_ext_click_area(slider, 18);
                         lv_obj_set_style_bg_color(slider, lv_color_hex(0x1E293Bu), LV_PART_MAIN);
@@ -1120,7 +1204,10 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         break;
                     }
                     case WireWidgetKind::MediaCard: {
+                        const bool spacious_media = (cw >= 360 && ch >= 200);
                         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+                        lv_obj_set_style_pad_all(card, spacious_media ? 16 : 10, 0);
+                        lv_obj_set_style_border_width(card, w.active ? 3 : 1, 0);
                         lv_obj_set_style_bg_color(
                             card, lv_color_hex(brighten_rgb24(w.bg_rgb, 24)), LV_STATE_PRESSED);
                         lv_obj_set_style_border_color(
@@ -1128,10 +1215,18 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
                         lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START,
                                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-                        lv_obj_set_style_pad_column(card, 12, 0);
+                        lv_obj_set_style_pad_column(card, spacious_media ? 16 : 12, 0);
 
-                        // Left-aligned album art image
+                        // Adaptive album art box (up to 96x96 on 2x2 / 3x2 cells, aspect-preserved)
+                        int32_t art_px          = ch - (spacious_media ? 44 : 24);
+                        const int32_t max_art_w = cw / 3;
+                        if (art_px > max_art_w) art_px = max_art_w;
+                        if (art_px > 96) art_px = 96;
+                        if (art_px < 48) art_px = 48;
+
                         lv_obj_t* art = lv_image_create(card);
+                        lv_obj_set_size(art, art_px, art_px);
+                        lv_image_set_inner_align(art, LV_IMAGE_ALIGN_CONTAIN);
                         lv_obj_add_flag(art, LV_OBJ_FLAG_HIDDEN);
                         lv_obj_add_flag(art, LV_OBJ_FLAG_EVENT_BUBBLE);
                         lv_obj_set_style_radius(art, 10, 0);
@@ -1139,7 +1234,7 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         rw.image_obj = art;
                         sync_widget_image_locked(rw, w.img_hash16);
 
-                        // Right-aligned title / artist column
+                        // Right-aligned title / artist column with clean wrap + ellipsis
                         lv_obj_t* text_col = lv_obj_create(card);
                         lv_obj_remove_flag(text_col, LV_OBJ_FLAG_SCROLLABLE);
                         lv_obj_add_flag(text_col, LV_OBJ_FLAG_EVENT_BUBBLE);
@@ -1148,17 +1243,22 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_set_style_pad_all(text_col, 0, 0);
                         lv_obj_set_flex_grow(text_col, 1);
                         lv_obj_set_height(text_col, LV_SIZE_CONTENT);
+                        lv_obj_set_style_max_height(text_col, ch - (spacious_media ? 32 : 20), 0);
                         lv_obj_set_flex_flow(text_col, LV_FLEX_FLOW_COLUMN);
                         lv_obj_set_flex_align(text_col, LV_FLEX_ALIGN_CENTER,
                                               LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
-                        lv_obj_set_style_pad_row(text_col, 4, 0);
+                        lv_obj_set_style_pad_row(text_col, spacious_media ? 8 : 4, 0);
 
                         lv_obj_t* title_lbl = lv_label_create(text_col);
                         lv_label_set_text(title_lbl, lbl_buf);
                         lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
                         lv_obj_set_width(title_lbl, lv_pct(100));
+                        lv_obj_set_style_max_height(title_lbl, spacious_media ? 64 : 48, 0);
                         lv_obj_set_style_text_align(title_lbl, LV_TEXT_ALIGN_LEFT, 0);
-                        lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_20, 0);
+                        lv_obj_set_style_text_font(
+                            title_lbl,
+                            spacious_media ? &lv_font_montserrat_24 : &lv_font_montserrat_20,
+                            0);
                         lv_obj_set_style_text_color(title_lbl, lv_color_hex(w.fg_rgb), 0);
                         rw.primary_label = title_lbl;
 
@@ -1166,8 +1266,12 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_label_set_text(artist_lbl, sub_buf);
                         lv_label_set_long_mode(artist_lbl, LV_LABEL_LONG_MODE_DOTS);
                         lv_obj_set_width(artist_lbl, lv_pct(100));
+                        lv_obj_set_style_max_height(artist_lbl, spacious_media ? 44 : 24, 0);
                         lv_obj_set_style_text_align(artist_lbl, LV_TEXT_ALIGN_LEFT, 0);
-                        lv_obj_set_style_text_font(artist_lbl, &lv_font_montserrat_14, 0);
+                        lv_obj_set_style_text_font(
+                            artist_lbl,
+                            spacious_media ? &lv_font_montserrat_16 : &lv_font_montserrat_14,
+                            0);
                         lv_obj_set_style_text_color(artist_lbl, lv_color_hex(kColTextMuted), 0);
                         if (!w.sublabel.has_value() || w.sublabel->empty()) {
                             lv_obj_add_flag(artist_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1234,7 +1338,8 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                 // Live img_hash16 swap: pins new asset & unpins previous asset cleanly!
                 sync_widget_image_locked(rw, w->img_hash16);
             }
-            lv_obj_set_style_border_width(rw.card, w->active ? 2 : 1, 0);
+            const int32_t active_border_w = (rw.kind == WireWidgetKind::MediaCard) ? 3 : 2;
+            lv_obj_set_style_border_width(rw.card, w->active ? active_border_w : 1, 0);
             lv_obj_set_style_border_color(
                 rw.card,
                 lv_color_hex(w->active ? kColBorderAccent : brighten_rgb24(w->bg_rgb, 24)),
@@ -1258,13 +1363,24 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                     lv_obj_add_flag(rw.sub_label, LV_OBJ_FLAG_HIDDEN);
                 }
             } else if (rw.kind == WireWidgetKind::Slider && rw.control != nullptr) {
-                // Reconcile Hub authoritative value only when user is NOT actively dragging
-                if (!rw.dragging && w->initial_value.has_value()) {
-                    lv_slider_set_value(rw.control, *w->initial_value, LV_ANIM_OFF);
-                    if (rw.sub_label != nullptr) {
-                        lv_label_set_text_fmt(
-                            rw.sub_label, "%ld%%",
-                            static_cast<long>(calc_percent(*w->initial_value, rw.min_val, rw.max_val)));
+                // Reconcile Hub authoritative value only when user is NOT actively dragging/pressed;
+                // if holding, stash the incoming value so a press without drag still receives it.
+                const bool user_holding =
+                    rw.dragging || lv_obj_has_state(rw.control, LV_STATE_PRESSED);
+                if (w->initial_value.has_value()) {
+                    const int32_t target_val = *w->initial_value;
+                    if (user_holding) {
+                        rw.deferred_slider_val = target_val;
+                    } else {
+                        rw.deferred_slider_val.reset();
+                        if (lv_slider_get_value(rw.control) != target_val) {
+                            lv_slider_set_value(rw.control, target_val, LV_ANIM_OFF);
+                        }
+                        const int32_t pct = calc_percent(target_val, rw.min_val, rw.max_val);
+                        if (rw.sub_label != nullptr && pct != rw.last_shown_pct) {
+                            rw.last_shown_pct = pct;
+                            lv_label_set_text_fmt(rw.sub_label, "%ld%%", static_cast<long>(pct));
+                        }
                     }
                 }
             } else if (rw.kind == WireWidgetKind::Gauge && rw.control != nullptr) {
@@ -1412,16 +1528,29 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
         }
     }
 
-    // 2. Claim coalescing scene-commit & dirty-widget flags (lossless under bursts)
+    // 2. Claim coalescing scene-commit, dirty-widget & Hub SwitchTab flags (lossless under bursts)
     const uint64_t render_rev = pending_render_rev_.exchange(0u, std::memory_order_acq_rel);
     const uint64_t dirty_rev  = pending_dirty_rev_.exchange(0u, std::memory_order_acq_rel);
+    const int8_t hub_tab      = pending_hub_tab_switch_.exchange(-1, std::memory_order_acq_rel);
 
-    // 3. Process deferred tab switch (safe outside tab_button_cb)
-    bool switched_tab = false;
+    // 3. Process deferred tab switch (safe outside tab_button_cb & Core 0!)
+    //    Local touch tap takes priority over Hub SwitchTab and emits InputKind::TabSelect;
+    //    Hub-initiated SwitchTab switches UI cleanly without echoing TabSelect back.
+    bool switched_tab    = false;
+    bool emit_tab_select = false;
     FixedString<kMaxWidgetIdLen> switched_tab_id{};
+    int8_t desired_tab = -1;
     if (pending_tab_switch_ >= 0) {
-        const uint8_t target_tab = static_cast<uint8_t>(pending_tab_switch_);
-        pending_tab_switch_      = -1;
+        desired_tab         = pending_tab_switch_;
+        pending_tab_switch_ = -1;
+        emit_tab_select     = true;
+    } else if (hub_tab >= 0) {
+        desired_tab     = hub_tab;
+        emit_tab_select = false;
+    }
+
+    if (desired_tab >= 0) {
+        const uint8_t target_tab = static_cast<uint8_t>(desired_tab);
         if (target_tab != active_tab_index_) {
             if (xSemaphoreTake(scene_mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
                 const WireSceneDocument* doc = scene_rx_->active_scene();
@@ -1436,13 +1565,15 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
     }
 
     if (render_rev > 0u) {
-        render_committed_scene_locked(render_rev, /*emit_render_done=*/true);
-        if (switched_tab && !switched_tab_id.empty()) {
+        render_committed_scene_locked(render_rev,
+                                      /*emit_render_done=*/true,
+                                      /*preserve_active_tab=*/switched_tab);
+        if (switched_tab && emit_tab_select && !switched_tab_id.empty()) {
             enqueue_input(switched_tab_id.view(), InputKind::TabSelect);
         }
     } else if (switched_tab) {
         render_committed_scene_locked(rendered_rev_, /*emit_render_done=*/false);
-        if (!switched_tab_id.empty()) {
+        if (emit_tab_select && !switched_tab_id.empty()) {
             enqueue_input(switched_tab_id.view(), InputKind::TabSelect);
         }
     } else if (dirty_rev > 0u) {

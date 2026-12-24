@@ -738,6 +738,9 @@ pub struct WidgetPatch {
     pub patch_seq: u64,
     #[n(2)]
     pub deltas: Vec<WidgetDelta>,
+    #[n(3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
 }
 
 /// Transient toast banner notification (`msg_type = 42`).
@@ -1509,6 +1512,12 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), ProtocolError> {
                     reason: "exceeds MAX_PATCHES_PER_FRAME (32)",
                 });
             }
+            validate_opt_str_len(
+                wp.active_tab_id.as_ref(),
+                1,
+                MAX_WIDGET_ID_LEN,
+                "widget_patch.active_tab_id",
+            )?;
             for delta in &wp.deltas {
                 validate_str_len(
                     &delta.widget_id,
@@ -1832,10 +1841,21 @@ mod tests {
                         visible: Some(true),
                         enabled: Some(true),
                     }],
+                    active_tab_id: None,
                 }),
             ),
             Envelope::new(
                 15,
+                None,
+                Payload::WidgetPatch(WidgetPatch {
+                    base_rev: 4,
+                    patch_seq: 13,
+                    deltas: Vec::new(),
+                    active_tab_id: Some("utilities".to_string()),
+                }),
+            ),
+            Envelope::new(
+                16,
                 None,
                 Payload::Toast(Toast {
                     message: "Connected".to_string(),
@@ -2091,6 +2111,7 @@ mod tests {
                 base_rev: 1,
                 patch_seq: 1,
                 deltas: too_many_deltas,
+                active_tab_id: None,
             }),
         );
         assert!(matches!(
@@ -2100,6 +2121,86 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn semantic_validation_enforces_widget_patch_active_tab_id_bounds() {
+        let empty_tab_patch = Envelope::new(
+            1,
+            None,
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev: 1,
+                patch_seq: 2,
+                deltas: Vec::new(),
+                active_tab_id: Some(String::new()),
+            }),
+        );
+        assert!(matches!(
+            validate_envelope(&empty_tab_patch),
+            Err(ProtocolError::Validation {
+                field: "widget_patch.active_tab_id",
+                ..
+            })
+        ));
+
+        let long_tab_patch = Envelope::new(
+            1,
+            None,
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev: 1,
+                patch_seq: 3,
+                deltas: Vec::new(),
+                active_tab_id: Some("t".repeat(MAX_WIDGET_ID_LEN + 1)),
+            }),
+        );
+        assert!(matches!(
+            validate_envelope(&long_tab_patch),
+            Err(ProtocolError::Validation {
+                field: "widget_patch.active_tab_id",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn widget_patch_active_tab_id_encodes_key_3_and_skips_when_none() {
+        let without_tab = Envelope::new(
+            1,
+            None,
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev: 2,
+                patch_seq: 5,
+                deltas: Vec::new(),
+                active_tab_id: None,
+            }),
+        );
+        let bytes_none = encode_envelope(&without_tab).expect("encode without active_tab_id");
+        // Payload map is {0: 2, 1: 5, 2: []} => A3 00 02 01 05 02 80
+        assert!(
+            bytes_none.ends_with(&[0xA3, 0x00, 0x02, 0x01, 0x05, 0x02, 0x80]),
+            "expected 3-key map omitting key 3, got {bytes_none:02x?}"
+        );
+        assert_eq!(decode_envelope(&bytes_none).expect("decode"), without_tab);
+
+        let with_tab = Envelope::new(
+            2,
+            None,
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev: 2,
+                patch_seq: 6,
+                deltas: Vec::new(),
+                active_tab_id: Some("utilities".to_owned()),
+            }),
+        );
+        let bytes_some = encode_envelope(&with_tab).expect("encode with active_tab_id");
+        // Payload map is {0: 2, 1: 6, 2: [], 3: "utilities"} => A4 00 02 01 06 02 80 03 69 "utilities"
+        let mut expected_tail = vec![0xA4, 0x00, 0x02, 0x01, 0x06, 0x02, 0x80, 0x03, 0x69];
+        expected_tail.extend_from_slice(b"utilities");
+        assert!(
+            bytes_some.ends_with(&expected_tail),
+            "expected 4-key map with key 3 = \"utilities\", got {bytes_some:02x?}"
+        );
+        assert_eq!(decode_envelope(&bytes_some).expect("decode"), with_tab);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::time::Duration;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 use crate::actions::{
-    ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MediaCmd, PhysicalKey, TargetOs,
-    VolumeState, VolumeTarget, WindowsScancode,
+    ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MediaCmd, NowPlayingInfo, PhysicalKey,
+    TargetOs, VolumeState, VolumeTarget, WindowsScancode,
 };
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
 
@@ -68,6 +68,9 @@ pub trait OsBackend: Send + Sync + 'static {
 
     /// Read-only query of the system master audio volume scalar (`0.0..=1.0`) and mute state.
     fn get_master_volume(&self) -> Result<(f32, bool), AgentError>;
+
+    /// Read-only query of the currently active media session and optional album art bytes.
+    fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError>;
 
     /// Spawns an approved application directly without shell interpolation.
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError>;
@@ -174,6 +177,7 @@ struct MockState {
     desktop_locked: bool,
     master_volume: u16,
     muted: bool,
+    now_playing: Option<NowPlayingInfo>,
     idle_ms: u64,
     foreground_app: Option<ForegroundAppInfo>,
     stats: HostStats,
@@ -214,6 +218,7 @@ impl MockOsBackend {
                 desktop_locked: false,
                 master_volume: 500,
                 muted: false,
+                now_playing: None,
                 idle_ms: 1_250,
                 foreground_app: Some(ForegroundAppInfo {
                     process_name: "Code.exe".to_owned(),
@@ -255,6 +260,13 @@ impl MockOsBackend {
         if let Ok(mut guard) = self.state.lock() {
             guard.master_volume = level_0_to_1000.min(1000);
             guard.muted = muted;
+        }
+    }
+
+    /// Sets the mock currently active media session (`NowPlayingInfo`) for SMTC sync tests.
+    pub fn set_now_playing(&self, info: Option<NowPlayingInfo>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.now_playing = info;
         }
     }
 
@@ -472,6 +484,14 @@ impl OsBackend for MockOsBackend {
             .lock()
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
         Ok((f32::from(guard.master_volume) / 1000.0, guard.muted))
+    }
+
+    fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        Ok(guard.now_playing.clone())
     }
 
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {

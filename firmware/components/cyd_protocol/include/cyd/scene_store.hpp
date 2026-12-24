@@ -104,6 +104,7 @@ struct WireSceneDocument {
     uint16_t screen_h       = 0;
     uint32_t long_press_ms  = 500u;
     FixedVec<WireTab, kMaxTabsPerScene> tabs{};
+    std::optional<uint8_t> active_tab_index;  // Optional key 6 (validated < tabs.size())
 
     void reset() noexcept {
         schema_version = kWireSceneSchemaVersion;
@@ -112,10 +113,12 @@ struct WireSceneDocument {
         screen_h       = 0;
         long_press_ms  = 500u;
         tabs.len       = 0;
+        active_tab_index.reset();
     }
 
     [[nodiscard]] WireWidget* find_widget(std::string_view widget_id) noexcept;
     [[nodiscard]] const WireWidget* find_widget(std::string_view widget_id) const noexcept;
+    [[nodiscard]] std::optional<uint8_t> find_tab_index(std::string_view tab_id) const noexcept;
 };
 
 /// Decode canonical integer-keyed CBOR `wire_scene_document` into `out`.
@@ -163,8 +166,12 @@ public:
 
     /// Apply a `WidgetPatch` to the active committed scene.
     /// Returns `SceneResult::StaleRevision` if no scene is committed or `patch.base_rev != active_revision()`.
-    [[nodiscard]] SceneResult apply_widget_patch(const WidgetPatch& patch,
-                                                 size_t* out_applied = nullptr) noexcept;
+    /// If `patch.active_tab_id` matches a tab in the active scene, updates `active_tab_index`
+    /// and reports the resolved tab index via `out_switched_tab`.
+    [[nodiscard]] SceneResult apply_widget_patch(
+        const WidgetPatch& patch,
+        size_t* out_applied = nullptr,
+        std::optional<uint8_t>* out_switched_tab = nullptr) noexcept;
 
     /// Abort any in-progress staging transfer without disturbing the active committed scene.
     void abort_staging() noexcept;

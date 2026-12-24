@@ -39,6 +39,14 @@ inline int key_switch(bool is_neg, uint64_t arg) noexcept {
     return (!is_neg && arg < 64u) ? static_cast<int>(arg) : -1;
 }
 
+[[nodiscard]] bool is_all_zero_16(const std::array<uint8_t, 16>& h) noexcept {
+    uint8_t acc = 0u;
+    for (uint8_t b : h) {
+        acc |= b;
+    }
+    return acc == 0u;
+}
+
 template <size_t N>
 CborError read_str(CborReader& r, FixedString<N>& out, size_t min_len) noexcept {
     std::string_view sv{};
@@ -147,7 +155,11 @@ CborError decode_wire_widget(CborReader& r, WireWidget& out, uint8_t depth) noex
                 if (raw.size() != 16u) return CborError::InvalidLength;
                 std::array<uint8_t, 16> h{};
                 std::memcpy(h.data(), raw.data(), 16u);
-                out.img_hash16 = h;
+                if (is_all_zero_16(h)) {
+                    out.img_hash16.reset();
+                } else {
+                    out.img_hash16 = h;
+                }
                 break;
             }
             default:
@@ -347,6 +359,15 @@ const WireWidget* WireSceneDocument::find_widget(std::string_view widget_id) con
     return nullptr;
 }
 
+std::optional<uint8_t> WireSceneDocument::find_tab_index(std::string_view tab_id) const noexcept {
+    for (size_t t = 0; t < tabs.size(); ++t) {
+        if (tabs[t].id.view() == tab_id) {
+            return static_cast<uint8_t>(t);
+        }
+    }
+    return std::nullopt;
+}
+
 CborError decode_wire_scene_document(std::span<const uint8_t> cbor,
                                      WireSceneDocument& out) noexcept {
     if (cbor.empty()) return CborError::UnexpectedEof;
@@ -394,6 +415,15 @@ CborError decode_wire_scene_document(std::span<const uint8_t> cbor,
                 }
                 break;
             }
+            case 6: {
+                uint8_t idx = 0;
+                if (auto e = read_u<uint8_t>(r, idx, static_cast<uint8_t>(kMaxTabsPerScene - 1u));
+                    e != CborError::Ok) {
+                    return e;
+                }
+                out.active_tab_index = idx;
+                break;
+            }
             default:
                 if (auto e = r.skip_value(1u); e != CborError::Ok) return e;
                 break;
@@ -407,6 +437,9 @@ CborError decode_wire_scene_document(std::span<const uint8_t> cbor,
         return CborError::OutOfRange;
     }
     if (out.tabs.empty()) return CborError::InvalidLength;
+    if (out.active_tab_index.has_value() && *out.active_tab_index >= out.tabs.size()) {
+        return CborError::OutOfRange;
+    }
     return validate_unique_ids(out);
 }
 
@@ -421,10 +454,14 @@ CborError encode_wire_scene_document(const WireSceneDocument& doc,
     if (doc.tabs.empty() || doc.tabs.size() > kMaxTabsPerScene) {
         return CborError::InvalidLength;
     }
+    if (doc.active_tab_index.has_value() && *doc.active_tab_index >= doc.tabs.size()) {
+        return CborError::OutOfRange;
+    }
     if (auto e = validate_unique_ids(doc); e != CborError::Ok) return e;
 
     CborWriter w(out_buf, kMaxSceneBytes);
-    if (auto e = w.write_map_header(6); e != CborError::Ok) return e;
+    const size_t map_fields = doc.active_tab_index.has_value() ? 7u : 6u;
+    if (auto e = w.write_map_header(map_fields); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
     if (auto e = w.write_uint(doc.schema_version); e != CborError::Ok) return e;
     if (auto e = w.write_uint(1); e != CborError::Ok) return e;
@@ -469,6 +506,11 @@ CborError encode_wire_scene_document(const WireSceneDocument& doc,
             }
             if (auto e = encode_wire_widget(w, wid); e != CborError::Ok) return e;
         }
+    }
+
+    if (doc.active_tab_index.has_value()) {
+        if (auto e = w.write_uint(6); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(*doc.active_tab_index); e != CborError::Ok) return e;
     }
 
     out_len = w.size();
@@ -583,10 +625,15 @@ SceneResult TransactionalSceneReceiver::on_scene_commit(const SceneCommit& commi
     return SceneResult::Ok;
 }
 
-SceneResult TransactionalSceneReceiver::apply_widget_patch(const WidgetPatch& patch,
-                                                           size_t* out_applied) noexcept {
+SceneResult TransactionalSceneReceiver::apply_widget_patch(
+    const WidgetPatch& patch,
+    size_t* out_applied,
+    std::optional<uint8_t>* out_switched_tab) noexcept {
     if (out_applied != nullptr) {
         *out_applied = 0;
+    }
+    if (out_switched_tab != nullptr) {
+        out_switched_tab->reset();
     }
     if (!has_active_ || patch.base_rev != slots_[active_idx_]->revision) {
         return SceneResult::StaleRevision;
@@ -607,11 +654,27 @@ SceneResult TransactionalSceneReceiver::apply_widget_patch(const WidgetPatch& pa
         if (d.fg_rgb.has_value())         target->fg_rgb         = *d.fg_rgb;
         if (d.value.has_value())          target->initial_value  = *d.value;
         if (d.sparkline_push.has_value()) target->sparkline_last = *d.sparkline_push;
-        if (d.img_hash16.has_value())     target->img_hash16     = *d.img_hash16;
+        if (d.img_hash16.has_value()) {
+            if (is_all_zero_16(*d.img_hash16)) {
+                target->img_hash16.reset();
+            } else {
+                target->img_hash16 = *d.img_hash16;
+            }
+        }
         if (d.active.has_value())         target->active         = *d.active;
         if (d.visible.has_value())        target->visible        = *d.visible;
         if (d.enabled.has_value())        target->enabled        = *d.enabled;
         ++applied;
+    }
+
+    if (patch.active_tab_id.has_value()) {
+        if (const auto tab_idx = doc.find_tab_index(patch.active_tab_id->view());
+            tab_idx.has_value()) {
+            doc.active_tab_index = *tab_idx;
+            if (out_switched_tab != nullptr) {
+                *out_switched_tab = *tab_idx;
+            }
+        }
     }
 
     if (out_applied != nullptr) {

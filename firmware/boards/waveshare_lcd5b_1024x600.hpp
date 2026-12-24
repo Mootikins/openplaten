@@ -99,11 +99,13 @@ inline constexpr size_t   kDoubleFbBytes    = kSingleFbBytes * 2u;  // 2,457,600
 
 // PCLK Options for 1024x600 (verify porch stability & PSRAM bandwidth in Phase 0B):
 //   Total clocks/frame = (1024 + 10 + 160 + 160) * (600 + 10 + 23 + 12) = 1354 * 645 = 873,330
-//   16 MHz -> 18.32 Hz (54.58 ms/frame, safer Phase 0B default baseline)
+//   16 MHz -> 18.32 Hz (54.58 ms/frame, conservative Phase 0B baseline)
+//   20 MHz -> 22.90 Hz (43.67 ms/frame, snappy interactive default with ample PSRAM DMA headroom)
 //   21 MHz -> 24.05 Hz (41.59 ms/frame)
 inline constexpr uint32_t kLcdPclkConservativeHz = 16'000'000u;
+inline constexpr uint32_t kLcdPclkSnappyHz       = 20'000'000u;
 inline constexpr uint32_t kLcdPclkNominalHz      = 21'000'000u;
-inline constexpr uint32_t kLcdPclkDefaultHz      = kLcdPclkConservativeHz;
+inline constexpr uint32_t kLcdPclkDefaultHz      = kLcdPclkSnappyHz;
 
 // Reference Waveshare LCD-5B (1024x600) Porch Timings (EK9716+EK73002 typical)
 inline constexpr uint32_t kLcdHsyncPulseWidth = 10u;

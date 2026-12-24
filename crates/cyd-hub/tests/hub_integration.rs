@@ -373,7 +373,9 @@ async fn test_1_two_round_mutual_handshake_and_transactional_scene_transfer() {
     let wire_scene = decode_wire_scene_cbor(&scene_cbor).expect("valid wire scene CBOR");
     assert_eq!(wire_scene.schema_version, 1);
     assert_eq!(wire_scene.revision, 1);
-    assert_eq!(wire_scene.tabs[0].widgets.len(), 16);
+    assert_eq!(wire_scene.active_tab_index, Some(0));
+    assert_eq!(wire_scene.tabs.len(), 2);
+    assert_eq!(wire_scene.tabs[0].widgets.len(), 18);
 
     deck.send_payload(Payload::SceneApplied(SceneApplied {
         rev,
@@ -1240,4 +1242,103 @@ async fn test_9_long_slider_drag_refreshes_deadline_and_preserves_target() {
 
     cancel.cancel();
     let _ = session_task.await.expect("join").expect("ok");
+}
+
+#[tokio::test]
+async fn test_10_switch_tab_button_emits_active_tab_id_patch_and_ignores_unknown_tab() {
+    let local = make_mock_target("local");
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
+
+    let hub_state = make_hub_state(targets);
+    let mut scene = default_phase1b_scene();
+    scene.actions.insert(
+        "btn_bad_tab".to_owned(),
+        cyd_hub::ButtonAction::SwitchTab {
+            tab_id: "nonexistent".to_owned(),
+        },
+    );
+    hub_state.set_scene(scene).expect("valid custom scene");
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&hub_state),
+        cancel.clone(),
+    ));
+
+    let mut deck = MockDeckPeer::new(dev_stream);
+    let ack = deck
+        .authenticate(TEST_DEVICE_ID, TEST_PSK_BYTES, [0x91u8; 32])
+        .await;
+    assert!(ack.authenticated);
+    let (rev, _) = deck.recv_full_scene().await;
+    deck.send_payload(Payload::SceneApplied(SceneApplied {
+        rev,
+        ok: true,
+        err: None,
+    }))
+    .await;
+
+    // 1. Pressing `btn_tab_utils` sends a WidgetPatch switching to "utilities".
+    deck.send_payload(Payload::InputEvent(InputEvent {
+        event_id: 1,
+        scene_revision: rev,
+        widget_id: "btn_tab_utils".to_owned(),
+        kind: InputKind::Press,
+        value: None,
+    }))
+    .await;
+    let patch_utils = loop {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+            break p;
+        }
+    };
+    assert_eq!(patch_utils.base_rev, rev);
+    assert_eq!(patch_utils.deltas.len(), 0);
+    assert_eq!(patch_utils.active_tab_id.as_deref(), Some("utilities"));
+
+    // 2. Pressing `btn_tab_main` switches back to "main".
+    deck.send_payload(Payload::InputEvent(InputEvent {
+        event_id: 2,
+        scene_revision: rev,
+        widget_id: "btn_tab_main".to_owned(),
+        kind: InputKind::Press,
+        value: None,
+    }))
+    .await;
+    let patch_main = loop {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+            break p;
+        }
+    };
+    assert_eq!(patch_main.base_rev, rev);
+    assert_eq!(patch_main.deltas.len(), 0);
+    assert_eq!(patch_main.active_tab_id.as_deref(), Some("main"));
+
+    // 3. Pressing an action targeting an unknown tab_id emits NO WidgetPatch (verified via Toast fence).
+    deck.send_payload(Payload::InputEvent(InputEvent {
+        event_id: 3,
+        scene_revision: rev,
+        widget_id: "btn_bad_tab".to_owned(),
+        kind: InputKind::Press,
+        value: None,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = hub_state.broadcast_toast("fence", 1000);
+    loop {
+        match deck.recv_envelope().await.payload {
+            Payload::CreditGrant(_) => {}
+            Payload::Toast(ref t) if t.message == "fence" => break,
+            other => {
+                panic!("expected no WidgetPatch for unknown tab_id, got {other:?}");
+            }
+        }
+    }
+
+    cancel.cancel();
+    let _ = session_task.await;
 }

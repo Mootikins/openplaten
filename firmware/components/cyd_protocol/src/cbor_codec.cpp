@@ -1237,7 +1237,11 @@ CborError encode_payload(CborWriter& w, const WidgetDelta& v) noexcept {
 
 CborError encode_payload(CborWriter& w, const WidgetPatch& v) noexcept {
     if (v.deltas.size() > kMaxPatchesPerFrame) return CborError::InvalidLength;
-    if (auto e = w.write_map_header(3); e != CborError::Ok) return e;
+    if (v.active_tab_id.has_value() && v.active_tab_id->empty()) {
+        return CborError::InvalidLength;
+    }
+    const size_t n = 3u + (v.active_tab_id.has_value() ? 1u : 0u);
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
     if (auto e = w.write_uint(v.base_rev); e != CborError::Ok) return e;
     if (auto e = w.write_uint(1); e != CborError::Ok) return e;
@@ -1246,6 +1250,10 @@ CborError encode_payload(CborWriter& w, const WidgetPatch& v) noexcept {
     if (auto e = w.write_array_header(v.deltas.size()); e != CborError::Ok) return e;
     for (size_t i = 0; i < v.deltas.size(); ++i) {
         if (auto e = encode_payload(w, v.deltas[i]); e != CborError::Ok) return e;
+    }
+    if (v.active_tab_id.has_value()) {
+        if (auto e = w.write_uint(3); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.active_tab_id->view()); e != CborError::Ok) return e;
     }
     return CborError::Ok;
 }
@@ -2087,6 +2095,14 @@ CborError decode_payload(std::span<const uint8_t> cbor, WidgetPatch& out, uint8_
                         return e;
                     }
                     ++out.deltas.len;
+                }
+                break;
+            }
+            case 3: {
+                out.active_tab_id.emplace();
+                if (auto e = read_fixed_string(r, *out.active_tab_id, 1); e != CborError::Ok) {
+                    out.active_tab_id.reset();
+                    return e;
                 }
                 break;
             }

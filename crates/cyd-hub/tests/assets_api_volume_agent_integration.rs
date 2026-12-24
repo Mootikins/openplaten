@@ -1324,12 +1324,17 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     );
 
     // 1. Initial tick emits CPU/RAM patch + initial master volume (500 = "50%") & mute (false)
+    //    strictly for widgets actually present in the active scene (`slider_master`, NOT absent `vol_master`).
     let mut saw_initial_vol = false;
     let mut saw_initial_mute = false;
     for _ in 0..8 {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
             for d in &p.deltas {
-                if d.widget_id == "vol_master" {
+                assert_ne!(
+                    d.widget_id, "vol_master",
+                    "absent vol_master must not be emitted when only slider_master exists"
+                );
+                if d.widget_id == "slider_master" {
                     assert_eq!(d.value, Some(500));
                     assert_eq!(d.sublabel.as_deref(), Some("50%"));
                     saw_initial_vol = true;
@@ -1346,7 +1351,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     }
     assert!(saw_initial_vol && saw_initial_mute);
 
-    // 2. Next tick with NO volume/mute change must NOT emit vol_master or btn_mute again!
+    // 2. Next tick with NO volume/mute change must NOT emit slider_master or btn_mute again!
     let next_patch = loop {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
             break p;
@@ -1368,7 +1373,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     for _ in 0..10 {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
             for d in &p.deltas {
-                if d.widget_id == "vol_master" && d.value == Some(750) {
+                if d.widget_id == "slider_master" && d.value == Some(750) {
                     assert_eq!(d.sublabel.as_deref(), Some("75%"));
                     saw_vol_750 = true;
                 }
@@ -1383,9 +1388,9 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     }
     assert!(saw_vol_750 && saw_mute_true);
 
-    // 4. User drags slider -> within 1.5s drag suppression window, even if OS reverts back to the
-    //    PRE-drag level (750), telemetry skips patching during the 1.5s window while still syncing
-    //    `btn_mute`, AND reconciles back to 750 once the 1.5s suppression window expires!
+    // 4. User drags slider -> within drag suppression window, even if OS reverts back to the
+    //    PRE-drag level (750), telemetry skips patching during the window while still syncing
+    //    `btn_mute`, AND reconciles back to 750 once the suppression window expires!
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 1,
         scene_revision: 1,
@@ -1404,15 +1409,15 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     // Wait briefly for SliderMove to register drag timestamp, then revert OS volume back to 750
     // (same as pre-drag value!) and toggle mute = false.
     wait_until(Duration::from_secs(1), || {
-        state.master_volume_recently_dragged(Duration::from_millis(1500))
+        state.master_volume_recently_dragged(Duration::from_millis(600))
     })
     .await;
     local.executor().backend().set_master_volume(750, false);
 
-    // Observe patches for ~300ms (still inside 1.5s suppression window)
+    // Observe patches for ~250ms (still inside 600ms suppression window)
     let mut saw_mute_false = false;
     let mut saw_premature_vol_750 = false;
-    let check_until = tokio::time::Instant::now() + Duration::from_millis(300);
+    let check_until = tokio::time::Instant::now() + Duration::from_millis(250);
     while tokio::time::Instant::now() < check_until {
         if let Ok(Some(Ok(raw))) =
             tokio::time::timeout(Duration::from_millis(80), deck.framed.next()).await
@@ -1438,10 +1443,10 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     );
     assert!(
         !saw_premature_vol_750,
-        "vol_master must NOT fight user's finger within 1.5s of drag"
+        "slider_master must NOT fight user's finger within drag suppression window"
     );
 
-    // 5. After 1.5s suppression window expires, telemetry MUST reconcile slider back to 750
+    // 5. After suppression window expires, telemetry MUST reconcile slider back to 750
     //    even though OS volume matched the pre-drag cached value!
     deck.send_payload(Payload::CreditGrant(CreditGrant {
         lane: Lane::Control,
@@ -1449,7 +1454,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     }))
     .await;
     let mut saw_reconciled_750 = false;
-    let reconcile_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let reconcile_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < reconcile_deadline {
         if let Ok(Some(Ok(raw))) =
             tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
@@ -1458,7 +1463,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
             if let Payload::WidgetPatch(p) = env.payload
                 && p.deltas
                     .iter()
-                    .any(|d| d.widget_id == "vol_master" && d.value == Some(750))
+                    .any(|d| d.widget_id == "slider_master" && d.value == Some(750))
             {
                 saw_reconciled_750 = true;
                 break;
@@ -1467,7 +1472,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     }
     assert!(
         saw_reconciled_750,
-        "vol_master must reconcile reverted drag back to 750 after 1.5s drag window expires"
+        "slider_master must reconcile reverted drag back to 750 after drag window expires"
     );
 
     // 6. Fast reconnect (superseding session_id while active_device_count stays 1!) MUST trigger
@@ -1487,7 +1492,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     for _ in 0..10 {
         if let Payload::WidgetPatch(p) = deck2.recv_envelope().await.payload {
             for d in &p.deltas {
-                if d.widget_id == "vol_master" && d.value == Some(750) {
+                if d.widget_id == "slider_master" && d.value == Some(750) {
                     saw_reconnect_vol = true;
                 }
                 if d.widget_id == "btn_mute" && d.active == Some(false) {
@@ -1684,4 +1689,267 @@ async fn test_5_standalone_cyd_agent_client_and_hub_wss_loopback_e2e_with_reconn
     restarted_cancel.cancel();
     let _ = reconnect_task.await;
     let _ = hub_task2.await;
+}
+
+#[tokio::test]
+async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_when_stopped() {
+    let targets = Arc::new(TargetRegistry::new());
+    let local = make_mock_target("local");
+    targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets, None);
+
+    // Valid 1x1 red PNG thumbnail (simulating SMTC album art bytes).
+    let png_thumb = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .expect("valid base64 png");
+    local
+        .executor()
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Midnight City".to_owned(),
+            artist: "M83".to_owned(),
+            album: "Hurry Up, We're Dreaming".to_owned(),
+            is_playing: true,
+            thumbnail_bytes: Some(png_thumb),
+        }));
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x66u8; 32]).await;
+
+    let telemetry_task = spawn_telemetry_patch_loop(
+        Arc::clone(&state),
+        Duration::from_millis(60),
+        cancel.clone(),
+    );
+
+    // 1. Verify MediaCard receives title, artist, active=true, and a 96x96 Rgb565 img_hash16,
+    //    btn_play_pause receives active=true, AND AssetPutStart uploads the transcoded art!
+    let mut card_hash16: Option<[u8; 16]> = None;
+    let mut saw_play_active = false;
+    let mut saw_asset_put_start = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
+        {
+            let env = decode_envelope(&raw).expect("cbor");
+            match env.payload {
+                Payload::WidgetPatch(p) => {
+                    for d in &p.deltas {
+                        if d.widget_id == "media_now_playing"
+                            && d.label.as_deref() == Some("Midnight City")
+                        {
+                            assert_eq!(d.sublabel.as_deref(), Some("M83"));
+                            assert_eq!(d.active, Some(true));
+                            card_hash16 = d.img_hash16;
+                        }
+                        if d.widget_id == "btn_play_pause" && d.active == Some(true) {
+                            saw_play_active = true;
+                        }
+                    }
+                }
+                Payload::AssetPutStart(start) => {
+                    assert_eq!(start.width, 96);
+                    assert_eq!(start.height, 96);
+                    assert_eq!(start.fmt, cyd_protocol::AssetFormat::Rgb565);
+                    assert_eq!(start.target, cyd_protocol::AssetTarget::Psram);
+                    saw_asset_put_start = true;
+                    // Acknowledge as already cached so Bulk lane stays clear.
+                    deck.send_payload(Payload::AssetAck(AssetAck {
+                        hash16: start.hash16,
+                        next_offset: start.total_len,
+                        ok: true,
+                        err: None,
+                    }))
+                    .await;
+                }
+                _ => {}
+            }
+            if card_hash16.is_some() && saw_play_active && saw_asset_put_start {
+                break;
+            }
+        }
+    }
+    let hash16 = card_hash16.expect("expected media_now_playing WidgetPatch with img_hash16");
+    assert!(saw_play_active, "expected btn_play_pause active=true");
+    assert!(
+        saw_asset_put_start,
+        "expected AssetPutStart for SMTC album art"
+    );
+    let cached = state
+        .assets()
+        .get_by_hash16(&hash16)
+        .expect("transcoded album art cached in HubAssetStore");
+    assert_eq!(cached.width, 96);
+    assert_eq!(cached.height, 96);
+
+    // 2. Switching to a track WITHOUT thumbnail clears stale album art via [0u8; 16]!
+    deck.send_payload(Payload::CreditGrant(CreditGrant {
+        lane: Lane::Control,
+        credits: 32,
+    }))
+    .await;
+    local
+        .executor()
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Podcast Episode 42".to_owned(),
+            artist: "Tech Talk".to_owned(),
+            album: String::new(),
+            is_playing: true,
+            thumbnail_bytes: None,
+        }));
+
+    let mut saw_no_art_clear = false;
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < clear_deadline {
+        if let Ok(Some(Ok(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
+        {
+            let env = decode_envelope(&raw).expect("cbor");
+            if let Payload::WidgetPatch(p) = env.payload
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_now_playing"
+                        && d.label.as_deref() == Some("Podcast Episode 42")
+                        && d.img_hash16 == Some([0u8; 16])
+                })
+            {
+                saw_no_art_clear = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_no_art_clear,
+        "expected media_now_playing to clear stale album art via [0u8; 16] on artless track"
+    );
+
+    // 3. When playback stops (NowPlaying -> None), MediaCard resets back to Nothing Playing
+    //    and emits [0u8; 16] clear sentinel!
+    deck.send_payload(Payload::CreditGrant(CreditGrant {
+        lane: Lane::Control,
+        credits: 32,
+    }))
+    .await;
+    local.executor().backend().set_now_playing(None);
+
+    let mut saw_reset = false;
+    let reset_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < reset_deadline {
+        if let Ok(Some(Ok(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
+        {
+            let env = decode_envelope(&raw).expect("cbor");
+            if let Payload::WidgetPatch(p) = env.payload
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_now_playing"
+                        && d.label.as_deref() == Some("Nothing Playing")
+                        && d.img_hash16 == Some([0u8; 16])
+                        && d.active == Some(false)
+                })
+            {
+                saw_reset = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_reset,
+        "expected media_now_playing reset + [0u8; 16] clear when SMTC reports None"
+    );
+
+    cancel.cancel();
+    let _ = telemetry_task.await;
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+async fn test_7_remote_wss_agent_transfers_large_base64_now_playing_thumbnail_without_disconnect() {
+    let targets = Arc::new(TargetRegistry::new());
+    let state = make_hub_state(Arc::clone(&targets), None);
+
+    let tls_identity = Arc::new(
+        HubTlsIdentity::generate_ephemeral("cyd-hub-e2e", &[]).expect("gen ECDSA P-256 cert"),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind wss port");
+    let wss_addr = listener.local_addr().expect("local addr");
+
+    let hub_cancel = CancellationToken::new();
+    let hub_id = Arc::clone(&tls_identity);
+    let hub_state = Arc::clone(&state);
+    let hub_cancel_task = hub_cancel.clone();
+    let hub_task = tokio::spawn(async move {
+        serve_wss_hub_listener(listener, &hub_id, hub_state, hub_cancel_task)
+            .await
+            .expect("hub wss server");
+    });
+
+    let mut policy = CapabilityPolicy::default();
+    policy.grant(Capability::MediaControl);
+    let backend = MockOsBackend::new(TargetOs::Windows);
+    // 256 KiB thumbnail -> ~342 KiB base64 JSON, cleanly within 768 KiB MAX_AGENT_WS_MESSAGE!
+    let large_thumb: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    backend.set_now_playing(Some(cyd_agent::NowPlayingInfo {
+        title: "Large Cover Track".to_owned(),
+        artist: "Remote Artist".to_owned(),
+        album: "Hi-Res Album".to_owned(),
+        is_playing: true,
+        thumbnail_bytes: Some(large_thumb.clone()),
+    }));
+    let executor = AgentExecutor::new(backend, policy);
+
+    let client_cfg = AgentClientConfig::from_raw(
+        &format!("wss://{wss_addr}/ws/agent"),
+        TEST_AGENT_ID,
+        &hex::encode(TEST_AGENT_PSK),
+        &hex::encode(tls_identity.fingerprint_sha256()),
+    )
+    .expect("valid remote agent client config");
+
+    let agent_cancel = CancellationToken::new();
+    let agent_exec = executor.clone();
+    let agent_cancel_task = agent_cancel.clone();
+    let agent_task = tokio::spawn(async move {
+        connect_and_run_once(&client_cfg, agent_exec, agent_cancel_task).await
+    });
+
+    wait_until(Duration::from_secs(3), || targets.target_count() == 1).await;
+
+    let ctx = targets
+        .resolve_action_context("deck-1", 1, Some(TEST_AGENT_ID), None)
+        .expect("resolve remote target");
+    let resp = targets
+        .dispatch(&ctx, AgentCommand::GetNowPlaying)
+        .await
+        .expect("large NowPlaying thumbnail RPC must succeed over wss://");
+    match resp {
+        AgentResponse::NowPlaying(Some(np)) => {
+            assert_eq!(np.title, "Large Cover Track");
+            assert_eq!(np.artist, "Remote Artist");
+            assert_eq!(np.thumbnail_bytes.as_deref(), Some(large_thumb.as_slice()));
+        }
+        other => panic!("expected NowPlaying(Some), got {other:?}"),
+    }
+
+    // Tunnel remains healthy for subsequent RPCs after the 256 KiB payload!
+    let stats_resp = targets
+        .dispatch(&ctx, AgentCommand::GetStats)
+        .await
+        .expect("subsequent GetStats must succeed on same tunnel");
+    assert!(matches!(stats_resp, AgentResponse::Stats(_)));
+
+    agent_cancel.cancel();
+    hub_cancel.cancel();
+    let _ = agent_task.await;
+    let _ = hub_task.await;
 }

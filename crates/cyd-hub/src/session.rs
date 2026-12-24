@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use cyd_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL};
 use cyd_assets::EncodedAsset;
+use cyd_lua::{InteractionMeta, LoadReport, LuaSupervisor};
 use cyd_protocol::{
     ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
@@ -447,6 +448,12 @@ pub struct DeviceSnapshot {
     pub events_deduplicated: u64,
 }
 
+struct LuaDispatchTable {
+    supervisor: Arc<LuaSupervisor>,
+    handlers: HashMap<String, Vec<String>>,
+    cancel: CancellationToken,
+}
+
 /// Central shared Hub state owned across session actors, the USB scanner, and the Control API.
 ///
 /// All internal locks are synchronous `std::sync::{Mutex, RwLock}` and are **never** held across
@@ -462,6 +469,7 @@ pub struct HubState {
     pairing_info: RwLock<HubPairingInfo>,
     scene: RwLock<Arc<SceneDocument>>,
     scene_mutation_lock: tokio::sync::Mutex<()>,
+    lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
     sessions: Mutex<SessionTable>,
@@ -536,6 +544,7 @@ impl HubState {
             pairing_info: RwLock::new(HubPairingInfo::default()),
             scene: RwLock::new(Arc::new(scene)),
             scene_mutation_lock: tokio::sync::Mutex::new(()),
+            lua_dispatch: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
             sessions: Mutex::new(SessionTable::default()),
@@ -566,6 +575,45 @@ impl HubState {
     #[must_use]
     pub fn assets(&self) -> &Arc<HubAssetStore> {
         &self.assets
+    }
+
+    /// Attach a running [`LuaSupervisor`] and its loaded script handler index so deck widget
+    /// presses (such as `btn_focus_pomo`) automatically invoke matching `deck:on(widget_id, ...)`
+    /// Lua handlers.
+    pub fn attach_lua_supervisor(&self, supervisor: Arc<LuaSupervisor>, reports: &[LoadReport]) {
+        let mut handlers: HashMap<String, Vec<String>> = HashMap::new();
+        for report in reports {
+            for handler in &report.handlers {
+                handlers
+                    .entry(handler.clone())
+                    .or_default()
+                    .push(report.script_id.clone());
+            }
+        }
+        if let Ok(mut guard) = self.lua_dispatch.write() {
+            if let Some(prev) = guard.take() {
+                prev.cancel.cancel();
+            }
+            *guard = Some(Arc::new(LuaDispatchTable {
+                supervisor,
+                handlers,
+                cancel: CancellationToken::new(),
+            }));
+        }
+    }
+
+    /// Cancel any in-flight Lua widget dispatch tasks and detach [`LuaSupervisor`] prior to
+    /// clean Hub shutdown.
+    pub fn detach_lua_supervisor(&self) {
+        if let Ok(mut guard) = self.lua_dispatch.write()
+            && let Some(prev) = guard.take()
+        {
+            prev.cancel.cancel();
+        }
+    }
+
+    fn lua_dispatch_snapshot(&self) -> Option<Arc<LuaDispatchTable>> {
+        self.lua_dispatch.read().ok().and_then(|g| g.clone())
     }
 
     /// Acquire one bounded transcode concurrency permit to cap peak image/SVG decode RAM.
@@ -849,6 +897,7 @@ impl HubState {
                 base_rev,
                 patch_seq,
                 deltas: chunk.to_vec(),
+                active_tab_id: None,
             };
             let mut chunk_sent = 0usize;
             for tx in &senders {
@@ -862,6 +911,43 @@ impl HubState {
             delivered_sessions = delivered_sessions.max(chunk_sent);
         }
         delivered_sessions
+    }
+
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
+    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
+    /// current scene or no devices are connected.
+    #[must_use]
+    pub fn broadcast_switch_tab(&self, tab_id: &str) -> usize {
+        let scene = self.scene_snapshot();
+        if !scene.has_tab(tab_id) {
+            tracing::warn!(tab_id, "ignoring broadcast_switch_tab for unknown tab_id");
+            return 0;
+        }
+        let base_rev = scene.revision;
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        if senders.is_empty() {
+            return 0;
+        }
+        let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+        let patch = WidgetPatch {
+            base_rev,
+            patch_seq,
+            deltas: Vec::new(),
+            active_tab_id: Some(tab_id.to_owned()),
+        };
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendWidgetPatch(patch.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Broadcast a transient [`Toast`] notification to every connected authenticated deck session.
@@ -1385,7 +1471,7 @@ where
                             }
                         }
                     }
-                    Some(SessionControl::SendWidgetPatch(patch)) => {
+                    Some(SessionControl::SendWidgetPatch(mut patch)) => {
                         // Gate WidgetPatch on confirmed `SceneApplied` for `base_rev` so Control
                         // patches can never overtake Bulk scene chunks and trigger ResyncRequired loops.
                         if patch.base_rev == active_scene_rev
@@ -1393,10 +1479,11 @@ where
                         {
                             queue_missing_patch_assets(
                                 &hub_state,
-                                &patch,
+                                &mut patch,
                                 &known_assets,
                                 &writer_tx,
-                            );
+                            )
+                            .await;
                             let _ = writer_tx
                                 .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
                         }
@@ -2023,6 +2110,7 @@ async fn handle_inbound_envelope(
                 session_id,
                 env_seq,
                 event,
+                *applied_scene_rev,
                 writer_tx,
                 dedup,
                 active_interactions,
@@ -2056,6 +2144,7 @@ async fn handle_input_event(
     session_id: u64,
     env_seq: u64,
     event: InputEvent,
+    applied_scene_rev: Option<u64>,
     writer_tx: &mpsc::Sender<WriterCommand>,
     dedup: &mut EventDeduplicator,
     active_interactions: &mut HashMap<String, ActiveInteraction>,
@@ -2128,21 +2217,22 @@ async fn handle_input_event(
 
     match event.kind {
         InputKind::Press => {
-            let Some(action) = action else {
-                tracing::debug!(widget_id = %event.widget_id, "no action bound for widget");
-                return;
-            };
-            handle_press_action(
-                hub_state,
-                device_id,
-                env_seq,
-                &event,
-                action,
-                writer_tx,
-                active_interactions,
-                started,
-            )
-            .await;
+            if let Some(action) = action {
+                handle_press_action(
+                    hub_state,
+                    device_id,
+                    env_seq,
+                    &event,
+                    &scene,
+                    applied_scene_rev,
+                    action,
+                    writer_tx,
+                    active_interactions,
+                    started,
+                )
+                .await;
+            }
+            dispatch_lua_widget_press(hub_state, device_id, &event);
         }
         InputKind::Release => {
             if let Some(interaction) = active_interactions.remove(&event.widget_id)
@@ -2192,12 +2282,73 @@ async fn handle_input_event(
     }
 }
 
+fn dispatch_lua_widget_press(hub_state: &HubState, device_id: &str, event: &InputEvent) {
+    let Some(dispatch) = hub_state.lua_dispatch_snapshot() else {
+        return;
+    };
+    let Some(script_ids) = dispatch.handlers.get(&event.widget_id) else {
+        return;
+    };
+    let deadline = Some(SystemTime::now() + DEFAULT_ACTION_DEADLINE);
+    let (active_target_id, target_session) = hub_state
+        .targets
+        .resolve_action_context(device_id, event.scene_revision, None, deadline)
+        .map_or_else(
+            |_| (String::new(), 0),
+            |ctx| (ctx.target_id, ctx.target_session),
+        );
+    let deadline_unix_ms = Some(
+        utc_now_ms()
+            .saturating_add(u64::try_from(DEFAULT_ACTION_DEADLINE.as_millis()).unwrap_or(5_000)),
+    );
+    let meta = InteractionMeta {
+        deck_id: device_id.to_owned(),
+        interaction_id: Uuid::new_v4(),
+        scene_revision: event.scene_revision,
+        active_target_id,
+        target_session,
+        widget_id: Some(event.widget_id.clone()),
+        deadline_unix_ms,
+    };
+    let args = serde_json::json!({
+        "widget_id": event.widget_id,
+        "event_id": event.event_id,
+        "value": event.value,
+    });
+    for script_id in script_ids {
+        let sup = Arc::clone(&dispatch.supervisor);
+        let lua_cancel = dispatch.cancel.clone();
+        let sid = script_id.clone();
+        let handler = event.widget_id.clone();
+        let meta_clone = meta.clone();
+        let args_clone = args.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = lua_cancel.cancelled() => {}
+                res = sup.invoke_widget_event(sid.clone(), handler.clone(), meta_clone, args_clone) => {
+                    if let Err(err) = res {
+                        tracing::debug!(
+                            script_id = %sid,
+                            handler = %handler,
+                            error = %err,
+                            "Lua widget handler invocation failed"
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_press_action(
     hub_state: &HubState,
     device_id: &str,
     env_seq: u64,
     event: &InputEvent,
+    scene: &SceneDocument,
+    applied_scene_rev: Option<u64>,
     action: &ButtonAction,
     writer_tx: &mpsc::Sender<WriterCommand>,
     active_interactions: &mut HashMap<String, ActiveInteraction>,
@@ -2307,7 +2458,24 @@ async fn handle_press_action(
             let _ = hub_state.targets.cycle_active_target();
         }
         ButtonAction::SwitchTab { tab_id } => {
-            tracing::debug!(device_id, tab_id, "switch tab requested");
+            if !scene.has_tab(tab_id) {
+                tracing::warn!(
+                    device_id,
+                    tab_id,
+                    "ignoring SwitchTab action for unknown tab_id"
+                );
+                return;
+            }
+            let base_rev = applied_scene_rev.unwrap_or(event.scene_revision);
+            let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+            let patch = WidgetPatch {
+                base_rev,
+                patch_seq,
+                deltas: Vec::new(),
+                active_tab_id: Some(tab_id.clone()),
+            };
+            let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+            record_latency(hub_state, device_id, started);
         }
         ButtonAction::VolumeSlider { .. } => {}
     }
@@ -2589,7 +2757,8 @@ fn queue_missing_asset_hashes(
 ) {
     let mut already_queued = HashSet::new();
     for hash16 in hashes {
-        if !already_queued.insert(hash16) {
+        // Skip the all-zero clear-image sentinel (`[0u8; 16]`).
+        if hash16 == [0u8; 16] || !already_queued.insert(hash16) {
             continue;
         }
         let is_known = known_assets
@@ -2598,8 +2767,14 @@ fn queue_missing_asset_hashes(
         if is_known {
             continue;
         }
-        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16) {
-            let _ = writer_tx.try_send(WriterCommand::QueueAsset(asset));
+        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16)
+            && let Err(err) = writer_tx.try_send(WriterCommand::QueueAsset(asset))
+        {
+            tracing::warn!(
+                hash16 = %hex::encode(hash16),
+                error = %err,
+                "failed to queue scene asset upload"
+            );
         }
     }
 }
@@ -2616,15 +2791,71 @@ fn queue_missing_scene_assets(
     }
 }
 
-fn queue_missing_patch_assets(
+/// Bounded wait when `writer_tx` is momentarily full so a `WidgetPatch` referencing a new
+/// `img_hash16` never silently drops its paired `WriterCommand::QueueAsset`.
+const PATCH_ASSET_QUEUE_TIMEOUT: Duration = Duration::from_millis(50);
+
+async fn queue_missing_patch_assets(
     hub_state: &HubState,
-    patch: &WidgetPatch,
+    patch: &mut WidgetPatch,
     known_assets: &Arc<Mutex<KnownAssetsLru>>,
     writer_tx: &mpsc::Sender<WriterCommand>,
 ) {
-    let hashes: Vec<[u8; 16]> = patch.deltas.iter().filter_map(|d| d.img_hash16).collect();
-    if !hashes.is_empty() {
-        queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
+    let mut queued_ok: HashSet<[u8; 16]> = HashSet::new();
+    let mut failed: HashSet<[u8; 16]> = HashSet::new();
+
+    for delta in &mut patch.deltas {
+        let Some(hash16) = delta.img_hash16 else {
+            continue;
+        };
+        // Preserve the all-zero clear-image sentinel without attempting an asset upload.
+        if hash16 == [0u8; 16] {
+            continue;
+        }
+        if queued_ok.contains(&hash16) {
+            continue;
+        }
+        if failed.contains(&hash16) {
+            delta.img_hash16 = None;
+            continue;
+        }
+        let is_known = known_assets
+            .lock()
+            .is_ok_and(|guard| guard.contains(&hash16));
+        if is_known {
+            queued_ok.insert(hash16);
+            continue;
+        }
+        let Some(asset) = hub_state.assets.get_by_hash16(&hash16) else {
+            tracing::warn!(
+                hash16 = %hex::encode(hash16),
+                widget_id = %delta.widget_id,
+                "WidgetPatch referenced img_hash16 absent from HubAssetStore; omitting img_hash16"
+            );
+            failed.insert(hash16);
+            delta.img_hash16 = None;
+            continue;
+        };
+        let send_ok = match writer_tx.try_send(WriterCommand::QueueAsset(asset)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                tokio::time::timeout(PATCH_ASSET_QUEUE_TIMEOUT, writer_tx.send(cmd))
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        };
+        if send_ok {
+            queued_ok.insert(hash16);
+        } else {
+            tracing::warn!(
+                hash16 = %hex::encode(hash16),
+                widget_id = %delta.widget_id,
+                "writer channel congested; omitting unqueued img_hash16 from WidgetPatch"
+            );
+            failed.insert(hash16);
+            delta.img_hash16 = None;
+        }
     }
 }
 

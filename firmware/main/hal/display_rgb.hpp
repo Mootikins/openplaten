@@ -9,6 +9,7 @@
 #include "esp_lcd_panel_rgb.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "sdkconfig.h"
 
 #include "board_profile.hpp"
 
@@ -25,13 +26,28 @@ static_assert(board::active::kLcdVRes % board::active::kBounceBufferLines == 0u 
 #define CYD_DISPLAY_MODE_DIRECT 1
 #endif
 
+#if defined(CONFIG_CYD_LCD_PCLK_MHZ)
+static_assert(CONFIG_CYD_LCD_PCLK_MHZ == 0 ||
+                  (CONFIG_CYD_LCD_PCLK_MHZ >= 12 && CONFIG_CYD_LCD_PCLK_MHZ <= 24),
+              "CONFIG_CYD_LCD_PCLK_MHZ must be 0 (board default) or within 12..24 MHz");
+#endif
+
+/// Resolved RGB LCD pixel clock: uses Kconfig `CONFIG_CYD_LCD_PCLK_MHZ` when non-zero,
+/// otherwise uses the active board profile default (20 MHz LCD-5B / 14 MHz LCD-5).
+inline constexpr uint32_t kConfiguredLcdPclkHz =
+#if defined(CONFIG_CYD_LCD_PCLK_MHZ) && (CONFIG_CYD_LCD_PCLK_MHZ > 0)
+    static_cast<uint32_t>(CONFIG_CYD_LCD_PCLK_MHZ) * 1'000'000u;
+#else
+    board::active::kLcdPclkDefaultHz;
+#endif
+
 enum class DisplayRenderMode : uint8_t {
     Partial1Fb = 0,
     Direct2Fb  = 1,
 };
 
 struct DisplayRgbConfig {
-    uint32_t pclk_hz       = board::active::kLcdPclkDefaultHz;
+    uint32_t pclk_hz       = kConfiguredLcdPclkHz;
     int      pinned_core   = board::active::kCoreDisplayUi;  // Core 1 owns RGB ISR + LVGL exclusively
     DisplayRenderMode mode =
 #if CYD_DISPLAY_MODE_DIRECT
@@ -81,11 +97,10 @@ public:
     [[nodiscard]] uint32_t underrun_count() const noexcept { return underrun_count_; }
     [[nodiscard]] bool is_initialized() const noexcept { return panel_ != nullptr; }
 
-    /// Clear any stale VSYNC/frame-complete token prior to awaiting the next swap.
-    void clear_vsync() noexcept;
-
-    /// Block until the IRAM-safe RGB bounce-frame-complete ISR signals VSYNC or timeout expires.
-    void wait_for_vsync(uint32_t timeout_ms) noexcept;
+    /// Tear-free 2-FB VSYNC handshake (call strictly AFTER `esp_lcd_panel_draw_bitmap()`):
+    /// drains any stale VSYNC token, arms `gui_ready_sem_` for the IRAM-safe bounce ISR,
+    /// and blocks until the next bounce-frame-complete ISR signals `vsync_sem_` or timeout.
+    void arm_and_wait_vsync(uint32_t timeout_ms) noexcept;
 
 private:
     static bool IRAM_ATTR on_bounce_frame_finish_isr(esp_lcd_panel_handle_t panel,
@@ -100,7 +115,11 @@ private:
     void* fbs_[2]                 = {nullptr, nullptr};
     size_t num_fbs_               = 0;
 
-    // Internal-DRAM static binary semaphore signaled from IRAM_ATTR on_bounce_frame_finish_isr.
+    // Internal-DRAM static binary semaphores for IRAM-safe 2-FB tear-free VSYNC handshake
+    // (esp_lvgl_port double-semaphore pattern: GUI arms gui_ready_sem_ AFTER draw_bitmap,
+    // bounce-complete ISR consumes gui_ready_sem_ and signals vsync_sem_).
+    StaticSemaphore_t gui_ready_sem_buf_{};
+    SemaphoreHandle_t gui_ready_sem_ = nullptr;
     StaticSemaphore_t vsync_sem_buf_{};
     SemaphoreHandle_t vsync_sem_ = nullptr;
 

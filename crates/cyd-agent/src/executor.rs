@@ -248,9 +248,10 @@ impl<B: OsBackend> AgentExecutor<B> {
         let _ = self.reap_expired_leases().await;
 
         let policy = self.policy();
-        let required_cap = required_capability(&cmd);
+        let req = policy_requirement(&cmd);
+        let required_cap = req.primary_capability();
 
-        if !policy.is_enabled(required_cap) {
+        if !req.is_enabled(&policy) {
             tracing::warn!(
                 capability = %required_cap,
                 "blocked command: capability disabled by local Agent policy"
@@ -264,7 +265,7 @@ impl<B: OsBackend> AgentExecutor<B> {
         // Validate allowlists and bounds BEFORE checking desktop lock or calling OS APIs.
         let prepared = self.validate_and_prepare(&policy, cmd)?;
 
-        if policy.block_input_when_locked && required_cap.requires_unlocked_desktop() {
+        if policy.block_input_when_locked && req.requires_unlocked_desktop() {
             let locked = self.check_desktop_locked().await?;
             if locked {
                 // Best-effort release of any keys held prior to lock; any key_up blocked by
@@ -294,12 +295,7 @@ impl<B: OsBackend> AgentExecutor<B> {
 
         let is_side_effect = prepared.is_non_rollback_side_effect();
         let started = Arc::new(AtomicBool::new(false));
-        let fut = self.dispatch_prepared(
-            ctx.target_session,
-            required_cap,
-            prepared,
-            Arc::clone(&started),
-        );
+        let fut = self.dispatch_prepared(ctx.target_session, req, prepared, Arc::clone(&started));
 
         if let Some(budget) = ctx.remaining_budget() {
             if budget.is_zero() {
@@ -589,6 +585,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                 ),
             }),
             AgentCommand::GetMasterVolume => Ok(PreparedCommand::GetMasterVolume),
+            AgentCommand::GetNowPlaying => Ok(PreparedCommand::GetNowPlaying),
             AgentCommand::GetStats => Ok(PreparedCommand::GetStats),
             AgentCommand::GetIdleMs => Ok(PreparedCommand::GetIdleMs),
             AgentCommand::GetForegroundApp => Ok(PreparedCommand::GetForegroundApp),
@@ -601,7 +598,7 @@ impl<B: OsBackend> AgentExecutor<B> {
     async fn run_blocking_checked<T, F>(
         &self,
         op: &'static str,
-        required_cap: Capability,
+        req: PolicyRequirement,
         started: Arc<AtomicBool>,
         f: F,
     ) -> Result<T, AgentError>
@@ -619,7 +616,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                     reason: format!("{op} cancelled before starting"),
                 });
             }
-            check_policy_and_lock_sync(&policy_lock, &*backend, required_cap)?;
+            check_policy_and_lock_sync(&policy_lock, &*backend, req)?;
             started.store(true, Ordering::Release);
             f(&backend)
         })
@@ -633,7 +630,7 @@ impl<B: OsBackend> AgentExecutor<B> {
     async fn dispatch_prepared(
         &self,
         session_id: u64,
-        required_cap: Capability,
+        req: PolicyRequirement,
         prepared: PreparedCommand,
         started: Arc<AtomicBool>,
     ) -> Result<AgentResponse, AgentError> {
@@ -642,8 +639,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                 keys,
                 press_or_tap: HotkeyMode::Tap,
             } => {
-                self.execute_tap(session_id, required_cap, keys, started)
-                    .await?;
+                self.execute_tap(session_id, req, keys, started).await?;
                 Ok(AgentResponse::Ack)
             }
             PreparedCommand::Hotkey {
@@ -652,7 +648,7 @@ impl<B: OsBackend> AgentExecutor<B> {
             } => {
                 let ttl = ttl_ms.map(Duration::from_millis);
                 let granted_ms = self
-                    .execute_hold(session_id, required_cap, lease_id, keys, ttl)
+                    .execute_hold(session_id, req, lease_id, keys, ttl)
                     .await?;
                 Ok(AgentResponse::KeyLeaseGranted {
                     lease_id,
@@ -665,55 +661,51 @@ impl<B: OsBackend> AgentExecutor<B> {
                 ttl,
             } => {
                 let granted_ms = self
-                    .execute_hold(session_id, required_cap, lease_id, keys, ttl)
+                    .execute_hold(session_id, req, lease_id, keys, ttl)
                     .await?;
                 Ok(AgentResponse::KeyLeaseGranted {
                     lease_id,
                     expires_in_ms: granted_ms,
                 })
             }
-            other => self.dispatch_non_key(required_cap, other, started).await,
+            other => self.dispatch_non_key(req, other, started).await,
         }
     }
 
     #[allow(clippy::too_many_lines)]
     async fn dispatch_non_key(
         &self,
-        required_cap: Capability,
+        req: PolicyRequirement,
         prepared: PreparedCommand,
         started: Arc<AtomicBool>,
     ) -> Result<AgentResponse, AgentError> {
         match prepared {
             PreparedCommand::TypeText { text } => {
-                self.run_blocking_checked("type_text", required_cap, started, move |b| {
-                    b.type_text(&text)
-                })
-                .await?;
+                self.run_blocking_checked("type_text", req, started, move |b| b.type_text(&text))
+                    .await?;
                 Ok(AgentResponse::Ack)
             }
             PreparedCommand::LaunchApp(app) => {
-                self.run_blocking_checked("launch_app", required_cap, started, move |b| {
-                    b.launch_app(&app)
-                })
-                .await?;
+                self.run_blocking_checked("launch_app", req, started, move |b| b.launch_app(&app))
+                    .await?;
                 Ok(AgentResponse::Ack)
             }
             PreparedCommand::RunProcess { executable, args } => {
-                self.run_blocking_checked("run_process", required_cap, started, move |b| {
+                self.run_blocking_checked("run_process", req, started, move |b| {
                     b.run_process(&executable, &args)
                 })
                 .await?;
                 Ok(AgentResponse::Ack)
             }
             PreparedCommand::RunShell { command } => {
-                self.run_blocking_checked("run_shell", required_cap, started, move |b| {
+                self.run_blocking_checked("run_shell", req, started, move |b| {
                     b.run_shell(&command)
                 })
                 .await?;
                 Ok(AgentResponse::Ack)
             }
             PreparedCommand::Media(cmd) => {
-                self.run_blocking_checked("media_command", required_cap, started, move |b| {
+                self.run_blocking_checked("media_command", req, started, move |b| {
                     b.media_command(cmd)
                 })
                 .await?;
@@ -724,7 +716,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                 level_0_to_1000,
             } => {
                 let state = self
-                    .run_blocking_checked("volume_set", required_cap, started, move |b| {
+                    .run_blocking_checked("volume_set", req, started, move |b| {
                         b.volume_set(&target, level_0_to_1000)
                     })
                     .await?;
@@ -732,7 +724,7 @@ impl<B: OsBackend> AgentExecutor<B> {
             }
             PreparedCommand::VolumeStep { target, delta } => {
                 let state = self
-                    .run_blocking_checked("volume_step", required_cap, started, move |b| {
+                    .run_blocking_checked("volume_step", req, started, move |b| {
                         b.volume_step(&target, delta)
                     })
                     .await?;
@@ -742,7 +734,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                 let (scalar, muted) = self
                     .run_blocking_checked(
                         "get_master_volume",
-                        required_cap,
+                        req,
                         started,
                         OsBackend::get_master_volume,
                     )
@@ -758,31 +750,40 @@ impl<B: OsBackend> AgentExecutor<B> {
                     muted: Some(muted),
                 }))
             }
+            PreparedCommand::GetNowPlaying => {
+                let mut info = self
+                    .run_blocking_checked(
+                        "get_now_playing",
+                        req,
+                        started,
+                        OsBackend::get_now_playing,
+                    )
+                    .await?;
+                if let Some(ref mut np) = info
+                    && np
+                        .thumbnail_bytes
+                        .as_ref()
+                        .is_some_and(|b| b.len() > crate::actions::MAX_NOW_PLAYING_THUMBNAIL_BYTES)
+                {
+                    np.thumbnail_bytes = None;
+                }
+                Ok(AgentResponse::NowPlaying(info))
+            }
             PreparedCommand::GetStats => {
                 let stats = self
-                    .run_blocking_checked(
-                        "collect_stats",
-                        required_cap,
-                        started,
-                        OsBackend::collect_stats,
-                    )
+                    .run_blocking_checked("collect_stats", req, started, OsBackend::collect_stats)
                     .await?;
                 Ok(AgentResponse::Stats(stats))
             }
             PreparedCommand::GetIdleMs => {
                 let idle = self
-                    .run_blocking_checked("idle_ms", required_cap, started, OsBackend::idle_ms)
+                    .run_blocking_checked("idle_ms", req, started, OsBackend::idle_ms)
                     .await?;
                 Ok(AgentResponse::IdleMs(idle))
             }
             PreparedCommand::GetForegroundApp => {
                 let info = self
-                    .run_blocking_checked(
-                        "foreground_app",
-                        required_cap,
-                        started,
-                        OsBackend::foreground_app,
-                    )
+                    .run_blocking_checked("foreground_app", req, started, OsBackend::foreground_app)
                     .await?;
                 Ok(AgentResponse::ForegroundApp(info))
             }
@@ -795,7 +796,7 @@ impl<B: OsBackend> AgentExecutor<B> {
     async fn execute_tap(
         &self,
         session_id: u64,
-        required_cap: Capability,
+        req: PolicyRequirement,
         keys: Vec<KeyCode>,
         started: Arc<AtomicBool>,
     ) -> Result<(), AgentError> {
@@ -816,7 +817,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                     reason: "hotkey tap cancelled before execution".to_owned(),
                 });
             }
-            check_policy_and_lock_sync(&policy_lock, &*backend, required_cap)?;
+            check_policy_and_lock_sync(&policy_lock, &*backend, req)?;
 
             let resolved_keys: Vec<KeyCode> = keys
                 .iter()
@@ -881,7 +882,7 @@ impl<B: OsBackend> AgentExecutor<B> {
     async fn execute_hold(
         &self,
         session_id: u64,
-        required_cap: Capability,
+        req: PolicyRequirement,
         lease_id: Uuid,
         keys: Vec<KeyCode>,
         ttl: Option<Duration>,
@@ -902,7 +903,7 @@ impl<B: OsBackend> AgentExecutor<B> {
                     reason: "key hold cancelled before execution".to_owned(),
                 });
             }
-            check_policy_and_lock_sync(&policy_lock, &*backend, required_cap)?;
+            check_policy_and_lock_sync(&policy_lock, &*backend, req)?;
 
             // Resolve foreground layout scancode ONCE before acquiring the lease so
             // `key_down` and `key_up` target the exact same physical key even if the user
@@ -980,14 +981,12 @@ impl<B: OsBackend> AgentExecutor<B> {
 fn check_policy_and_lock_sync<B: OsBackend>(
     policy_lock: &RwLock<CapabilityPolicy>,
     backend: &B,
-    required_cap: Capability,
+    req: PolicyRequirement,
 ) -> Result<(), AgentError> {
     let (enabled, block_when_locked) = policy_lock.read().map_or((false, true), |guard| {
-        (
-            guard.is_enabled(required_cap),
-            guard.block_input_when_locked,
-        )
+        (req.is_enabled(&guard), guard.block_input_when_locked)
     });
+    let required_cap = req.primary_capability();
     if !enabled {
         return Err(AgentError::PermissionDenied {
             capability: required_cap,
@@ -995,7 +994,7 @@ fn check_policy_and_lock_sync<B: OsBackend>(
         });
     }
     if block_when_locked
-        && required_cap.requires_unlocked_desktop()
+        && req.requires_unlocked_desktop()
         && backend.is_desktop_locked().unwrap_or(true)
     {
         return Err(AgentError::PermissionDenied {
@@ -1213,9 +1212,39 @@ enum PreparedCommand {
         delta: i16,
     },
     GetMasterVolume,
+    GetNowPlaying,
     GetStats,
     GetIdleMs,
     GetForegroundApp,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PolicyRequirement {
+    Single(Capability),
+    NowPlayingRead,
+}
+
+impl PolicyRequirement {
+    const fn is_enabled(self, policy: &CapabilityPolicy) -> bool {
+        match self {
+            Self::Single(cap) => policy.is_enabled(cap),
+            Self::NowPlayingRead => policy.media_control || policy.window_metadata,
+        }
+    }
+
+    const fn requires_unlocked_desktop(self) -> bool {
+        match self {
+            Self::Single(cap) => cap.requires_unlocked_desktop(),
+            Self::NowPlayingRead => true,
+        }
+    }
+
+    const fn primary_capability(self) -> Capability {
+        match self {
+            Self::Single(cap) => cap,
+            Self::NowPlayingRead => Capability::MediaControl,
+        }
+    }
 }
 
 impl PreparedCommand {
@@ -1238,25 +1267,26 @@ impl PreparedCommand {
     }
 }
 
-const fn required_capability(cmd: &AgentCommand) -> Capability {
+const fn policy_requirement(cmd: &AgentCommand) -> PolicyRequirement {
     match cmd {
         AgentCommand::Hotkey { .. }
         | AgentCommand::KeyHold { .. }
         | AgentCommand::KeyRelease { .. }
-        | AgentCommand::ReleaseAll => Capability::ArbitraryKeyboard,
-        AgentCommand::NamedHotkey { .. } => Capability::NamedHotkeys,
-        AgentCommand::TypeText { .. } => Capability::ArbitraryText,
-        AgentCommand::LaunchApp { .. } => Capability::ApprovedAppLaunch,
-        AgentCommand::RunProcess { .. } => Capability::ArbitraryProcess,
-        AgentCommand::RunShell { .. } => Capability::ShellExecution,
-        AgentCommand::Media(_) => Capability::MediaControl,
+        | AgentCommand::ReleaseAll => PolicyRequirement::Single(Capability::ArbitraryKeyboard),
+        AgentCommand::NamedHotkey { .. } => PolicyRequirement::Single(Capability::NamedHotkeys),
+        AgentCommand::TypeText { .. } => PolicyRequirement::Single(Capability::ArbitraryText),
+        AgentCommand::LaunchApp { .. } => PolicyRequirement::Single(Capability::ApprovedAppLaunch),
+        AgentCommand::RunProcess { .. } => PolicyRequirement::Single(Capability::ArbitraryProcess),
+        AgentCommand::RunShell { .. } => PolicyRequirement::Single(Capability::ShellExecution),
+        AgentCommand::Media(_) => PolicyRequirement::Single(Capability::MediaControl),
         AgentCommand::VolumeSet { .. } | AgentCommand::VolumeStep { .. } => {
-            Capability::VolumeControl
+            PolicyRequirement::Single(Capability::VolumeControl)
         }
         AgentCommand::GetMasterVolume | AgentCommand::GetStats | AgentCommand::GetIdleMs => {
-            Capability::HealthTelemetry
+            PolicyRequirement::Single(Capability::HealthTelemetry)
         }
-        AgentCommand::GetForegroundApp => Capability::WindowMetadata,
+        AgentCommand::GetNowPlaying => PolicyRequirement::NowPlayingRead,
+        AgentCommand::GetForegroundApp => PolicyRequirement::Single(Capability::WindowMetadata),
     }
 }
 

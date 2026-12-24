@@ -970,7 +970,9 @@ void test_board_profile_constants() noexcept {
     CHECK(b::kBounceBufferTotalBytes == 61440u);   // 30 KiB x 2 = 60 KiB internal DMA SRAM
     CHECK(b::kSingleFbBytes == 1'228'800u);        // ~1.17 MiB PSRAM
     CHECK(b::kDoubleFbBytes == 2'457'600u);        // ~2.34 MiB PSRAM
-    CHECK(b::kLcdPclkDefaultHz == 16'000'000u);    // Safer 18.32 Hz Phase 0B default baseline
+    CHECK(b::kLcdPclkConservativeHz == 16'000'000u);
+    CHECK(b::kLcdPclkSnappyHz == 20'000'000u);
+    CHECK(b::kLcdPclkDefaultHz == 20'000'000u);    // 22.90 Hz snappy interactive default
     CHECK(b::kHardwareVerifiedPhase0A == true);
     CHECK(b::kPinI2cSda == 8 && b::kPinI2cScl == 9);
     CHECK(b::kPinTpIrq == 4);
@@ -1246,6 +1248,7 @@ void test_scene_store() noexcept {
     CHECK(rx.has_active_scene() && rx.active_revision() == 1u);
     CHECK(cyd::ct_eq_32(rx.active_sha256(), digest));
     CHECK(rx.active_scene() != nullptr && rx.active_scene()->tabs.size() == 1u);
+    CHECK(!rx.active_scene()->active_tab_index.has_value());
     CHECK(rx.active_scene()->tabs[0].widgets.size() == 3u);
     const cyd::WireWidget* found_slider = rx.active_scene()->find_widget("slider_vol");
     CHECK(found_slider != nullptr && found_slider->initial_value == 500 &&
@@ -1334,6 +1337,120 @@ void test_scene_store() noexcept {
         patch.base_rev = 99u;
         CHECK(rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::StaleRevision);
         CHECK(applied == 0u);
+    }
+
+    // WireSceneDocument optional key 6 (active_tab_index) & WidgetPatch optional key 3 (active_tab_id)
+    {
+        // Build 2-tab scene with active_tab_index = 1
+        cyd::WireTab tab2{};
+        CHECK(tab2.id.assign("media"));
+        CHECK(tab2.title.assign("Media"));
+        tab2.cols = 4u;
+        tab2.rows = 3u;
+        cyd::WireWidget w_play{};
+        CHECK(w_play.id.assign("btn_play"));
+        w_play.kind     = cyd::WireWidgetKind::Button;
+        w_play.col      = 0u;
+        w_play.row      = 0u;
+        w_play.col_span = 2u;
+        w_play.row_span = 1u;
+        CHECK(w_play.label.assign("Play"));
+        w_play.bg_rgb   = 0x0F172Au;
+        w_play.fg_rgb   = 0xF8FAFCu;
+        CHECK(tab2.widgets.push_back(w_play));
+
+        doc_src.revision         = 4u;
+        doc_src.active_tab_index = uint8_t{1};
+        CHECK(doc_src.tabs.push_back(tab2));
+
+        size_t len4 = 0;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len4) == cyd::CborError::Ok);
+        static cyd::WireSceneDocument decoded4{};
+        CHECK(cyd::decode_wire_scene_document(std::span<const uint8_t>(encoded.data(), len4),
+                                              decoded4) == cyd::CborError::Ok);
+        CHECK(decoded4.tabs.size() == 2u);
+        CHECK(decoded4.active_tab_index.has_value() && *decoded4.active_tab_index == 1u);
+        CHECK(decoded4.find_tab_index("main") == std::optional<uint8_t>{uint8_t{0}});
+        CHECK(decoded4.find_tab_index("media") == std::optional<uint8_t>{uint8_t{1}});
+        CHECK(!decoded4.find_tab_index("missing").has_value());
+
+        // Commit rev 4 into receiver
+        const auto sha4 = cyd::sha256(std::span<const uint8_t>(encoded.data(), len4));
+        CHECK(rx.on_scene_begin(cyd::SceneBegin{4u, static_cast<uint32_t>(len4), sha4}) ==
+              cyd::SceneResult::Ok);
+        chunk        = cyd::SceneChunk{};
+        chunk.rev    = 4u;
+        chunk.offset = 0u;
+        CHECK(chunk.data.assign(std::span<const uint8_t>(encoded.data(), len4)));
+        CHECK(rx.on_scene_chunk(chunk) == cyd::SceneResult::Ok);
+        CHECK(rx.on_scene_commit(cyd::SceneCommit{4u}) == cyd::SceneResult::Ok);
+        CHECK(rx.active_scene()->active_tab_index == std::optional<uint8_t>{uint8_t{1}});
+
+        // Out-of-range active_tab_index (2 on 2-tab doc) rejected on encode AND decode
+        doc_src.active_tab_index = uint8_t{2};
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len4) == cyd::CborError::OutOfRange);
+
+        // Hand-craft CBOR with key 6 = 2 (out of range for 1-tab doc) placed BEFORE key 5
+        {
+            cyd::CborWriter w(encoded, cyd::kMaxSceneBytes);
+            CHECK(w.write_map_header(7) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_uint(5) == cyd::CborError::Ok);
+            CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(1024) == cyd::CborError::Ok);
+            CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(600) == cyd::CborError::Ok);
+            CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_uint(500) == cyd::CborError::Ok);
+            CHECK(w.write_uint(6) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(5) == cyd::CborError::Ok && w.write_array_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_map_header(5) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("only") == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_text("Only") == cyd::CborError::Ok);
+            CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(2) == cyd::CborError::Ok);
+            CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(2) == cyd::CborError::Ok);
+            CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_array_header(0) == cyd::CborError::Ok);
+            CHECK(cyd::decode_wire_scene_document(w.written(), decoded4) == cyd::CborError::OutOfRange);
+        }
+
+        // WidgetPatch with empty deltas + optional key 3 (active_tab_id = "main")
+        static std::array<uint8_t, cyd::kMaxCborPayload> wp_buf{};
+        static cyd::WidgetPatch wp_src{};
+        static cyd::WidgetPatch wp_dec{};
+        wp_src.reset();
+        wp_src.base_rev      = 4u;
+        wp_src.patch_seq     = 10u;
+        wp_src.active_tab_id = cyd::FixedString<cyd::kMaxWidgetIdLen>::from_truncated("main");
+
+        size_t wp_len = 0;
+        CHECK(cyd::encode_envelope({10u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                                   wp_src, wp_buf, wp_len) == cyd::CborError::Ok);
+        cyd::EnvelopeView env{};
+        CHECK(cyd::decode_envelope(std::span<const uint8_t>(wp_buf.data(), wp_len), env) ==
+              cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, wp_dec, 1u) == cyd::CborError::Ok);
+        CHECK(wp_dec.base_rev == 4u && wp_dec.patch_seq == 10u && wp_dec.deltas.empty());
+        CHECK(wp_dec.active_tab_id.has_value() && wp_dec.active_tab_id->view() == "main");
+
+        size_t applied = 99u;
+        std::optional<uint8_t> switched_tab{};
+        CHECK(rx.apply_widget_patch(wp_dec, &applied, &switched_tab) == cyd::SceneResult::Ok);
+        CHECK(applied == 0u);
+        CHECK(switched_tab == std::optional<uint8_t>{uint8_t{0}});
+        CHECK(rx.active_scene()->active_tab_index == std::optional<uint8_t>{uint8_t{0}});
+
+        // WidgetPatch WITHOUT key 3 stays backwards compatible (active_tab_id == nullopt)
+        wp_src.reset();
+        wp_src.base_rev  = 4u;
+        wp_src.patch_seq = 11u;
+        CHECK(cyd::encode_envelope({11u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                                   wp_src, wp_buf, wp_len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope(std::span<const uint8_t>(wp_buf.data(), wp_len), env) ==
+              cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, wp_dec, 1u) == cyd::CborError::Ok);
+        CHECK(!wp_dec.active_tab_id.has_value());
+
+        // Empty active_tab_id ("") rejected with InvalidLength
+        wp_src.active_tab_id.emplace();
+        CHECK(cyd::encode_envelope({12u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                                   wp_src, wp_buf, wp_len) == cyd::CborError::InvalidLength);
     }
 }
 

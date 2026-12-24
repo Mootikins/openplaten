@@ -18,10 +18,13 @@ pub mod ws_deck;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use cyd_agent::{AgentCommand, AgentResponse};
-use cyd_protocol::{ActiveTransport, WidgetDelta};
+use cyd_agent::{ActionContext, AgentCommand, AgentResponse};
+use cyd_assets::ResizeMode;
+use cyd_protocol::{ActiveTransport, AssetFormat, AssetTarget, MAX_LABEL_LEN, WidgetDelta};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -89,13 +92,22 @@ pub use ws_deck::{
 /// Default polling interval for the USB serial candidate scanner.
 pub const USB_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Default interval for pushing live host CPU/RAM telemetry & bidirectional volume `WidgetPatch`
-/// updates to connected decks.
+/// Default interval for pushing live host CPU/RAM telemetry `WidgetPatch` updates to
+/// connected decks.
 pub const DEFAULT_TELEMETRY_PATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Fast polling interval for change-only bidirectional Windows/OS master volume & mute sync.
+pub const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Polling interval for OS SMTC Now Playing metadata & album art updates.
+pub const NOW_PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Window after a user drags a master volume slider during which telemetry polling skips
 /// patching the slider so the Hub never fights the user's finger.
-pub const VOLUME_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(1500);
+pub const VOLUME_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(600);
+
+/// Target width/height (in pixels) for transcoded SMTC album art thumbnails (`96×96` RGB565).
+const ALBUM_ART_DIM: u16 = 96;
 
 /// Hardcoded insecure PSK used ONLY when `--dev-bench-device <id>` is explicitly passed
 /// for local hardware bench bring-up (never enabled by default).
@@ -130,186 +142,481 @@ pub async fn serve_control_api_with_web_dir(
         .await
 }
 
-/// Spawn a lightweight background loop that queries `AgentCommand::GetStats` and
-/// `AgentCommand::GetMasterVolume` on the active target every `interval`, pushing coalesced
-/// `gauge_cpu` / `gauge_ram` and change-only bidirectional `vol_master` (plus any scene master
-/// volume slider) / `btn_mute` [`cyd_protocol::WidgetPatch`] updates to every connected deck.
+/// All-zero 16-byte `img_hash16` sentinel telling firmware to clear cached album art on a widget.
+const CLEAR_IMG_HASH16: [u8; 16] = [0u8; 16];
+
+#[derive(Debug, Default)]
+struct TelemetrySyncCache {
+    vol_permille: Option<i32>,
+    muted: Option<bool>,
+    target_id: Option<String>,
+    scene_rev: Option<u64>,
+    applied_sessions: Vec<(u64, Option<u64>)>,
+}
+
+impl TelemetrySyncCache {
+    fn sync_session_context(
+        &mut self,
+        current_applied_sessions: Vec<(u64, Option<u64>)>,
+        target_id: &str,
+        scene_rev: u64,
+    ) {
+        if current_applied_sessions != self.applied_sessions
+            || self.target_id.as_deref() != Some(target_id)
+            || self.scene_rev != Some(scene_rev)
+        {
+            self.vol_permille = None;
+            self.muted = None;
+            self.target_id = Some(target_id.to_owned());
+            self.scene_rev = Some(scene_rev);
+            self.applied_sessions = current_applied_sessions;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NowPlayingSyncCache {
+    now_playing_key: Option<(String, String, bool, Option<[u8; 32]>)>,
+    had_album_art: bool,
+    thumb_sha256: Option<[u8; 32]>,
+    thumb_hash16: Option<[u8; 16]>,
+    target_id: Option<String>,
+    scene_rev: Option<u64>,
+    applied_sessions: Vec<(u64, Option<u64>)>,
+}
+
+impl NowPlayingSyncCache {
+    fn sync_session_context(
+        &mut self,
+        current_applied_sessions: Vec<(u64, Option<u64>)>,
+        target_id: &str,
+        scene_rev: u64,
+    ) {
+        if current_applied_sessions != self.applied_sessions
+            || self.target_id.as_deref() != Some(target_id)
+            || self.scene_rev != Some(scene_rev)
+        {
+            self.now_playing_key = None;
+            self.target_id = Some(target_id.to_owned());
+            self.scene_rev = Some(scene_rev);
+            self.applied_sessions = current_applied_sessions;
+        }
+    }
+}
+
+/// RAII single-flight guard ensuring `smtc_in_flight` resets even on panic or cancellation.
+struct SingleFlightGuard(Arc<AtomicBool>);
+
+impl Drop for SingleFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn resolve_telemetry_context(
+    state: &HubState,
+    cache: &mut TelemetrySyncCache,
+) -> Option<(Arc<SceneDocument>, ActionContext)> {
+    let current_applied_sessions = state.active_applied_sessions();
+    if current_applied_sessions.is_empty() {
+        cache.applied_sessions.clear();
+        return None;
+    }
+    let scene_doc = state.scene_snapshot();
+    let scene_rev = scene_doc.revision;
+    let deadline = Some(SystemTime::now() + Duration::from_secs(2));
+    let ctx = state
+        .targets()
+        .resolve_action_context("hub-telemetry", scene_rev, None, deadline)
+        .ok()?;
+    cache.sync_session_context(current_applied_sessions, &ctx.target_id, scene_rev);
+    Some((scene_doc, ctx))
+}
+
+fn sanitize_media_text(raw: &str, max_bytes: usize) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if cleaned.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+    }
+    cleaned
+}
+
+fn empty_widget_delta(widget_id: String) -> WidgetDelta {
+    WidgetDelta {
+        widget_id,
+        label: None,
+        sublabel: None,
+        bg_rgb: None,
+        fg_rgb: None,
+        value: None,
+        sparkline_push: None,
+        img_hash16: None,
+        active: None,
+        visible: None,
+        enabled: None,
+    }
+}
+
+async fn poll_and_push_stats(state: &HubState, ctx: &ActionContext) {
+    let Ok(AgentResponse::Stats(host_stats)) =
+        state.targets().dispatch(ctx, AgentCommand::GetStats).await
+    else {
+        return;
+    };
+
+    let cpu_pct = if host_stats.cpu_usage_percent.is_finite() {
+        host_stats.cpu_usage_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let cpu_val = (cpu_pct * 10.0).round() as i32;
+
+    let (ram_val, ram_sub) = if host_stats.memory_total_bytes > 0 {
+        let used_u128 = u128::from(host_stats.memory_used_bytes);
+        let total_u128 = u128::from(host_stats.memory_total_bytes);
+        let permille = (used_u128.saturating_mul(1000) + (total_u128 / 2))
+            .checked_div(total_u128)
+            .unwrap_or(0)
+            .min(1000);
+        let ram_val = i32::try_from(permille).unwrap_or(1000);
+        let ram_pct = (ram_val + 5) / 10;
+        (ram_val, format!("{ram_pct}%"))
+    } else {
+        (0, "0%".to_owned())
+    };
+
+    let mut cpu_delta = empty_widget_delta("gauge_cpu".to_owned());
+    cpu_delta.sublabel = Some(format!("{cpu_pct:.0}%"));
+    cpu_delta.value = Some(cpu_val.clamp(0, 1000));
+
+    let mut ram_delta = empty_widget_delta("gauge_ram".to_owned());
+    ram_delta.sublabel = Some(ram_sub);
+    ram_delta.value = Some(ram_val.clamp(0, 1000));
+
+    let _ = state.broadcast_widget_patch(&[cpu_delta, ram_delta]);
+}
+
+async fn poll_and_push_volume(
+    state: &HubState,
+    scene_doc: &SceneDocument,
+    ctx: &ActionContext,
+    cache: &mut TelemetrySyncCache,
+) {
+    let Ok(AgentResponse::Volume(vol)) = state
+        .targets()
+        .dispatch(ctx, AgentCommand::GetMasterVolume)
+        .await
+    else {
+        return;
+    };
+
+    let mut vol_deltas: Vec<WidgetDelta> = Vec::new();
+
+    if let Some(level) = vol.level_0_to_1000 {
+        let val = i32::from(level.min(1000));
+        if state.master_volume_recently_dragged(VOLUME_DRAG_SUPPRESS_WINDOW) {
+            // Clear cached level so the very first tick after the drag window
+            // always reconciles failed/reverted drags back to OS truth.
+            cache.vol_permille = None;
+        } else if cache.vol_permille != Some(val) {
+            let pct = (val + 5) / 10;
+            let sublabel = format!("{pct}%");
+            for widget_id in scene_doc.master_volume_widget_ids() {
+                let mut delta = empty_widget_delta(widget_id);
+                delta.sublabel = Some(sublabel.clone());
+                delta.value = Some(val);
+                vol_deltas.push(delta);
+            }
+            cache.vol_permille = Some(val);
+        }
+    }
+
+    if let Some(muted) = vol.muted
+        && cache.muted != Some(muted)
+    {
+        let mut mute_delta = empty_widget_delta("btn_mute".to_owned());
+        mute_delta.active = Some(muted);
+        vol_deltas.push(mute_delta);
+        if scene_doc.has_widget("btn_util_mute") {
+            let mut util_mute = empty_widget_delta("btn_util_mute".to_owned());
+            util_mute.active = Some(muted);
+            vol_deltas.push(util_mute);
+        }
+        cache.muted = Some(muted);
+    }
+
+    if !vol_deltas.is_empty() {
+        let _ = state.broadcast_widget_patch(&vol_deltas);
+    }
+}
+
+async fn transcode_album_art_cached(
+    state: &Arc<HubState>,
+    thumb_bytes: Vec<u8>,
+    thumb_sha256: [u8; 32],
+    cache: &mut NowPlayingSyncCache,
+) -> Option<[u8; 16]> {
+    if cache.thumb_sha256 == Some(thumb_sha256)
+        && let Some(hash16) = cache.thumb_hash16
+        && state.assets().get_by_hash16(&hash16).is_some()
+    {
+        return Some(hash16);
+    }
+
+    let Ok(_permit) = state.acquire_transcode_permit().await else {
+        return None;
+    };
+    let assets = Arc::clone(state.assets());
+    let ingested = tokio::task::spawn_blocking(move || {
+        assets.ingest(
+            &thumb_bytes,
+            &IngestAssetOptions {
+                max_width: ALBUM_ART_DIM,
+                max_height: ALBUM_ART_DIM,
+                mime: None,
+                format: Some(AssetFormat::Rgb565),
+                target: AssetTarget::Psram,
+                resize_mode: ResizeMode::Cover,
+            },
+        )
+    })
+    .await;
+
+    match ingested {
+        Ok(Ok(meta)) => {
+            if let Ok(hash16) = parse_hash16_hex(&meta.hash16_hex) {
+                cache.thumb_sha256 = Some(thumb_sha256);
+                cache.thumb_hash16 = Some(hash16);
+                return Some(hash16);
+            }
+            None
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "SMTC album art transcode skipped");
+            None
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "SMTC album art blocking task failed");
+            None
+        }
+    }
+}
+
+fn build_now_playing_deltas(
+    scene_doc: &SceneDocument,
+    media_ids: Vec<String>,
+    title: &str,
+    artist: &str,
+    img_hash16: Option<[u8; 16]>,
+    is_playing: bool,
+) -> Vec<WidgetDelta> {
+    let mut deltas = Vec::with_capacity(media_ids.len() + 1);
+    for widget_id in media_ids {
+        let mut card = empty_widget_delta(widget_id);
+        card.label = Some(title.to_owned());
+        card.sublabel = Some(artist.to_owned());
+        card.img_hash16 = img_hash16;
+        card.active = Some(is_playing);
+        deltas.push(card);
+    }
+    if scene_doc.has_widget("btn_play_pause") {
+        let mut play_btn = empty_widget_delta("btn_play_pause".to_owned());
+        play_btn.active = Some(is_playing);
+        deltas.push(play_btn);
+    }
+    deltas
+}
+
+async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlayingSyncCache) {
+    let current_applied_sessions = state.active_applied_sessions();
+    if current_applied_sessions.is_empty() {
+        cache.applied_sessions.clear();
+        return;
+    }
+    let scene_doc = state.scene_snapshot();
+    let media_ids = scene_doc.media_card_widget_ids();
+    if media_ids.is_empty() {
+        return;
+    }
+    let scene_rev = scene_doc.revision;
+    let deadline = Some(SystemTime::now() + Duration::from_secs(2));
+    let Ok(ctx) =
+        state
+            .targets()
+            .resolve_action_context("hub-telemetry", scene_rev, None, deadline)
+    else {
+        return;
+    };
+    cache.sync_session_context(current_applied_sessions, &ctx.target_id, scene_rev);
+
+    let Ok(AgentResponse::NowPlaying(maybe_np)) = state
+        .targets()
+        .dispatch(&ctx, AgentCommand::GetNowPlaying)
+        .await
+    else {
+        return;
+    };
+
+    match maybe_np {
+        Some(np) => {
+            let raw_title = sanitize_media_text(&np.title, MAX_LABEL_LEN);
+            let title = if raw_title.is_empty() {
+                "Now Playing".to_owned()
+            } else {
+                raw_title
+            };
+            let raw_artist = sanitize_media_text(&np.artist, MAX_LABEL_LEN);
+            let artist = if raw_artist.is_empty() {
+                let raw_album = sanitize_media_text(&np.album, MAX_LABEL_LEN);
+                if raw_album.is_empty() {
+                    "Windows Media".to_owned()
+                } else {
+                    raw_album
+                }
+            } else {
+                raw_artist
+            };
+
+            let thumb_bytes = np.thumbnail_bytes.filter(|b| !b.is_empty());
+            let thumb_sha256 = thumb_bytes
+                .as_ref()
+                .map(|b| -> [u8; 32] { Sha256::digest(b).into() });
+
+            let key = (title.clone(), artist.clone(), np.is_playing, thumb_sha256);
+            if cache.now_playing_key.as_ref() == Some(&key) {
+                return;
+            }
+
+            let transcoded_hash16 = match (thumb_bytes, thumb_sha256) {
+                (Some(bytes), Some(digest)) => {
+                    transcode_album_art_cached(state, bytes, digest, cache).await
+                }
+                _ => None,
+            };
+
+            let art_transcode_failed = thumb_sha256.is_some() && transcoded_hash16.is_none();
+            let img_hash16 = match transcoded_hash16 {
+                Some(h) => {
+                    cache.had_album_art = true;
+                    Some(h)
+                }
+                None if cache.had_album_art => {
+                    cache.had_album_art = false;
+                    Some(CLEAR_IMG_HASH16)
+                }
+                None => None,
+            };
+
+            let deltas = build_now_playing_deltas(
+                &scene_doc,
+                media_ids,
+                &title,
+                &artist,
+                img_hash16,
+                np.is_playing,
+            );
+            let _ = state.broadcast_widget_patch(&deltas);
+            cache.now_playing_key = (!art_transcode_failed).then_some(key);
+        }
+        None => {
+            if cache.now_playing_key.take().is_some() {
+                cache.had_album_art = false;
+                let deltas = build_now_playing_deltas(
+                    &scene_doc,
+                    media_ids,
+                    "Nothing Playing",
+                    "Windows Media",
+                    Some(CLEAR_IMG_HASH16),
+                    false,
+                );
+                let _ = state.broadcast_widget_patch(&deltas);
+            }
+        }
+    }
+}
+
+/// Spawn a lightweight background loop that pushes:
+/// - Host CPU/RAM telemetry (`AgentCommand::GetStats`) every `interval` (default `2000 ms`),
+/// - Fast change-only bidirectional master volume & mute sync (`AgentCommand::GetMasterVolume`)
+///   every [`VOLUME_POLL_INTERVAL`] (`250 ms`) with [`VOLUME_DRAG_SUPPRESS_WINDOW`] (`600 ms`)
+///   drag suppression, and
+/// - Non-stalling Windows SMTC Now Playing + SHA-256-cached `96×96` RGB565 album art
+///   (`AgentCommand::GetNowPlaying`) every [`NOW_PLAYING_POLL_INTERVAL`] (`1500 ms`) in a
+///   single-flight spawned task so slow SMTC queries never delay the 250 ms volume ticker.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn spawn_telemetry_patch_loop(
     state: Arc<HubState>,
     interval: Duration,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let poll_every = interval.max(Duration::from_millis(50));
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(poll_every);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // skip immediate tick at t=0
+    let stats_every = interval.max(Duration::from_millis(50));
+    let vol_every = VOLUME_POLL_INTERVAL.min(stats_every);
+    let media_every = if stats_every < NOW_PLAYING_POLL_INTERVAL {
+        (stats_every.saturating_mul(2)).max(Duration::from_millis(100))
+    } else {
+        NOW_PLAYING_POLL_INTERVAL
+    };
 
-        let mut last_vol_permille: Option<i32> = None;
-        let mut last_muted: Option<bool> = None;
-        let mut last_target_id: Option<String> = None;
-        let mut last_scene_rev: Option<u64> = None;
-        let mut last_applied_sessions: Vec<(u64, Option<u64>)> = Vec::new();
+    tokio::spawn(async move {
+        let mut stats_ticker = tokio::time::interval(stats_every);
+        stats_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        stats_ticker.tick().await; // skip immediate tick at t=0
+
+        let mut vol_ticker = tokio::time::interval(vol_every);
+        vol_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        vol_ticker.tick().await; // skip immediate tick at t=0
+
+        let mut media_ticker = tokio::time::interval(media_every);
+        media_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        media_ticker.tick().await; // skip immediate tick at t=0
+
+        let mut cache = TelemetrySyncCache::default();
+        let smtc_cache = Arc::new(tokio::sync::Mutex::new(NowPlayingSyncCache::default()));
+        let smtc_in_flight = Arc::new(AtomicBool::new(false));
 
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    let current_applied_sessions = state.active_applied_sessions();
-                    if current_applied_sessions.is_empty() {
-                        last_applied_sessions.clear();
-                        continue;
+                _ = stats_ticker.tick() => {
+                    if let Some((_scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
+                        poll_and_push_stats(&state, &ctx).await;
                     }
-                    let scene_doc = state.scene_snapshot();
-                    let scene_rev = scene_doc.revision;
-                    let deadline = Some(SystemTime::now() + Duration::from_secs(2));
-                    let Ok(ctx) = state.targets().resolve_action_context(
-                        "hub-telemetry",
-                        scene_rev,
-                        None,
-                        deadline,
-                    ) else {
-                        continue;
-                    };
-
-                    if current_applied_sessions != last_applied_sessions
-                        || last_target_id.as_deref() != Some(ctx.target_id.as_str())
-                        || last_scene_rev != Some(scene_rev)
-                    {
-                        last_vol_permille = None;
-                        last_muted = None;
-                        last_target_id = Some(ctx.target_id.clone());
-                        last_scene_rev = Some(scene_rev);
-                        last_applied_sessions = current_applied_sessions;
+                }
+                _ = vol_ticker.tick() => {
+                    if let Some((scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
+                        poll_and_push_volume(&state, &scene_doc, &ctx, &mut cache).await;
                     }
-
-                    if let Ok(AgentResponse::Stats(stats)) =
-                        state.targets().dispatch(&ctx, AgentCommand::GetStats).await
+                }
+                _ = media_ticker.tick() => {
+                    if smtc_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
                     {
-                        let cpu_pct = if stats.cpu_usage_percent.is_finite() {
-                            stats.cpu_usage_percent.clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        let cpu_val = (cpu_pct * 10.0).round() as i32;
-
-                        let (ram_val, ram_sub) = if stats.memory_total_bytes > 0 {
-                            let used_u128 = u128::from(stats.memory_used_bytes);
-                            let total_u128 = u128::from(stats.memory_total_bytes);
-                            let permille = (used_u128.saturating_mul(1000) + (total_u128 / 2))
-                                .checked_div(total_u128)
-                                .unwrap_or(0)
-                                .min(1000);
-                            let ram_val = i32::try_from(permille).unwrap_or(1000);
-                            let used_gb = f64::from(
-                                u32::try_from(stats.memory_used_bytes / (1024 * 1024))
-                                    .unwrap_or(u32::MAX),
-                            ) / 1024.0;
-                            let total_gb = f64::from(
-                                u32::try_from(stats.memory_total_bytes / (1024 * 1024))
-                                    .unwrap_or(u32::MAX),
-                            ) / 1024.0;
-                            (ram_val, format!("{used_gb:.1}/{total_gb:.0} GB"))
-                        } else {
-                            (0, "0/0 GB".to_owned())
-                        };
-
-                        let deltas = [
-                            WidgetDelta {
-                                widget_id: "gauge_cpu".to_owned(),
-                                label: None,
-                                sublabel: Some(format!("{cpu_pct:.0}%")),
-                                bg_rgb: None,
-                                fg_rgb: None,
-                                value: Some(cpu_val.clamp(0, 1000)),
-                                sparkline_push: None,
-                                img_hash16: None,
-                                active: None,
-                                visible: None,
-                                enabled: None,
-                            },
-                            WidgetDelta {
-                                widget_id: "gauge_ram".to_owned(),
-                                label: None,
-                                sublabel: Some(ram_sub),
-                                bg_rgb: None,
-                                fg_rgb: None,
-                                value: Some(ram_val.clamp(0, 1000)),
-                                sparkline_push: None,
-                                img_hash16: None,
-                                active: None,
-                                visible: None,
-                                enabled: None,
-                            },
-                        ];
-                        let _ = state.broadcast_widget_patch(&deltas);
-                    }
-
-                    // Bidirectional master volume & mute sync (change-only + 1.5s drag suppression).
-                    if let Ok(AgentResponse::Volume(vol)) = state
-                        .targets()
-                        .dispatch(&ctx, AgentCommand::GetMasterVolume)
-                        .await
-                    {
-                        let mut vol_deltas: Vec<WidgetDelta> = Vec::new();
-
-                        if let Some(level) = vol.level_0_to_1000 {
-                            let val = i32::from(level.min(1000));
-                            if state.master_volume_recently_dragged(VOLUME_DRAG_SUPPRESS_WINDOW) {
-                                // Clear cached level so the very first tick after the 1.5s window
-                                // always reconciles failed/reverted drags back to OS truth.
-                                last_vol_permille = None;
-                            } else if last_vol_permille != Some(val) {
-                                let pct = (val + 5) / 10;
-                                let sublabel = format!("{pct}%");
-                                let mut slider_ids = scene_doc.master_volume_widget_ids();
-                                if !slider_ids.iter().any(|id| id == "vol_master") {
-                                    slider_ids.insert(0, "vol_master".to_owned());
-                                }
-                                for widget_id in slider_ids {
-                                    vol_deltas.push(WidgetDelta {
-                                        widget_id,
-                                        label: None,
-                                        sublabel: Some(sublabel.clone()),
-                                        bg_rgb: None,
-                                        fg_rgb: None,
-                                        value: Some(val),
-                                        sparkline_push: None,
-                                        img_hash16: None,
-                                        active: None,
-                                        visible: None,
-                                        enabled: None,
-                                    });
-                                }
-                                last_vol_permille = Some(val);
+                        let guard = SingleFlightGuard(Arc::clone(&smtc_in_flight));
+                        let smtc_state = Arc::clone(&state);
+                        let smtc_cache_clone = Arc::clone(&smtc_cache);
+                        let smtc_cancel = cancel.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            tokio::select! {
+                                biased;
+                                () = smtc_cancel.cancelled() => {}
+                                () = async {
+                                    let mut np_cache = smtc_cache_clone.lock().await;
+                                    poll_and_push_now_playing(&smtc_state, &mut np_cache).await;
+                                } => {}
                             }
-                        }
-
-                        if let Some(muted) = vol.muted
-                            && last_muted != Some(muted)
-                        {
-                            vol_deltas.push(WidgetDelta {
-                                widget_id: "btn_mute".to_owned(),
-                                label: None,
-                                sublabel: None,
-                                bg_rgb: None,
-                                fg_rgb: None,
-                                value: None,
-                                sparkline_push: None,
-                                img_hash16: None,
-                                active: Some(muted),
-                                visible: None,
-                                enabled: None,
-                            });
-                            last_muted = Some(muted);
-                        }
-
-                        if !vol_deltas.is_empty() {
-                            let _ = state.broadcast_widget_patch(&vol_deltas);
-                        }
+                        });
                     }
                 }
             }

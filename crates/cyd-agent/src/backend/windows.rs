@@ -30,7 +30,15 @@ use std::mem::size_of;
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
@@ -55,11 +63,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
-use windows::core::PWSTR;
+use windows::core::{PWSTR, Ref};
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 use crate::actions::{
-    ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, PhysicalKey,
-    TargetOs, VolumeState, VolumeTarget, WindowsScancode,
+    ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MAX_NOW_PLAYING_THUMBNAIL_BYTES,
+    MAX_VOLUME_LEVEL, MediaCmd, NowPlayingInfo, PhysicalKey, TargetOs, VolumeState, VolumeTarget,
+    WindowsScancode,
 };
 use crate::backend::{OsBackend, SysinfoCollector};
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
@@ -76,6 +86,10 @@ const MAX_PROCESS_PATH_UTF16: usize = 1024;
 
 /// Maximum `INPUT` events sent in a single `SendInput` batch while typing text.
 const TYPE_TEXT_BATCH_INPUTS: usize = 64;
+
+/// Shared overall wait budget across all `WinRT` SMTC async operations in a single poll so
+/// slow album artwork never exceeds the Hub's 2 s deadline or loses track title/artist.
+const SMTC_TOTAL_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Native Windows interactive user-session backend.
 #[derive(Debug)]
@@ -123,7 +137,30 @@ impl Drop for DesktopGuard {
     }
 }
 
-/// RAII guard for COM initialization on a blocking worker thread.
+/// Keep one lightweight background thread anchored in COM MTA for the process lifetime so
+/// periodic 250ms WASAPI/SMTC polls never tear down and recreate the process-wide MTA apartment.
+fn ensure_process_mta_alive() {
+    static MTA_ANCHOR: OnceLock<()> = OnceLock::new();
+    MTA_ANCHOR.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let spawned = thread::Builder::new()
+            .name("cyd-agent-mta-anchor".to_owned())
+            .spawn(move || {
+                // SAFETY: Dedicated background anchor thread initialized strictly in COM MTA
+                // and parked for process lifetime; never touches UI or STA resources.
+                let _hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let _ = tx.send(());
+                loop {
+                    thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
+    });
+}
+
+/// RAII guard for COM MTA initialization on a blocking worker thread.
 ///
 /// Explicitly `!Send` and `!Sync` because Win32 COM apartments are thread-affine.
 struct ComGuard {
@@ -131,22 +168,25 @@ struct ComGuard {
     _not_send: PhantomData<*const ()>,
 }
 
+enum MtaInitOutcome {
+    Ready(ComGuard),
+    CallerIsSta,
+}
+
 impl ComGuard {
-    fn init_mta() -> Result<Self, AgentError> {
+    fn try_init_mta() -> Result<MtaInitOutcome, AgentError> {
+        ensure_process_mta_alive();
         // SAFETY: Initializes COM MTA on the current blocking thread; balanced by Drop when
-        // CoInitializeEx returns S_OK or S_FALSE.
+        // CoInitializeEx returns S_OK or S_FALSE. Because `ensure_process_mta_alive()` holds
+        // a persistent MTA reference, dropping this guard never tears down the process MTA.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
-            Ok(Self {
+            Ok(MtaInitOutcome::Ready(Self {
                 should_uninit: true,
                 _not_send: PhantomData,
-            })
+            }))
         } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already initialized COM in STA mode; calls still work, do not uninitialize.
-            Ok(Self {
-                should_uninit: false,
-                _not_send: PhantomData,
-            })
+            Ok(MtaInitOutcome::CallerIsSta)
         } else {
             Err(AgentError::Platform(format!(
                 "CoInitializeEx failed: {hr:?}"
@@ -161,6 +201,31 @@ impl Drop for ComGuard {
             // SAFETY: Balanced with a successful CoInitializeEx call on the same thread.
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+/// Executes `f` strictly inside a COM MTA thread.
+///
+/// If the caller thread is already initialized as STA (`RPC_E_CHANGED_MODE`), offloads `f` onto
+/// a short-lived scoped MTA thread so blocking WASAPI/WinRT calls never deadlock an STA pump.
+fn run_in_mta<F, R>(f: F) -> Result<R, AgentError>
+where
+    F: FnOnce() -> Result<R, AgentError> + Send,
+    R: Send,
+{
+    match ComGuard::try_init_mta()? {
+        MtaInitOutcome::Ready(_guard) => f(),
+        MtaInitOutcome::CallerIsSta => thread::scope(|scope| {
+            let handle = scope.spawn(move || match ComGuard::try_init_mta()? {
+                MtaInitOutcome::Ready(_guard) => f(),
+                MtaInitOutcome::CallerIsSta => Err(AgentError::Platform(
+                    "fresh MTA worker unexpectedly reported RPC_E_CHANGED_MODE".to_owned(),
+                )),
+            });
+            handle
+                .join()
+                .map_err(|_| AgentError::Platform("MTA worker thread panicked".to_owned()))?
+        }),
     }
 }
 
@@ -334,24 +399,28 @@ fn send_key_event(key: KeyCode, is_up: bool) -> Result<(), AgentError> {
 
 fn with_master_endpoint<F, R>(f: F) -> Result<R, AgentError>
 where
-    F: FnOnce(&IAudioEndpointVolume) -> Result<R, AgentError>,
+    F: FnOnce(&IAudioEndpointVolume) -> Result<R, AgentError> + Send,
+    R: Send,
 {
-    let _com = ComGuard::init_mta()?;
-    // SAFETY: COM is initialized on this thread via `ComGuard`; all COM interface pointers
-    // returned by `windows` are reference-counted smart pointers released on drop.
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|err| {
-            AgentError::Platform(format!(
-                "CoCreateInstance(MMDeviceEnumerator) failed: {err}"
-            ))
-        })?;
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .map_err(|err| AgentError::Platform(format!("GetDefaultAudioEndpoint failed: {err}")))?;
-    let endpoint: IAudioEndpointVolume =
-        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| {
-            AgentError::Platform(format!("Activate(IAudioEndpointVolume) failed: {err}"))
-        })?;
-    f(&endpoint)
+    run_in_mta(move || {
+        // SAFETY: COM MTA is initialized on this thread via `run_in_mta`; all COM interface
+        // pointers returned by `windows` are reference-counted smart pointers released on drop.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|err| {
+                AgentError::Platform(format!(
+                    "CoCreateInstance(MMDeviceEnumerator) failed: {err}"
+                ))
+            })?;
+        let device =
+            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(|err| {
+                AgentError::Platform(format!("GetDefaultAudioEndpoint failed: {err}"))
+            })?;
+        let endpoint: IAudioEndpointVolume =
+            unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| {
+                AgentError::Platform(format!("Activate(IAudioEndpointVolume) failed: {err}"))
+            })?;
+        f(&endpoint)
+    })
 }
 
 fn scalar_to_level(scalar: f32) -> u16 {
@@ -508,6 +577,176 @@ fn read_foreground_app() -> Option<ForegroundAppInfo> {
         executable_path,
         window_title,
         pid,
+    })
+}
+
+/// Bounded wait for a `WinRT` `IAsyncOperation<T>` using `SetCompleted` + `Condvar::wait_timeout`.
+///
+/// Cancels the operation on timeout so a wedged media broker or unresponsive app can never leak
+/// blocking threads or stall `cyd-agent`.
+fn await_winrt_op<T>(op: &IAsyncOperation<T>, timeout: Duration) -> Result<T, AgentError>
+where
+    T: windows::core::RuntimeType + 'static,
+{
+    let state = Arc::new((Mutex::new(None::<AsyncStatus>), Condvar::new()));
+    let state_cb = Arc::clone(&state);
+    let handler = AsyncOperationCompletedHandler::<T>::new(
+        move |_sender: Ref<'_, IAsyncOperation<T>>, status: AsyncStatus| {
+            if let Ok(mut guard) = state_cb.0.lock() {
+                *guard = Some(status);
+                state_cb.1.notify_one();
+            }
+            Ok(())
+        },
+    );
+    op.SetCompleted(&handler).map_err(|err| {
+        AgentError::Platform(format!("WinRT IAsyncOperation::SetCompleted failed: {err}"))
+    })?;
+
+    let deadline = Instant::now() + timeout;
+    let status = {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| AgentError::Platform("WinRT wait mutex poisoned".to_owned()))?;
+        loop {
+            if let Some(st) = *guard {
+                break Some(st);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break None;
+            }
+            let (next_guard, wait_res) = state
+                .1
+                .wait_timeout(guard, remaining)
+                .map_err(|_| AgentError::Platform("WinRT wait mutex poisoned".to_owned()))?;
+            guard = next_guard;
+            if wait_res.timed_out() && guard.is_none() {
+                break None;
+            }
+        }
+    };
+
+    match status {
+        Some(AsyncStatus::Completed) => op.GetResults().map_err(|err| {
+            AgentError::Platform(format!("WinRT IAsyncOperation::GetResults failed: {err}"))
+        }),
+        Some(other) => Err(AgentError::Platform(format!(
+            "WinRT IAsyncOperation finished with status {other:?}"
+        ))),
+        None => {
+            let _ = op.Cancel();
+            Err(AgentError::Timeout {
+                operation: "winrt_smtc".to_owned(),
+            })
+        }
+    }
+}
+
+fn remaining_smtc_budget(deadline: std::time::Instant) -> Option<Duration> {
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() { None } else { Some(rem) }
+}
+
+fn read_smtc_thumbnail(
+    thumb_ref: &IRandomAccessStreamReference,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    let stream_op = thumb_ref.OpenReadAsync().ok()?;
+    let stream = await_winrt_op(&stream_op, remaining_smtc_budget(deadline)?).ok()?;
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > MAX_NOW_PLAYING_THUMBNAIL_BYTES as u64 {
+        return None;
+    }
+    let size_u32 = u32::try_from(size_u64).ok()?;
+    let size_usize = usize::try_from(size_u32).ok()?;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+
+    let mut buf = Vec::with_capacity(size_usize);
+    let mut remaining = size_u32;
+    while remaining > 0 {
+        let load_op = reader.LoadAsync(remaining).ok()?;
+        let loaded = await_winrt_op(&load_op, remaining_smtc_budget(deadline)?).ok()?;
+        if loaded == 0 {
+            return None;
+        }
+        let chunk_len = usize::try_from(loaded.min(remaining)).ok()?;
+        if chunk_len == 0 || buf.len().saturating_add(chunk_len) > size_usize {
+            return None;
+        }
+        let start = buf.len();
+        buf.resize(start + chunk_len, 0);
+        reader.ReadBytes(&mut buf[start..]).ok()?;
+        remaining = remaining.saturating_sub(loaded.min(remaining));
+    }
+    if buf.len() == size_usize {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
+    run_in_mta(|| {
+        // Share one overall budget across all WinRT SMTC steps so slow artwork
+        // never blows the Hub's 2 s deadline or loses track title/artist.
+        let deadline = std::time::Instant::now() + SMTC_TOTAL_TIMEOUT;
+        let Ok(manager_op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        else {
+            return Ok(None);
+        };
+        let Some(budget) = remaining_smtc_budget(deadline) else {
+            return Ok(None);
+        };
+        let Ok(manager) = await_winrt_op(&manager_op, budget) else {
+            return Ok(None);
+        };
+        let Ok(session) = manager.GetCurrentSession() else {
+            return Ok(None);
+        };
+
+        let is_playing = session
+            .GetPlaybackInfo()
+            .and_then(|info| info.PlaybackStatus())
+            .is_ok_and(|status| {
+                status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+            });
+
+        let Ok(props_op) = session.TryGetMediaPropertiesAsync() else {
+            return Ok(None);
+        };
+        let Some(budget) = remaining_smtc_budget(deadline) else {
+            return Ok(None);
+        };
+        let Ok(props) = await_winrt_op(&props_op, budget) else {
+            return Ok(None);
+        };
+
+        let title = props.Title().map_or_default(|s| s.to_string_lossy());
+        let artist = props.Artist().map_or_default(|s| s.to_string_lossy());
+        let album = props.AlbumTitle().map_or_default(|s| s.to_string_lossy());
+
+        if title.trim().is_empty()
+            && artist.trim().is_empty()
+            && album.trim().is_empty()
+            && !is_playing
+        {
+            return Ok(None);
+        }
+
+        let thumbnail_bytes = props
+            .Thumbnail()
+            .ok()
+            .and_then(|thumb_ref| read_smtc_thumbnail(&thumb_ref, deadline));
+
+        Ok(Some(NowPlayingInfo {
+            title,
+            artist,
+            album,
+            is_playing,
+            thumbnail_bytes,
+        }))
     })
 }
 
@@ -704,6 +943,10 @@ impl OsBackend for WindowsBackend {
         })
     }
 
+    fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError> {
+        read_now_playing_smtc()
+    }
+
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {
         let mut cmd = Command::new(&app.executable);
         cmd.args(&app.args);
@@ -749,5 +992,28 @@ impl OsBackend for WindowsBackend {
 
     fn foreground_app(&self) -> Result<Option<ForegroundAppInfo>, AgentError> {
         Ok(read_foreground_app())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    fn run_in_mta_offloads_cleanly_when_called_from_sta_thread() {
+        let handle = thread::spawn(|| {
+            // SAFETY: Dedicated test thread initializes COM STA and balances with CoUninitialize.
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            assert!(hr == S_OK || hr == S_FALSE, "expected STA init, got {hr:?}");
+            let caller_tid = thread::current().id();
+            let ran_tid = run_in_mta(|| Ok(thread::current().id())).expect("STA offload to MTA");
+            unsafe { CoUninitialize() };
+            assert_ne!(
+                caller_tid, ran_tid,
+                "STA caller thread must offload MTA work onto a distinct MTA thread"
+            );
+        });
+        handle.join().expect("STA test thread must not panic");
     }
 }

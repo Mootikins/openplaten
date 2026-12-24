@@ -304,6 +304,8 @@ pub struct WireSceneDocument {
     pub long_press_ms: u32,
     #[n(5)]
     pub tabs: Vec<WireTab>,
+    #[n(6)]
+    pub active_tab_index: Option<u8>,
 }
 
 impl SceneDocument {
@@ -311,6 +313,37 @@ impl SceneDocument {
     #[must_use]
     pub fn action_for(&self, widget_id: &str) -> Option<&ButtonAction> {
         self.actions.get(widget_id)
+    }
+
+    /// Returns `true` if a tab with identifier `tab_id` exists in this scene.
+    #[must_use]
+    pub fn has_tab(&self, tab_id: &str) -> bool {
+        self.tabs.iter().any(|t| t.id == tab_id)
+    }
+
+    /// Returns `true` if any tab in this scene contains a widget with identifier `widget_id`.
+    #[must_use]
+    pub fn has_widget(&self, widget_id: &str) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.widgets.iter().any(|w| w.id == widget_id))
+    }
+
+    /// Collect widget IDs in this scene representing live Now-Playing media cards
+    /// (`WidgetKind::MediaCard` or widget ID `"media_now_playing"`).
+    #[must_use]
+    pub fn media_card_widget_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            for widget in &tab.widgets {
+                if (widget.kind == WidgetKind::MediaCard || widget.id == "media_now_playing")
+                    && !out.contains(&widget.id)
+                {
+                    out.push(widget.id.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Collect all unique, valid 16-byte asset hashes referenced by widgets in this scene
@@ -439,6 +472,12 @@ impl SceneDocument {
             })
             .collect();
 
+        let active_tab_index = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_tab)
+            .and_then(|idx| u8::try_from(idx).ok());
+
         WireSceneDocument {
             schema_version: WIRE_SCENE_SCHEMA_VERSION,
             revision: self.revision,
@@ -446,6 +485,7 @@ impl SceneDocument {
             screen_h: self.screen_h,
             long_press_ms: self.long_press_ms,
             tabs,
+            active_tab_index,
         }
     }
 }
@@ -698,58 +738,97 @@ fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDe
     }
 }
 
-/// Build the default Phase 1B standalone deck layout:
-/// 12 tactile buttons + live master volume slider + CPU/RAM telemetry gauges + RTC clock.
+fn make_button_span(
+    id: &str,
+    label: &str,
+    sublabel: Option<&str>,
+    pos: (u8, u8),
+    span: (u8, u8),
+    bg_rgb: u32,
+) -> WidgetDef {
+    WidgetDef {
+        id: id.to_owned(),
+        kind: WidgetKind::Button,
+        label: label.to_owned(),
+        sublabel: sublabel.map(str::to_owned),
+        row: pos.0,
+        col: pos.1,
+        row_span: span.0,
+        col_span: span.1,
+        bg_rgb: Some(bg_rgb),
+        fg_rgb: Some(0x00F8_FAFC),
+        min_value: None,
+        max_value: None,
+        value: None,
+        long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
+        img_hash16: None,
+    }
+}
+
+/// Build the high-density, zero-waste `6×4` default `1024×600` deck layout with two tabs:
+/// - **Main (`main`)**: 2×2 Now Playing `MediaCard` + tight 2×2 media transport pad directly below,
+///   center `Clock` + live `CPU`/`RAM` gauges + allowlisted `Copy`/`Paste` + `Utilities ->` switch,
+///   quick action column (`Focus 25m`, `Switch PC`, `Vol 50%`, `Panic Rel`), and a compact right-edge
+///   audio strip (`Vol +`, 2-cell `Master` slider, `Vol -`).
+/// - **Utilities (`utilities`)**: `<- Main Deck`, quick audio presets (`Mute`, `Vol 25%`, `Vol 75%`,
+///   `Vol 100%`), `Switch PC`, `Hold PTT`, `Release All`, `Stop Media`, and `Host Stats`.
 ///
 /// Copy/Paste bindings use allowlisted `NamedHotkey` IDs (`"edit.copy"` / `"edit.paste"`)
 /// rather than high-privilege `ArbitraryKeyboard`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn default_phase1b_scene() -> SceneDocument {
-    let widgets = vec![
-        // Row 0: Media transport (4 buttons)
-        make_button("btn_play_pause", "Play/Pause", 0, 0, 0x0025_63EB),
-        make_button("btn_prev", "Prev", 0, 1, 0x001E_293B),
-        make_button("btn_next", "Next", 0, 2, 0x001E_293B),
-        make_button("btn_stop", "Stop", 0, 3, 0x0099_1B1B),
-        // Row 1: Audio & momentary hold (4 buttons)
-        make_button("btn_mute", "Mute", 1, 0, 0x00B4_5309),
-        make_button("btn_vol_down", "Vol -", 1, 1, 0x001E_293B),
-        make_button("btn_vol_up", "Vol +", 1, 2, 0x001E_293B),
-        make_button("btn_hold_ptt", "Hold PTT", 1, 3, 0x0005_9669),
-        // Row 2: Allowlisted hotkeys & hub controls (4 buttons)
-        make_button("btn_hotkey_copy", "Copy", 2, 0, 0x0033_4155),
-        make_button("btn_hotkey_paste", "Paste", 2, 1, 0x0033_4155),
-        make_button("btn_host_stats", "Stats", 2, 2, 0x000F_766E),
-        make_button("btn_cycle_target", "Target", 2, 3, 0x007C_3AED),
-        // Column 4 (spanning rows 0..3): Live Master Volume Slider
+    let main_widgets = vec![
+        // Cols 0..=1, Rows 0..=1: Live SMTC Now Playing + Album Art MediaCard (2x2)
         WidgetDef {
-            id: "slider_master".to_owned(),
-            kind: WidgetKind::Slider,
-            label: "Master".to_owned(),
-            sublabel: Some("50%".to_owned()),
+            id: "media_now_playing".to_owned(),
+            kind: WidgetKind::MediaCard,
+            label: "Nothing Playing".to_owned(),
+            sublabel: Some("Windows Media".to_owned()),
             row: 0,
-            col: 4,
-            row_span: 3,
-            col_span: 1,
+            col: 0,
+            row_span: 2,
+            col_span: 2,
             bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x0038_BDF8),
-            min_value: Some(0),
-            max_value: Some(1000),
-            value: Some(500),
+            fg_rgb: Some(0x00F8_FAFC),
+            min_value: None,
+            max_value: None,
+            value: None,
             long_press_ms: None,
             img_hash16: None,
         },
-        // Row 3: Live Telemetry & Clock strip (0..=1000 per-mille gauge scale)
+        // Cols 0..=1, Rows 2..=3: Compact 2-column Media Controls directly beneath Now Playing
+        make_button("btn_prev", "<< Prev", 2, 0, 0x001E_293B),
+        make_button("btn_play_pause", "Play / Pause", 2, 1, 0x0025_63EB),
+        make_button("btn_next", "Next >>", 3, 0, 0x001E_293B),
+        make_button("btn_mute", "Mute", 3, 1, 0x00B4_5309),
+        // Cols 2..=3: Live Dashboard Center (Clock, CPU/RAM Gauges, Copy/Paste, Tab Switch)
+        WidgetDef {
+            id: "clock_main".to_owned(),
+            kind: WidgetKind::Clock,
+            label: "Clock".to_owned(),
+            sublabel: None,
+            row: 0,
+            col: 2,
+            row_span: 1,
+            col_span: 2,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00E2_E8F0),
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+            img_hash16: None,
+        },
         WidgetDef {
             id: "gauge_cpu".to_owned(),
             kind: WidgetKind::Gauge,
             label: "CPU".to_owned(),
             sublabel: Some("0%".to_owned()),
-            row: 3,
-            col: 0,
+            row: 1,
+            col: 2,
             row_span: 1,
-            col_span: 2,
+            col_span: 1,
             bg_rgb: Some(0x000F_172A),
             fg_rgb: Some(0x0022_C55E),
             min_value: Some(0),
@@ -763,10 +842,10 @@ pub fn default_phase1b_scene() -> SceneDocument {
             kind: WidgetKind::Gauge,
             label: "RAM".to_owned(),
             sublabel: Some("0%".to_owned()),
-            row: 3,
-            col: 2,
+            row: 1,
+            col: 3,
             row_span: 1,
-            col_span: 2,
+            col_span: 1,
             bg_rgb: Some(0x000F_172A),
             fg_rgb: Some(0x00A8_55F7),
             min_value: Some(0),
@@ -775,26 +854,107 @@ pub fn default_phase1b_scene() -> SceneDocument {
             long_press_ms: None,
             img_hash16: None,
         },
+        make_button("btn_copy", "Copy", 2, 2, 0x0033_4155),
+        make_button("btn_paste", "Paste", 2, 3, 0x0033_4155),
+        make_button_span(
+            "btn_tab_utils",
+            "Utilities ->",
+            None,
+            (3, 2),
+            (1, 2),
+            0x004F_46E5,
+        ),
+        // Col 4: Quick Actions
+        make_button_span(
+            "btn_focus_pomo",
+            "Focus 25m",
+            Some("Pomodoro"),
+            (0, 4),
+            (1, 1),
+            0x0005_9669,
+        ),
+        make_button("btn_cycle_pc", "Switch PC", 1, 4, 0x007C_3AED),
+        make_button("btn_resync_audio", "Vol 50%", 2, 4, 0x000F_766E),
+        make_button("btn_release_keys", "Panic Rel", 3, 4, 0x0099_1B1B),
+        // Col 5: Compact Audio Strip (Vol +, 2-cell Master Slider, Vol -)
+        make_button("btn_vol_up", "Vol +", 0, 5, 0x001E_293B),
         WidgetDef {
-            id: "clock_main".to_owned(),
-            kind: WidgetKind::Clock,
-            label: "UTC".to_owned(),
-            sublabel: None,
-            row: 3,
-            col: 4,
-            row_span: 1,
+            id: "slider_master".to_owned(),
+            kind: WidgetKind::Slider,
+            label: "Master".to_owned(),
+            sublabel: Some("50%".to_owned()),
+            row: 1,
+            col: 5,
+            row_span: 2,
             col_span: 1,
             bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x00E2_E8F0),
-            min_value: None,
-            max_value: None,
-            value: None,
+            fg_rgb: Some(0x0038_BDF8),
+            min_value: Some(0),
+            max_value: Some(1000),
+            value: Some(500),
             long_press_ms: None,
             img_hash16: None,
         },
+        make_button("btn_vol_down", "Vol -", 3, 5, 0x001E_293B),
+    ];
+
+    let utilities_widgets = vec![
+        make_button_span(
+            "btn_tab_main",
+            "<- Main Deck",
+            None,
+            (0, 0),
+            (1, 2),
+            0x004F_46E5,
+        ),
+        make_button("btn_util_mute", "Mute", 0, 2, 0x00B4_5309),
+        make_button("btn_util_vol_25", "Vol 25%", 0, 3, 0x001E_293B),
+        make_button("btn_util_vol_75", "Vol 75%", 0, 4, 0x001E_293B),
+        make_button("btn_util_vol_100", "Vol 100%", 0, 5, 0x001E_293B),
+        make_button_span(
+            "btn_util_cycle",
+            "Switch PC",
+            None,
+            (1, 0),
+            (1, 2),
+            0x007C_3AED,
+        ),
+        make_button_span(
+            "btn_hold_ptt",
+            "Hold PTT",
+            None,
+            (1, 2),
+            (1, 2),
+            0x0005_9669,
+        ),
+        make_button_span(
+            "btn_util_release",
+            "Release All",
+            None,
+            (1, 4),
+            (1, 2),
+            0x0099_1B1B,
+        ),
+        make_button_span(
+            "btn_util_stop",
+            "Stop Media",
+            None,
+            (2, 0),
+            (1, 2),
+            0x007F_1D1D,
+        ),
+        make_button_span(
+            "btn_util_stats",
+            "Host Stats",
+            None,
+            (2, 2),
+            (1, 2),
+            0x000F_766E,
+        ),
     ];
 
     let mut actions = BTreeMap::new();
+    // Main tab actions
     actions.insert(
         "btn_play_pause".to_owned(),
         ButtonAction::Agent(AgentCommand::Media(MediaCmd::PlayPause)),
@@ -808,19 +968,40 @@ pub fn default_phase1b_scene() -> SceneDocument {
         ButtonAction::Agent(AgentCommand::Media(MediaCmd::Next)),
     );
     actions.insert(
-        "btn_stop".to_owned(),
-        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Stop)),
-    );
-    actions.insert(
         "btn_mute".to_owned(),
         ButtonAction::Agent(AgentCommand::Media(MediaCmd::MuteToggle)),
     );
     actions.insert(
-        "btn_vol_down".to_owned(),
-        ButtonAction::Agent(AgentCommand::VolumeStep {
-            target: VolumeTarget::Master,
-            delta: -50,
+        "btn_copy".to_owned(),
+        ButtonAction::Agent(AgentCommand::NamedHotkey {
+            id: "edit.copy".to_owned(),
+            press_or_tap: HotkeyMode::Tap,
         }),
+    );
+    actions.insert(
+        "btn_paste".to_owned(),
+        ButtonAction::Agent(AgentCommand::NamedHotkey {
+            id: "edit.paste".to_owned(),
+            press_or_tap: HotkeyMode::Tap,
+        }),
+    );
+    actions.insert(
+        "btn_tab_utils".to_owned(),
+        ButtonAction::SwitchTab {
+            tab_id: "utilities".to_owned(),
+        },
+    );
+    actions.insert("btn_cycle_pc".to_owned(), ButtonAction::CycleTarget);
+    actions.insert(
+        "btn_resync_audio".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeSet {
+            target: VolumeTarget::Master,
+            level_0_to_1000: 500,
+        }),
+    );
+    actions.insert(
+        "btn_release_keys".to_owned(),
+        ButtonAction::Agent(AgentCommand::ReleaseAll),
     );
     actions.insert(
         "btn_vol_up".to_owned(),
@@ -830,6 +1011,53 @@ pub fn default_phase1b_scene() -> SceneDocument {
         }),
     );
     actions.insert(
+        "slider_master".to_owned(),
+        ButtonAction::VolumeSlider {
+            target: VolumeTarget::Master,
+        },
+    );
+    actions.insert(
+        "btn_vol_down".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeStep {
+            target: VolumeTarget::Master,
+            delta: -50,
+        }),
+    );
+
+    // Utilities tab actions
+    actions.insert(
+        "btn_tab_main".to_owned(),
+        ButtonAction::SwitchTab {
+            tab_id: "main".to_owned(),
+        },
+    );
+    actions.insert(
+        "btn_util_mute".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::MuteToggle)),
+    );
+    actions.insert(
+        "btn_util_vol_25".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeSet {
+            target: VolumeTarget::Master,
+            level_0_to_1000: 250,
+        }),
+    );
+    actions.insert(
+        "btn_util_vol_75".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeSet {
+            target: VolumeTarget::Master,
+            level_0_to_1000: 750,
+        }),
+    );
+    actions.insert(
+        "btn_util_vol_100".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeSet {
+            target: VolumeTarget::Master,
+            level_0_to_1000: 1000,
+        }),
+    );
+    actions.insert("btn_util_cycle".to_owned(), ButtonAction::CycleTarget);
+    actions.insert(
         "btn_hold_ptt".to_owned(),
         ButtonAction::HoldKey {
             keys: vec![KeyCode::Physical(PhysicalKey::F13)],
@@ -838,29 +1066,16 @@ pub fn default_phase1b_scene() -> SceneDocument {
         },
     );
     actions.insert(
-        "btn_hotkey_copy".to_owned(),
-        ButtonAction::Agent(AgentCommand::NamedHotkey {
-            id: "edit.copy".to_owned(),
-            press_or_tap: HotkeyMode::Tap,
-        }),
+        "btn_util_release".to_owned(),
+        ButtonAction::Agent(AgentCommand::ReleaseAll),
     );
     actions.insert(
-        "btn_hotkey_paste".to_owned(),
-        ButtonAction::Agent(AgentCommand::NamedHotkey {
-            id: "edit.paste".to_owned(),
-            press_or_tap: HotkeyMode::Tap,
-        }),
+        "btn_util_stop".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Stop)),
     );
     actions.insert(
-        "btn_host_stats".to_owned(),
+        "btn_util_stats".to_owned(),
         ButtonAction::Agent(AgentCommand::GetStats),
-    );
-    actions.insert("btn_cycle_target".to_owned(), ButtonAction::CycleTarget);
-    actions.insert(
-        "slider_master".to_owned(),
-        ButtonAction::VolumeSlider {
-            target: VolumeTarget::Master,
-        },
     );
 
     SceneDocument {
@@ -870,14 +1085,24 @@ pub fn default_phase1b_scene() -> SceneDocument {
         screen_h: DEFAULT_SCREEN_H,
         long_press_ms: DEFAULT_LONG_PRESS_MS,
         active_tab: "main".to_owned(),
-        tabs: vec![TabDef {
-            id: "main".to_owned(),
-            title: "Main".to_owned(),
-            scope: TabScope::Global,
-            cols: 5,
-            rows: 4,
-            widgets,
-        }],
+        tabs: vec![
+            TabDef {
+                id: "main".to_owned(),
+                title: "Main".to_owned(),
+                scope: TabScope::Global,
+                cols: 6,
+                rows: 4,
+                widgets: main_widgets,
+            },
+            TabDef {
+                id: "utilities".to_owned(),
+                title: "Utilities".to_owned(),
+                scope: TabScope::Global,
+                cols: 6,
+                rows: 4,
+                widgets: utilities_widgets,
+            },
+        ],
         actions,
     }
 }
@@ -888,30 +1113,82 @@ mod tests {
 
     #[test]
     fn default_phase1b_scene_matches_wire_schema_and_uses_named_hotkeys() {
-        let scene = default_phase1b_scene();
+        let mut scene = default_phase1b_scene();
         scene.validate().expect("default scene must be valid");
+        assert_eq!(scene.tabs.len(), 2);
 
         let main = &scene.tabs[0];
-        let button_count = main
-            .widgets
-            .iter()
-            .filter(|w| w.kind == WidgetKind::Button)
-            .count();
-        assert_eq!(button_count, 12);
+        assert_eq!(main.id, "main");
+        assert_eq!(main.cols, 6);
+        assert_eq!(main.rows, 4);
+
+        // Verify zero overlaps and 100% grid density (all 24 cells filled) on the main 6x4 tab.
+        let mut occupied = [[false; 6]; 4];
+        for w in &main.widgets {
+            for r in w.row..(w.row + w.row_span) {
+                for c in w.col..(w.col + w.col_span) {
+                    assert!(
+                        !occupied[r as usize][c as usize],
+                        "overlapping widget `{}` at ({c}, {r})",
+                        w.id
+                    );
+                    occupied[r as usize][c as usize] = true;
+                }
+            }
+        }
+        assert!(
+            occupied.iter().flatten().all(|&cell| cell),
+            "main 6x4 tab must have zero wasted cells"
+        );
+
+        // Verify zero overlaps on the utilities 6x4 tab as well.
+        let utilities = &scene.tabs[1];
+        assert_eq!(utilities.id, "utilities");
+        assert_eq!(utilities.cols, 6);
+        assert_eq!(utilities.rows, 4);
+        let mut util_occupied = [[false; 6]; 4];
+        for w in &utilities.widgets {
+            for r in w.row..(w.row + w.row_span) {
+                for c in w.col..(w.col + w.col_span) {
+                    assert!(
+                        !util_occupied[r as usize][c as usize],
+                        "overlapping utilities widget `{}` at ({c}, {r})",
+                        w.id
+                    );
+                    util_occupied[r as usize][c as usize] = true;
+                }
+            }
+        }
 
         assert_eq!(
-            scene.action_for("btn_hotkey_copy"),
+            scene.action_for("btn_copy"),
             Some(&ButtonAction::Agent(AgentCommand::NamedHotkey {
                 id: "edit.copy".to_owned(),
                 press_or_tap: HotkeyMode::Tap,
             }))
         );
         assert_eq!(
-            scene.action_for("btn_hotkey_paste"),
+            scene.action_for("btn_paste"),
             Some(&ButtonAction::Agent(AgentCommand::NamedHotkey {
                 id: "edit.paste".to_owned(),
                 press_or_tap: HotkeyMode::Tap,
             }))
+        );
+        assert_eq!(
+            scene.action_for("btn_tab_utils"),
+            Some(&ButtonAction::SwitchTab {
+                tab_id: "utilities".to_owned(),
+            })
+        );
+        assert_eq!(
+            scene.action_for("btn_tab_main"),
+            Some(&ButtonAction::SwitchTab {
+                tab_id: "main".to_owned(),
+            })
+        );
+        assert_eq!(
+            scene.media_card_widget_ids(),
+            vec!["media_now_playing".to_owned()]
         );
 
         let (cbor, sha256) = encode_scene_cbor(&scene).expect("encode");
@@ -920,7 +1197,19 @@ mod tests {
         assert_eq!(decoded.revision, 1);
         assert_eq!(decoded.screen_w, DEFAULT_SCREEN_W);
         assert_eq!(decoded.screen_h, DEFAULT_SCREEN_H);
+        assert_eq!(decoded.active_tab_index, Some(0));
+        assert_eq!(decoded.tabs.len(), 2);
         assert_eq!(decoded.tabs[0].widgets.len(), main.widgets.len());
+
+        // Switching active_tab to "utilities" projects active_tab_index = Some(1) on CBOR key 6.
+        scene.active_tab = "utilities".to_owned();
+        let (cbor2, _) = encode_scene_cbor(&scene).expect("encode tab 1");
+        assert!(
+            cbor2.ends_with(&[0x06, 0x01]),
+            "expected CBOR key 6 = 1 at end of WireSceneDocument"
+        );
+        let decoded2 = decode_wire_scene_cbor(&cbor2).expect("decode tab 1");
+        assert_eq!(decoded2.active_tab_index, Some(1));
 
         let msgs = build_scene_transfer_messages(scene.revision, &cbor, sha256).expect("chunks");
         assert!(matches!(msgs.first(), Some(Payload::SceneBegin(_))));
@@ -950,7 +1239,7 @@ mod tests {
     #[test]
     fn validates_grid_bounds_rgb_and_min_max_values() {
         let mut out_of_col = default_phase1b_scene();
-        out_of_col.tabs[0].widgets[0].col = 4;
+        out_of_col.tabs[0].widgets[0].col = 5;
         out_of_col.tabs[0].widgets[0].col_span = 2;
         assert!(matches!(
             encode_scene_cbor(&out_of_col),
@@ -1094,7 +1383,7 @@ mod tests {
 
         let mut bad_action_id = default_phase1b_scene();
         bad_action_id.actions.insert(
-            "btn_hotkey_copy".to_owned(),
+            "btn_copy".to_owned(),
             ButtonAction::Agent(AgentCommand::NamedHotkey {
                 id: "edit.copy\0extra".to_owned(),
                 press_or_tap: HotkeyMode::Tap,

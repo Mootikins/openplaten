@@ -22,9 +22,9 @@ pub mod lease;
 
 pub use actions::{
     ActionContext, AgentCommand, AgentResponse, ForegroundAppInfo, HostStats, HotkeyMode,
-    HotkeySpec, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, Modifier, NamedLogicalKey,
-    PhysicalKey, ResolvedModifier, TargetOs, VolumeState, VolumeTarget, WindowsScancode,
-    resolve_modifiers,
+    HotkeySpec, KeyCode, LogicalKey, MAX_NOW_PLAYING_THUMBNAIL_BYTES, MAX_VOLUME_LEVEL, MediaCmd,
+    Modifier, NamedLogicalKey, NowPlayingInfo, PhysicalKey, ResolvedModifier, TargetOs,
+    VolumeState, VolumeTarget, WindowsScancode, resolve_modifiers,
 };
 pub use backend::{
     MockEvent, MockOsBackend, NativeBackend, OsBackend, OsBackend as AgentBackend, SysinfoCollector,

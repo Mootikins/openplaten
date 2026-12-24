@@ -238,6 +238,7 @@ widget_patch = {
   0: uint,                  ; base_rev
   1: uint,                  ; patch_seq
   2: [* widget_delta],      ; deltas (max 32)
+  ? 3: tstr .size (1..64),  ; active_tab_id
 }
 
 toast = {
@@ -298,6 +299,7 @@ wire_scene_document = {
   3: uint,                  ; screen_h
   4: uint,                  ; long_press_ms
   5: [* wire_tab],          ; tabs (1..8)
+  ? 6: uint,                ; active_tab_index
 }
 
 wire_tab = {

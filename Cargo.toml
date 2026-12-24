@@ -7,6 +7,7 @@ members = [
     "crates/cyd-lua",
     "crates/cyd-hub",
 ]
+exclude = ["crates/cyd-gpui"]
 
 [workspace.package]
 version = "0.1.0"

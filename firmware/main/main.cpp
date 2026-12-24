@@ -50,12 +50,17 @@
 // Compile-time Phase 0A bench bring-up toggles (MUST remain 0 in production builds!)
 //   CYD_PHASE0A_BENCH_RESPONDER        : permits unauthenticated USB Hello->HelloAck(true) on bench
 //   CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM: permits OTA rollback cancel on local display+touch self-test
+//   CYD_PHASE0A_I2C_PROBE              : runs whitelisted 19-address I2C bus scan on boot (~20s)
 #ifndef CYD_PHASE0A_BENCH_RESPONDER
 #define CYD_PHASE0A_BENCH_RESPONDER 0
 #endif
 
 #ifndef CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
 #define CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM 0
+#endif
+
+#ifndef CYD_PHASE0A_I2C_PROBE
+#define CYD_PHASE0A_I2C_PROBE 0
 #endif
 
 namespace {
@@ -225,7 +230,7 @@ void log_heap_report(const char* stage) noexcept {
 /// (START + addr+W + STOP), which would act as a command write on CH422G!
 /// Therefore we strictly skip the entire CH422G 0x20..0x3F address range
 /// (including MAX17048 @ 0x36) and only probe whitelisted non-conflicting addresses.
-void run_phase0a_i2c_probe(i2c_master_bus_handle_t bus) noexcept {
+[[maybe_unused]] void run_phase0a_i2c_probe(i2c_master_bus_handle_t bus) noexcept {
     ESP_LOGI(kTag, "=== Phase 0A Whitelisted I2C Probe (SDA=GPIO%d, SCL=GPIO%d) ===",
              board::kPinI2cSda, board::kPinI2cScl);
     ESP_LOGW(kTag,
@@ -1162,13 +1167,19 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
             uint64_t active_rev  = 0;
+            std::optional<uint8_t> switched_tab{};
             if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                res        = g_scene_rx->apply_widget_patch(*g_widget_patch_rx);
+                res        = g_scene_rx->apply_widget_patch(*g_widget_patch_rx, nullptr, &switched_tab);
                 active_rev = g_scene_rx->active_revision();
                 xSemaphoreGive(g_scene_mutex);
             }
             if (res == cyd::SceneResult::Ok) {
-                g_ui.notify_dirty_widgets(active_rev);
+                if (switched_tab.has_value()) {
+                    g_ui.notify_switch_tab(*switched_tab);
+                }
+                if (!g_widget_patch_rx->deltas.empty()) {
+                    g_ui.notify_dirty_widgets(active_rev);
+                }
             } else if (res == cyd::SceneResult::StaleRevision) {
                 cyd::ResyncRequired req{active_rev};
                 (void)send_active_message(cyd::MsgType::ResyncRequired, env.header.seq, req);
@@ -1650,8 +1661,11 @@ extern "C" void app_main(void) {
     const bool ioexp_ok = (g_io_expander.init(i2c_bus) == ESP_OK);
     g_ioexp_ready.store(ioexp_ok, std::memory_order_relaxed);
 
-    // 5. Phase 0A whitelisted I2C probe (explicitly avoids CH422G 0x20..0x3F)
+    // 5. Phase 0A whitelisted I2C probe (disabled by default for ~1.5s fast boot;
+    //    enable -DCYD_PHASE0A_I2C_PROBE=1 for initial board bring-up scans)
+#if CYD_PHASE0A_I2C_PROBE
     run_phase0a_i2c_probe(i2c_bus);
+#endif
 
     // 6. GT911 reset + address latch (GPIO4=LOW -> 0x5D), info dump, and touch driver init
     bool touch_ok = false;
@@ -1666,7 +1680,7 @@ extern "C" void app_main(void) {
 
     // 7. Initialize RGB panel on pinned Core 1 BEFORE Wi-Fi / networking (protects DMA SRAM)
     cyd::hal::DisplayRgbConfig disp_cfg{};
-    disp_cfg.pclk_hz     = board::kLcdPclkDefaultHz;
+    disp_cfg.pclk_hz     = cyd::hal::kConfiguredLcdPclkHz;
     disp_cfg.pinned_core = board::kCoreDisplayUi;
     const bool display_ok = (g_display.init_pinned(disp_cfg) == ESP_OK);
 

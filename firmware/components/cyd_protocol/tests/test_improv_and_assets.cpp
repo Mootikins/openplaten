@@ -718,6 +718,43 @@ void test_asset_pin_unpin_scene_and_patch() noexcept {
             CHECK(cache.slot_info(*old_art)->ref_count == 0u);
         }
 
+        // Clear album art via all-zero [0; 16] sentinel in WidgetPatch (e.g. "Nothing Playing"):
+        // MUST CBOR round-trip, clear img_hash16 -> nullopt, unpin latest hArt2 cleanly, and drop pinned_count 3 -> 2!
+        {
+            const auto slot_before_clear = cache.find(hArt2);
+            CHECK(slot_before_clear.has_value());
+            CHECK(cache.slot_info(*slot_before_clear)->ref_count == 1u);
+
+            patch.reset();
+            patch.base_rev  = 1u;
+            patch.patch_seq = 99u;
+            cyd::WidgetDelta d_clear{};
+            CHECK(d_clear.widget_id.assign("now_playing"));
+            d_clear.img_hash16 = std::array<uint8_t, 16>{};  // All-zero clear sentinel!
+            CHECK(patch.deltas.push_back(d_clear));
+
+            static std::array<uint8_t, cyd::kMaxCborPayload> cbor_clear{};
+            static cyd::WidgetPatch patch_decoded{};
+            size_t cbor_len = 0;
+            CHECK(cyd::encode_envelope(
+                      {99u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                      patch, cbor_clear, cbor_len) == cyd::CborError::Ok);
+            cyd::EnvelopeView env{};
+            CHECK(cyd::decode_envelope({cbor_clear.data(), cbor_len}, env) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(env.payload_cbor, patch_decoded, 1u) == cyd::CborError::Ok);
+            const std::array<uint8_t, 16> zero_hash{};
+            CHECK(patch_decoded.deltas.size() == 1u &&
+                  patch_decoded.deltas[0].img_hash16 == zero_hash);
+
+            CHECK(scene_rx.apply_widget_patch(patch_decoded) == cyd::SceneResult::Ok);
+            CHECK(!scene_rx.active_scene()->find_widget("now_playing")->img_hash16.has_value());
+
+            binder.apply_dirty_scene(*scene_rx.active_scene());
+            CHECK(cache.slot_info(*slot_before_clear)->ref_count == 0u);
+            CHECK(cache.pinned_count() == 2u);
+            CHECK(binder.bound_count() == 2u);
+        }
+
         // Scene rebuild (rev 2 with only 1 widget using hIcon2):
         // MUST unpin hIcon1, old hIcon2, and latest hArt2 BEFORE re-binding hIcon2!
         doc2.reset();
@@ -862,15 +899,156 @@ void test_ws_binary_reassembler() noexcept {
     }
 }
 
+// ============================================================================
+// 4. WireSceneDocument Key 6 (active_tab_index) & WidgetPatch Key 3 (active_tab_id)
+// ============================================================================
+void test_active_tab_and_switch_tab() noexcept {
+    static cyd::WireSceneDocument slot_a{};
+    static cyd::WireSceneDocument slot_b{};
+    static cyd::WireSceneDocument doc_src{};
+    static cyd::WireSceneDocument doc_out{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> staging{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> enc{};
+    static std::array<uint8_t, cyd::kMaxCborPayload> patch_buf{};
+    static cyd::WidgetPatch patch_src{};
+    static cyd::WidgetPatch patch_dec{};
+
+    auto make_two_tab_doc = [](cyd::WireSceneDocument& d, uint64_t rev,
+                               std::optional<uint8_t> active_tab) noexcept {
+        d.reset();
+        d.revision         = rev;
+        d.screen_w         = 1024u;
+        d.screen_h         = 600u;
+        d.active_tab_index = active_tab;
+
+        cyd::WireTab t0{};
+        CHECK(t0.id.assign("home"));
+        CHECK(t0.title.assign("Home"));
+        t0.cols = 4u;
+        t0.rows = 3u;
+        cyd::WireWidget w0{};
+        CHECK(w0.id.assign("btn_home"));
+        w0.kind   = cyd::WireWidgetKind::Button;
+        w0.col    = 0u;
+        w0.row    = 0u;
+        CHECK(w0.label.assign("Home"));
+        w0.bg_rgb = 0x111827u;
+        w0.fg_rgb = 0xF8FAFCu;
+        CHECK(t0.widgets.push_back(w0));
+        CHECK(d.tabs.push_back(t0));
+
+        cyd::WireTab t1{};
+        CHECK(t1.id.assign("mixer"));
+        CHECK(t1.title.assign("Mixer"));
+        t1.cols = 4u;
+        t1.rows = 3u;
+        cyd::WireWidget w1{};
+        CHECK(w1.id.assign("slider_master"));
+        w1.kind          = cyd::WireWidgetKind::Slider;
+        w1.col           = 0u;
+        w1.row           = 0u;
+        w1.col_span      = 2u;
+        w1.row_span      = 1u;
+        CHECK(w1.label.assign("Master"));
+        w1.bg_rgb        = 0x0F172Au;
+        w1.fg_rgb        = 0x38BDF8u;
+        w1.initial_value = 500;
+        w1.min_value     = 0;
+        w1.max_value     = 1000;
+        CHECK(t1.widgets.push_back(w1));
+        CHECK(d.tabs.push_back(t1));
+    };
+
+    // 4A. WireSceneDocument WITHOUT key 6 (backwards-compatible)
+    make_two_tab_doc(doc_src, 1u, std::nullopt);
+    size_t enc_len = 0;
+    CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::Ok);
+    CHECK(cyd::decode_wire_scene_document({enc.data(), enc_len}, doc_out) == cyd::CborError::Ok);
+    CHECK(!doc_out.active_tab_index.has_value());
+
+    // 4B. WireSceneDocument WITH key 6 = 1
+    make_two_tab_doc(doc_src, 2u, uint8_t{1});
+    CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::Ok);
+    CHECK(cyd::decode_wire_scene_document({enc.data(), enc_len}, doc_out) == cyd::CborError::Ok);
+    CHECK(doc_out.active_tab_index == std::optional<uint8_t>{uint8_t{1}});
+
+    // 4C. Out-of-range key 6 rejected (2 >= tabs.size() == 2)
+    make_two_tab_doc(doc_src, 3u, uint8_t{2});
+    CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::OutOfRange);
+
+    // Commit rev 2 into TransactionalSceneReceiver
+    make_two_tab_doc(doc_src, 2u, uint8_t{1});
+    CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::Ok);
+    cyd::TransactionalSceneReceiver scene_rx{slot_a, slot_b, staging};
+    const auto sha = cyd::sha256({enc.data(), enc_len});
+    CHECK(scene_rx.on_scene_begin(cyd::SceneBegin{2u, static_cast<uint32_t>(enc_len), sha}) ==
+          cyd::SceneResult::Ok);
+    static cyd::SceneChunk sc{};
+    sc.reset();
+    sc.rev    = 2u;
+    sc.offset = 0u;
+    CHECK(sc.data.assign({enc.data(), enc_len}));
+    CHECK(scene_rx.on_scene_chunk(sc) == cyd::SceneResult::Ok);
+    CHECK(scene_rx.on_scene_commit(cyd::SceneCommit{2u}) == cyd::SceneResult::Ok);
+
+    // 4D. Empty-deltas SwitchTab WidgetPatch (key 3 = "home")
+    patch_src.reset();
+    patch_src.base_rev      = 2u;
+    patch_src.patch_seq     = 1u;
+    patch_src.active_tab_id = cyd::FixedString<cyd::kMaxWidgetIdLen>::from_truncated("home");
+    size_t patch_len = 0;
+    CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                               patch_src, patch_buf, patch_len) == cyd::CborError::Ok);
+    cyd::EnvelopeView env{};
+    CHECK(cyd::decode_envelope({patch_buf.data(), patch_len}, env) == cyd::CborError::Ok);
+    CHECK(cyd::decode_payload(env.payload_cbor, patch_dec, 1u) == cyd::CborError::Ok);
+    CHECK(patch_dec.deltas.empty());
+    CHECK(patch_dec.active_tab_id.has_value() && patch_dec.active_tab_id->view() == "home");
+
+    size_t applied = 0;
+    std::optional<uint8_t> switched_tab{};
+    CHECK(scene_rx.apply_widget_patch(patch_dec, &applied, &switched_tab) == cyd::SceneResult::Ok);
+    CHECK(applied == 0u && switched_tab == std::optional<uint8_t>{uint8_t{0}});
+    CHECK(scene_rx.active_scene()->active_tab_index == std::optional<uint8_t>{uint8_t{0}});
+
+    // 4E. Combined deltas + SwitchTab WidgetPatch (key 3 = "mixer")
+    patch_src.reset();
+    patch_src.base_rev      = 2u;
+    patch_src.patch_seq     = 2u;
+    patch_src.active_tab_id = cyd::FixedString<cyd::kMaxWidgetIdLen>::from_truncated("mixer");
+    cyd::WidgetDelta d{};
+    CHECK(d.widget_id.assign("slider_master"));
+    d.value = 720;
+    CHECK(patch_src.deltas.push_back(d));
+    CHECK(cyd::encode_envelope({2u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)},
+                               patch_src, patch_buf, patch_len) == cyd::CborError::Ok);
+    CHECK(cyd::decode_envelope({patch_buf.data(), patch_len}, env) == cyd::CborError::Ok);
+    CHECK(cyd::decode_payload(env.payload_cbor, patch_dec, 1u) == cyd::CborError::Ok);
+    CHECK(patch_dec.deltas.size() == 1u && patch_dec.active_tab_id->view() == "mixer");
+    CHECK(scene_rx.apply_widget_patch(patch_dec, &applied, &switched_tab) == cyd::SceneResult::Ok);
+    CHECK(applied == 1u && switched_tab == std::optional<uint8_t>{uint8_t{1}});
+    CHECK(scene_rx.active_scene()->find_widget("slider_master")->initial_value == 720);
+
+    // 4F. Unknown active_tab_id gracefully ignored without error
+    patch_src.reset();
+    patch_src.base_rev      = 2u;
+    patch_src.patch_seq     = 3u;
+    patch_src.active_tab_id = cyd::FixedString<cyd::kMaxWidgetIdLen>::from_truncated("nonexistent");
+    CHECK(scene_rx.apply_widget_patch(patch_src, &applied, &switched_tab) == cyd::SceneResult::Ok);
+    CHECK(!switched_tab.has_value());
+    CHECK(scene_rx.active_scene()->active_tab_index == std::optional<uint8_t>{uint8_t{1}});
+}
+
 }  // namespace
 
 int main() {
     test_improv_serial();
     test_asset_pin_unpin_scene_and_patch();
     test_ws_binary_reassembler();
+    test_active_tab_and_switch_tab();
 
     if (g_failures == 0) {
-        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler checks passed!\n",
+        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler + Tab Switch checks passed!\n",
                     g_checks);
         return 0;
     }

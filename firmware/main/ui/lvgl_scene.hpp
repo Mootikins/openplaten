@@ -83,6 +83,7 @@ public:
     // --- Core 0 Safe Queue Producers (Non-blocking, Zero LVGL Locks) ---
     void notify_render_scene(uint64_t rev) noexcept;
     void notify_dirty_widgets(uint64_t rev) noexcept;
+    void notify_switch_tab(uint8_t tab_index) noexcept;
     void notify_toast(std::string_view message, uint32_t duration_ms) noexcept;
     void notify_status(bool connected,
                        ActiveTransportCode active_transport,
@@ -124,9 +125,12 @@ private:
         bool has_pinned_asset    = false;
         int32_t min_val          = 0;
         int32_t max_val          = 1000;
+        int32_t last_shown_pct   = -1;
         uint64_t last_emit_ms    = 0;
         bool dragging            = false;
+        bool user_moved_slider   = false;
         bool active_press        = false;
+        std::optional<int32_t> deferred_slider_val;
     };
 
     struct TabButtonCtx {
@@ -161,7 +165,9 @@ private:
     void sync_widget_image_locked(RenderedWidget& rw,
                                   const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
     void apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept;
-    void render_committed_scene_locked(uint64_t expected_rev, bool emit_render_done) noexcept;
+    void render_committed_scene_locked(uint64_t expected_rev,
+                                       bool emit_render_done,
+                                       bool preserve_active_tab = false) noexcept;
     void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
     void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
     void update_status_locked(const UiNotification& notif) noexcept;
@@ -192,6 +198,7 @@ private:
     // Coalescing Core 0 -> Core 1 atomic flags (can never be dropped on queue bursts)
     std::atomic<uint64_t> pending_render_rev_{0};
     std::atomic<uint64_t> pending_dirty_rev_{0};
+    std::atomic<int8_t> pending_hub_tab_switch_{-1};
 
     lv_timer_t* drain_timer_ = nullptr;
     lv_timer_t* clock_timer_ = nullptr;
@@ -216,6 +223,7 @@ private:
     uint64_t rendered_rev_        = 0;
     uint8_t active_tab_index_     = 0;
     int8_t pending_tab_switch_    = -1;
+    std::optional<uint8_t> last_scene_startup_tab_;
     size_t rendered_widget_count_ = 0;
     std::array<RenderedWidget, kMaxWidgetsPerTab> rendered_widgets_{};
     std::array<WidgetEventCtx, kMaxWidgetsPerTab> widget_ctxs_{};

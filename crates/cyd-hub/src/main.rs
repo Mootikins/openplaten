@@ -288,21 +288,36 @@ async fn spawn_wss_listener_if_configured(
 async fn start_lua_if_configured(
     scripts_dir: Option<&PathBuf>,
     state: &Arc<HubState>,
-) -> Result<Option<LuaSupervisor>, Box<dyn std::error::Error>> {
+) -> Result<Option<Arc<LuaSupervisor>>, Box<dyn std::error::Error>> {
     let Some(dir) = scripts_dir else {
         return Ok(None);
     };
     let mut cfg = LuaRuntimeConfig::default();
     cfg.sandbox.scripts_dir = Some(dir.clone());
     let bridge = Arc::new(HubLuaBridge::new(Arc::clone(state)));
-    let supervisor = LuaSupervisor::spawn(cfg, bridge)?;
+    let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge)?);
     let reports = load_scripts_from_dir(&supervisor, dir).await?;
+    state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
     tracing::info!(
         dir = %dir.display(),
         loaded = reports.len(),
         "Lua 5.4 supervisor initialized"
     );
     Ok(Some(supervisor))
+}
+
+async fn shutdown_lua_cleanly(state: &HubState, lua_supervisor: Option<Arc<LuaSupervisor>>) {
+    state.detach_lua_supervisor();
+    if let Some(sup) = lua_supervisor {
+        match Arc::try_unwrap(sup) {
+            Ok(owned) => owned.shutdown().await,
+            Err(shared) => {
+                // Offload final drop/thread-join off the Tokio worker if a cancelled dispatch
+                // task still briefly holds an Arc clone.
+                let _ = tokio::task::spawn_blocking(move || drop(shared)).await;
+            }
+        }
+    }
 }
 
 fn init_store_and_scene(
@@ -447,9 +462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("shutdown signal received; stopping cyd-hub");
     cancel.cancel();
 
-    if let Some(sup) = lua_supervisor {
-        sup.shutdown().await;
-    }
+    shutdown_lua_cleanly(&state, lua_supervisor).await;
     let _ = telemetry_task.await;
     if let Some(handle) = wss_task {
         let _ = handle.await;

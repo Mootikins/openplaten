@@ -1797,3 +1797,145 @@ async fn get_master_volume_reports_scalar_mute_and_is_stubbed_on_non_windows() {
         })
     ));
 }
+
+#[tokio::test]
+async fn get_now_playing_respects_policy_caps_thumbnail_and_is_stubbed_on_non_windows() {
+    let backend = MockOsBackend::new(TargetOs::Windows);
+    let sample = cyd_agent::NowPlayingInfo {
+        title: "Midnight City".to_owned(),
+        artist: "M83".to_owned(),
+        album: "Hurry Up, We're Dreaming".to_owned(),
+        is_playing: true,
+        thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
+    };
+    backend.set_now_playing(Some(sample.clone()));
+
+    // 1. Default policy (HealthTelemetry only) MUST deny GetNowPlaying for privacy.
+    let executor = AgentExecutor::new(backend, CapabilityPolicy::default());
+    let ctx = test_ctx(56);
+    let denied_default = executor.execute(&ctx, AgentCommand::GetNowPlaying).await;
+    assert!(matches!(
+        denied_default,
+        Err(AgentError::PermissionDenied {
+            capability: Capability::MediaControl,
+            ..
+        })
+    ));
+
+    // 2. Granting MediaControl permits GetNowPlaying when desktop is unlocked.
+    executor.modify_policy(|p| p.grant(Capability::MediaControl));
+    let resp = executor
+        .execute(&ctx, AgentCommand::GetNowPlaying)
+        .await
+        .expect("GetNowPlaying allowed under MediaControl");
+    assert_eq!(resp, AgentResponse::NowPlaying(Some(sample.clone())));
+
+    // 3. Revoking MediaControl while granting WindowMetadata also permits GetNowPlaying.
+    executor.modify_policy(|p| {
+        p.revoke(Capability::MediaControl);
+        p.grant(Capability::WindowMetadata);
+    });
+    let resp2 = executor
+        .execute(&ctx, AgentCommand::GetNowPlaying)
+        .await
+        .expect("GetNowPlaying allowed under WindowMetadata");
+    assert_eq!(resp2, AgentResponse::NowPlaying(Some(sample.clone())));
+
+    // 4. Locking the desktop blocks GetNowPlaying so active media titles/art never leak while locked.
+    executor.backend().set_desktop_locked(true);
+    let denied_locked = executor.execute(&ctx, AgentCommand::GetNowPlaying).await;
+    assert!(matches!(
+        denied_locked,
+        Err(AgentError::PermissionDenied {
+            capability: Capability::MediaControl,
+            ..
+        })
+    ));
+    executor.backend().set_desktop_locked(false);
+
+    // 5. Oversized thumbnails (> 512 KiB) are stripped safely by AgentExecutor.
+    executor
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Huge Art".to_owned(),
+            artist: "Tester".to_owned(),
+            album: String::new(),
+            is_playing: false,
+            thumbnail_bytes: Some(vec![0xAA; cyd_agent::MAX_NOW_PLAYING_THUMBNAIL_BYTES + 1]),
+        }));
+    let resp_capped = executor
+        .execute(&ctx, AgentCommand::GetNowPlaying)
+        .await
+        .expect("GetNowPlaying with oversized art still returns metadata");
+    match resp_capped {
+        AgentResponse::NowPlaying(Some(np)) => {
+            assert_eq!(np.title, "Huge Art");
+            assert!(np.thumbnail_bytes.is_none());
+        }
+        other => panic!("expected NowPlaying(Some), got {other:?}"),
+    }
+
+    // 6. StubBackend returns Unsupported cleanly.
+    let stub = StubBackend::for_os(TargetOs::Linux);
+    assert!(matches!(
+        stub.get_now_playing(),
+        Err(AgentError::Unsupported {
+            capability: Capability::MediaControl,
+            ..
+        })
+    ));
+
+    // 7. Native Windows SMTC read-only smoke test (never panics or hangs).
+    #[cfg(target_os = "windows")]
+    {
+        let win = cyd_agent::NativeBackend::new();
+        let res = tokio::task::spawn_blocking(move || win.get_now_playing())
+            .await
+            .expect("join win smtc");
+        assert!(res.is_ok(), "Windows SMTC smoke test failed: {res:?}");
+    }
+}
+
+#[test]
+fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
+    let sample = cyd_agent::NowPlayingInfo {
+        title: "Midnight City".to_owned(),
+        artist: "M83".to_owned(),
+        album: "Hurry Up, We're Dreaming".to_owned(),
+        is_playing: true,
+        thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
+    };
+
+    let cmd_json = serde_json::to_string(&AgentCommand::GetNowPlaying).expect("serialize cmd");
+    let decoded_cmd: AgentCommand = serde_json::from_str(&cmd_json).expect("deserialize cmd");
+    assert_eq!(decoded_cmd, AgentCommand::GetNowPlaying);
+
+    let resp_json =
+        serde_json::to_string(&AgentResponse::NowPlaying(Some(sample.clone()))).expect("ser resp");
+    assert!(
+        resp_json.contains("\"thumbnail_bytes\":\"iVBORw==\""),
+        "expected base64-encoded thumbnail_bytes, got: {resp_json}"
+    );
+    let decoded_resp: AgentResponse = serde_json::from_str(&resp_json).expect("de resp");
+    assert_eq!(decoded_resp, AgentResponse::NowPlaying(Some(sample)));
+
+    // Verify 0, 1, 2, 3, and 200 KiB payload lengths round-trip losslessly.
+    for len in [0usize, 1, 2, 3, 200 * 1024] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let info = cyd_agent::NowPlayingInfo {
+            title: "T".to_owned(),
+            artist: "A".to_owned(),
+            album: String::new(),
+            is_playing: true,
+            thumbnail_bytes: Some(bytes.clone()),
+        };
+        let encoded = serde_json::to_string(&info).expect("encode");
+        let decoded: cyd_agent::NowPlayingInfo = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded.thumbnail_bytes.as_deref(), Some(bytes.as_slice()));
+    }
+
+    // Malformed base64 rejected cleanly.
+    let bad_b64 =
+        r#"{"title":"T","artist":"A","album":"","is_playing":true,"thumbnail_bytes":"***bad***"}"#;
+    assert!(serde_json::from_str::<cyd_agent::NowPlayingInfo>(bad_b64).is_err());
+}

@@ -138,6 +138,7 @@ fn sample_widget_patch_envelope() -> Envelope {
                 visible: Some(true),
                 enabled: Some(true),
             }],
+            active_tab_id: None,
         }),
     )
 }

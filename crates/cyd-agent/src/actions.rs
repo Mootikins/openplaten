@@ -11,6 +11,9 @@ use uuid::Uuid;
 /// Maximum valid volume value on the `0..=1000` per-mille scale.
 pub const MAX_VOLUME_LEVEL: u16 = 1000;
 
+/// Maximum raw thumbnail byte size accepted from OS media transport metadata (512 KiB).
+pub const MAX_NOW_PLAYING_THUMBNAIL_BYTES: usize = 512 * 1024;
+
 /// Target operating system for platform-specific key/modifier resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -857,6 +860,9 @@ pub enum AgentCommand {
     /// Read-only query of master audio volume scalar (`0..=1000`) and mute state
     /// (requires `Capability::HealthTelemetry`).
     GetMasterVolume,
+    /// Read-only query of currently active OS media session & optional album art
+    /// (permitted when `Capability::HealthTelemetry` or `Capability::MediaControl` is enabled).
+    GetNowPlaying,
     /// Query host CPU/RAM/uptime telemetry (requires `Capability::HealthTelemetry`).
     GetStats,
     /// Query milliseconds since last local user keyboard/mouse input (requires `Capability::HealthTelemetry`).
@@ -897,6 +903,149 @@ pub struct ForegroundAppInfo {
     pub pid: u32,
 }
 
+/// Zero-dependency standard RFC 4648 base64 Serde codec for optional thumbnail bytes.
+///
+/// Reduces remote agent JSON wire overhead from ~3.6× (JSON number array) to ~1.33× and
+/// rejects decoded payloads exceeding [`MAX_NOW_PLAYING_THUMBNAIL_BYTES`].
+mod opt_bytes_base64 {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    use super::MAX_NOW_PLAYING_THUMBNAIL_BYTES;
+
+    const B64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_base64(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let (chunks, remainder) = input.as_chunks::<3>();
+        for chunk in chunks {
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+            out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+            out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+            out.push(B64_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+            out.push(B64_ALPHABET[(n & 0x3F) as usize] as char);
+        }
+        match remainder {
+            [a] => {
+                let n = u32::from(*a) << 16;
+                out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+                out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [a, b] => {
+                let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+                out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+                out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+                out.push(B64_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+                out.push('=');
+            }
+            _ => {}
+        }
+        out
+    }
+
+    const fn decode_sextet(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+        let bytes = input.as_bytes();
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !bytes.len().is_multiple_of(4) {
+            return Err("invalid base64 length");
+        }
+        let max_b64_len = MAX_NOW_PLAYING_THUMBNAIL_BYTES.div_ceil(3) * 4;
+        if bytes.len() > max_b64_len {
+            return Err("thumbnail base64 exceeds maximum allowed byte size");
+        }
+        let pad = if bytes.ends_with(b"==") {
+            2
+        } else {
+            usize::from(bytes.ends_with(b"="))
+        };
+        let expected_len = (bytes.len() / 4) * 3 - pad;
+        if expected_len > MAX_NOW_PLAYING_THUMBNAIL_BYTES {
+            return Err("thumbnail decoded size exceeds maximum allowed byte size");
+        }
+
+        let mut out = Vec::with_capacity(expected_len);
+        let (quads, _) = bytes.as_chunks::<4>();
+        let total_quads = quads.len();
+        for (idx, quad) in quads.iter().enumerate() {
+            let is_last = idx + 1 == total_quads;
+            let a = decode_sextet(quad[0]).ok_or("invalid base64 character")?;
+            let b = decode_sextet(quad[1]).ok_or("invalid base64 character")?;
+            if is_last && quad[2] == b'=' && quad[3] == b'=' {
+                out.push((a << 2) | (b >> 4));
+            } else if is_last && quad[3] == b'=' {
+                let c = decode_sextet(quad[2]).ok_or("invalid base64 character")?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            } else {
+                let c = decode_sextet(quad[2]).ok_or("invalid base64 character")?;
+                let d = decode_sextet(quad[3]).ok_or("invalid base64 character")?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_some(&encode_base64(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            None => Ok(None),
+            Some(encoded) => decode_base64(&encoded).map(Some).map_err(D::Error::custom),
+        }
+    }
+}
+
+/// Snapshot of the host's currently active media session (SMTC / MPRIS / `MediaRemote`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowPlayingInfo {
+    /// Track title (empty if unavailable).
+    pub title: String,
+    /// Track artist (empty if unavailable).
+    pub artist: String,
+    /// Album title (empty if unavailable).
+    pub album: String,
+    /// Whether media playback is currently playing.
+    pub is_playing: bool,
+    /// Optional raw encoded album artwork bytes (JPEG/PNG/BMP, base64-encoded in JSON,
+    /// capped at 512 KiB).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_bytes_base64"
+    )]
+    pub thumbnail_bytes: Option<Vec<u8>>,
+}
+
 /// Typed result payload returned by [`crate::AgentExecutor::execute`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -909,6 +1058,8 @@ pub enum AgentResponse {
     KeysReleased { count: usize },
     /// Resulting audio volume state.
     Volume(VolumeState),
+    /// Currently playing OS media session metadata and optional artwork, if any.
+    NowPlaying(Option<NowPlayingInfo>),
     /// Host telemetry snapshot.
     Stats(HostStats),
     /// Idle duration in milliseconds since last local user input.

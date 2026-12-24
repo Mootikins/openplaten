@@ -59,8 +59,9 @@ pub const DOMAIN_AGENT_HUB_AUTH: &[u8] = b"cyd-deck-v1-agent-hub";
 /// Domain separator for Agent -> Hub mutual authentication proof.
 pub const DOMAIN_AGENT_CLIENT_AUTH: &[u8] = b"cyd-deck-v1-agent-client";
 
-/// Maximum JSON WebSocket message size for remote agent sessions (64 KiB).
-pub const MAX_AGENT_WS_MESSAGE: usize = 64 * 1024;
+/// Maximum JSON WebSocket message size for remote agent sessions (768 KiB: accommodates
+/// base64-encoded `NowPlayingInfo` album art thumbnails up to 512 KiB cleanly).
+pub const MAX_AGENT_WS_MESSAGE: usize = 768 * 1024;
 
 /// Maximum concurrent in-flight RPCs per remote agent connection.
 pub const MAX_INFLIGHT_RPCS: usize = 32;
@@ -1029,11 +1030,9 @@ pub async fn connect_remote_agent<B: OsBackend>(
                         let tx = out_tx.clone();
                         in_flight.spawn(async move {
                             let result = exec.execute(&local_ctx, cmd).await;
-                            let _ = tokio::time::timeout(
-                                REMOTE_SEND_TIMEOUT,
-                                tx.send(AgentWireMsg::ExecuteResult { req_id, result }),
-                            )
-                            .await;
+                            let wire_msg = guard_execute_result_wire_size(req_id, result);
+                            let _ = tokio::time::timeout(REMOTE_SEND_TIMEOUT, tx.send(wire_msg))
+                                .await;
                         });
                     }
                     Ok(Some(AgentWireMsg::ReleaseSession { req_id, session_id })) => {
@@ -1089,6 +1088,43 @@ pub async fn connect_remote_agent<B: OsBackend>(
     drop(out_tx);
     drop(writer_task);
     Ok(())
+}
+
+/// Ensure an outgoing `ExecuteResult` never exceeds [`MAX_AGENT_WS_MESSAGE`]:
+/// if a `NowPlaying` thumbnail pushes the serialized JSON over the wire limit, strip
+/// `thumbnail_bytes` cleanly so track metadata still delivers without breaking the tunnel.
+fn guard_execute_result_wire_size(
+    req_id: Uuid,
+    result: Result<AgentResponse, AgentError>,
+) -> AgentWireMsg {
+    let msg = AgentWireMsg::ExecuteResult { req_id, result };
+    if serde_json::to_vec(&msg).is_ok_and(|raw| raw.len() <= MAX_AGENT_WS_MESSAGE) {
+        return msg;
+    }
+    if let AgentWireMsg::ExecuteResult {
+        req_id,
+        result: Ok(AgentResponse::NowPlaying(Some(mut np))),
+    } = msg
+    {
+        tracing::warn!(
+            %req_id,
+            "NowPlaying ExecuteResult exceeded MAX_AGENT_WS_MESSAGE; omitting thumbnail_bytes"
+        );
+        np.thumbnail_bytes = None;
+        let stripped = AgentWireMsg::ExecuteResult {
+            req_id,
+            result: Ok(AgentResponse::NowPlaying(Some(np))),
+        };
+        if serde_json::to_vec(&stripped).is_ok_and(|raw| raw.len() <= MAX_AGENT_WS_MESSAGE) {
+            return stripped;
+        }
+    }
+    AgentWireMsg::ExecuteResult {
+        req_id,
+        result: Err(AgentError::Platform(
+            "agent response exceeded MAX_AGENT_WS_MESSAGE".to_owned(),
+        )),
+    }
 }
 
 fn combine_agent_nonces_and_hub(

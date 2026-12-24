@@ -360,7 +360,9 @@ async fn test_1_pinned_wss_deck_handshake_scene_and_button_execution() {
     let (rev, cbor) = deck.recv_full_scene().await;
     assert_eq!(rev, 1);
     let wire = decode_wire_scene_cbor(&cbor).expect("valid wire scene");
-    assert_eq!(wire.tabs[0].widgets.len(), 16);
+    assert_eq!(wire.active_tab_index, Some(0));
+    assert_eq!(wire.tabs.len(), 2);
+    assert_eq!(wire.tabs[0].widgets.len(), 18);
 
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 1,

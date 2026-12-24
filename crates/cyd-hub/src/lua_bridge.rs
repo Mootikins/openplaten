@@ -118,11 +118,16 @@ impl LuaHostBridge for HubLuaBridge {
         })
     }
 
-    fn ui_switch_tab<'a>(&'a self, _tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
-        Box::pin(async {
-            Err(LuaHostErr::unsupported(
-                "ui.switch_tab is not yet supported in Phase 1B wire transport",
-            ))
+    fn ui_switch_tab<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            let scene = self.state.scene_snapshot();
+            if !scene.has_tab(tab_id) {
+                return Err(LuaHostErr::script_error(format!(
+                    "unknown tab_id `{tab_id}`"
+                )));
+            }
+            let _ = self.state.broadcast_switch_tab(tab_id);
+            Ok(())
         })
     }
 

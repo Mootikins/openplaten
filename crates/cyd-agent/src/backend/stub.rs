@@ -4,7 +4,8 @@
 //! across macOS and Linux without platform-specific dependencies.
 
 use crate::actions::{
-    ForegroundAppInfo, HostStats, KeyCode, MediaCmd, TargetOs, VolumeState, VolumeTarget,
+    ForegroundAppInfo, HostStats, KeyCode, MediaCmd, NowPlayingInfo, TargetOs, VolumeState,
+    VolumeTarget,
 };
 use crate::backend::OsBackend;
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
@@ -97,6 +98,13 @@ impl OsBackend for StubBackend {
         Err(AgentError::Unsupported {
             capability: Capability::HealthTelemetry,
             reason: "native master volume query not implemented for this OS yet".to_owned(),
+        })
+    }
+
+    fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError> {
+        Err(AgentError::Unsupported {
+            capability: Capability::MediaControl,
+            reason: "native now-playing query not implemented for this OS yet".to_owned(),
         })
     }
 
