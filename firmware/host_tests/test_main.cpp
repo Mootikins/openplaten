@@ -1,0 +1,1166 @@
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <string_view>
+
+#include "board_profile.hpp"
+#include "cyd/auth.hpp"
+#include "cyd/cbor_codec.hpp"
+#include "cyd/cobs.hpp"
+#include "cyd/crc16.hpp"
+#include "cyd/state_machines.hpp"
+
+namespace {
+
+int g_failures = 0;
+int g_checks   = 0;
+
+void check_impl(bool cond, const char* expr, const char* file, int line) noexcept {
+    ++g_checks;
+    if (!cond) {
+        ++g_failures;
+        std::printf("[FAIL] %s:%d: %s\n", file, line, expr);
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+int hex_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+template <size_t MaxN>
+size_t from_hex(std::string_view hex, std::array<uint8_t, MaxN>& out) noexcept {
+    if ((hex.size() & 1u) != 0u || (hex.size() / 2u) > MaxN) {
+        return 0;
+    }
+    const size_t n = hex.size() / 2u;
+    for (size_t i = 0; i < n; ++i) {
+        const int hi = hex_nibble(hex[i * 2u]);
+        const int lo = hex_nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return n;
+}
+
+void print_hex(const char* label, std::span<const uint8_t> data) noexcept {
+    std::printf("  %s: ", label);
+    for (uint8_t b : data) {
+        std::printf("%02x", static_cast<unsigned>(b));
+    }
+    std::printf("\n");
+}
+
+bool bytes_eq_hex(std::span<const uint8_t> bytes, std::string_view expected_hex) noexcept {
+    if (expected_hex.size() != bytes.size() * 2u) {
+        return false;
+    }
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const int hi = hex_nibble(expected_hex[i * 2u]);
+        const int lo = hex_nibble(expected_hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        const uint8_t exp = static_cast<uint8_t>((hi << 4) | lo);
+        if (bytes[i] != exp) return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 1. CRC-16/IBM-3740 Tests
+// ============================================================================
+void test_crc16() noexcept {
+    const uint8_t check_vec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    const uint16_t crc = cyd::crc16_ibm3740(check_vec);
+    CHECK(crc == 0x29B1u);
+
+    // Empty input returns init (0xFFFF)
+    CHECK(cyd::crc16_ibm3740(std::span<const uint8_t>{}) == 0xFFFFu);
+
+    // Incremental continuation matches single-shot
+    const uint16_t part1 = cyd::crc16_ibm3740(std::span<const uint8_t>(check_vec, 4));
+    const uint16_t part2 = cyd::crc16_ibm3740(std::span<const uint8_t>(check_vec + 4, 5), part1);
+    CHECK(part2 == 0x29B1u);
+
+    // Little-endian wire encoding
+    uint8_t le[2]{};
+    cyd::crc16_write_le(le, 0x29B1u);
+    CHECK(le[0] == 0xB1u && le[1] == 0x29u);
+    CHECK(cyd::crc16_read_le(le) == 0x29B1u);
+}
+
+// ============================================================================
+// 2. COBS + Streaming UsbFrameDecoder Tests
+// ============================================================================
+void test_cobs_and_usb_framing() noexcept {
+    // Edge case 0: 0-length COBS encode/decode ([] -> [0x01] -> [])
+    {
+        std::array<uint8_t, 4> enc{};
+        std::array<uint8_t, 4> dec{};
+        const auto elen = cyd::cobs_encode(std::span<const uint8_t>{}, enc);
+        CHECK(elen.has_value() && *elen == 1u && enc[0] == 0x01u);
+        const auto dlen = cyd::cobs_decode(std::span<const uint8_t>(enc.data(), *elen), dec);
+        CHECK(dlen.has_value() && *dlen == 0u);
+        // Empty input to cobs_decode and usb_frame_encode must fail
+        CHECK(!cyd::cobs_decode(std::span<const uint8_t>{}, dec).has_value());
+        CHECK(!cyd::usb_frame_encode(std::span<const uint8_t>{}, enc).has_value());
+    }
+
+    // Embedded-zero COBS rejection
+    {
+        const std::array<uint8_t, 4> bad1{0x03u, 0x11u, 0x00u, 0x22u};
+        const std::array<uint8_t, 2> bad2{0x00u, 0x01u};
+        std::array<uint8_t, 8> dec{};
+        CHECK(!cyd::cobs_decode(bad1, dec).has_value());
+        CHECK(!cyd::cobs_decode(bad2, dec).has_value());
+    }
+
+    // Edge case 1: [0x00] -> [0x01, 0x01]
+    {
+        const std::array<uint8_t, 1> in{0x00u};
+        std::array<uint8_t, 8> enc{};
+        std::array<uint8_t, 8> dec{};
+        const auto elen = cyd::cobs_encode(in, enc);
+        CHECK(elen.has_value() && *elen == 2u && enc[0] == 0x01u && enc[1] == 0x01u);
+        const auto dlen = cyd::cobs_decode(std::span<const uint8_t>(enc.data(), *elen), dec);
+        CHECK(dlen.has_value() && *dlen == 1u && dec[0] == 0x00u);
+    }
+
+    // Edge case 2: exact 254 non-zero bytes (must NOT emit trailing 0x01)
+    {
+        std::array<uint8_t, 254> in{};
+        for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<uint8_t>((i % 254u) + 1u);
+        std::array<uint8_t, 260> enc{};
+        std::array<uint8_t, 260> dec{};
+        const auto elen = cyd::cobs_encode(in, enc);
+        CHECK(elen.has_value() && *elen == 255u && enc[0] == 0xFFu);
+        const auto dlen = cyd::cobs_decode(std::span<const uint8_t>(enc.data(), *elen), dec);
+        CHECK(dlen.has_value() && *dlen == 254u);
+        CHECK(std::memcmp(in.data(), dec.data(), 254u) == 0);
+    }
+
+    // Edge case 3: 254 non-zero bytes + 0x00
+    {
+        std::array<uint8_t, 255> in{};
+        for (size_t i = 0; i < 254u; ++i) in[i] = 0x5Au;
+        in[254] = 0x00u;
+        std::array<uint8_t, 265> enc{};
+        std::array<uint8_t, 265> dec{};
+        const auto elen = cyd::cobs_encode(in, enc);
+        CHECK(elen.has_value() && *elen == 257u);
+        const auto dlen = cyd::cobs_decode(std::span<const uint8_t>(enc.data(), *elen), dec);
+        CHECK(dlen.has_value() && *dlen == 255u);
+        CHECK(std::memcmp(in.data(), dec.data(), 255u) == 0);
+    }
+
+    // Edge case 4: maximum payload (4096 bytes) fits inside MAX_WIRE_USB_FRAME (4120)
+    // and caller-scratch usb_frame_decode round-trips with zero stack bloat
+    {
+        static std::array<uint8_t, cyd::kMaxCborPayload> max_payload{};
+        for (size_t i = 0; i < max_payload.size(); ++i) {
+            max_payload[i] = static_cast<uint8_t>(i & 0xFFu);
+        }
+        static std::array<uint8_t, cyd::kMaxWireUsbFrame> wire{};
+        static std::array<uint8_t, cyd::kMaxCborPayload> out_cbor{};
+        static std::array<uint8_t, cyd::kMaxUnencodedUsb> scratch{};
+
+        const auto wlen = cyd::usb_frame_encode(max_payload, wire);
+        CHECK(wlen.has_value() && *wlen <= cyd::kMaxWireUsbFrame && wire[*wlen - 1u] == 0x00u);
+
+        const auto dlen = cyd::usb_frame_decode(
+            std::span<const uint8_t>(wire.data(), *wlen - 1u), out_cbor, scratch);
+        CHECK(dlen.has_value() && *dlen == max_payload.size());
+        CHECK(std::memcmp(out_cbor.data(), max_payload.data(), *dlen) == 0);
+
+        // Scratch smaller than kMaxUnencodedUsb must be rejected
+        CHECK(!cyd::usb_frame_decode(
+                   std::span<const uint8_t>(wire.data(), *wlen - 1u),
+                   out_cbor,
+                   std::span<uint8_t>(scratch.data(), cyd::kMaxUnencodedUsb - 1u))
+                   .has_value());
+
+        cyd::UsbFrameDecoder decoder{};
+        size_t got = 0;
+        decoder.feed(std::span<const uint8_t>(wire.data(), *wlen), [&](std::span<const uint8_t> p) {
+            ++got;
+            CHECK(p.size() == max_payload.size());
+            CHECK(std::memcmp(p.data(), max_payload.data(), p.size()) == 0);
+        });
+        CHECK(got == 1u && decoder.stats().frames_ok == 1u);
+    }
+
+    // Exact 4120-byte wire frame boundary (4119 non-zero bytes + 0x00):
+    // must NOT trigger OversizeError (triggers CobsError/CrcError instead),
+    // whereas 4120 non-zero bytes + 0x00 (4121 bytes) MUST trigger OversizeError.
+    {
+        cyd::UsbFrameDecoder decoder{};
+        std::span<const uint8_t> out{};
+        for (size_t i = 0; i < cyd::kMaxWireUsbFrame - 1u; ++i) {
+            CHECK(decoder.feed_byte(0x01u, out) == cyd::UsbDecodeEvent::NeedMoreData);
+        }
+        const auto ev4120 = decoder.feed_byte(0x00u, out);
+        CHECK(ev4120 != cyd::UsbDecodeEvent::OversizeError);
+        CHECK(decoder.stats().oversize_errors == 0u);
+
+        for (size_t i = 0; i < cyd::kMaxWireUsbFrame; ++i) {
+            CHECK(decoder.feed_byte(0x01u, out) == cyd::UsbDecodeEvent::NeedMoreData);
+        }
+        CHECK(decoder.feed_byte(0x00u, out) == cyd::UsbDecodeEvent::OversizeError);
+        CHECK(decoder.stats().oversize_errors == 1u);
+    }
+
+    // Negative: bad_crc from golden.json
+    {
+        std::array<uint8_t, 64> raw{};
+        const size_t n = from_hex("02a30601020203a1021a0601e2400e4000", raw);
+        CHECK(n > 0);
+        cyd::UsbFrameDecoder decoder{};
+        size_t frames = 0;
+        decoder.feed(std::span<const uint8_t>(raw.data(), n), [&](std::span<const uint8_t>) { ++frames; });
+        CHECK(frames == 0u && decoder.stats().crc_errors == 1u);
+    }
+
+    // Negative: truncated_cobs from golden.json
+    {
+        std::array<uint8_t, 16> raw{};
+        const size_t n = from_hex("05112200", raw);
+        cyd::UsbFrameDecoder decoder{};
+        size_t frames = 0;
+        decoder.feed(std::span<const uint8_t>(raw.data(), n), [&](std::span<const uint8_t>) { ++frames; });
+        CHECK(frames == 0u && decoder.stats().cobs_errors == 1u);
+    }
+
+    // Negative: oversized (4121 bytes > MAX_WIRE_USB_FRAME)
+    {
+        cyd::UsbFrameDecoder decoder{};
+        std::span<const uint8_t> out{};
+        for (size_t i = 0; i < cyd::kMaxWireUsbFrame; ++i) {
+            CHECK(decoder.feed_byte(0x01u, out) == cyd::UsbDecodeEvent::NeedMoreData);
+        }
+        CHECK(decoder.feed_byte(0x00u, out) == cyd::UsbDecodeEvent::OversizeError);
+        CHECK(decoder.stats().oversize_errors == 1u);
+    }
+
+    // Streaming resync: boot_garbage_then_ping from golden.json
+    {
+        std::array<uint8_t, 128> stream{};
+        const size_t n = from_hex(
+            "4553502d524f4d3a657370333273332d32303231303332370d0a626f6f743a3078380d0a00"
+            "02a30601020203a1021a0601e2400e4100",
+            stream);
+        CHECK(n > 0);
+        cyd::UsbFrameDecoder decoder{};
+        size_t valid_frames = 0;
+        decoder.feed(std::span<const uint8_t>(stream.data(), n), [&](std::span<const uint8_t> p) {
+            ++valid_frames;
+            CHECK(bytes_eq_hex(p, "a30001020203a1001a0001e240"));
+        });
+        CHECK(valid_frames == 1u);
+        CHECK(decoder.stats().frames_ok == 1u);
+        CHECK(decoder.stats().cobs_errors + decoder.stats().crc_errors == 1u);
+    }
+}
+
+// ============================================================================
+// 3. Canonical CBOR Codec + Golden Cross-Check with Rust (protocol/vectors/golden.json)
+// ============================================================================
+void test_cbor_and_golden_vectors() noexcept {
+    std::array<uint8_t, cyd::kMaxCborPayload> cbor_buf{};
+    std::array<uint8_t, cyd::kMaxWireUsbFrame> wire_buf{};
+
+    // --- Golden 1: ping ---
+    {
+        cyd::EnvelopeHeader hdr{1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Ping)};
+        cyd::PingPong ping{123456u};
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, ping, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+        const std::span<const uint8_t> wire(wire_buf.data(), *wire_len);
+
+        std::printf("[GOLDEN] ping:\n");
+        print_hex("cbor_hex", cbor);
+        print_hex("usb_wire_hex", wire);
+
+        CHECK(bytes_eq_hex(cbor, "a30001020203a1001a0001e240"));
+        CHECK(bytes_eq_hex(wire, "02a30601020203a1021a0601e2400e4100"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        CHECK(view.header.seq == 1u && !view.header.ack.has_value() &&
+              view.header.typed() == cyd::MsgType::Ping);
+        cyd::PingPong dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.ts_ms == 123456u);
+    }
+
+    // --- Golden 2: hello (1024x600 -5B) ---
+    {
+        cyd::EnvelopeHeader hdr{1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Hello)};
+        cyd::Hello h{};
+        h.protocol_version = 1u;
+        CHECK(h.device_id.assign("cyd-lcd5-001"));
+        h.boot_id = 0x01020304u;
+        CHECK(h.fw_version.assign("0.1.0"));
+        h.capabilities   = 0x07u;
+        h.screen_w       = 1024u;
+        h.screen_h       = 600u;
+        h.scene_revision = 0u;
+        std::array<uint8_t, 32> nonce{};
+        for (size_t i = 0; i < 32u; ++i) nonce[i] = static_cast<uint8_t>(i + 1u);
+        h.auth_nonce = nonce;
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, h, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+
+        CHECK(bytes_eq_hex(
+            cbor,
+            "a30001020003a90001016c6379642d6c6364352d303031021a010203040365302e312e300407051904000619025807000958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"));
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire_buf.data(), *wire_len),
+            "02a30301020303a92201016c6379642d6c6364352d303031021a010203040365302e312e300407051904060619025807260958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20222000"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        cyd::Hello dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.device_id.view() == "cyd-lcd5-001");
+        CHECK(dec.boot_id == 0x01020304u && dec.screen_w == 1024u && dec.screen_h == 600u);
+        CHECK(dec.auth_nonce.has_value() && *dec.auth_nonce == nonce);
+    }
+
+    // --- Golden 3: hello_ack ---
+    {
+        cyd::EnvelopeHeader hdr{1u, 1u, static_cast<uint32_t>(cyd::MsgType::HelloAck)};
+        cyd::HelloAck ack{};
+        ack.protocol_version        = 1u;
+        ack.session_id              = 42u;
+        ack.negotiated_caps         = 7u;
+        ack.authenticated           = true;
+        ack.initial_control_credits = 16u;
+        ack.initial_bulk_credits    = 4u;
+        ack.utc_epoch_secs          = 0x694bb6c7u;
+        cyd::FixedString<cyd::kMaxPosixTzLen> tz{};
+        CHECK(tz.assign("CST6CDT,M3.2.0,M11.1.0"));
+        ack.posix_tz = tz;
+        std::array<uint8_t, 32> mac{};
+        CHECK(from_hex("3b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d6", mac) == 32u);
+        ack.auth_mac = mac;
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, ack, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+
+        CHECK(bytes_eq_hex(
+            cbor,
+            "a400010101020103a9000101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858203b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d6"));
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire_buf.data(), *wire_len),
+            "02a408010101020103a9500101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858203b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d65f7100"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        cyd::HelloAck dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.session_id == 42u && dec.authenticated && dec.posix_tz.has_value() &&
+              dec.posix_tz->view() == "CST6CDT,M3.2.0,M11.1.0");
+    }
+
+    // --- Golden 4: input_event ---
+    {
+        cyd::EnvelopeHeader hdr{2u, 1u, static_cast<uint32_t>(cyd::MsgType::InputEvent)};
+        cyd::InputEvent ev{};
+        ev.event_id       = 1u;
+        ev.scene_revision = 1u;
+        CHECK(ev.widget_id.assign("btn_mute"));
+        ev.kind  = cyd::InputKind::Press;
+        ev.value = std::nullopt;
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, ev, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+        const std::span<const uint8_t> wire(wire_buf.data(), *wire_len);
+
+        std::printf("[GOLDEN] input_event:\n");
+        print_hex("cbor_hex", cbor);
+        print_hex("usb_wire_hex", wire);
+
+        CHECK(bytes_eq_hex(cbor, "a400020101021003a400010101026862746e5f6d7574650300"));
+        CHECK(bytes_eq_hex(wire, "02a408020101021003a40f010101026862746e5f6d7574650303e64600"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        cyd::InputEvent dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.event_id == 1u && dec.scene_revision == 1u && dec.widget_id.view() == "btn_mute" &&
+              dec.kind == cyd::InputKind::Press && !dec.value.has_value());
+    }
+
+    // --- Golden 5: telemetry (nested PowerTelemetry, negative current_ma & wifi_rssi_dbm) ---
+    {
+        cyd::EnvelopeHeader hdr{3u, 2u, static_cast<uint32_t>(cyd::MsgType::Telemetry)};
+        cyd::Telemetry tel{};
+        tel.power.battery_present    = true;
+        tel.power.external_power     = true;
+        tel.power.charging           = false;
+        tel.power.usb_bus_active     = true;
+        tel.power.voltage_mv         = static_cast<uint16_t>(4120u);
+        tel.power.current_ma         = -380;
+        tel.power.state_of_charge    = static_cast<uint8_t>(85u);
+        tel.power.measurement_source = cyd::MeasurementSource::FuelGaugeI2c;
+        tel.power.sample_age_ms      = 250u;
+        tel.wifi_rssi_dbm            = -58;
+        tel.free_internal_sram_bytes = 180224u;
+        tel.largest_dma_block_bytes  = 65536u;
+        tel.free_psram_bytes         = 4194304u;
+        tel.active_transport         = cyd::ActiveTransportCode::Usb;
+        tel.display_state            = cyd::DisplayStateCode::On;
+        tel.rgb_underrun_count       = 0u;
+        tel.uptime_ms                = 90000u;
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, tel, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+
+        CHECK(bytes_eq_hex(
+            cbor,
+            "a400030102020603a900a900f501f502f403f5041910180539017b06185507020818fa013839021a0002c000031a00010000041a00400000050106000700081a00015f90"));
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire_buf.data(), *wire_len),
+            "02a408030102020603a902a91df501f502f403f5041910180539017b06185507020818fa013839021a0302c003031a02010103041a02400104050106020703081a06015f90573900"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        cyd::Telemetry dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.power.current_ma == -380 && dec.wifi_rssi_dbm == -58 &&
+              dec.power.state_of_charge == 85u && dec.free_psram_bytes == 4194304u);
+    }
+
+    // --- Golden 6: widget_patch ---
+    {
+        cyd::EnvelopeHeader hdr{4u, 3u, static_cast<uint32_t>(cyd::MsgType::WidgetPatch)};
+        static cyd::WidgetPatch patch{};
+        patch = cyd::WidgetPatch{};
+        patch.base_rev  = 1u;
+        patch.patch_seq = 10u;
+
+        cyd::WidgetDelta d{};
+        CHECK(d.widget_id.assign("slider_vol"));
+        d.label    = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("Master");
+        d.sublabel = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("65%");
+        d.bg_rgb   = 0x1E1E2Eu;
+        d.fg_rgb   = 0xCDD6F4u;
+        d.value    = 650;
+        std::array<uint8_t, 16> h16{};
+        for (size_t i = 0; i < 16u; ++i) h16[i] = static_cast<uint8_t>(0x10u + i);
+        d.img_hash16 = h16;
+        d.active     = true;
+        d.visible    = true;
+        d.enabled    = true;
+        CHECK(patch.deltas.push_back(d));
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, patch, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+
+        CHECK(bytes_eq_hex(
+            cbor,
+            "a40004010302182503a30001010a0281aa006a736c696465725f766f6c01664d61737465720263363525031a001e1e2e041a00cdd6f40519028a0750101112131415161718191a1b1c1d1e1f08f509f50af5"));
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire_buf.data(), *wire_len),
+            "02a40904010302182503a30701010a0281aa1b6a736c696465725f766f6c01664d61737465720263363525031a061e1e2e041a22cdd6f40519028a0750101112131415161718191a1b1c1d1e1f08f509f50af5cb4800"));
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(cbor, view) == cyd::CborError::Ok);
+        static cyd::WidgetPatch dec{};
+        CHECK(cyd::decode_payload(view.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.base_rev == 1u && dec.patch_seq == 10u && dec.deltas.size() == 1u);
+        CHECK(dec.deltas[0].widget_id.view() == "slider_vol" && dec.deltas[0].value == 650);
+    }
+
+    // --- Golden 7: scene_chunk_260b (COBS 254-byte 0xFF block boundary) ---
+    {
+        cyd::EnvelopeHeader hdr{5u, 4u, static_cast<uint32_t>(cyd::MsgType::SceneChunk)};
+        static cyd::SceneChunk sc{};
+        sc = cyd::SceneChunk{};
+        sc.rev    = 2u;
+        sc.offset = 0u;
+        std::array<uint8_t, 260> chunk_bytes{};
+        for (size_t i = 0; i < 260u; ++i) {
+            chunk_bytes[i] = static_cast<uint8_t>((i % 255u) + 1u);
+        }
+        CHECK(sc.data.assign(chunk_bytes));
+
+        size_t cbor_len = 0;
+        CHECK(cyd::encode_envelope(hdr, sc, cbor_buf, cbor_len) == cyd::CborError::Ok);
+        const std::span<const uint8_t> cbor(cbor_buf.data(), cbor_len);
+        const auto wire_len = cyd::usb_frame_encode(cbor, wire_buf);
+        CHECK(wire_len.has_value());
+
+        CHECK(bytes_eq_hex(
+            cbor,
+            "a40005010402182103a300020100025901040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0102030405"));
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire_buf.data(), *wire_len),
+            "02a40905010402182103a3030201ff025901040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0dfbfcfdfeff01020304056d0400"));
+
+        cyd::UsbFrameDecoder dec_stream{};
+        size_t got = 0;
+        dec_stream.feed(std::span<const uint8_t>(wire_buf.data(), *wire_len),
+                        [&](std::span<const uint8_t> p) {
+                            ++got;
+                            cyd::EnvelopeView ev{};
+                            CHECK(cyd::decode_envelope(p, ev) == cyd::CborError::Ok);
+                            static cyd::SceneChunk sc_d{};
+                            CHECK(cyd::decode_payload(ev.payload_cbor, sc_d, 1u) == cyd::CborError::Ok);
+                            CHECK(sc_d.rev == 2u && sc_d.data.size() == 260u);
+                            CHECK(std::memcmp(sc_d.data.data.data(), chunk_bytes.data(), 260u) == 0);
+                        });
+        CHECK(got == 1u);
+    }
+
+    // --- Round-trip remaining schema messages ---
+    {
+        size_t len = 0;
+        cyd::EnvelopeView v{};
+
+        // CreditGrant
+        cyd::CreditGrant cg{1u, 12u};
+        CHECK(cyd::encode_envelope({5u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::CreditGrant)},
+                                   cg, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::CreditGrant cg_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, cg_d, 1u) == cyd::CborError::Ok);
+        CHECK(cg_d.lane == 1u && cg_d.credits == 12u);
+
+        // Superseded
+        cyd::Superseded sup{99u, cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("usb takeover")};
+        CHECK(cyd::encode_envelope({6u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Superseded)},
+                                   sup, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::Superseded sup_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, sup_d, 1u) == cyd::CborError::Ok);
+        CHECK(sup_d.new_session_id == 99u && sup_d.reason->view() == "usb takeover");
+
+        // SceneBegin / SceneChunk / SceneCommit / SceneApplied / ResyncRequired
+        cyd::SceneBegin sb{7u, 1024u, {}};
+        sb.sha256.fill(0xAAu);
+        CHECK(cyd::encode_envelope({7u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::SceneBegin)},
+                                   sb, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::SceneBegin sb_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, sb_d, 1u) == cyd::CborError::Ok);
+        CHECK(sb_d.rev == 7u && sb_d.total_len == 1024u && sb_d.sha256[31] == 0xAAu);
+
+        // Toast & AssetPutStart & EnterBootloader & Reboot
+        cyd::Toast toast{cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("Connected"), 2500u};
+        CHECK(cyd::encode_envelope({8u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Toast)},
+                                   toast, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::Toast toast_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, toast_d, 1u) == cyd::CborError::Ok);
+        CHECK(toast_d.message.view() == "Connected" && toast_d.duration_ms == 2500u);
+
+        cyd::EnterBootloader bl{cyd::kBootloaderMagic};
+        CHECK(cyd::encode_envelope({9u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::EnterBootloader)},
+                                   bl, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::EnterBootloader bl_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, bl_d, 1u) == cyd::CborError::Ok);
+        CHECK(bl_d.confirm_magic == cyd::kBootloaderMagic);
+
+        cyd::Reboot rb{500u};
+        CHECK(cyd::encode_envelope({10u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Reboot)},
+                                   rb, cbor_buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::Reboot rb_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, rb_d, 1u) == cyd::CborError::Ok);
+        CHECK(rb_d.delay_ms == 500u);
+    }
+
+    // --- Negative CBOR: duplicate_cbor_key from golden.json ---
+    {
+        std::array<uint8_t, 32> dup{};
+        const size_t n = from_hex("a400010002020203a1001a0001e240", dup);
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(std::span<const uint8_t>(dup.data(), n), view) ==
+              cyd::CborError::DuplicateKey);
+    }
+
+    // --- Negative CBOR: nesting_too_deep from golden.json (9 nested arrays) ---
+    {
+        std::array<uint8_t, 16> deep{};
+        const size_t n = from_hex("818181818181818180", deep);
+        cyd::CborReader r(std::span<const uint8_t>(deep.data(), n));
+        CHECK(r.skip_value(0u) == cyd::CborError::MaxDepthExceeded);
+
+        // 8 nested arrays is at the boundary and MUST succeed
+        std::array<uint8_t, 16> ok8{};
+        const size_t n8 = from_hex("8181818181818180", ok8);
+        cyd::CborReader r8(std::span<const uint8_t>(ok8.data(), n8));
+        CHECK(r8.skip_value(0u) == cyd::CborError::Ok);
+    }
+
+    // --- Additional negative vectors from golden.json ---
+    {
+        // non_minimal_dup_key: a2 00 01 18 00 02
+        std::array<uint8_t, 16> nm{};
+        const size_t n1 = from_hex("a20001180002", nm);
+        CHECK(cyd::CborReader(std::span<const uint8_t>(nm.data(), n1)).skip_value(0u) ==
+              cyd::CborError::DuplicateKey);
+
+        // indefinite_length_cbor: bf ff
+        std::array<uint8_t, 8> indef{};
+        const size_t n2 = from_hex("bfff", indef);
+        CHECK(cyd::CborReader(std::span<const uint8_t>(indef.data(), n2)).skip_value(0u) ==
+              cyd::CborError::IndefiniteLengthUnsupported);
+
+        // trailing_cbor_bytes: a0 00
+        std::array<uint8_t, 8> trail{};
+        const size_t n3 = from_hex("a000", trail);
+        cyd::EnvelopeView ev{};
+        CHECK(cyd::decode_envelope(std::span<const uint8_t>(trail.data(), n3), ev) ==
+              cyd::CborError::TrailingBytes);
+    }
+
+    // --- UTF-8 char-boundary safe FixedString::from_truncated ---
+    {
+        // "ab" (2B) + "€" (3B: E2 82 AC) = 5 bytes total; truncating to 4 or 3 bytes MUST yield "ab"
+        const std::string_view euro_str = "ab\xE2\x82\xAC";
+        const auto t4 = cyd::FixedString<4>::from_truncated(euro_str);
+        const auto t3 = cyd::FixedString<3>::from_truncated(euro_str);
+        const auto t5 = cyd::FixedString<5>::from_truncated(euro_str);
+        CHECK(t4.view() == "ab" && t4.size() == 2u);
+        CHECK(t3.view() == "ab" && t3.size() == 2u);
+        CHECK(t5.view() == euro_str && t5.size() == 5u);
+
+        // 4-byte UTF-8 emoji (F0 9F 8E 9B) truncated to 3 bytes MUST yield empty string (valid UTF-8)
+        const std::string_view emoji_str = "\xF0\x9F\x8E\x9B";
+        const auto e3 = cyd::FixedString<3>::from_truncated(emoji_str);
+        CHECK(e3.empty());
+
+        // Truncated string must pass strict CborWriter::write_text UTF-8 validation
+        cyd::CborWriter w(cbor_buf);
+        CHECK(w.write_text(t4.view()) == cyd::CborError::Ok);
+    }
+
+    // --- Forward-compat: unknown map keys & unknown msg_type ---
+    {
+        cyd::CborWriter w(cbor_buf);
+        CHECK(w.write_map_header(4) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok);
+        CHECK(w.write_uint(77) == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok);
+        CHECK(w.write_uint(999) == cyd::CborError::Ok);  // unknown msg_type
+        CHECK(w.write_uint(3) == cyd::CborError::Ok);
+        CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(42) == cyd::CborError::Ok);
+        CHECK(w.write_text("future_field") == cyd::CborError::Ok);
+        CHECK(w.write_uint(99) == cyd::CborError::Ok);  // unknown envelope key
+        CHECK(w.write_array_header(2) == cyd::CborError::Ok);
+        CHECK(w.write_int(-123) == cyd::CborError::Ok);
+        CHECK(w.write_bool(true) == cyd::CborError::Ok);
+
+        cyd::EnvelopeView view{};
+        CHECK(cyd::decode_envelope(w.written(), view) == cyd::CborError::Ok);
+        CHECK(view.header.seq == 77u && view.header.msg_type == 999u);
+    }
+
+    // --- INT64_MIN / UINT64_MAX round-trip + extreme integer map keys in skip_value ---
+    {
+        cyd::CborWriter w(cbor_buf);
+        CHECK(w.write_int(std::numeric_limits<int64_t>::min()) == cyd::CborError::Ok);
+        CHECK(w.write_uint(std::numeric_limits<uint64_t>::max()) == cyd::CborError::Ok);
+
+        cyd::CborReader r(w.written());
+        int64_t min_v  = 0;
+        uint64_t max_v = 0;
+        CHECK(r.read_int(min_v) == cyd::CborError::Ok && min_v == std::numeric_limits<int64_t>::min());
+        CHECK(r.read_uint(max_v) == cyd::CborError::Ok && max_v == std::numeric_limits<uint64_t>::max());
+
+        // Map with UINT64_MAX key and -2^64 key (nint arg=UINT64_MAX): distinct, MUST skip cleanly
+        const std::array<uint8_t, 21> extreme_map{
+            0xA2u,
+            0x1Bu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x01u,
+            0x3Bu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x02u,
+        };
+        cyd::CborReader r_ext(extreme_map);
+        CHECK(r_ext.skip_value(0u) == cyd::CborError::Ok && r_ext.eof());
+
+        // Duplicate UINT64_MAX key inside skipped map MUST be rejected
+        const std::array<uint8_t, 21> dup_extreme_map{
+            0xA2u,
+            0x1Bu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x01u,
+            0x1Bu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x02u,
+        };
+        cyd::CborReader r_dup(dup_extreme_map);
+        CHECK(r_dup.skip_value(0u) == cyd::CborError::DuplicateKey);
+    }
+
+    // --- Invalid UTF-8 & non-canonical RFC 8949 simple values (< 32) ---
+    {
+        // Overlong 2-byte UTF-8: 0xC0 0xAF in major 3 text string (0x62 0xC0 0xAF)
+        const std::array<uint8_t, 3> bad_utf8_overlong{0x62u, 0xC0u, 0xAFu};
+        // UTF-16 surrogate U+D800: 0xED 0xA0 0x80
+        const std::array<uint8_t, 4> bad_utf8_surrogate{0x63u, 0xEDu, 0xA0u, 0x80u};
+        // Out of range > U+10FFFF: 0xF4 0x90 0x80 0x80
+        const std::array<uint8_t, 5> bad_utf8_high{0x64u, 0xF4u, 0x90u, 0x80u, 0x80u};
+
+        std::string_view sv{};
+        CHECK(cyd::CborReader(bad_utf8_overlong).read_text(sv) == cyd::CborError::InvalidUtf8);
+        CHECK(cyd::CborReader(bad_utf8_surrogate).read_text(sv) == cyd::CborError::InvalidUtf8);
+        CHECK(cyd::CborReader(bad_utf8_high).read_text(sv) == cyd::CborError::InvalidUtf8);
+        CHECK(cyd::CborReader(bad_utf8_overlong).skip_value(0u) == cyd::CborError::InvalidUtf8);
+        CHECK(cyd::CborReader(bad_utf8_surrogate).skip_value(0u) == cyd::CborError::InvalidUtf8);
+
+        // Non-canonical RFC 8949 simple value 0xF8 0x1F (31 < 32) MUST be rejected
+        const std::array<uint8_t, 2> bad_simple_31{0xF8u, 0x1Fu};
+        const std::array<uint8_t, 2> bad_simple_00{0xF8u, 0x00u};
+        const std::array<uint8_t, 2> ok_simple_32{0xF8u, 0x20u};
+        CHECK(cyd::CborReader(bad_simple_31).skip_value(0u) == cyd::CborError::InvalidType);
+        CHECK(cyd::CborReader(bad_simple_00).skip_value(0u) == cyd::CborError::InvalidType);
+        CHECK(cyd::CborReader(ok_simple_32).skip_value(0u) == cyd::CborError::Ok);
+    }
+
+    // --- Semantic validation parity with Rust cyd-protocol ---
+    {
+        size_t len = 0;
+
+        // Hello.protocol_version == 0 rejected
+        cyd::Hello bad_h{};
+        bad_h.protocol_version = 0u;
+        CHECK(bad_h.device_id.assign("dev"));
+        CHECK(bad_h.fw_version.assign("0.1.0"));
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Hello)},
+                                   bad_h, cbor_buf, len) == cyd::CborError::OutOfRange);
+
+        // SceneBegin rev == 0 or total_len == 0 rejected
+        cyd::SceneBegin bad_sb{0u, 100u, {}};
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::SceneBegin)},
+                                   bad_sb, cbor_buf, len) == cyd::CborError::OutOfRange);
+        bad_sb.rev       = 1u;
+        bad_sb.total_len = 0u;
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::SceneBegin)},
+                                   bad_sb, cbor_buf, len) == cyd::CborError::OutOfRange);
+
+        // WidgetDelta RGB > 0x00FFFFFF rejected
+        cyd::WidgetDelta bad_wd{};
+        CHECK(bad_wd.widget_id.assign("w1"));
+        bad_wd.bg_rgb = 0x01000000u;
+        cyd::CborWriter w_wd(cbor_buf);
+        CHECK(cyd::encode_payload(w_wd, bad_wd) == cyd::CborError::OutOfRange);
+
+        // AssetPutStart: mismatched hash16 vs sha256_full[..16] rejected; valid accepted
+        cyd::AssetPutStart ap{};
+        ap.sha256_full.fill(0x55u);
+        ap.hash16.fill(0x44u);  // mismatch!
+        ap.width     = 64u;
+        ap.height    = 64u;
+        ap.total_len = 8192u;
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::AssetPutStart)},
+                                   ap, cbor_buf, len) == cyd::CborError::OutOfRange);
+        ap.hash16.fill(0x55u);  // matches sha256_full[..16]
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::AssetPutStart)},
+                                   ap, cbor_buf, len) == cyd::CborError::Ok);
+        cyd::EnvelopeView v{};
+        CHECK(cyd::decode_envelope({cbor_buf.data(), len}, v) == cyd::CborError::Ok);
+        cyd::AssetPutStart ap_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, ap_d, 1u) == cyd::CborError::Ok);
+        CHECK(ap_d.width == 64u && ap_d.height == 64u && ap_d.total_len == 8192u);
+
+        // CreditGrant invalid lane rejected
+        cyd::CreditGrant bad_cg{2u, 4u};
+        CHECK(cyd::encode_envelope({1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::CreditGrant)},
+                                   bad_cg, cbor_buf, len) == cyd::CborError::OutOfRange);
+    }
+}
+
+// ============================================================================
+// 4. CH422G Shadow Register & Probe Filter Tests
+// ============================================================================
+void test_ch422g_shadow() noexcept {
+    cyd::Ch422gShadow s{};
+
+    // Verify startup defaults: SD_CS=1 (deselected), LCD_BL=0 (off), EXIO5=0
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio4SdCs) == true);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio2LcdBl) == false);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio1TpRst) == true);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio3LcdRst) == true);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio5Di1) == false);
+    CHECK(s.out_byte() == 0x1Au);
+
+    // Atomic single-bit update: turning backlight ON must NOT disturb SD_CS or resets
+    const auto b1 = s.set_pin(cyd::ch422g_pin::kExio2LcdBl, true);
+    CHECK(b1.has_value() && *b1 == 0x1Eu);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio4SdCs) == true);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio2LcdBl) == true);
+
+    // Pulsing TP_RST LOW must leave BL ON and SD_CS HIGH
+    const auto b2 = s.set_pin(cyd::ch422g_pin::kExio1TpRst, false);
+    CHECK(b2.has_value() && *b2 == 0x1Cu);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio2LcdBl) == true);
+    CHECK(s.get_pin(cyd::ch422g_pin::kExio4SdCs) == true);
+
+    // Out-of-range pin index rejected
+    CHECK(!s.set_pin(8u, true).has_value());
+
+    // Safe read-only probe filter:
+    //   - 0x36 (MAX17048) MUST be rejected (CH422G 0x20..0x3F overlap)
+    //   - All of 0x20..0x3F rejected
+    //   - 0x0B (LC709203F), 0x55 (BQ27441), 0x51 (PCF85063), 0x5D/0x14 (GT911) allowed
+    CHECK(!cyd::Ch422gShadow::is_safe_probe_addr(0x36u));
+    for (uint8_t a = 0x20u; a <= 0x3Fu; ++a) {
+        CHECK(cyd::Ch422gShadow::is_ch422g_conflict_addr(a));
+        CHECK(!cyd::Ch422gShadow::is_safe_probe_addr(a));
+    }
+    CHECK(cyd::Ch422gShadow::is_safe_probe_addr(0x0Bu));  // LC709203F
+    CHECK(cyd::Ch422gShadow::is_safe_probe_addr(0x55u));  // BQ27441
+    CHECK(cyd::Ch422gShadow::is_safe_probe_addr(0x51u));  // PCF85063
+    CHECK(cyd::Ch422gShadow::is_safe_probe_addr(0x5Du));  // GT911
+    CHECK(cyd::Ch422gShadow::is_safe_probe_addr(0x14u));  // GT911 alt
+    CHECK(!cyd::Ch422gShadow::is_safe_probe_addr(0x00u)); // Reserved
+    CHECK(!cyd::Ch422gShadow::is_safe_probe_addr(0x78u)); // Reserved 10-bit
+}
+
+// ============================================================================
+// 5. Display/Transport/Power State Machines, CreditWindow & SerialModeMux Tests
+// ============================================================================
+void test_state_machines() noexcept {
+    // 5A. USB-awake invariant + WIFI_PS_NONE while Display==ON + consume-first-wake-touch
+    {
+        cyd::PowerDisplayConfig cfg{};
+        cfg.dim_timeout_ms          = 10'000u;
+        cfg.blank_timeout_ms        = 20'000u;
+        cfg.panel_stop_timeout_ms   = 40'000u;
+        cfg.light_sleep_timeout_ms  = 60'000u;
+        cfg.transport_hysteresis_ms = 3'000u;
+
+        cyd::DevicePowerDisplayController ctrl(cfg);
+        CHECK(ctrl.display_state() == cyd::DisplayState::On);
+        CHECK(ctrl.power_state() == cyd::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == cyd::WifiPsPolicy::None);
+
+        // Active Wi-Fi while Display == ON MUST enforce WIFI_PS_NONE
+        CHECK(ctrl.transition_transport(cyd::TransportState::ActiveWifi, 100u));
+        CHECK(ctrl.recommended_wifi_ps() == cyd::WifiPsPolicy::None);
+        CHECK(ctrl.power_state() == cyd::PowerState::Run);
+
+        // Hysteresis prevents rapid flip back to ActiveUsb within 3000 ms
+        CHECK(!ctrl.transition_transport(cyd::TransportState::ActiveUsb, 500u));
+        CHECK(ctrl.transport_state() == cyd::TransportState::ActiveWifi);
+
+        // After hysteresis window, transition to ActiveUsb succeeds
+        CHECK(ctrl.transition_transport(cyd::TransportState::ActiveUsb, 4000u));
+        CHECK(ctrl.transport_state() == cyd::TransportState::ActiveUsb);
+
+        // Advance well past light_sleep_timeout_ms: USB session MUST NEVER enter Light/DeepSleep!
+        ctrl.tick(200'000u);
+        CHECK(ctrl.display_state() == cyd::DisplayState::PanelStopped);
+        CHECK(ctrl.power_state() != cyd::PowerState::LightSleep);
+        CHECK(ctrl.power_state() != cyd::PowerState::DeepSleep);
+
+        // First touch while PanelStopped wakes display to ON and is CONSUMED
+        CHECK(ctrl.on_touch_activity(200'100u) == cyd::TouchDisposition::ConsumedForWake);
+        CHECK(ctrl.display_state() == cyd::DisplayState::On);
+        CHECK(ctrl.power_state() == cyd::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == cyd::WifiPsPolicy::None);
+
+        // Second touch while Display == ON forwards directly to UI
+        CHECK(ctrl.on_touch_activity(200'200u) == cyd::TouchDisposition::ForwardToUi);
+
+        // Switch to Wi-Fi-only battery mode: blanked -> ModemSleep, then LightSleep
+        ctrl.set_usb_bus_active(false);
+        ctrl.set_external_power(false);
+        CHECK(ctrl.transition_transport(cyd::TransportState::ActiveWifi, 205'000u));
+
+        // Blanked at +25s idle -> ModemSleep (WIFI_PS_MIN_MODEM)
+        ctrl.tick(225'200u);
+        CHECK(ctrl.display_state() == cyd::DisplayState::Blanked);
+        CHECK(ctrl.power_state() == cyd::PowerState::ModemSleep);
+        CHECK(ctrl.recommended_wifi_ps() == cyd::WifiPsPolicy::MinModem);
+
+        // Past light_sleep_timeout_ms -> LightSleep on battery Wi-Fi
+        ctrl.tick(270'000u);
+        CHECK(ctrl.power_state() == cyd::PowerState::LightSleep);
+
+        // Calling set_usb_bus_active(false) or set_external_power(false) during LightSleep
+        // MUST preserve elapsed idle_ms and stay in LightSleep (no flicker back to ModemSleep!)
+        ctrl.set_usb_bus_active(false);
+        CHECK(ctrl.power_state() == cyd::PowerState::LightSleep);
+        ctrl.set_external_power(false);
+        CHECK(ctrl.power_state() == cyd::PowerState::LightSleep);
+
+        // First wake touch from Blanked/PanelStopped consumes touch & restores WIFI_PS_NONE
+        CHECK(ctrl.on_touch_activity(270'500u) == cyd::TouchDisposition::ConsumedForWake);
+        CHECK(ctrl.display_state() == cyd::DisplayState::On);
+        CHECK(ctrl.power_state() == cyd::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == cyd::WifiPsPolicy::None);
+    }
+
+    // 5B. CreditWindow dual-lane isolation
+    {
+        cyd::CreditWindow cw(2u, 1u, 16u);
+        CHECK(cw.try_consume(cyd::CreditLane::Bulk));
+        CHECK(!cw.try_consume(cyd::CreditLane::Bulk));      // Bulk exhausted
+        CHECK(cw.can_send(cyd::CreditLane::Control));       // Control unaffected
+        CHECK(cw.try_consume(cyd::CreditLane::Control));
+        cw.grant(cyd::CreditLane::Bulk, 100u);
+        CHECK(cw.available(cyd::CreditLane::Bulk) == 16u);  // Capped at max
+    }
+
+    // 5C. SerialModeMux rules
+    {
+        cyd::SerialModeMux mux{};
+        CHECK(mux.mode() == cyd::SerialMode::Discovery);
+        CHECK(!mux.accepts_improv_bytes());
+        CHECK(mux.accepts_binary_frames());
+
+        // Provisioning requires explicit/first-boot flag and times out back to Discovery
+        CHECK(!mux.enter_provisioning(1000u, false));
+        CHECK(mux.enter_provisioning(1000u, true));
+        CHECK(mux.accepts_improv_bytes());
+        mux.tick(200'000u);
+        CHECK(mux.mode() == cyd::SerialMode::Discovery);
+
+        // Connected mode blocks Improv provisioning
+        CHECK(mux.on_authenticated_session());
+        CHECK(mux.mode() == cyd::SerialMode::Connected);
+        CHECK(!mux.enter_provisioning(201'000u, true));
+
+        // EnterBootloader rejected over Wi-Fi without physical confirmation, and on bad magic
+        CHECK(!mux.request_bootloader(cyd::kBootloaderMagic, /*over_usb=*/false, false));
+        CHECK(!mux.request_bootloader(0x12345678u, /*over_usb=*/true, true));
+        CHECK(mux.request_bootloader(cyd::kBootloaderMagic, /*over_usb=*/true, false));
+        CHECK(mux.mode() == cyd::SerialMode::Bootloader);
+    }
+}
+
+// ============================================================================
+// 6. Active Board Profile (1024x600 LCD-5B Default) Constants Verification
+// ============================================================================
+void test_board_profile_constants() noexcept {
+    namespace b = cyd::board::active;
+    CHECK(b::kLcdHRes == 1024u);
+    CHECK(b::kLcdVRes == 600u);
+    CHECK(b::kBounceBufferLines == 15u);
+    CHECK((b::kLcdVRes % b::kBounceBufferLines) == 0u);
+    CHECK(((b::kLcdVRes / b::kBounceBufferLines) % 2u) == 0u);
+    CHECK(b::kBounceBufferSizePx == 1024u * 15u);
+    CHECK(b::kBounceBufferTotalBytes == 61440u);   // 30 KiB x 2 = 60 KiB internal DMA SRAM
+    CHECK(b::kSingleFbBytes == 1'228'800u);        // ~1.17 MiB PSRAM
+    CHECK(b::kDoubleFbBytes == 2'457'600u);        // ~2.34 MiB PSRAM
+    CHECK(b::kLcdPclkDefaultHz == 16'000'000u);    // Safer 18.32 Hz Phase 0B default baseline
+    CHECK(b::kHardwareVerifiedPhase0A == false);
+    CHECK(b::kPinI2cSda == 8 && b::kPinI2cScl == 9);
+    CHECK(b::kPinTpIrq == 4);
+}
+
+// ============================================================================
+// 7. SHA-256, HMAC-SHA256 & 2-Round Mutual Challenge-Response Handshake Tests
+// ============================================================================
+void test_sha256_hmac_and_mutual_auth() noexcept {
+    // NIST FIPS 180-4 SHA-256 standard vectors
+    {
+        const uint8_t abc[] = {'a', 'b', 'c'};
+        const auto d_abc    = cyd::sha256(abc);
+        CHECK(bytes_eq_hex(
+            d_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+        const auto d_empty = cyd::sha256(std::span<const uint8_t>{});
+        CHECK(bytes_eq_hex(
+            d_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+        const std::string_view two_blk =
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        const auto d_2blk = cyd::sha256(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(two_blk.data()), two_blk.size()));
+        CHECK(bytes_eq_hex(
+            d_2blk, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    }
+
+    // RFC 4231 HMAC-SHA256 Test Case 2 ("Jefe") & Test Case 6 (131-byte key > 64B block)
+    {
+        const std::string_view key2 = "Jefe";
+        const std::string_view msg2 = "what do ya want for nothing?";
+        const auto mac2 = cyd::hmac_sha256(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key2.data()), key2.size()),
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg2.data()), msg2.size()));
+        CHECK(bytes_eq_hex(
+            mac2, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+
+        std::array<uint8_t, 131> key6{};
+        key6.fill(0xAAu);
+        const std::string_view msg6 = "Test Using Larger Than Block-Size Key - Hash Key First";
+        const auto mac6 = cyd::hmac_sha256(
+            key6,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(msg6.data()), msg6.size()));
+        CHECK(bytes_eq_hex(
+            mac6, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+    }
+
+    // Golden auth_vector from protocol/vectors/golden.json
+    {
+        const std::string_view psk_str = "cyd-deck-golden-test-psk-0123456";
+        const std::span<const uint8_t> psk(
+            reinterpret_cast<const uint8_t*>(psk_str.data()), psk_str.size());
+        std::array<uint8_t, 32> nonce{};
+        for (size_t i = 0; i < 32u; ++i) nonce[i] = static_cast<uint8_t>(i + 1u);
+
+        std::array<uint8_t, 32> mac{};
+        CHECK(cyd::compute_auth_mac(psk, cyd::kDomainHubAuth, nonce, "cyd-lcd5-001", mac));
+        CHECK(bytes_eq_hex(
+            mac, "3b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d6"));
+        CHECK(cyd::verify_auth_mac(psk, cyd::kDomainHubAuth, nonce, "cyd-lcd5-001", mac));
+    }
+
+    // Full 2-round Mutual Handshake: AuthChallenge (8) + AuthResponse (9) + Transcript MACs
+    {
+        const std::string_view psk_str = "cyd-deck-golden-test-psk-0123456";
+        const std::span<const uint8_t> psk(
+            reinterpret_cast<const uint8_t*>(psk_str.data()), psk_str.size());
+
+        std::array<uint8_t, 32> device_nonce{};
+        std::array<uint8_t, 32> hub_nonce{};
+        for (size_t i = 0; i < 32u; ++i) {
+            device_nonce[i] = static_cast<uint8_t>(i + 1u);
+            hub_nonce[i]    = static_cast<uint8_t>(0xA1u + i);
+        }
+
+        cyd::HandshakeTranscript t{};
+        t.protocol_version = 1u;
+        t.device_id        = "cyd-lcd5-001";
+        t.hub_id           = "cyd-hub-main";
+        t.boot_id          = 0x01020304u;
+        t.session_id       = 42u;
+        t.device_caps      = 7u;
+        t.negotiated_caps  = 7u;
+        t.device_nonce     = device_nonce;
+        t.hub_nonce        = hub_nonce;
+
+        std::array<uint8_t, 32> hub_mac{};
+        std::array<uint8_t, 32> device_mac{};
+        CHECK(cyd::compute_transcript_mac(psk, cyd::kDomainHubTranscript, t, hub_mac));
+        CHECK(cyd::compute_transcript_mac(psk, cyd::kDomainDeviceTranscript, t, device_mac));
+        CHECK(!cyd::ct_eq_32(hub_mac, device_mac));  // Domain separation prevents reflection!
+
+        std::printf("[GOLDEN] transcript_auth_vector:\n");
+        print_hex("expected_hub_mac_hex", hub_mac);
+        print_hex("expected_device_mac_hex", device_mac);
+
+        // Byte-for-byte cross-check against Rust protocol/vectors/golden.json
+        CHECK(bytes_eq_hex(
+            hub_mac, "d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c27"));
+        CHECK(bytes_eq_hex(
+            device_mac, "337a4e144e3e79df5fc3c0357501bd681500769b7c79d60ee7e214cfcc9795cf"));
+
+        CHECK(cyd::verify_transcript_mac(psk, cyd::kDomainHubTranscript, t, hub_mac));
+        CHECK(cyd::verify_transcript_mac(psk, cyd::kDomainDeviceTranscript, t, device_mac));
+        CHECK(!cyd::verify_transcript_mac(psk, cyd::kDomainHubTranscript, t, device_mac));
+
+        // Single bit-flip in hub_mac MUST fail constant-time verify
+        auto flipped_mac = hub_mac;
+        flipped_mac[31] ^= 0x01u;
+        CHECK(!cyd::verify_transcript_mac(psk, cyd::kDomainHubTranscript, t, flipped_mac));
+
+        // Byte-for-byte cross-check AuthChallenge (8) and AuthResponse (9) against golden.json
+        std::array<uint8_t, cyd::kMaxCborPayload> buf{};
+        std::array<uint8_t, cyd::kMaxWireUsbFrame> wire{};
+        size_t len = 0;
+
+        cyd::AuthChallenge ch{};
+        ch.protocol_version = 1u;
+        CHECK(ch.hub_id.assign("cyd-hub-main"));
+        ch.session_id      = 42u;
+        ch.negotiated_caps = 7u;
+        ch.hub_nonce       = hub_nonce;
+        ch.hub_mac         = hub_mac;
+
+        CHECK(cyd::encode_envelope(
+                  {1u, 1u, static_cast<uint32_t>(cyd::MsgType::AuthChallenge)}, ch, buf, len) ==
+              cyd::CborError::Ok);
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(buf.data(), len),
+            "a400010101020803a60001016c6379642d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0055820d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c27"));
+        const auto ch_wlen = cyd::usb_frame_encode(std::span<const uint8_t>(buf.data(), len), wire);
+        CHECK(ch_wlen.has_value());
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire.data(), *ch_wlen),
+            "02a408010101020803a65d01016c6379642d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0055820d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c277e3900"));
+
+        cyd::EnvelopeView v{};
+        CHECK(cyd::decode_envelope({buf.data(), len}, v) == cyd::CborError::Ok);
+        CHECK(v.header.typed() == cyd::MsgType::AuthChallenge);
+        cyd::AuthChallenge ch_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, ch_d, 1u) == cyd::CborError::Ok);
+        CHECK(ch_d.hub_id.view() == "cyd-hub-main" && ch_d.session_id == 42u &&
+              cyd::ct_eq_32(ch_d.hub_nonce, hub_nonce) && cyd::ct_eq_32(ch_d.hub_mac, hub_mac));
+
+        cyd::AuthResponse resp{42u, device_mac};
+        CHECK(cyd::encode_envelope(
+                  {2u, 1u, static_cast<uint32_t>(cyd::MsgType::AuthResponse)}, resp, buf, len) ==
+              cyd::CborError::Ok);
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(buf.data(), len),
+            "a400020101020903a200182a015820337a4e144e3e79df5fc3c0357501bd681500769b7c79d60ee7e214cfcc9795cf"));
+        const auto rp_wlen = cyd::usb_frame_encode(std::span<const uint8_t>(buf.data(), len), wire);
+        CHECK(rp_wlen.has_value());
+        CHECK(bytes_eq_hex(
+            std::span<const uint8_t>(wire.data(), *rp_wlen),
+            "02a408020101020903a217182a015820337a4e144e3e79df5fc3c0357501bd681511769b7c79d60ee7e214cfcc9795cfaa3e00"));
+
+        CHECK(cyd::decode_envelope({buf.data(), len}, v) == cyd::CborError::Ok);
+        CHECK(v.header.typed() == cyd::MsgType::AuthResponse);
+        cyd::AuthResponse resp_d{};
+        CHECK(cyd::decode_payload(v.payload_cbor, resp_d, 1u) == cyd::CborError::Ok);
+        CHECK(resp_d.session_id == 42u && cyd::ct_eq_32(resp_d.device_mac, device_mac));
+
+        // Reject all-zero auth_nonce in Hello and all-zero hub_nonce in AuthChallenge
+        cyd::Hello zero_hello{};
+        CHECK(zero_hello.device_id.assign("cyd-lcd5-001"));
+        CHECK(zero_hello.fw_version.assign("0.1.0"));
+        zero_hello.auth_nonce = std::array<uint8_t, 32>{};
+        CHECK(cyd::encode_envelope(
+                  {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Hello)},
+                  zero_hello, buf, len) == cyd::CborError::OutOfRange);
+
+        cyd::AuthChallenge zero_ch = ch;
+        zero_ch.hub_nonce.fill(0u);
+        CHECK(cyd::encode_envelope(
+                  {1u, 1u, static_cast<uint32_t>(cyd::MsgType::AuthChallenge)},
+                  zero_ch, buf, len) == cyd::CborError::OutOfRange);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_crc16();
+    test_cobs_and_usb_framing();
+    test_cbor_and_golden_vectors();
+    test_ch422g_shadow();
+    test_state_machines();
+    test_board_profile_constants();
+    test_sha256_hmac_and_mutual_auth();
+
+    std::printf("\nSummary: %d checks executed, %d failures.\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,613 @@
+//! Hardened loopback Control API (`docs/ARCHITECTURE.md` §4.2 & §7.3).
+//!
+//! Security middleware enforced on ALL routes:
+//! 1. Duplicate header rejection (`Host`, `Origin`, `Authorization`, `Content-Type`).
+//! 2. Strict `Host` header validation (`127.0.0.1[:port]`, `localhost[:port]`, `[::1][:port]`,
+//!    rejecting port `0` and enforcing exact bound port when configured) defeating DNS rebinding.
+//! 3. Strict `Origin` header validation (loopback `http://...` globally; optional configured
+//!    HTTPS `allowed_flasher_origins` + `OPTIONS` preflight ONLY for
+//!    `/api/v1/devices/{id}/release-serial` and `/api/v1/devices/{id}/reclaim-serial`).
+//! 4. Constant-time Bearer token authentication (`subtle::ConstantTimeEq`) on EVERY non-preflight
+//!    endpoint.
+//! 5. Unconditional `Content-Type: application/json` enforcement on ALL `POST`/`PUT`/`PATCH`/`DELETE`
+//!    mutations (defeating HTML form-POST CSRF) + 64 KiB body limit.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::router::TargetInfo;
+use crate::serial::{
+    DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
+};
+use crate::session::{DeviceSnapshot, HubState, SessionControlError};
+
+/// Maximum allowed HTTP request body size (64 KiB).
+pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct ApiMiddlewareState {
+    hub: Arc<HubState>,
+    expected_port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiErrorBody {
+    error: &'static str,
+    message: String,
+}
+
+fn json_error(status: StatusCode, error: &'static str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ApiErrorBody {
+            error,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+/// Build the hardened loopback Control API [`Router`] without binding a fixed port check
+/// (convenient for in-memory `tower::ServiceExt::oneshot` tests).
+pub fn build_router(state: Arc<HubState>) -> Router {
+    build_router_with_port(state, None)
+}
+
+/// Build the hardened loopback Control API [`Router`] enforcing an exact bound port on `Host`
+/// when `expected_port` is `Some(port)`.
+pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) -> Router {
+    let mw_state = ApiMiddlewareState {
+        hub: Arc::clone(&state),
+        expected_port,
+    };
+
+    Router::new()
+        .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/devices", get(handle_list_devices))
+        .route(
+            "/api/v1/devices/{id}/release-serial",
+            post(handle_release_serial),
+        )
+        .route(
+            "/api/v1/devices/{id}/reclaim-serial",
+            post(handle_reclaim_serial),
+        )
+        .route(
+            "/api/v1/devices/{id}/scene/resync",
+            post(handle_scene_resync),
+        )
+        .route("/api/v1/targets", get(handle_list_targets))
+        .route("/api/v1/targets/active", post(handle_set_active_target))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            mw_state,
+            security_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn security_middleware(
+    State(mw): State<ApiMiddlewareState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+
+    // 1. Reject duplicate security-sensitive headers to prevent parser/proxy smuggling.
+    if has_duplicate_header(headers, header::HOST) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_host",
+            "duplicate Host header",
+        );
+    }
+    if has_duplicate_header(headers, header::ORIGIN) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_origin",
+            "duplicate Origin header",
+        );
+    }
+    if has_duplicate_header(headers, header::AUTHORIZATION) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "duplicate_authorization",
+            "duplicate Authorization header",
+        );
+    }
+    if has_duplicate_header(headers, header::CONTENT_TYPE) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "duplicate_content_type",
+            "duplicate Content-Type header",
+        );
+    }
+
+    // 2. Strict `Host` validation (loopback + non-zero port + exact bound port if configured).
+    if let Err(msg) = validate_host_header(headers, mw.expected_port) {
+        return json_error(StatusCode::FORBIDDEN, "invalid_host", msg);
+    }
+
+    // 3. Strict `Origin` validation (loopback http:// globally; configured HTTPS flasher origins
+    //    STRICTLY scoped to `/api/v1/devices/{id}/release-serial` and `/reclaim-serial`).
+    let cors_flasher_origin =
+        match validate_origin_header(headers, &path, &mw.hub.config().allowed_flasher_origins) {
+            Ok(matched) => matched,
+            Err(msg) => return json_error(StatusCode::FORBIDDEN, "invalid_origin", msg),
+        };
+
+    // Handle CORS preflight `OPTIONS` ONLY for configured HTTPS flasher origins on serial routes.
+    if method == Method::OPTIONS {
+        if let Some(origin_val) = cors_flasher_origin {
+            return build_cors_preflight_response(&origin_val);
+        }
+        return json_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "OPTIONS preflight is only permitted for configured flasher origins on serial endpoints",
+        );
+    }
+
+    // 4. Mandatory constant-time Bearer token auth on ALL endpoints.
+    if !validate_bearer_auth(headers, &mw.hub) {
+        let mut resp = json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"cyd-hub\""),
+        );
+        return resp;
+    }
+
+    // 5. Unconditional `Content-Type: application/json` enforcement on ALL mutation methods.
+    if let Err(msg) = validate_mutation_content_type(&method, headers) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            msg,
+        );
+    }
+
+    let mut response = next.run(req).await;
+
+    if let Some(origin_val) = cors_flasher_origin
+        && let Ok(hv) = HeaderValue::from_str(&origin_val)
+    {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+
+    response
+}
+
+fn has_duplicate_header(headers: &HeaderMap, name: header::HeaderName) -> bool {
+    headers.get_all(name).iter().count() > 1
+}
+
+fn build_cors_preflight_response(origin: &str) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(hv) = HeaderValue::from_str(origin) {
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+    }
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Origin"));
+    resp
+}
+
+fn is_flasher_serial_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/devices/") else {
+        return false;
+    };
+    let Some((device_seg, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !device_seg.is_empty()
+        && !device_seg.contains('/')
+        && matches!(action, "release-serial" | "reclaim-serial")
+}
+
+fn validate_host_header(
+    headers: &HeaderMap,
+    expected_port: Option<u16>,
+) -> Result<(), &'static str> {
+    let Some(raw) = headers.get(header::HOST) else {
+        return Err("missing Host header");
+    };
+    let host = raw
+        .to_str()
+        .map_err(|_| "Host header is not valid UTF-8")?
+        .trim();
+    if is_loopback_authority(host, expected_port) {
+        Ok(())
+    } else {
+        Err("Host header must be a valid loopback address matching the bound port")
+    }
+}
+
+/// Returns `Ok(Some(origin))` when the request carries an explicitly allowed HTTPS flasher
+/// origin on a serial-release/reclaim route, `Ok(None)` for absent or loopback `http://` origin,
+/// and `Err(...)` for any disallowed origin.
+fn validate_origin_header(
+    headers: &HeaderMap,
+    path: &str,
+    allowed_flasher_origins: &[String],
+) -> Result<Option<String>, &'static str> {
+    let Some(raw) = headers.get(header::ORIGIN) else {
+        return Ok(None);
+    };
+    let origin = raw
+        .to_str()
+        .map_err(|_| "Origin header is not valid UTF-8")?
+        .trim();
+
+    if let Some(authority) = origin.strip_prefix("http://") {
+        if is_loopback_authority(authority, None) {
+            return Ok(None);
+        }
+        return Err("Origin header must be http://127.0.0.1, http://localhost, or http://[::1]");
+    }
+
+    if is_flasher_serial_path(path)
+        && allowed_flasher_origins
+            .iter()
+            .any(|allowed| allowed == origin)
+    {
+        return Ok(Some(origin.to_owned()));
+    }
+
+    Err("Origin header is not permitted for this endpoint")
+}
+
+/// Validates that `authority` is strictly `127.0.0.1[:port]`, `localhost[:port]`,
+/// or `[::1][:port]` with non-zero port and matching `expected_port` when specified.
+fn is_loopback_authority(authority: &str, expected_port: Option<u16>) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+
+    let port = if let Some(rest) = authority.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            None
+        } else {
+            let Some(p) = parse_nonzero_port_suffix(rest) else {
+                return false;
+            };
+            Some(p)
+        }
+    } else {
+        let (host, port_str) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let is_loopback_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+        if !is_loopback_host {
+            return false;
+        }
+        match port_str {
+            None => None,
+            Some(p) => {
+                let Some(parsed) = parse_nonzero_port(p) else {
+                    return false;
+                };
+                Some(parsed)
+            }
+        }
+    };
+
+    match expected_port {
+        None => true,
+        Some(exp) => match port {
+            Some(actual) => actual == exp,
+            None => exp == 80,
+        },
+    }
+}
+
+fn parse_nonzero_port_suffix(rest: &str) -> Option<u16> {
+    let port_str = rest.strip_prefix(':')?;
+    parse_nonzero_port(port_str)
+}
+
+fn parse_nonzero_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn validate_bearer_auth(headers: &HeaderMap, state: &HubState) -> bool {
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(value) = raw.to_str() else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    state.config().api_token.verify(token)
+}
+
+fn validate_mutation_content_type(
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), &'static str> {
+    if !matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return Ok(());
+    }
+
+    let Some(raw_ct) = headers.get(header::CONTENT_TYPE) else {
+        return Err("mutation requests must specify Content-Type: application/json");
+    };
+    let ct = raw_ct
+        .to_str()
+        .map_err(|_| "Content-Type header is not valid UTF-8")?;
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json") {
+        Ok(())
+    } else {
+        Err("mutation requests must use Content-Type: application/json")
+    }
+}
+
+// --- Route Handlers ---
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub hub_id: String,
+    pub active_devices: usize,
+    pub target_count: usize,
+    pub active_target: Option<String>,
+    pub scene_revision: u64,
+}
+
+async fn handle_health(State(state): State<Arc<HubState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        hub_id: state.config().hub_id.clone(),
+        active_devices: state.active_device_count(),
+        target_count: state.targets().target_count(),
+        active_target: state.targets().active_target_id(),
+        scene_revision: state.scene_snapshot().revision,
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DevicesResponse {
+    pub devices: Vec<DeviceSnapshot>,
+}
+
+async fn handle_list_devices(State(state): State<Arc<HubState>>) -> Json<DevicesResponse> {
+    Json(DevicesResponse {
+        devices: state.device_snapshots(),
+    })
+}
+
+const fn default_ttl_secs() -> u64 {
+    DEFAULT_RELEASE_TTL_SECS
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReleaseSerialRequest {
+    #[serde(default = "default_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReleaseSerialResponse {
+    pub device_id: String,
+    pub released: bool,
+    pub ttl_secs: u64,
+    pub closed_sessions: usize,
+    pub all_handles_closed: bool,
+}
+
+async fn handle_release_serial(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ReleaseSerialRequest>,
+) -> Response {
+    let clamped = body
+        .ttl_secs
+        .clamp(MIN_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS);
+    match state
+        .release_serial_and_wait(&id, Duration::from_secs(clamped))
+        .await
+    {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(ReleaseSerialResponse {
+                device_id: id,
+                released: true,
+                ttl_secs: outcome.ttl_secs,
+                closed_sessions: outcome.closed_sessions,
+                all_handles_closed: outcome.all_handles_closed,
+            }),
+        )
+            .into_response(),
+        Err(SerialError::TooManyLeases) => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_leases",
+            "active serial release lease table is full",
+        ),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serial_release_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReclaimSerialResponse {
+    pub device_id: String,
+    pub reclaimed: bool,
+    pub had_lease: bool,
+}
+
+async fn handle_reclaim_serial(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+) -> Json<ReclaimSerialResponse> {
+    let had_lease = state.reclaim_serial(&id);
+    Json(ReclaimSerialResponse {
+        device_id: id,
+        reclaimed: true,
+        had_lease,
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TargetsResponse {
+    pub active_target: Option<String>,
+    pub targets: Vec<TargetInfo>,
+}
+
+async fn handle_list_targets(State(state): State<Arc<HubState>>) -> Json<TargetsResponse> {
+    let targets = state.targets().list_targets().await;
+    Json(TargetsResponse {
+        active_target: state.targets().active_target_id(),
+        targets,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetActiveTargetRequest {
+    pub target_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetActiveTargetResponse {
+    pub active_target: String,
+}
+
+async fn handle_set_active_target(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<SetActiveTargetRequest>,
+) -> Response {
+    match state.targets().set_active_target(&body.target_id) {
+        Ok(active_target) => (
+            StatusCode::OK,
+            Json(SetActiveTargetResponse { active_target }),
+        )
+            .into_response(),
+        Err(err) => json_error(StatusCode::NOT_FOUND, "unknown_target", err.to_string()),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SceneResyncResponse {
+    pub device_id: String,
+    pub scene_revision: u64,
+    pub queued: bool,
+}
+
+async fn handle_scene_resync(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.trigger_scene_resync(&id) {
+        Ok(scene_revision) => (
+            StatusCode::OK,
+            Json(SceneResyncResponse {
+                device_id: id,
+                scene_revision,
+                queued: true,
+            }),
+        )
+            .into_response(),
+        Err(SessionControlError::DeviceOffline(dev)) => json_error(
+            StatusCode::NOT_FOUND,
+            "device_offline",
+            format!("device `{dev}` is not currently connected"),
+        ),
+        Err(err) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_busy",
+            err.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_authority_validation_enforces_nonzero_and_expected_port() {
+        assert!(is_loopback_authority("127.0.0.1", None));
+        assert!(is_loopback_authority("127.0.0.1:4170", Some(4170)));
+        assert!(is_loopback_authority("LOCALHOST:4170", Some(4170)));
+        assert!(is_loopback_authority("[::1]:4170", Some(4170)));
+
+        // Port 0 rejected unconditionally
+        assert!(!is_loopback_authority("127.0.0.1:0", None));
+        assert!(!is_loopback_authority("localhost:0", None));
+        assert!(!is_loopback_authority("[::1]:0", None));
+
+        // Wrong port rejected when expected_port is set
+        assert!(!is_loopback_authority("127.0.0.1:4171", Some(4170)));
+        assert!(!is_loopback_authority("127.0.0.1", Some(4170)));
+
+        // DNS rebinding and tricks rejected
+        assert!(!is_loopback_authority("", None));
+        assert!(!is_loopback_authority("evil.com", None));
+        assert!(!is_loopback_authority("127.0.0.1.evil.com", None));
+        assert!(!is_loopback_authority("localhost.evil.com:4170", None));
+        assert!(!is_loopback_authority("127.0.0.1/path", None));
+        assert!(!is_loopback_authority("user@127.0.0.1:4170", None));
+        assert!(!is_loopback_authority("0.0.0.0:4170", None));
+        assert!(!is_loopback_authority("127.0.0.1:99999", None));
+    }
+
+    #[test]
+    fn flasher_serial_path_matches_only_serial_release_and_reclaim() {
+        assert!(is_flasher_serial_path(
+            "/api/v1/devices/deck-1/release-serial"
+        ));
+        assert!(is_flasher_serial_path(
+            "/api/v1/devices/deck-1/reclaim-serial"
+        ));
+        assert!(!is_flasher_serial_path(
+            "/api/v1/devices/deck-1/scene/resync"
+        ));
+        assert!(!is_flasher_serial_path("/api/v1/devices//release-serial"));
+        assert!(!is_flasher_serial_path("/api/v1/health"));
+        assert!(!is_flasher_serial_path("/api/v1/targets/active"));
+    }
+}

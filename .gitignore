@@ -1,0 +1,26 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# ESP-IDF / CMake / C++
+/firmware/build/
+/firmware/sim/build/
+/firmware/managed_components/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+/firmware/dependencies.lock
+**/CMakeCache.txt
+**/CMakeFiles/
+
+# Web / Node
+node_modules/
+dist/
+.svelte-kit/
+
+# OS / Editor / Local secrets
+.DS_Store
+Thumbs.db
+*.local.toml
+*.pem
+*.key
+.env

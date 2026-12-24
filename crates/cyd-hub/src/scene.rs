@@ -1,0 +1,843 @@
+//! Declarative scene graph, Phase 1B default layout, CBOR encoding, and chunked scene transfer.
+//!
+//! Matches `protocol/schema.cddl` (`wire_scene_document`, `wire_tab`, `wire_widget`) and
+//! `docs/ARCHITECTURE.md` §4.4 & §5.1:
+//! - Hub encodes only the visual scene layout into compact integer-keyed CBOR for the deck.
+//! - Hub retains [`ButtonAction`] bindings server-side so the low-trust deck peripheral never
+//!   authorizes or dictates OS actions directly.
+
+use std::collections::{BTreeMap, HashSet};
+
+use cyd_agent::{AgentCommand, HotkeyMode, KeyCode, MediaCmd, Modifier, PhysicalKey, VolumeTarget};
+use cyd_protocol::{
+    MAX_LABEL_LEN, MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, Payload, SceneBegin, SceneChunk, SceneCommit,
+};
+use minicbor::{Decode, Encode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Canonical wire scene schema version matching `protocol/schema.cddl`.
+pub const WIRE_SCENE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum serialized CBOR byte size for a single scene document (256 KiB).
+pub const MAX_SCENE_DOCUMENT_BYTES: usize = 256 * 1024;
+
+/// Maximum allowed 24-bit RGB value (`0x00RRGGBB`).
+pub const MAX_RGB_COLOR: u32 = 0x00FF_FFFF;
+
+/// Maximum tabs permitted in a wire scene document (`protocol/schema.cddl`).
+pub const MAX_TABS_PER_SCENE: usize = 16;
+
+/// Maximum grid columns permitted in a wire tab (`protocol/schema.cddl`).
+pub const MAX_COLS_PER_TAB: u8 = 16;
+
+/// Maximum grid rows permitted in a wire tab (`protocol/schema.cddl`).
+pub const MAX_ROWS_PER_TAB: u8 = 12;
+
+/// Default display width in pixels (Waveshare `ESP32-S3-Touch-LCD-5B`).
+pub const DEFAULT_SCREEN_W: u16 = 1024;
+
+/// Default display height in pixels (Waveshare `ESP32-S3-Touch-LCD-5B`).
+pub const DEFAULT_SCREEN_H: u16 = 600;
+
+/// Default long-press threshold in milliseconds.
+pub const DEFAULT_LONG_PRESS_MS: u32 = 500;
+
+/// Errors produced while validating, encoding, or chunking scene documents.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SceneError {
+    /// Scene document failed semantic validation.
+    #[error("invalid scene document: {0}")]
+    Validation(&'static str),
+
+    /// Scene CBOR payload is empty.
+    #[error("scene CBOR payload cannot be empty")]
+    EmptyPayload,
+
+    /// Serialized scene exceeds [`MAX_SCENE_DOCUMENT_BYTES`].
+    #[error("scene CBOR length {len} exceeds maximum {max} bytes")]
+    TooLarge { len: usize, max: usize },
+
+    /// Supplied SHA-256 digest does not match scene bytes.
+    #[error("scene SHA-256 digest mismatch")]
+    DigestMismatch,
+
+    /// CBOR encoding error.
+    #[error("scene CBOR encode error: {0}")]
+    Encode(String),
+
+    /// CBOR decoding error.
+    #[error("scene CBOR decode error: {0}")]
+    Decode(String),
+}
+
+/// Visual widget catalog supported in v1 (`protocol/schema.cddl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize, Deserialize)]
+#[cbor(index_only)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetKind {
+    /// Tactile button supporting press, release, and long-press.
+    #[n(0)]
+    Button = 0,
+    /// Interactive linear slider (e.g. master or per-app volume).
+    #[n(1)]
+    Slider = 1,
+    /// Numeric/percentage progress gauge (e.g. CPU/RAM telemetry).
+    #[n(2)]
+    Gauge = 2,
+    /// RTC clock display widget.
+    #[n(3)]
+    Clock = 3,
+}
+
+/// Declarative widget definition stored in [`SceneDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetDef {
+    /// Stable widget identifier referenced by `InputEvent.widget_id` and `WidgetDelta.widget_id`.
+    pub id: String,
+    /// Visual widget kind.
+    pub kind: WidgetKind,
+    /// Primary label text.
+    pub label: String,
+    /// Optional secondary label text.
+    #[serde(default)]
+    pub sublabel: Option<String>,
+    /// Zero-based grid row.
+    pub row: u8,
+    /// Zero-based grid column.
+    pub col: u8,
+    /// Grid row span (`>= 1`).
+    pub row_span: u8,
+    /// Grid column span (`>= 1`).
+    pub col_span: u8,
+    /// Optional 24-bit RGB background color (`0x00RRGGBB`).
+    #[serde(default)]
+    pub bg_rgb: Option<u32>,
+    /// Optional 24-bit RGB foreground color (`0x00RRGGBB`).
+    #[serde(default)]
+    pub fg_rgb: Option<u32>,
+    /// Optional minimum value (sliders / gauges).
+    #[serde(default)]
+    pub min_value: Option<i32>,
+    /// Optional maximum value (sliders / gauges).
+    #[serde(default)]
+    pub max_value: Option<i32>,
+    /// Optional initial value.
+    #[serde(default)]
+    pub value: Option<i32>,
+    /// Optional local long-press threshold in milliseconds.
+    #[serde(default)]
+    pub long_press_ms: Option<u32>,
+}
+
+/// Scope of a scene tab (`docs/ARCHITECTURE.md` §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabScope {
+    /// Tab applies globally regardless of active target.
+    Global,
+    /// Tab is scoped to the currently active target computer.
+    TargetBound,
+}
+
+/// Declarative grid tab within a [`SceneDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDef {
+    /// Stable tab identifier.
+    pub id: String,
+    /// Tab title shown in chrome strip.
+    pub title: String,
+    /// Global or target-bound scope.
+    pub scope: TabScope,
+    /// Number of grid columns (`1..=16`).
+    pub cols: u8,
+    /// Number of grid rows (`1..=12`).
+    pub rows: u8,
+    /// Flat list of widgets placed on this tab's grid.
+    pub widgets: Vec<WidgetDef>,
+}
+
+/// Hub-side action bound to a widget identifier.
+///
+/// Retained strictly on the Hub; never transmitted inside the wire scene CBOR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ButtonAction {
+    /// Execute a typed [`AgentCommand`] on the resolved target agent.
+    Agent(AgentCommand),
+    /// Momentary key hold: acquires a tracked key lease on `Press` and releases on `Release`
+    /// (bound to the immutable [`cyd_agent::ActionContext`] captured at `Press`).
+    HoldKey {
+        keys: Vec<KeyCode>,
+        #[serde(default)]
+        mods: Vec<Modifier>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Live volume slider bound to a [`VolumeTarget`] (`0..=1000` per-mille scale).
+    VolumeSlider { target: VolumeTarget },
+    /// Switch the Hub's active target to a specific `target_id`.
+    SwitchTarget { target_id: String },
+    /// Cycle the Hub's active target to the next registered target.
+    CycleTarget,
+    /// Switch the active UI tab on the deck.
+    SwitchTab { tab_id: String },
+}
+
+/// Complete declarative scene document plus Hub-side widget action bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneDocument {
+    /// Monotonic committed scene revision (`>= 1`).
+    pub revision: u64,
+    /// Human-readable profile/scene name.
+    pub name: String,
+    /// Target display width in pixels.
+    #[serde(default = "default_screen_w")]
+    pub screen_w: u16,
+    /// Target display height in pixels.
+    #[serde(default = "default_screen_h")]
+    pub screen_h: u16,
+    /// Default long-press threshold in milliseconds.
+    #[serde(default = "default_long_press_ms")]
+    pub long_press_ms: u32,
+    /// Initially selected tab identifier.
+    pub active_tab: String,
+    /// Tabs displayed on the deck.
+    pub tabs: Vec<TabDef>,
+    /// Hub-side action bindings keyed by `WidgetDef.id`.
+    #[serde(default)]
+    pub actions: BTreeMap<String, ButtonAction>,
+}
+
+const fn default_screen_w() -> u16 {
+    DEFAULT_SCREEN_W
+}
+
+const fn default_screen_h() -> u16 {
+    DEFAULT_SCREEN_H
+}
+
+const fn default_long_press_ms() -> u32 {
+    DEFAULT_LONG_PRESS_MS
+}
+
+/// Canonical wire widget descriptor matching `wire_widget` in `protocol/schema.cddl`.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WireWidget {
+    #[n(0)]
+    pub id: String,
+    #[n(1)]
+    pub kind: WidgetKind,
+    #[n(2)]
+    pub col: u8,
+    #[n(3)]
+    pub row: u8,
+    #[n(4)]
+    pub col_span: u8,
+    #[n(5)]
+    pub row_span: u8,
+    #[n(6)]
+    pub label: String,
+    #[n(7)]
+    pub sublabel: Option<String>,
+    #[n(8)]
+    pub bg_rgb: u32,
+    #[n(9)]
+    pub fg_rgb: u32,
+    #[n(10)]
+    pub initial_value: Option<i32>,
+    #[n(11)]
+    pub min_value: Option<i32>,
+    #[n(12)]
+    pub max_value: Option<i32>,
+}
+
+/// Canonical wire tab descriptor matching `wire_tab` in `protocol/schema.cddl`.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WireTab {
+    #[n(0)]
+    pub id: String,
+    #[n(1)]
+    pub title: String,
+    #[n(2)]
+    pub cols: u8,
+    #[n(3)]
+    pub rows: u8,
+    #[n(4)]
+    pub widgets: Vec<WireWidget>,
+}
+
+/// Wire-only canonical integer-keyed CBOR projection matching `wire_scene_document`
+/// in `protocol/schema.cddl`.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WireSceneDocument {
+    #[n(0)]
+    pub schema_version: u32,
+    #[n(1)]
+    pub revision: u64,
+    #[n(2)]
+    pub screen_w: u16,
+    #[n(3)]
+    pub screen_h: u16,
+    #[n(4)]
+    pub long_press_ms: u32,
+    #[n(5)]
+    pub tabs: Vec<WireTab>,
+}
+
+impl SceneDocument {
+    /// Look up the Hub-side [`ButtonAction`] bound to `widget_id`.
+    #[must_use]
+    pub fn action_for(&self, widget_id: &str) -> Option<&ButtonAction> {
+        self.actions.get(widget_id)
+    }
+
+    /// Validate structural, grid-bounds, RGB, value-range, and protocol length invariants.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        if self.revision == 0 {
+            return Err(SceneError::Validation("scene revision must be >= 1"));
+        }
+        if self.name.is_empty() || self.name.len() > MAX_LABEL_LEN {
+            return Err(SceneError::Validation("scene name length out of bounds"));
+        }
+        if self.screen_w == 0 || self.screen_h == 0 {
+            return Err(SceneError::Validation("screen dimensions must be >= 1"));
+        }
+        if self.tabs.is_empty() || self.tabs.len() > MAX_TABS_PER_SCENE {
+            return Err(SceneError::Validation("tab count must be in 1..=16"));
+        }
+
+        let mut tab_ids = HashSet::with_capacity(self.tabs.len());
+        let mut widget_ids = HashSet::new();
+
+        for tab in &self.tabs {
+            validate_tab(tab, &mut tab_ids, &mut widget_ids)?;
+        }
+
+        if !tab_ids.contains(self.active_tab.as_str()) {
+            return Err(SceneError::Validation(
+                "active_tab does not match any tab id",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Project this scene document to its wire-only visual representation (`protocol/schema.cddl`).
+    #[must_use]
+    pub fn to_wire(&self) -> WireSceneDocument {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| WireTab {
+                id: tab.id.clone(),
+                title: tab.title.clone(),
+                cols: tab.cols,
+                rows: tab.rows,
+                widgets: tab
+                    .widgets
+                    .iter()
+                    .map(|w| WireWidget {
+                        id: w.id.clone(),
+                        kind: w.kind,
+                        col: w.col,
+                        row: w.row,
+                        col_span: w.col_span,
+                        row_span: w.row_span,
+                        label: w.label.clone(),
+                        sublabel: w.sublabel.clone(),
+                        bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
+                        fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
+                        initial_value: w.value,
+                        min_value: w.min_value,
+                        max_value: w.max_value,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        WireSceneDocument {
+            schema_version: WIRE_SCENE_SCHEMA_VERSION,
+            revision: self.revision,
+            screen_w: self.screen_w,
+            screen_h: self.screen_h,
+            long_press_ms: self.long_press_ms,
+            tabs,
+        }
+    }
+}
+
+fn validate_tab<'a>(
+    tab: &'a TabDef,
+    tab_ids: &mut HashSet<&'a str>,
+    widget_ids: &mut HashSet<&'a str>,
+) -> Result<(), SceneError> {
+    if tab.id.is_empty() || tab.id.len() > MAX_WIDGET_ID_LEN {
+        return Err(SceneError::Validation("tab id length out of bounds"));
+    }
+    if tab.title.is_empty() || tab.title.len() > MAX_WIDGET_ID_LEN {
+        return Err(SceneError::Validation("tab title length out of bounds"));
+    }
+    if tab.cols == 0 || tab.cols > MAX_COLS_PER_TAB {
+        return Err(SceneError::Validation("tab cols must be in 1..=16"));
+    }
+    if tab.rows == 0 || tab.rows > MAX_ROWS_PER_TAB {
+        return Err(SceneError::Validation("tab rows must be in 1..=12"));
+    }
+    if !tab_ids.insert(tab.id.as_str()) {
+        return Err(SceneError::Validation("duplicate tab id in scene"));
+    }
+
+    for w in &tab.widgets {
+        validate_widget(w, tab.cols, tab.rows, widget_ids)?;
+    }
+    Ok(())
+}
+
+fn validate_widget<'a>(
+    w: &'a WidgetDef,
+    cols: u8,
+    rows: u8,
+    widget_ids: &mut HashSet<&'a str>,
+) -> Result<(), SceneError> {
+    if w.id.is_empty() || w.id.len() > MAX_WIDGET_ID_LEN {
+        return Err(SceneError::Validation("widget id length out of bounds"));
+    }
+    if w.label.len() > MAX_LABEL_LEN {
+        return Err(SceneError::Validation("widget label exceeds MAX_LABEL_LEN"));
+    }
+    if w.sublabel.as_ref().is_some_and(|s| s.len() > MAX_LABEL_LEN) {
+        return Err(SceneError::Validation(
+            "widget sublabel exceeds MAX_LABEL_LEN",
+        ));
+    }
+    if w.row_span == 0 || w.col_span == 0 {
+        return Err(SceneError::Validation("widget span must be >= 1"));
+    }
+    if u16::from(w.col) + u16::from(w.col_span) > u16::from(cols) {
+        return Err(SceneError::Validation("widget exceeds tab column bounds"));
+    }
+    if u16::from(w.row) + u16::from(w.row_span) > u16::from(rows) {
+        return Err(SceneError::Validation("widget exceeds tab row bounds"));
+    }
+    if w.bg_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation("widget bg_rgb exceeds 0x00FFFFFF"));
+    }
+    if w.fg_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation("widget fg_rgb exceeds 0x00FFFFFF"));
+    }
+    if let (Some(min_v), Some(max_v)) = (w.min_value, w.max_value)
+        && min_v > max_v
+    {
+        return Err(SceneError::Validation(
+            "widget min_value cannot exceed max_value",
+        ));
+    }
+    if !widget_ids.insert(w.id.as_str()) {
+        return Err(SceneError::Validation("duplicate widget id in scene"));
+    }
+    Ok(())
+}
+
+/// Encode a [`SceneDocument`] into canonical integer-keyed CBOR and compute its SHA-256 digest.
+pub fn encode_scene_cbor(doc: &SceneDocument) -> Result<(Vec<u8>, [u8; 32]), SceneError> {
+    doc.validate()?;
+    let wire = doc.to_wire();
+    let bytes = minicbor::to_vec(&wire).map_err(|err| SceneError::Encode(err.to_string()))?;
+    if bytes.is_empty() {
+        return Err(SceneError::EmptyPayload);
+    }
+    if bytes.len() > MAX_SCENE_DOCUMENT_BYTES {
+        return Err(SceneError::TooLarge {
+            len: bytes.len(),
+            max: MAX_SCENE_DOCUMENT_BYTES,
+        });
+    }
+    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok((bytes, sha256))
+}
+
+/// Decode a wire CBOR byte slice back into [`WireSceneDocument`] (used by tests & diagnostics).
+pub fn decode_wire_scene_cbor(bytes: &[u8]) -> Result<WireSceneDocument, SceneError> {
+    if bytes.is_empty() {
+        return Err(SceneError::EmptyPayload);
+    }
+    minicbor::decode(bytes).map_err(|err| SceneError::Decode(err.to_string()))
+}
+
+/// Split an encoded scene document into the transactional `SceneBegin`, `SceneChunk`
+/// (`<= MAX_SCENE_CHUNK` bytes each), and `SceneCommit` protocol payload sequence.
+pub fn build_scene_transfer_messages(
+    rev: u64,
+    bytes: &[u8],
+    sha256: [u8; 32],
+) -> Result<Vec<Payload>, SceneError> {
+    if rev == 0 {
+        return Err(SceneError::Validation("scene revision must be >= 1"));
+    }
+    if bytes.is_empty() {
+        return Err(SceneError::EmptyPayload);
+    }
+    if bytes.len() > MAX_SCENE_DOCUMENT_BYTES {
+        return Err(SceneError::TooLarge {
+            len: bytes.len(),
+            max: MAX_SCENE_DOCUMENT_BYTES,
+        });
+    }
+
+    let actual_digest: [u8; 32] = Sha256::digest(bytes).into();
+    if actual_digest != sha256 {
+        return Err(SceneError::DigestMismatch);
+    }
+
+    let total_len = u32::try_from(bytes.len()).map_err(|_| SceneError::TooLarge {
+        len: bytes.len(),
+        max: MAX_SCENE_DOCUMENT_BYTES,
+    })?;
+
+    let chunk_count = bytes.len().div_ceil(MAX_SCENE_CHUNK);
+    let mut payloads = Vec::with_capacity(chunk_count + 2);
+
+    payloads.push(Payload::SceneBegin(SceneBegin {
+        rev,
+        total_len,
+        sha256,
+    }));
+
+    let mut offset: usize = 0;
+    for chunk in bytes.chunks(MAX_SCENE_CHUNK) {
+        let offset_u32 = u32::try_from(offset).map_err(|_| SceneError::TooLarge {
+            len: offset,
+            max: MAX_SCENE_DOCUMENT_BYTES,
+        })?;
+        payloads.push(Payload::SceneChunk(SceneChunk {
+            rev,
+            offset: offset_u32,
+            data: chunk.to_vec(),
+        }));
+        offset += chunk.len();
+    }
+
+    payloads.push(Payload::SceneCommit(SceneCommit { rev }));
+    Ok(payloads)
+}
+
+/// Convenience helper: encode `doc` and return `(sha256, transfer_payloads)`.
+pub fn build_scene_transfer(doc: &SceneDocument) -> Result<([u8; 32], Vec<Payload>), SceneError> {
+    let (bytes, sha256) = encode_scene_cbor(doc)?;
+    let payloads = build_scene_transfer_messages(doc.revision, &bytes, sha256)?;
+    Ok((sha256, payloads))
+}
+
+fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDef {
+    WidgetDef {
+        id: id.to_owned(),
+        kind: WidgetKind::Button,
+        label: label.to_owned(),
+        sublabel: None,
+        row,
+        col,
+        row_span: 1,
+        col_span: 1,
+        bg_rgb: Some(bg_rgb),
+        fg_rgb: Some(0x00F8_FAFC),
+        min_value: None,
+        max_value: None,
+        value: None,
+        long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
+    }
+}
+
+/// Build the default Phase 1B standalone deck layout:
+/// 12 tactile buttons + live master volume slider + CPU/RAM telemetry gauges + RTC clock.
+///
+/// Copy/Paste bindings use allowlisted `NamedHotkey` IDs (`"edit.copy"` / `"edit.paste"`)
+/// rather than high-privilege `ArbitraryKeyboard`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn default_phase1b_scene() -> SceneDocument {
+    let widgets = vec![
+        // Row 0: Media transport (4 buttons)
+        make_button("btn_play_pause", "Play/Pause", 0, 0, 0x0025_63EB),
+        make_button("btn_prev", "Prev", 0, 1, 0x001E_293B),
+        make_button("btn_next", "Next", 0, 2, 0x001E_293B),
+        make_button("btn_stop", "Stop", 0, 3, 0x0099_1B1B),
+        // Row 1: Audio & momentary hold (4 buttons)
+        make_button("btn_mute", "Mute", 1, 0, 0x00B4_5309),
+        make_button("btn_vol_down", "Vol -", 1, 1, 0x001E_293B),
+        make_button("btn_vol_up", "Vol +", 1, 2, 0x001E_293B),
+        make_button("btn_hold_ptt", "Hold PTT", 1, 3, 0x0005_9669),
+        // Row 2: Allowlisted hotkeys & hub controls (4 buttons)
+        make_button("btn_hotkey_copy", "Copy", 2, 0, 0x0033_4155),
+        make_button("btn_hotkey_paste", "Paste", 2, 1, 0x0033_4155),
+        make_button("btn_host_stats", "Stats", 2, 2, 0x000F_766E),
+        make_button("btn_cycle_target", "Target", 2, 3, 0x007C_3AED),
+        // Column 4 (spanning rows 0..3): Live Master Volume Slider
+        WidgetDef {
+            id: "slider_master_vol".to_owned(),
+            kind: WidgetKind::Slider,
+            label: "Master".to_owned(),
+            sublabel: Some("50%".to_owned()),
+            row: 0,
+            col: 4,
+            row_span: 3,
+            col_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x0038_BDF8),
+            min_value: Some(0),
+            max_value: Some(1000),
+            value: Some(500),
+            long_press_ms: None,
+        },
+        // Row 3: Telemetry & Clock strip
+        WidgetDef {
+            id: "gauge_cpu".to_owned(),
+            kind: WidgetKind::Gauge,
+            label: "CPU".to_owned(),
+            sublabel: Some("0%".to_owned()),
+            row: 3,
+            col: 0,
+            row_span: 1,
+            col_span: 2,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x0022_C55E),
+            min_value: Some(0),
+            max_value: Some(100),
+            value: Some(0),
+            long_press_ms: None,
+        },
+        WidgetDef {
+            id: "gauge_ram".to_owned(),
+            kind: WidgetKind::Gauge,
+            label: "RAM".to_owned(),
+            sublabel: Some("0%".to_owned()),
+            row: 3,
+            col: 2,
+            row_span: 1,
+            col_span: 2,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00A8_55F7),
+            min_value: Some(0),
+            max_value: Some(100),
+            value: Some(0),
+            long_press_ms: None,
+        },
+        WidgetDef {
+            id: "clock_rtc".to_owned(),
+            kind: WidgetKind::Clock,
+            label: "UTC".to_owned(),
+            sublabel: None,
+            row: 3,
+            col: 4,
+            row_span: 1,
+            col_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00E2_E8F0),
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+        },
+    ];
+
+    let mut actions = BTreeMap::new();
+    actions.insert(
+        "btn_play_pause".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::PlayPause)),
+    );
+    actions.insert(
+        "btn_prev".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Previous)),
+    );
+    actions.insert(
+        "btn_next".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Next)),
+    );
+    actions.insert(
+        "btn_stop".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Stop)),
+    );
+    actions.insert(
+        "btn_mute".to_owned(),
+        ButtonAction::Agent(AgentCommand::Media(MediaCmd::MuteToggle)),
+    );
+    actions.insert(
+        "btn_vol_down".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeStep {
+            target: VolumeTarget::Master,
+            delta: -50,
+        }),
+    );
+    actions.insert(
+        "btn_vol_up".to_owned(),
+        ButtonAction::Agent(AgentCommand::VolumeStep {
+            target: VolumeTarget::Master,
+            delta: 50,
+        }),
+    );
+    actions.insert(
+        "btn_hold_ptt".to_owned(),
+        ButtonAction::HoldKey {
+            keys: vec![KeyCode::Physical(PhysicalKey::F13)],
+            mods: vec![Modifier::Shift],
+            ttl_ms: Some(15_000),
+        },
+    );
+    actions.insert(
+        "btn_hotkey_copy".to_owned(),
+        ButtonAction::Agent(AgentCommand::NamedHotkey {
+            id: "edit.copy".to_owned(),
+            press_or_tap: HotkeyMode::Tap,
+        }),
+    );
+    actions.insert(
+        "btn_hotkey_paste".to_owned(),
+        ButtonAction::Agent(AgentCommand::NamedHotkey {
+            id: "edit.paste".to_owned(),
+            press_or_tap: HotkeyMode::Tap,
+        }),
+    );
+    actions.insert(
+        "btn_host_stats".to_owned(),
+        ButtonAction::Agent(AgentCommand::GetStats),
+    );
+    actions.insert("btn_cycle_target".to_owned(), ButtonAction::CycleTarget);
+    actions.insert(
+        "slider_master_vol".to_owned(),
+        ButtonAction::VolumeSlider {
+            target: VolumeTarget::Master,
+        },
+    );
+
+    SceneDocument {
+        revision: 1,
+        name: "Phase 1B Standalone Deck".to_owned(),
+        screen_w: DEFAULT_SCREEN_W,
+        screen_h: DEFAULT_SCREEN_H,
+        long_press_ms: DEFAULT_LONG_PRESS_MS,
+        active_tab: "main".to_owned(),
+        tabs: vec![TabDef {
+            id: "main".to_owned(),
+            title: "Main".to_owned(),
+            scope: TabScope::Global,
+            cols: 5,
+            rows: 4,
+            widgets,
+        }],
+        actions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_phase1b_scene_matches_wire_schema_and_uses_named_hotkeys() {
+        let scene = default_phase1b_scene();
+        scene.validate().expect("default scene must be valid");
+
+        let main = &scene.tabs[0];
+        let button_count = main
+            .widgets
+            .iter()
+            .filter(|w| w.kind == WidgetKind::Button)
+            .count();
+        assert_eq!(button_count, 12);
+
+        assert_eq!(
+            scene.action_for("btn_hotkey_copy"),
+            Some(&ButtonAction::Agent(AgentCommand::NamedHotkey {
+                id: "edit.copy".to_owned(),
+                press_or_tap: HotkeyMode::Tap,
+            }))
+        );
+        assert_eq!(
+            scene.action_for("btn_hotkey_paste"),
+            Some(&ButtonAction::Agent(AgentCommand::NamedHotkey {
+                id: "edit.paste".to_owned(),
+                press_or_tap: HotkeyMode::Tap,
+            }))
+        );
+
+        let (cbor, sha256) = encode_scene_cbor(&scene).expect("encode");
+        let decoded = decode_wire_scene_cbor(&cbor).expect("decode");
+        assert_eq!(decoded.schema_version, WIRE_SCENE_SCHEMA_VERSION);
+        assert_eq!(decoded.revision, 1);
+        assert_eq!(decoded.screen_w, DEFAULT_SCREEN_W);
+        assert_eq!(decoded.screen_h, DEFAULT_SCREEN_H);
+        assert_eq!(decoded.tabs[0].widgets.len(), main.widgets.len());
+
+        let msgs = build_scene_transfer_messages(scene.revision, &cbor, sha256).expect("chunks");
+        assert!(matches!(msgs.first(), Some(Payload::SceneBegin(_))));
+        assert!(matches!(msgs.last(), Some(Payload::SceneCommit(_))));
+    }
+
+    #[test]
+    fn multi_chunk_scene_splits_at_max_scene_chunk_boundary() {
+        let payload = vec![0xABu8; MAX_SCENE_CHUNK * 2 + 17];
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let msgs = build_scene_transfer_messages(7, &payload, digest).expect("multi-chunk");
+        assert_eq!(msgs.len(), 5);
+        if let Payload::SceneChunk(c0) = &msgs[1] {
+            assert_eq!(c0.offset, 0);
+            assert_eq!(c0.data.len(), MAX_SCENE_CHUNK);
+        } else {
+            panic!("expected chunk 0");
+        }
+        if let Payload::SceneChunk(c2) = &msgs[3] {
+            assert_eq!(c2.offset as usize, MAX_SCENE_CHUNK * 2);
+            assert_eq!(c2.data.len(), 17);
+        } else {
+            panic!("expected chunk 2");
+        }
+    }
+
+    #[test]
+    fn validates_grid_bounds_rgb_and_min_max_values() {
+        let mut out_of_col = default_phase1b_scene();
+        out_of_col.tabs[0].widgets[0].col = 4;
+        out_of_col.tabs[0].widgets[0].col_span = 2;
+        assert!(matches!(
+            encode_scene_cbor(&out_of_col),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut out_of_row = default_phase1b_scene();
+        out_of_row.tabs[0].widgets[0].row = 3;
+        out_of_row.tabs[0].widgets[0].row_span = 2;
+        assert!(matches!(
+            encode_scene_cbor(&out_of_row),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_rgb = default_phase1b_scene();
+        bad_rgb.tabs[0].widgets[0].bg_rgb = Some(0x0100_0000);
+        assert!(matches!(
+            encode_scene_cbor(&bad_rgb),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_range = default_phase1b_scene();
+        bad_range.tabs[0].widgets[0].min_value = Some(100);
+        bad_range.tabs[0].widgets[0].max_value = Some(50);
+        assert!(matches!(
+            encode_scene_cbor(&bad_range),
+            Err(SceneError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mismatched_digest() {
+        let payload = vec![1u8, 2, 3];
+        let bad_digest = [0u8; 32];
+        assert_eq!(
+            build_scene_transfer_messages(1, &payload, bad_digest),
+            Err(SceneError::DigestMismatch)
+        );
+    }
+}

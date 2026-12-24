@@ -1,0 +1,34 @@
+[package]
+name = "cyd-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cyd-deck Hub daemon, USB COBS+CBOR session actor, scene sender, and hardened loopback Control API"
+
+[dependencies]
+axum = "0.8"
+bytes.workspace = true
+clap = { version = "4", features = ["derive"] }
+cyd-agent = { path = "../cyd-agent" }
+cyd-protocol = { path = "../cyd-protocol" }
+futures-util = { version = "0.3", features = ["sink"] }
+hex.workspace = true
+minicbor.workspace = true
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+serialport = "4"
+sha2.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-serial = "5"
+tokio-util.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

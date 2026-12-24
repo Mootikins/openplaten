@@ -1,0 +1,323 @@
+; cyd-deck Canonical Wire Protocol (v1)
+; Encoding: Canonical Integer-Keyed CBOR (RFC 8949)
+;
+; Transport Framing:
+;   - WebSocket (wss://): 1 complete binary WebSocket message = cbor_payload
+;   - USB Serial (COBS):  COBS(cbor_payload || crc16_le(cbor_payload)) || 0x00
+;       * CRC-16/IBM-3740 (CCITT-FALSE): poly=0x1021, init=0xFFFF,
+;         refin=false, refout=false, xorout=0x0000, encoded 2-byte little-endian.
+;
+; Strict Bounds (Enforced by both C++ firmware and Rust host):
+;   - MAX_CBOR_PAYLOAD       = 4096 bytes
+;   - MAX_UNENCODED_USB      = 4098 bytes (payload + 2B CRC)
+;   - MAX_WIRE_USB_FRAME     = 4120 bytes (including trailing 0x00 delimiter)
+;   - MAX_NESTING_DEPTH      = 8
+;   - MAX_ASSET_CHUNK        = 2048 bytes
+;   - MAX_SCENE_CHUNK        = 2048 bytes
+;   - MAX_PATCHES_PER_FRAME  = 32
+;   - MAX_WIDGET_ID_LEN      = 64 bytes
+;   - MAX_LABEL_LEN          = 128 bytes
+;   - Forward compat: ignore unknown map keys & unknown msg_type; reject duplicate keys.
+
+PROTOCOL_VERSION = 1
+
+envelope = {
+  0: uint,                  ; seq: monotonic per-direction within session
+  ? 1: uint,                ; ack: piggybacked last processed seq from peer
+  2: msg_type,              ; t: discriminant
+  3: payload,               ; p: payload map (empty map {} if none)
+}
+
+msg_type = uint .default 0
+; 0  = Hello
+; 1  = HelloAck
+; 2  = Ping
+; 3  = Pong
+; 4  = CreditGrant
+; 5  = Superseded
+; 6  = Telemetry
+; 7  = Error
+; 8  = AuthChallenge (Hub -> Device: fresh Hub nonce + transcript MAC proof)
+; 9  = AuthResponse  (Device -> Hub: transcript MAC proof after verifying AuthChallenge)
+; 16 = InputEvent
+; 17 = ReleaseAll
+; 32 = SceneBegin
+; 33 = SceneChunk
+; 34 = SceneCommit
+; 35 = SceneApplied
+; 36 = ResyncRequired
+; 37 = WidgetPatch
+; 38 = LayerPush
+; 39 = LayerPop
+; 40 = OverlayShow
+; 41 = OverlayDismiss
+; 42 = Toast
+; 48 = AssetPutStart
+; 49 = AssetPutChunk
+; 50 = AssetPutCommit
+; 51 = AssetAck
+; 64 = SetConfig
+; 65 = OtaBegin
+; 66 = OtaChunk
+; 67 = OtaCommit
+; 68 = Reboot
+; 69 = EnterBootloader
+
+; --- Session & Control (0..15) ---
+;
+; Mutual Challenge-Response Handshake (Replay-Resistant Across Hub Restarts):
+;   1. Device -> Hub: Hello { protocol_version, device_id, boot_id, fw_version,
+;                             capabilities, screen_w, screen_h, scene_revision,
+;                             scene_hash?, auth_nonce: device_nonce[32] }
+;   2. Hub -> Device: AuthChallenge { protocol_version, hub_id, session_id,
+;                                     negotiated_caps, hub_nonce[32], hub_mac[32] }
+;      where hub_mac = HMAC-SHA256(psk, transcript("cyd-deck-v1-hub-transcript", ...))
+;   3. Device verifies hub_mac in constant time, then sends:
+;      Device -> Hub: AuthResponse { session_id, device_mac[32] }
+;      where device_mac = HMAC-SHA256(psk, transcript("cyd-deck-v1-device-transcript", ...))
+;   4. Hub verifies device_mac in constant time, registers authoritative session_id
+;      (superseding any older session), and sends:
+;      Hub -> Device: HelloAck { protocol_version, session_id, negotiated_caps,
+;                                authenticated: true, initial_control_credits,
+;                                initial_bulk_credits, utc_epoch_secs, posix_tz? }
+;
+; Canonical Transcript Input (all integers little-endian, strings length-prefixed u32_le):
+;   u32_le(domain.len) || domain ||
+;   u32_le(protocol_version) ||
+;   u32_le(device_id.len) || device_id ||
+;   u32_le(hub_id.len) || hub_id ||
+;   u64_le(boot_id) ||
+;   u64_le(session_id) ||
+;   u32_le(device_caps) ||
+;   u32_le(negotiated_caps) ||
+;   device_nonce[32] ||
+;   hub_nonce[32]
+
+hello = {
+  0: uint,                  ; protocol_version (1)
+  1: tstr .size (1..64),    ; device_id
+  2: uint,                  ; boot_id (random per boot)
+  3: tstr .size (1..32),    ; fw_version
+  4: uint,                  ; capabilities bitmask
+  5: uint,                  ; screen_w (e.g. 1024 or 800)
+  6: uint,                  ; screen_h (e.g. 600 or 480)
+  7: uint,                  ; scene_revision (current applied rev on device; 0 if none)
+  ? 8: bstr .size 32,       ; scene_hash (SHA-256 of applied scene)
+  9: bstr .size 32,         ; auth_nonce (32B fresh device challenge; must not be all-zero)
+  ? 10: bstr .size 32,      ; deprecated / reserved (legacy 1-RTT mac; ignored in v1 challenge flow)
+}
+
+auth_challenge = {
+  0: uint,                  ; protocol_version (negotiated)
+  1: tstr .size (1..64),    ; hub_id
+  2: uint,                  ; session_id (candidate monotonic session generation)
+  3: uint,                  ; negotiated_caps bitmask
+  4: bstr .size 32,         ; hub_nonce (32B fresh Hub challenge; must not be all-zero)
+  5: bstr .size 32,         ; hub_mac (HMAC-SHA256 over canonical transcript with hub domain)
+}
+
+auth_response = {
+  0: uint,                  ; session_id (echoed from AuthChallenge)
+  1: bstr .size 32,         ; device_mac (HMAC-SHA256 over canonical transcript with device domain)
+}
+
+hello_ack = {
+  0: uint,                  ; protocol_version (negotiated)
+  1: uint,                  ; session_id (authoritative session generation)
+  2: uint,                  ; negotiated_caps bitmask
+  3: bool,                  ; authenticated
+  4: uint,                  ; initial_control_credits (frames)
+  5: uint,                  ; initial_bulk_credits (frames)
+  6: uint,                  ; utc_epoch_secs
+  ? 7: tstr .size (1..64),  ; posix_tz (e.g. "CST6CDT,M3.2.0,M11.1.0")
+  ? 8: bstr .size 32,       ; optional/reserved (hub proof already verified in AuthChallenge)
+  ? 9: tstr .size (1..128), ; reject_reason (uniform when authenticated = false)
+}
+
+ping_pong = {
+  0: uint,                  ; ts_ms (monotonic sender timestamp)
+}
+
+credit_grant = {
+  0: uint,                  ; lane: 0 = control, 1 = bulk
+  1: uint,                  ; credits (additional frames granted)
+}
+
+superseded = {
+  0: uint,                  ; new_session_id
+  ? 1: tstr .size (1..128), ; reason
+}
+
+power_telemetry = {
+  ? 0: bool,                ; battery_present
+  ? 1: bool,                ; external_power
+  ? 2: bool,                ; charging
+  3: bool,                  ; usb_bus_active (USJ SOF detected)
+  ? 4: uint,                ; voltage_mv
+  ? 5: int,                 ; current_ma
+  ? 6: uint .le 100,        ; state_of_charge (0..100)
+  7: uint,                  ; measurement_source: 0=none, 1=adc_divider, 2=fuel_gauge_i2c
+  8: uint,                  ; sample_age_ms
+}
+
+telemetry = {
+  0: power_telemetry,       ; power
+  ? 1: int,                 ; wifi_rssi_dbm
+  2: uint,                  ; free_internal_sram_bytes
+  3: uint,                  ; largest_dma_block_bytes
+  4: uint,                  ; free_psram_bytes
+  5: uint,                  ; active_transport: 0=none, 1=usb, 2=wifi
+  6: uint,                  ; display_state: 0=on, 1=dim_cue, 2=blanked, 3=panel_stopped
+  7: uint,                  ; rgb_underrun_count
+  8: uint,                  ; uptime_ms
+}
+
+proto_error = {
+  0: uint,                  ; code: 1=bad_frame, 2=unsupported, 3=unauth, 4=busy, 5=invalid_state, 6=oom, 7=stale_rev
+  ? 1: uint,                ; ref_seq
+  ? 2: tstr .size (1..128), ; message
+}
+
+; --- Input (16..31) ---
+
+input_event = {
+  0: uint,                  ; event_id (monotonic per session for deduplication)
+  1: uint,                  ; scene_revision (revision on which interaction occurred)
+  2: tstr .size (1..64),    ; widget_id
+  3: uint,                  ; kind: 0=press, 1=release, 2=long_press, 3=swipe, 4=slider_move, 5=slider_end, 6=tab_select, 7=target_select
+  ? 4: int,                 ; value (slider 0..1000, swipe dir 0..3, etc.)
+}
+
+release_all = {
+  0: uint,                  ; reason: 0=user, 1=session_drop, 2=scene_swap, 3=sleep
+}
+
+; --- Transactional Scene Graph (32..47) ---
+
+scene_begin = {
+  0: uint,                  ; rev (monotonic scene revision > 0)
+  1: uint,                  ; total_len (bytes of CBOR-encoded scene document)
+  2: bstr .size 32,         ; sha256
+}
+
+scene_chunk = {
+  0: uint,                  ; rev
+  1: uint,                  ; offset
+  2: bstr .size (1..2048),  ; data
+}
+
+scene_commit = {
+  0: uint,                  ; rev
+}
+
+scene_applied = {
+  0: uint,                  ; rev
+  1: bool,                  ; ok
+  ? 2: tstr .size (1..128), ; err
+}
+
+resync_required = {
+  0: uint,                  ; cur_rev
+}
+
+widget_delta = {
+  0: tstr .size (1..64),    ; widget_id
+  ? 1: tstr .size (0..128), ; label
+  ? 2: tstr .size (0..128), ; sublabel
+  ? 3: uint,                ; bg_rgb (0xRRGGBB)
+  ? 4: uint,                ; fg_rgb (0xRRGGBB)
+  ? 5: int,                 ; value (0..1000 for slider/gauge/bar)
+  ? 6: int,                 ; sparkline_push (single sample)
+  ? 7: bstr .size 16,       ; img_hash16
+  ? 8: bool,                ; active (toggle highlight)
+  ? 9: bool,                ; visible
+  ? 10: bool,               ; enabled
+}
+
+widget_patch = {
+  0: uint,                  ; base_rev
+  1: uint,                  ; patch_seq
+  2: [* widget_delta],      ; deltas (max 32)
+}
+
+toast = {
+  0: tstr .size (1..128),   ; message
+  1: uint,                  ; duration_ms
+}
+
+; --- Assets (48..63) ---
+
+asset_put_start = {
+  0: bstr .size 16,         ; hash16 (truncated SHA-256 cache key)
+  1: uint,                  ; fmt: 0=rgb565, 1=rgb565a8, 2=rgb565_lz4, 3=rgb565a8_lz4
+  2: uint,                  ; width
+  3: uint,                  ; height
+  4: uint,                  ; total_len
+  5: uint,                  ; target: 0=psram, 1=flash
+  6: bstr .size 32,         ; sha256_full
+}
+
+asset_put_chunk = {
+  0: bstr .size 16,         ; hash16
+  1: uint,                  ; offset
+  2: bstr .size (1..2048),  ; data
+}
+
+asset_put_commit = {
+  0: bstr .size 16,         ; hash16
+}
+
+asset_ack = {
+  0: bstr .size 16,         ; hash16
+  1: uint,                  ; next_offset
+  2: bool,                  ; ok
+  ? 3: tstr .size (1..128), ; err
+}
+
+; --- Admin (64..79) ---
+
+enter_bootloader = {
+  0: uint,                  ; confirm_magic (0xB00710AD)
+}
+
+reboot = {
+  0: uint,                  ; delay_ms
+}
+
+; --- Wire Scene Document (transferred via SceneBegin/SceneChunk/SceneCommit) ---
+; Actions stay strictly on the Hub; only visual/layout descriptors cross the wire.
+
+wire_scene_document = {
+  0: uint,                  ; schema_version (1)
+  1: uint,                  ; revision (> 0)
+  2: uint,                  ; screen_w
+  3: uint,                  ; screen_h
+  4: uint,                  ; long_press_ms
+  5: [* wire_tab],          ; tabs (1..16)
+}
+
+wire_tab = {
+  0: tstr .size (1..64),    ; id
+  1: tstr .size (1..64),    ; title
+  2: uint,                  ; cols (1..16)
+  3: uint,                  ; rows (1..12)
+  4: [* wire_widget],       ; widgets
+}
+
+wire_widget = {
+  0: tstr .size (1..64),    ; id
+  1: uint,                  ; kind: 0=button, 1=slider, 2=gauge, 3=clock
+  2: uint,                  ; col
+  3: uint,                  ; row
+  4: uint,                  ; col_span
+  5: uint,                  ; row_span
+  6: tstr .size (0..128),   ; label
+  ? 7: tstr .size (0..128), ; sublabel
+  8: uint,                  ; bg_rgb (<= 0x00FFFFFF)
+  9: uint,                  ; fg_rgb (<= 0x00FFFFFF)
+  ? 10: int,                ; initial_value
+  ? 11: int,                ; min_value
+  ? 12: int,                ; max_value
+}
+
+payload = any
