@@ -19,9 +19,11 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include "soc/rtc_cntl_reg.h"
 #include "soc/soc.h"
 
@@ -35,6 +37,8 @@
 #include "hal/display_rgb.hpp"
 #include "hal/io_expander.hpp"
 #include "hal/power_telemetry.hpp"
+#include "hal/touch_gt911.hpp"
+#include "ui/lvgl_scene.hpp"
 
 // Compile-time Phase 0B stress test toggle (set -DCYD_PHASE0B_STRESS_ENABLE=1 for 8h soak)
 #ifndef CYD_PHASE0B_STRESS_ENABLE
@@ -55,7 +59,7 @@
 namespace {
 
 constexpr const char* kTag       = "cyd_main";
-constexpr const char* kFwVersion = "0.1.0-phase1";
+constexpr const char* kFwVersion = "0.1.0-phase1b";
 
 constexpr uint32_t kDeviceCapabilities    = 0x07u;  // USB + RGB + Touch
 constexpr uint64_t kHelloRetryIntervalMs  = 2000u;
@@ -70,14 +74,18 @@ namespace board = cyd::board::active;
 // Static global instances (zero heap allocation on hot paths)
 cyd::hal::IoExpander g_io_expander{};
 cyd::hal::DisplayRgb g_display{};
+cyd::hal::TouchGt911 g_touch{};
 cyd::hal::PowerStateOnlySource g_power_source{};
 cyd::DevicePowerDisplayController g_power_ctrl{};
 cyd::SerialModeMux g_serial_mux{};
 cyd::CreditWindow g_credits{16u, 8u};
+cyd::ui::LvglSceneUi g_ui{};
+
+// Mutex protecting short reads/writes on g_scene_rx between Core 0 (USB) and Core 1 (LVGL).
+StaticSemaphore_t g_scene_mutex_buf{};
+SemaphoreHandle_t g_scene_mutex = nullptr;
 
 // PSRAM-allocated arenas initialized via heap_caps_aligned_alloc + placement new in app_main().
-// Avoids placing non-zero-initialized C++ structs in NOBITS EXT_RAM_BSS_ATTR and avoids
-// stack-allocating multi-KiB structs on FreeRTOS tasks.
 cyd::WireSceneDocument* g_scene_slot_a     = nullptr;
 cyd::WireSceneDocument* g_scene_slot_b     = nullptr;
 uint8_t* g_scene_staging_buf               = nullptr;
@@ -117,6 +125,11 @@ T* alloc_psram_object() noexcept {
 }
 
 bool init_psram_arenas() noexcept {
+    g_scene_mutex = xSemaphoreCreateMutexStatic(&g_scene_mutex_buf);
+    if (g_scene_mutex == nullptr) {
+        return false;
+    }
+
     g_scene_slot_a      = alloc_psram_object<cyd::WireSceneDocument>();
     g_scene_slot_b      = alloc_psram_object<cyd::WireSceneDocument>();
     g_scene_chunk_rx    = alloc_psram_object<cyd::SceneChunk>();
@@ -181,13 +194,13 @@ void load_psk_from_nvs() noexcept {
         nvs_close(handle);
     }
 
-#ifdef CYD_DEV_PSK_LITERAL
+#if CONFIG_CYD_DEV_BENCH_PSK_ENABLE
     if (g_psk_len == 0u) {
-        constexpr std::string_view kDevPsk{CYD_DEV_PSK_LITERAL};
-        if (kDevPsk.size() >= cyd::kMinPskLen && kDevPsk.size() <= g_psk_buf.size()) {
-            std::memcpy(g_psk_buf.data(), kDevPsk.data(), kDevPsk.size());
-            g_psk_len = kDevPsk.size();
-            ESP_LOGW(kTag, "Using compile-time CYD_DEV_PSK_LITERAL (dev builds only)");
+        constexpr std::string_view kBenchPsk{CONFIG_CYD_DEV_BENCH_PSK};
+        if (kBenchPsk.size() >= cyd::kMinPskLen && kBenchPsk.size() <= g_psk_buf.size()) {
+            std::memcpy(g_psk_buf.data(), kBenchPsk.data(), kBenchPsk.size());
+            g_psk_len = kBenchPsk.size();
+            ESP_LOGW(kTag, "Using Kconfig CYD_DEV_BENCH_PSK fallback (Phase 1B dev builds only)");
         }
     }
 #endif
@@ -354,12 +367,14 @@ struct UsbSessionState {
     std::array<uint8_t, 256> rx_chunk{};
 
     uint64_t tx_seq           = 0;
+    uint64_t input_event_id   = 0;
     uint64_t active_session   = 0;
     uint64_t applied_rev      = 0;
     uint64_t last_hello_tx_ms = 0;
     uint64_t last_hub_rx_ms   = 0;
     uint64_t last_ping_tx_ms  = 0;
     bool has_sent_first_hello = false;
+    bool last_notified_usb    = false;
 
     // Pending 2-round challenge-response handshake state
     bool has_pending_nonce    = false;
@@ -370,6 +385,9 @@ struct UsbSessionState {
     // Inbound credit accounting (replenish Hub via CreditGrant)
     uint32_t rx_control_since_grant = 0;
     uint32_t rx_bulk_since_grant    = 0;
+
+    // Deferred SceneApplied retry slot (prevents dropping SceneApplied at 0 credits)
+    std::optional<cyd::ui::SceneRenderResult> pending_scene_applied{};
 
     // Hardware backlight sync cache
     bool last_applied_backlight = true;
@@ -423,10 +441,6 @@ UsbSessionState g_usb_state{};
     }
 }
 
-/// Write a complete USB COBS frame within a bounded total deadline.
-/// Handles partial writes cleanly; if a deadline expires mid-frame after emitting
-/// at least 1 byte, sends a single 0x00 resync delimiter so the host discards the
-/// truncated fragment cleanly instead of concatenating it with the next frame.
 void write_usb_frame_bounded(std::span<const uint8_t> wire_frame) noexcept {
     constexpr uint64_t kTxDeadlineMs = 100u;
     const uint64_t deadline          = monotonic_ms() + kTxDeadlineMs;
@@ -502,11 +516,15 @@ void initiate_device_hello(uint64_t now) noexcept {
     hello.capabilities     = kDeviceCapabilities;
     hello.screen_w         = board::kLcdHRes;
     hello.screen_h         = board::kLcdVRes;
-    hello.scene_revision   = g_scene_rx->active_revision();
-    if (g_scene_rx->has_active_scene()) {
-        hello.scene_hash = g_scene_rx->active_sha256();
+
+    if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        hello.scene_revision = g_scene_rx->active_revision();
+        if (g_scene_rx->has_active_scene()) {
+            hello.scene_hash = g_scene_rx->active_sha256();
+        }
+        xSemaphoreGive(g_scene_mutex);
     }
-    hello.auth_nonce       = g_usb_state.pending_device_nonce;
+    hello.auth_nonce = g_usb_state.pending_device_nonce;
 
     (void)send_usb_message(cyd::MsgType::Hello, std::nullopt, hello);
 }
@@ -516,21 +534,26 @@ void drop_usb_session(uint64_t now,
                       bool backoff_before_retry = false) noexcept {
     ESP_LOGW(kTag, "Dropping USB session (%s)", reason);
     g_usb_state.active_session         = 0;
+    g_usb_state.input_event_id         = 0;
     g_usb_state.rx_control_since_grant = 0;
     g_usb_state.rx_bulk_since_grant    = 0;
+    g_usb_state.pending_scene_applied.reset();
     if (backoff_before_retry) {
-        // Hold off for kHelloRetryIntervalMs after Superseded to prevent USB<->Wi-Fi flapping.
         g_usb_state.last_hello_tx_ms     = monotonic_ms();
         g_usb_state.has_sent_first_hello = true;
     } else {
         g_usb_state.has_sent_first_hello = false;
     }
     g_usb_state.clear_handshake();
-    g_scene_rx->abort_staging();
+    if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        g_scene_rx->abort_staging();
+        xSemaphoreGive(g_scene_mutex);
+    }
     g_asset_rx->abort();
     g_hub_hello_verified.store(false, std::memory_order_relaxed);
     g_serial_mux.on_session_closed();
     (void)g_power_ctrl.transition_transport(cyd::TransportState::Disconnected, now, true);
+    g_ui.notify_status(false, usb_serial_jtag_is_connected(), g_device_id.view(), 0u);
 }
 
 void maybe_replenish_peer_credits(cyd::MsgType received_type) noexcept {
@@ -609,8 +632,6 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         case cyd::MsgType::Superseded: {
-            // Only honor Superseded while in an authenticated Connected session;
-            // apply Hello retry backoff so USB doesn't immediately flap against Wi-Fi.
             if (g_serial_mux.mode() == cyd::SerialMode::Connected) {
                 drop_usb_session(now, "superseded by hub", /*backoff_before_retry=*/true);
             }
@@ -665,7 +686,6 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
 
             g_usb_state.pending_session    = ch.session_id;
             g_usb_state.awaiting_hello_ack = true;
-            // Reset Hello retry timer so the 2s loop doesn't clobber an in-flight AuthResponse!
             g_usb_state.last_hello_tx_ms   = now;
             (void)send_usb_message(cyd::MsgType::AuthResponse, env.header.seq, resp);
             break;
@@ -680,6 +700,7 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 ack.session_id != 0u &&
                 ack.session_id == g_usb_state.pending_session) {
                 g_usb_state.active_session         = ack.session_id;
+                g_usb_state.input_event_id         = 0;
                 g_usb_state.last_hub_rx_ms         = now;
                 g_usb_state.rx_control_since_grant = 0;
                 g_usb_state.rx_bulk_since_grant    = 0;
@@ -689,6 +710,7 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)g_serial_mux.on_authenticated_session();
                 (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
                 g_hub_hello_verified.store(true, std::memory_order_relaxed);
+                g_ui.notify_status(true, true, g_device_id.view(), ack.utc_epoch_secs);
                 ESP_LOGI(kTag, "Authenticated USB session established (session_id=%llu)",
                          static_cast<unsigned long long>(ack.session_id));
             } else {
@@ -716,6 +738,7 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)g_serial_mux.on_authenticated_session();
                 (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
                 g_hub_hello_verified.store(true, std::memory_order_relaxed);
+                g_ui.notify_status(true, true, g_device_id.view(), ack.utc_epoch_secs);
                 (void)send_usb_message(cyd::MsgType::HelloAck, env.header.seq, ack);
             }
 #else
@@ -739,7 +762,11 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            const auto res = g_scene_rx->on_scene_begin(begin);
+            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                res = g_scene_rx->on_scene_begin(begin);
+                xSemaphoreGive(g_scene_mutex);
+            }
             if (res != cyd::SceneResult::Ok) {
                 cyd::SceneApplied applied{
                     begin.rev, false,
@@ -758,7 +785,11 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            const auto res = g_scene_rx->on_scene_chunk(*g_scene_chunk_rx);
+            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                res = g_scene_rx->on_scene_chunk(*g_scene_chunk_rx);
+                xSemaphoreGive(g_scene_mutex);
+            }
             if (res != cyd::SceneResult::Ok) {
                 cyd::SceneApplied applied{
                     g_scene_chunk_rx->rev, false,
@@ -778,19 +809,29 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            const auto res = g_scene_rx->on_scene_commit(commit);
+            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            uint64_t active_rev  = 0;
+            if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                res        = g_scene_rx->on_scene_commit(commit);
+                active_rev = g_scene_rx->active_revision();
+                xSemaphoreGive(g_scene_mutex);
+            }
             if (res == cyd::SceneResult::Ok) {
-                g_usb_state.applied_rev = g_scene_rx->active_revision();
-                g_scene_applied_once.store(true, std::memory_order_relaxed);
-                ESP_LOGI(kTag, "Scene committed atomically (rev=%llu)",
-                         static_cast<unsigned long long>(g_usb_state.applied_rev));
-                cyd::SceneApplied applied{commit.rev, true, std::nullopt};
-                (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                // Hand off to Core 1 LVGL task; Core 0 sends SceneApplied & sets
+                // g_scene_applied_once ONLY after LVGL completes rendering!
+                if (g_ui.is_initialized()) {
+                    g_ui.notify_render_scene(active_rev);
+                } else {
+                    g_usb_state.applied_rev = active_rev;
+                    g_scene_applied_once.store(true, std::memory_order_relaxed);
+                    cyd::SceneApplied applied{commit.rev, true, std::nullopt};
+                    (void)send_usb_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                }
             } else {
                 ESP_LOGW(kTag, "SceneCommit rev=%llu failed (%s); retained rev=%llu",
                          static_cast<unsigned long long>(commit.rev),
                          cyd::scene_result_str(res),
-                         static_cast<unsigned long long>(g_scene_rx->active_revision()));
+                         static_cast<unsigned long long>(active_rev));
                 cyd::SceneApplied applied{
                     commit.rev, false,
                     cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
@@ -808,10 +849,28 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
                 (void)send_usb_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
-            const auto res = g_scene_rx->apply_widget_patch(*g_widget_patch_rx);
-            if (res == cyd::SceneResult::StaleRevision) {
-                cyd::ResyncRequired req{g_scene_rx->active_revision()};
+            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            uint64_t active_rev  = 0;
+            if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                res        = g_scene_rx->apply_widget_patch(*g_widget_patch_rx);
+                active_rev = g_scene_rx->active_revision();
+                xSemaphoreGive(g_scene_mutex);
+            }
+            if (res == cyd::SceneResult::Ok) {
+                g_ui.notify_dirty_widgets(active_rev);
+            } else if (res == cyd::SceneResult::StaleRevision) {
+                cyd::ResyncRequired req{active_rev};
                 (void)send_usb_message(cyd::MsgType::ResyncRequired, env.header.seq, req);
+            }
+            break;
+        }
+        case cyd::MsgType::Toast: {
+            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
+                break;
+            }
+            cyd::Toast toast{};
+            if (cyd::decode_payload(env.payload_cbor, toast, 1u) == cyd::CborError::Ok) {
+                g_ui.notify_toast(toast.message.view(), toast.duration_ms);
             }
             break;
         }
@@ -878,7 +937,6 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         case cyd::MsgType::EnterBootloader: {
-            // Strictly require an authenticated Connected USB session + valid magic 0xB00710AD.
             if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
                 cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
@@ -900,7 +958,6 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
             break;
         }
         default:
-            // Forward-compat: ignore unknown message types cleanly.
             break;
     }
 
@@ -908,7 +965,6 @@ void handle_usb_cbor_frame(std::span<const uint8_t> cbor_frame) noexcept {
 }
 
 void usb_protocol_task(void* /*arg*/) {
-    // Ring buffers >= 2 * kMaxWireUsbFrame (2 * 4120 = 8240 B) prevent silent USJ RX drops.
     constexpr size_t kUsjRingSize = 9216u;
     static_assert(kUsjRingSize >= 2u * cyd::kMaxWireUsbFrame,
                   "USJ ring buffers must fit at least 2 full wire frames");
@@ -932,15 +988,25 @@ void usb_protocol_task(void* /*arg*/) {
         const int n = usb_serial_jtag_read_bytes(
             g_usb_state.rx_chunk.data(),
             g_usb_state.rx_chunk.size(),
-            pdMS_TO_TICKS(50));
+            pdMS_TO_TICKS(20));
 
         const uint64_t now       = monotonic_ms();
         const bool usb_connected = usb_serial_jtag_is_connected();
+
+        if (const uint64_t touch_ts = g_ui.take_last_touch_ms(); touch_ts > 0u) {
+            (void)g_power_ctrl.on_touch_activity(touch_ts);
+        }
 
         g_power_ctrl.tick(now);
         g_power_ctrl.set_usb_bus_active(usb_connected);
         g_serial_mux.tick(now);
         sync_hardware_backlight();
+
+        if (g_serial_mux.mode() != cyd::SerialMode::Connected &&
+            usb_connected != g_usb_state.last_notified_usb) {
+            g_usb_state.last_notified_usb = usb_connected;
+            g_ui.notify_status(false, usb_connected, g_device_id.view(), 0u);
+        }
 
         if (n > 0 && g_serial_mux.accepts_binary_frames()) {
             (void)g_usb_state.decoder.feed(
@@ -948,6 +1014,55 @@ void usb_protocol_task(void* /*arg*/) {
                 [](std::span<const uint8_t> payload) noexcept {
                     handle_usb_cbor_frame(payload);
                 });
+        }
+
+        // Drain Core 1 LVGL scene render completions -> send SceneApplied + satisfy OTA gate!
+        cyd::ui::SceneRenderResult render_res{};
+        while (g_ui.poll_render_done(render_res)) {
+            if (render_res.ok) {
+                g_usb_state.applied_rev = render_res.rev;
+                g_scene_applied_once.store(true, std::memory_order_relaxed);
+                ESP_LOGI(kTag, "LVGL rendered scene rev=%llu; queuing SceneApplied",
+                         static_cast<unsigned long long>(render_res.rev));
+            }
+            g_usb_state.pending_scene_applied = render_res;
+        }
+
+        // Flush pending SceneApplied only when Connected; retry on next tick if 0 credits.
+        if (g_usb_state.pending_scene_applied.has_value() &&
+            g_serial_mux.mode() == cyd::SerialMode::Connected) {
+            const auto& pending = *g_usb_state.pending_scene_applied;
+            cyd::SceneApplied applied{pending.rev, pending.ok, std::nullopt};
+            if (!pending.ok) {
+                applied.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
+                    "lvgl_render_failed");
+            }
+            if (send_usb_message(cyd::MsgType::SceneApplied, std::nullopt, applied)) {
+                g_usb_state.pending_scene_applied.reset();
+            }
+        }
+
+        // Drain Core 1 LVGL touch InputEvents -> send over USB when Connected
+        cyd::ui::UiInputItem ui_ev{};
+        while (g_ui.poll_input_event(ui_ev)) {
+            if (g_serial_mux.mode() != cyd::SerialMode::Connected) {
+                continue;
+            }
+            // Drop SliderMove when Control credits are low so Press/Release/SliderEnd/SceneApplied
+            // always retain headroom.
+            if (ui_ev.kind == cyd::InputKind::SliderMove &&
+                g_credits.available(cyd::CreditLane::Control) <= 4u) {
+                continue;
+            }
+            cyd::InputEvent ev{};
+            ev.event_id       = ++g_usb_state.input_event_id;
+            ev.scene_revision = ui_ev.scene_rev;
+            (void)ev.widget_id.assign(ui_ev.widget_id);
+            ev.kind = ui_ev.kind;
+            if (ui_ev.has_value) {
+                ev.value = ui_ev.value;
+            }
+            (void)send_usb_message(cyd::MsgType::InputEvent, std::nullopt, ev);
         }
 
         // Resample monotonic clock AFTER inbound frame handling so last_hello_tx_ms updates
@@ -1030,7 +1145,7 @@ extern "C" void app_main(void) {
     load_psk_from_nvs();
     log_heap_report("boot");
 
-    // 2. Allocate PSRAM arenas (scene slots, staging, RX scratch, asset pool) cleanly
+    // 2. Allocate PSRAM arenas (scene slots, staging, RX scratch, 1 MiB asset pool)
     if (!init_psram_arenas()) {
         ESP_LOGE(kTag, "Halting boot: required PSRAM arenas unavailable");
         while (true) {
@@ -1057,15 +1172,13 @@ extern "C" void app_main(void) {
     // 5. Phase 0A whitelisted I2C probe (explicitly avoids CH422G 0x20..0x3F)
     run_phase0a_i2c_probe(i2c_bus);
 
-    // 6. GT911 reset + address latch (GPIO4=LOW -> 0x5D) and register dump
+    // 6. GT911 reset + address latch (GPIO4=LOW -> 0x5D), info dump, and touch driver init
     bool touch_ok = false;
     if (ioexp_ok) {
         if (g_io_expander.reset_gt911_with_address_latch(
                 static_cast<gpio_num_t>(board::kPinTpIrq), /*select_alt_0x14=*/false) == ESP_OK) {
-            touch_ok = probe_gt911_info(i2c_bus, board::kAddrGt911Primary);
-            if (!touch_ok) {
-                touch_ok = probe_gt911_info(i2c_bus, board::kAddrGt911Alt);
-            }
+            (void)probe_gt911_info(i2c_bus, board::kAddrGt911Primary);
+            touch_ok = (g_touch.init(i2c_bus) == ESP_OK);
         }
         (void)g_io_expander.reset_lcd_panel();
     }
@@ -1076,23 +1189,31 @@ extern "C" void app_main(void) {
     disp_cfg.pinned_core = board::kCoreDisplayUi;
     const bool display_ok = (g_display.init_pinned(disp_cfg) == ESP_OK);
 
+    // 8. Start LVGL 9.3 interactive scene renderer on Core 1 + attach GT911 touch
+    bool lvgl_ok = false;
     if (display_ok) {
+#if !CYD_PHASE0B_STRESS_ENABLE
+        lvgl_ok = (g_ui.init(&g_display,
+                             touch_ok ? g_touch.handle() : nullptr,
+                             g_scene_rx,
+                             g_scene_mutex,
+                             g_device_id.view()) == ESP_OK);
+#else
         (void)g_display.render_test_pattern(0u, 0u);
+        lvgl_ok = true;
+#endif
         if (ioexp_ok) {
             (void)g_io_expander.set_backlight(true);
             g_usb_state.last_applied_backlight = true;
         }
     }
-    log_heap_report("post-rgb");
+    log_heap_report("post-rgb-lvgl");
 
-    // 8. Initialize Wi-Fi with RAM-only storage (prevents silent NVS flash writes)
+    // 9. Initialize Wi-Fi with RAM-only storage (prevents silent NVS flash writes)
     configure_wifi_ram_storage();
     log_heap_report("post-wifi-init");
 
-    // 9. Start USB-Serial-JTAG COBS+CBOR session task on Core 0 (8 KiB stack).
-    //    Skipped automatically in Phase 0A text-console probe builds so binary frames
-    //    do not contend with the USB-Serial-JTAG diagnostic console.
-#if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    // 10. Start USB-Serial-JTAG COBS+CBOR session task on Core 0 (8 KiB stack)
     xTaskCreatePinnedToCore(
         &usb_protocol_task,
         "usb_proto",
@@ -1101,19 +1222,14 @@ extern "C" void app_main(void) {
         5,
         nullptr,
         board::kCoreNetworkUsb);
-#else
-    ESP_LOGW(kTag,
-             "Phase 0A diagnostic console active on USB-Serial-JTAG; binary usb_proto task disabled");
-#endif
 
-    // 10. Verified OTA rollback cancellation gate:
-    //     Production requires: display_ok && touch_ok && verified Hub HelloAck && first SceneApplied.
-    //     Bench-only local self-test override requires CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM=1.
+    // 11. Verified OTA rollback cancellation gate:
+    //     Production requires: display_ok && lvgl_ok && touch_ok && verified Hub HelloAck && first SceneApplied.
 #if CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
-    maybe_confirm_ota_valid(display_ok, touch_ok, display_ok && touch_ok);
+    maybe_confirm_ota_valid(display_ok && lvgl_ok, touch_ok, display_ok && lvgl_ok && touch_ok);
 #endif
 
-    // 11. Main supervision loop (+ optional Phase 0B continuous RGB stress test)
+    // 12. Main supervision loop (+ optional Phase 0B continuous RGB stress test)
     uint32_t tick_count = 0;
     while (true) {
 #if CYD_PHASE0B_STRESS_ENABLE
@@ -1124,7 +1240,7 @@ extern "C" void app_main(void) {
             log_heap_report("phase0b-soak");
         }
         ++tick_count;
-        vTaskDelay(pdMS_TO_TICKS(33));  // ~30 FPS continuous PSRAM write + RGB bounce read
+        vTaskDelay(pdMS_TO_TICKS(33));
 #else
         if ((tick_count % 10u) == 0u) {
             log_heap_report("heartbeat");
@@ -1132,7 +1248,7 @@ extern "C" void app_main(void) {
         if (!g_ota_marked_valid.load(std::memory_order_relaxed) &&
             g_hub_hello_verified.load(std::memory_order_relaxed) &&
             g_scene_applied_once.load(std::memory_order_relaxed)) {
-            maybe_confirm_ota_valid(display_ok, touch_ok, true);
+            maybe_confirm_ota_valid(display_ok && lvgl_ok, touch_ok, true);
         }
         ++tick_count;
         vTaskDelay(pdMS_TO_TICKS(1000));

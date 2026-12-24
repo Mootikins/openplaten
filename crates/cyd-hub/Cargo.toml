@@ -10,6 +10,7 @@ axum = "0.8"
 bytes.workspace = true
 clap = { version = "4", features = ["derive"] }
 cyd-agent = { path = "../cyd-agent" }
+cyd-lua = { path = "../cyd-lua" }
 cyd-protocol = { path = "../cyd-protocol" }
 futures-util = { version = "0.3", features = ["sink"] }
 hex.workspace = true

@@ -4,6 +4,8 @@ idf_component_register(
         "hal/io_expander.cpp"
         "hal/power_telemetry.cpp"
         "hal/display_rgb.cpp"
+        "hal/touch_gt911.cpp"
+        "ui/lvgl_scene.cpp"
     INCLUDE_DIRS
         "."
         "../boards"
@@ -19,6 +21,10 @@ idf_component_register(
         esp_timer
         esp_psram
         soc
+        espressif__esp_lvgl_port
+        espressif__esp_lcd_touch
+        espressif__esp_lcd_touch_gt911
+        lvgl__lvgl
 )
 
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_20)

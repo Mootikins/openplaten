@@ -1,5 +1,6 @@
 //! `cyd-hub` CLI entrypoint supporting `--mode standalone` (Hub + local OS Agent)
-//! and `--mode hub` (headless Hub daemon).
+//! and `--mode hub` (headless Hub daemon), static Config SPA serving, live telemetry patches,
+//! Lua 5.4 script loading, and `--dev-bench-device` hardware bring-up.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,10 +12,13 @@ use cyd_agent::{
     AgentExecutor, Capability, CapabilityPolicy, HotkeySpec, Modifier, NativeBackend, PhysicalKey,
 };
 use cyd_hub::{
-    ApiToken, DEFAULT_BIND_ADDR, HubConfig, HubFileConfig, HubState, HubTlsIdentity,
-    LocalAgentTarget, TargetAgent, TargetRegistry, default_phase1b_scene, run_usb_supervisor,
-    serve_control_api, serve_wss_hub_listener,
+    ApiToken, DEFAULT_BIND_ADDR, DEFAULT_TELEMETRY_PATCH_INTERVAL, DEV_BENCH_PSK, HubConfig,
+    HubFileConfig, HubLuaBridge, HubState, HubTlsIdentity, LocalAgentTarget, PairedDevice,
+    TargetAgent, TargetRegistry, default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor,
+    serve_control_api_with_web_dir, serve_wss_hub_listener, spawn_telemetry_patch_loop,
 };
+use cyd_lua::{LuaRuntimeConfig, LuaSupervisor};
+use cyd_protocol::Psk;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -63,13 +67,27 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
+    /// Directory containing built Config SPA assets (`index.html`, `assets/*`).
+    /// Auto-detects `web/app/dist` if omitted and present.
+    #[arg(long)]
+    web_dir: Option<PathBuf>,
+
+    /// Optional directory containing Lua 5.4 scripts (`*.lua`) to load into `LuaSupervisor`.
+    #[arg(long)]
+    scripts_dir: Option<PathBuf>,
+
     /// Opt local standalone agent into Phase 1B preset capabilities (`MediaControl`,
     /// `VolumeControl`, and allowlisted `NamedHotkeys` for `"edit.copy"` / `"edit.paste"`).
     /// High-privilege capabilities remain disabled.
     #[arg(long, default_value_t = false)]
     standalone_preset: bool,
 
-    /// Explicit USB serial port path (e.g. `COM5` or `/dev/ttyACM0`).
+    /// DEV BENCH ONLY: pair `<device_id>` with the well-known dev bench PSK for rapid local
+    /// hardware bring-up (never enabled by default; emits a loud WARN log).
+    #[arg(long)]
+    dev_bench_device: Option<String>,
+
+    /// Explicit USB serial port path (e.g. `COM9` or `/dev/ttyACM0`).
     #[arg(long)]
     serial_port: Option<String>,
 
@@ -95,15 +113,26 @@ fn apply_standalone_preset(policy: &mut CapabilityPolicy) {
     );
 }
 
+fn resolve_web_dir(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.clone());
+    }
+    let default_dist = PathBuf::from("web/app/dist");
+    if default_dist.join("index.html").is_file() {
+        return Some(default_dist);
+    }
+    None
+}
+
 fn build_hub_config(
     cli: &Cli,
     file_cfg: Option<&HubFileConfig>,
-) -> Result<(HubConfig, bool), Box<dyn std::error::Error>> {
-    let (api_token, ephemeral_generated) = match std::env::var("CYD_HUB_API_TOKEN") {
-        Ok(val) if !val.is_empty() => (ApiToken::new(val)?, false),
+) -> Result<HubConfig, Box<dyn std::error::Error>> {
+    let api_token = match std::env::var("CYD_HUB_API_TOKEN") {
+        Ok(val) if !val.is_empty() => ApiToken::new(val)?,
         _ => match file_cfg.and_then(|f| f.api_token.as_ref()) {
-            Some(tok) if !tok.is_empty() => (ApiToken::new(tok.clone())?, false),
-            _ => (ApiToken::generate(), true),
+            Some(tok) if !tok.is_empty() => ApiToken::new(tok.clone())?,
+            _ => ApiToken::generate(),
         },
     };
 
@@ -141,11 +170,23 @@ fn build_hub_config(
         config.paired_devices = fcfg.parse_paired_devices()?;
         config.paired_agents = fcfg.parse_paired_agents()?;
     }
+    if let Some(ref dev_id) = cli.dev_bench_device {
+        tracing::warn!(
+            device_id = %dev_id,
+            "DEV BENCH MODE ACTIVE: pairing device with well-known insecure dev bench PSK — DO NOT USE IN PRODUCTION"
+        );
+        if config.find_device(dev_id).is_none() {
+            let psk = Psk::new(DEV_BENCH_PSK.as_bytes().to_vec())?;
+            config
+                .paired_devices
+                .push(PairedDevice::new(dev_id, psk, "Dev Bench Deck")?);
+        }
+    }
     if cli.no_serial_scan {
         config.serial_scan_enabled = false;
     }
 
-    Ok((config, ephemeral_generated))
+    Ok(config)
 }
 
 async fn spawn_wss_listener_if_configured(
@@ -191,7 +232,7 @@ async fn spawn_wss_listener_if_configured(
 
     let wss_listener = TcpListener::bind(wss_addr).await?;
     let wss_local = wss_listener.local_addr()?;
-    println!(
+    eprintln!(
         "[WSS TLS IDENTITY] Listening on wss://{wss_local} | ECDSA P-256 SHA-256: {}",
         tls_identity.fingerprint_colon_hex()
     );
@@ -212,6 +253,26 @@ async fn spawn_wss_listener_if_configured(
     })))
 }
 
+async fn start_lua_if_configured(
+    scripts_dir: Option<&PathBuf>,
+    state: &Arc<HubState>,
+) -> Result<Option<LuaSupervisor>, Box<dyn std::error::Error>> {
+    let Some(dir) = scripts_dir else {
+        return Ok(None);
+    };
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(dir.clone());
+    let bridge = Arc::new(HubLuaBridge::new(Arc::clone(state)));
+    let supervisor = LuaSupervisor::spawn(cfg, bridge)?;
+    let reports = load_scripts_from_dir(&supervisor, dir).await?;
+    tracing::info!(
+        dir = %dir.display(),
+        loaded = reports.len(),
+        "Lua 5.4 supervisor initialized"
+    );
+    Ok(Some(supervisor))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -225,7 +286,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => Some(HubFileConfig::load_from_path(path)?),
         None => None,
     };
-    let (config, ephemeral_generated) = build_hub_config(&cli, file_cfg.as_ref())?;
+    let config = build_hub_config(&cli, file_cfg.as_ref())?;
     let bind_addr = config.bind_addr;
 
     let targets = Arc::new(TargetRegistry::new());
@@ -257,24 +318,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let web_dir = resolve_web_dir(cli.web_dir.as_ref());
 
-    if ephemeral_generated {
-        // Printed explicitly once for local operator bootstrap; never logged via Debug structs.
-        println!(
-            "[LOCAL OPERATOR BOOTSTRAP] Control API: http://{local_addr} | Bearer token: {}",
-            state.config().api_token.as_str()
-        );
-    }
+    eprintln!(
+        "Config UI: http://{local_addr}/#token={}",
+        state.config().api_token.as_str()
+    );
 
     tracing::info!(
         mode = ?cli.mode,
         bind = %local_addr,
+        web_dir = ?web_dir,
         serial_scan = state.config().serial_scan_enabled,
         explicit_port = ?cli.serial_port,
         paired_devices = state.config().paired_devices.len(),
         "cyd-hub started"
     );
 
+    let lua_supervisor = start_lua_if_configured(cli.scripts_dir.as_ref(), &state).await?;
+    let telemetry_task = spawn_telemetry_patch_loop(
+        Arc::clone(&state),
+        DEFAULT_TELEMETRY_PATCH_INTERVAL,
+        cancel.clone(),
+    );
     let wss_task =
         spawn_wss_listener_if_configured(&cli, file_cfg.as_ref(), &state, &cancel).await?;
 
@@ -290,13 +356,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let api_cancel = cancel.clone();
     let api_state = Arc::clone(&state);
-    let api_task =
-        tokio::spawn(async move { serve_control_api(listener, api_state, api_cancel).await });
+    let api_task = tokio::spawn(async move {
+        serve_control_api_with_web_dir(listener, api_state, web_dir, api_cancel).await
+    });
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutdown signal received; stopping cyd-hub");
     cancel.cancel();
 
+    if let Some(sup) = lua_supervisor {
+        sup.shutdown().await;
+    }
+    let _ = telemetry_task.await;
     if let Some(handle) = wss_task {
         let _ = handle.await;
     }

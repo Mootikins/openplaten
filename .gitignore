@@ -5,6 +5,8 @@
 # ESP-IDF / CMake / C++
 /firmware/build/
 /firmware/build_esp32s3/
+/firmware/build_phase0a/
+/firmware/build_phase1b_usb/
 /firmware/sim/build/
 /firmware/managed_components/
 /firmware/sdkconfig

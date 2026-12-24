@@ -16,10 +16,11 @@ use cyd_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_
 use cyd_protocol::{
     ActiveTransport, AuthChallenge, AuthResponse, CreditGrant, CreditWindow,
     DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope, FlowConfig, FrameError,
-    HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind, Lane, MAX_WIRE_USB_FRAME,
-    PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError, ProtoErrorCode,
-    ProtocolError, ReleaseReason, Superseded, Telemetry, UsbCobsCodec, compute_transcript_mac,
-    decode_envelope, encode_envelope, verify_transcript_mac,
+    HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind, Lane, MAX_PATCHES_PER_FRAME,
+    MAX_WIRE_USB_FRAME, PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError,
+    ProtoErrorCode, ProtocolError, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec,
+    WidgetDelta, WidgetPatch, compute_transcript_mac, decode_envelope, encode_envelope,
+    verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -262,6 +263,8 @@ enum SessionControl {
         reason: Option<String>,
     },
     ResyncScene,
+    SendWidgetPatch(WidgetPatch),
+    SendToast(Toast),
 }
 
 #[derive(Debug, Clone)]
@@ -340,6 +343,7 @@ pub struct HubState {
     serial_leases: Arc<SerialLeaseManager>,
     scene: RwLock<Arc<SceneDocument>>,
     next_session_id: AtomicU64,
+    next_patch_seq: AtomicU64,
     sessions: Mutex<SessionTable>,
     device_status: Mutex<HashMap<String, DeviceRuntimeState>>,
 }
@@ -368,6 +372,7 @@ impl HubState {
             serial_leases: Arc::new(SerialLeaseManager::new()),
             scene: RwLock::new(Arc::new(scene)),
             next_session_id: AtomicU64::new(1),
+            next_patch_seq: AtomicU64::new(1),
             sessions: Mutex::new(SessionTable::default()),
             device_status: Mutex::new(HashMap::new()),
         })
@@ -469,6 +474,71 @@ impl HubState {
     #[must_use]
     pub fn active_device_count(&self) -> usize {
         self.sessions.lock().map_or(0, |g| g.active.len())
+    }
+
+    /// Broadcast a coalesced [`WidgetPatch`] (split into chunks of at most
+    /// [`MAX_PATCHES_PER_FRAME`]) tagged with the Hub's current `scene_revision` to every
+    /// connected authenticated deck session. Returns the count of deck sessions queued.
+    pub fn broadcast_widget_patch(&self, deltas: &[WidgetDelta]) -> usize {
+        if deltas.is_empty() {
+            return 0;
+        }
+        let base_rev = self.scene_snapshot().revision;
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        if senders.is_empty() {
+            return 0;
+        }
+
+        let mut delivered_sessions = 0usize;
+        for chunk in deltas.chunks(MAX_PATCHES_PER_FRAME) {
+            let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+            let patch = WidgetPatch {
+                base_rev,
+                patch_seq,
+                deltas: chunk.to_vec(),
+            };
+            let mut chunk_sent = 0usize;
+            for tx in &senders {
+                if tx
+                    .try_send(SessionControl::SendWidgetPatch(patch.clone()))
+                    .is_ok()
+                {
+                    chunk_sent += 1;
+                }
+            }
+            delivered_sessions = delivered_sessions.max(chunk_sent);
+        }
+        delivered_sessions
+    }
+
+    /// Broadcast a transient [`Toast`] notification to every connected authenticated deck session.
+    /// Truncates `message` safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
+    pub fn broadcast_toast(&self, message: impl Into<String>, duration_ms: u32) -> usize {
+        let msg = truncate_utf8(message.into(), cyd_protocol::MAX_MESSAGE_LEN);
+        if msg.is_empty() {
+            return 0;
+        }
+        let toast = Toast {
+            message: msg,
+            duration_ms: duration_ms.max(250),
+        };
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendToast(toast.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Trigger a full transactional `SceneBegin/Chunk/Commit` resync for a connected device.
@@ -834,6 +904,7 @@ where
 
     // Push initial transactional scene if device revision/hash differs from Hub's authoritative scene.
     let scene_doc = hub_state.scene_snapshot();
+    let mut active_scene_rev = scene_doc.revision;
     match build_scene_transfer(&scene_doc) {
         Ok((sha256, payloads)) => {
             if authenticated.hello.scene_revision != scene_doc.revision
@@ -892,12 +963,22 @@ where
                         let doc = hub_state.scene_snapshot();
                         match build_scene_transfer(&doc) {
                             Ok((_hash, payloads)) => {
+                                active_scene_rev = doc.revision;
                                 let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
                             }
                             Err(err) => {
                                 tracing::error!(device_id = %device_id, error = %err, "scene resync encode failed");
                             }
                         }
+                    }
+                    Some(SessionControl::SendWidgetPatch(patch)) => {
+                        if patch.base_rev == active_scene_rev {
+                            let _ = writer_tx
+                                .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+                        }
+                    }
+                    Some(SessionControl::SendToast(toast)) => {
+                        let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Toast(toast)));
                     }
                     None => {
                         signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);

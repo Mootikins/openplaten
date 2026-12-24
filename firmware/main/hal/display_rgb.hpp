@@ -7,6 +7,8 @@
 #include "esp_err.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "board_profile.hpp"
 
@@ -70,11 +72,20 @@ public:
     [[nodiscard]] esp_err_t restart() noexcept;
 
     [[nodiscard]] esp_lcd_panel_handle_t panel_handle() const noexcept { return panel_; }
+    [[nodiscard]] void* framebuffer(size_t index) const noexcept {
+        return (index < num_fbs_) ? fbs_[index] : nullptr;
+    }
     [[nodiscard]] size_t num_framebuffers() const noexcept { return num_fbs_; }
     [[nodiscard]] DisplayRenderMode mode() const noexcept { return cfg_.mode; }
     [[nodiscard]] uint32_t frame_count() const noexcept { return frame_count_; }
     [[nodiscard]] uint32_t underrun_count() const noexcept { return underrun_count_; }
     [[nodiscard]] bool is_initialized() const noexcept { return panel_ != nullptr; }
+
+    /// Clear any stale VSYNC/frame-complete token prior to awaiting the next swap.
+    void clear_vsync() noexcept;
+
+    /// Block until the IRAM-safe RGB bounce-frame-complete ISR signals VSYNC or timeout expires.
+    void wait_for_vsync(uint32_t timeout_ms) noexcept;
 
 private:
     static bool IRAM_ATTR on_bounce_frame_finish_isr(esp_lcd_panel_handle_t panel,
@@ -88,6 +99,10 @@ private:
     esp_lcd_panel_handle_t panel_ = nullptr;
     void* fbs_[2]                 = {nullptr, nullptr};
     size_t num_fbs_               = 0;
+
+    // Internal-DRAM static binary semaphore signaled from IRAM_ATTR on_bounce_frame_finish_isr.
+    StaticSemaphore_t vsync_sem_buf_{};
+    SemaphoreHandle_t vsync_sem_ = nullptr;
 
     // Single-writer (RGB bounce ISR only) aligned 32-bit counters: inline Xtensa
     // l32i/addi/s32i in IRAM (avoids libatomic calls under -mdisable-hardware-atomics).

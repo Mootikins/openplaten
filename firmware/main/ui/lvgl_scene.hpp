@@ -1,0 +1,201 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <string_view>
+
+#include "esp_err.h"
+#include "esp_lcd_touch.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "lvgl.h"
+
+#include "cyd/cbor_codec.hpp"
+#include "cyd/scene_store.hpp"
+#include "hal/display_rgb.hpp"
+
+namespace cyd::ui {
+
+enum class UiNotifKind : uint8_t {
+    ShowToast = 0,
+    UpdateStatus,
+};
+
+struct UiNotification {
+    UiNotifKind kind        = UiNotifKind::UpdateStatus;
+    uint64_t utc_epoch_secs = 0;
+    uint32_t duration_ms    = 0;
+    bool connected          = false;
+    bool usb_active         = false;
+    char text[129]{};
+};
+
+struct UiInputItem {
+    uint64_t scene_rev = 0;
+    InputKind kind     = InputKind::Press;
+    bool has_value     = false;
+    int32_t value      = 0;
+    char widget_id[kMaxWidgetIdLen + 1]{};
+};
+
+struct SceneRenderResult {
+    uint64_t rev = 0;
+    bool ok      = false;
+};
+
+/// Core 1 Exclusive LVGL 9.3 Scene Renderer & GT911 Touch UI Controller.
+///
+/// Threading contract (ARCHITECTURE.md §3.3):
+///   - Core 1 (esp_lvgl_port task) owns ALL LVGL objects and calls.
+///   - Core 0 (`usb_protocol_task`) NEVER calls `lvgl_port_lock()`. It communicates
+///     strictly via bounded FreeRTOS queues (`notify_*`, `poll_*`).
+class LvglSceneUi {
+public:
+    LvglSceneUi() noexcept = default;
+    ~LvglSceneUi() noexcept = default;
+
+    LvglSceneUi(const LvglSceneUi&)            = delete;
+    LvglSceneUi& operator=(const LvglSceneUi&) = delete;
+
+    /// Initialize esp_lvgl_port on Core 1, directly register the IRAM-safe RGB display
+    /// (bypassing lvgl_port_add_disp_rgb) + GT911 touch, and render the Standby screen.
+    /// Call from `app_main()` BEFORE starting `usb_protocol_task`.
+    [[nodiscard]] esp_err_t init(hal::DisplayRgb* display,
+                                 esp_lcd_touch_handle_t touch_handle,
+                                 TransactionalSceneReceiver* scene_rx,
+                                 SemaphoreHandle_t scene_mutex,
+                                 std::string_view device_id) noexcept;
+
+    // --- Core 0 Safe Queue Producers (Non-blocking, Zero LVGL Locks) ---
+    void notify_render_scene(uint64_t rev) noexcept;
+    void notify_dirty_widgets(uint64_t rev) noexcept;
+    void notify_toast(std::string_view message, uint32_t duration_ms) noexcept;
+    void notify_status(bool connected,
+                       bool usb_active,
+                       std::string_view device_id,
+                       uint64_t utc_epoch_secs) noexcept;
+
+    // --- Core 0 Safe Queue Consumers (Non-blocking) ---
+    [[nodiscard]] bool poll_input_event(UiInputItem& out) noexcept;
+    [[nodiscard]] bool poll_render_done(SceneRenderResult& out) noexcept;
+
+    /// Returns monotonic timestamp (ms) of most recent touch activity and clears it,
+    /// or 0 if no new touch occurred since last call.
+    [[nodiscard]] uint64_t take_last_touch_ms() noexcept {
+        return last_touch_ms_.exchange(0u, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+
+private:
+    struct RenderedWidget {
+        FixedString<kMaxWidgetIdLen> id{};
+        WireWidgetKind kind      = WireWidgetKind::Button;
+        lv_obj_t* card           = nullptr;
+        lv_obj_t* primary_label  = nullptr;
+        lv_obj_t* sub_label      = nullptr;
+        lv_obj_t* control        = nullptr;  // lv_slider or lv_bar
+        int32_t min_val          = 0;
+        int32_t max_val          = 1000;
+        uint64_t last_emit_ms    = 0;
+        bool dragging            = false;
+        bool active_press        = false;
+    };
+
+    struct TabButtonCtx {
+        LvglSceneUi* self = nullptr;
+        uint8_t tab_index = 0;
+    };
+
+    struct WidgetEventCtx {
+        LvglSceneUi* self    = nullptr;
+        uint8_t widget_index = 0;
+    };
+
+    // Core 1 LVGL callbacks (invoked strictly on Core 1 LVGL task)
+    static void disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map);
+    static void disp_invalidate_cb(lv_event_t* e);
+    static void drain_timer_cb(lv_timer_t* timer);
+    static void clock_timer_cb(lv_timer_t* timer);
+    static void toast_hide_timer_cb(lv_timer_t* timer);
+    static void standby_touch_cb(lv_event_t* e);
+    static void tab_button_cb(lv_event_t* e);
+    static void widget_button_cb(lv_event_t* e);
+    static void widget_slider_cb(lv_event_t* e);
+
+    void build_base_chrome_locked() noexcept;
+    void build_standby_locked() noexcept;
+    void drain_notifications_locked() noexcept;
+    void emit_synthetic_releases_locked() noexcept;
+    void apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept;
+    void render_committed_scene_locked(uint64_t expected_rev, bool emit_render_done) noexcept;
+    void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
+    void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
+    void update_status_locked(const UiNotification& notif) noexcept;
+    void update_clocks_locked() noexcept;
+    void format_clock_hms(char* out, size_t out_len) const noexcept;
+    void enqueue_input(std::string_view widget_id,
+                       InputKind kind,
+                       bool has_value = false,
+                       int32_t value  = 0) noexcept;
+    void record_touch_now() noexcept;
+
+    hal::DisplayRgb* display_             = nullptr;
+    void* partial_draw_buf_               = nullptr;
+    TransactionalSceneReceiver* scene_rx_ = nullptr;
+    SemaphoreHandle_t scene_mutex_        = nullptr;
+    lv_display_t* disp_                   = nullptr;
+    lv_indev_t* indev_                    = nullptr;
+
+    QueueHandle_t notif_queue_       = nullptr;
+    QueueHandle_t input_queue_       = nullptr;
+    QueueHandle_t render_done_queue_ = nullptr;
+
+    // Coalescing Core 0 -> Core 1 atomic flags (can never be dropped on queue bursts)
+    std::atomic<uint64_t> pending_render_rev_{0};
+    std::atomic<uint64_t> pending_dirty_rev_{0};
+
+    lv_timer_t* drain_timer_ = nullptr;
+    lv_timer_t* clock_timer_ = nullptr;
+    lv_timer_t* toast_timer_ = nullptr;
+
+    // Persistent LVGL chrome & container handles (Core 1 only)
+    lv_obj_t* root_scr_            = nullptr;
+    lv_obj_t* chrome_bar_          = nullptr;
+    lv_obj_t* status_pill_         = nullptr;
+    lv_obj_t* status_label_        = nullptr;
+    lv_obj_t* tab_strip_           = nullptr;
+    lv_obj_t* chrome_clock_label_  = nullptr;
+    lv_obj_t* chrome_devid_label_  = nullptr;
+    lv_obj_t* standby_panel_       = nullptr;
+    lv_obj_t* standby_devid_label_ = nullptr;
+    lv_obj_t* standby_touch_label_ = nullptr;
+    lv_obj_t* grid_panel_          = nullptr;
+    lv_obj_t* toast_pill_          = nullptr;
+    lv_obj_t* toast_label_         = nullptr;
+
+    // Active rendered scene state (Core 1 only)
+    uint64_t rendered_rev_        = 0;
+    uint8_t active_tab_index_     = 0;
+    int8_t pending_tab_switch_    = -1;
+    size_t rendered_widget_count_ = 0;
+    std::array<RenderedWidget, kMaxWidgetsPerTab> rendered_widgets_{};
+    std::array<WidgetEventCtx, kMaxWidgetsPerTab> widget_ctxs_{};
+    std::array<TabButtonCtx, kMaxTabsPerScene> tab_ctxs_{};
+    std::array<lv_obj_t*, kMaxTabsPerScene> tab_btns_{};
+    size_t tab_btn_count_         = 0;
+
+    // Clock & standby status (Core 1 only)
+    bool has_utc_sync_           = false;
+    uint64_t synced_utc_secs_    = 0;
+    uint64_t synced_mono_ms_     = 0;
+    uint32_t standby_tap_count_  = 0;
+    FixedString<kMaxDeviceIdLen> device_id_{};
+
+    std::atomic<uint64_t> last_touch_ms_{0};
+    bool initialized_ = false;
+};
+
+}  // namespace cyd::ui

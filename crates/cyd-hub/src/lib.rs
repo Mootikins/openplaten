@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod config;
+pub mod lua_bridge;
 pub mod remote_agent;
 pub mod router;
 pub mod scene;
@@ -13,20 +14,23 @@ pub mod session;
 pub mod tls;
 pub mod ws_deck;
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use cyd_protocol::ActiveTransport;
+use cyd_agent::{AgentCommand, AgentResponse};
+use cyd_protocol::{ActiveTransport, WidgetDelta};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub use api::{build_router, build_router_with_port};
+pub use api::{build_router, build_router_with_options, build_router_with_port};
 pub use config::{
     ApiToken, ConfigError, DEFAULT_BIND_ADDR, DEFAULT_DECK_IDLE_READ_TIMEOUT,
     DEFAULT_DECK_PING_INTERVAL, HubConfig, HubFileConfig, PairedAgent, PairedAgentFileEntry,
     PairedDevice, PairedDeviceFileEntry, validate_flasher_origin,
 };
+pub use lua_bridge::{HubLuaBridge, load_scripts_from_dir};
 pub use remote_agent::{
     AgentWireMsg, DEFAULT_REMOTE_AGENT_RPC_TIMEOUT, DOMAIN_AGENT_CLIENT_AUTH,
     DOMAIN_AGENT_HUB_AUTH, MAX_AGENT_WS_MESSAGE, MAX_INFLIGHT_RPCS, REMOTE_AGENT_HANDSHAKE_TIMEOUT,
@@ -67,6 +71,13 @@ pub use ws_deck::{
 /// Default polling interval for the USB serial candidate scanner.
 pub const USB_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Default interval for pushing live host CPU/RAM telemetry `WidgetPatch` updates to decks.
+pub const DEFAULT_TELEMETRY_PATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Hardcoded insecure PSK used ONLY when `--dev-bench-device <id>` is explicitly passed
+/// for local hardware bench bring-up (never enabled by default).
+pub const DEV_BENCH_PSK: &str = "cyd-deck-dev-bench-psk-012345678";
+
 /// Graceful join timeout for supervised USB session tasks during Hub shutdown.
 const USB_SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -77,13 +88,119 @@ pub async fn serve_control_api(
     state: Arc<HubState>,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
+    serve_control_api_with_web_dir(listener, state, None, cancel).await
+}
+
+/// Serve the hardened loopback Control API plus optional static Config SPA files from `web_dir`.
+pub async fn serve_control_api_with_web_dir(
+    listener: TcpListener,
+    state: Arc<HubState>,
+    web_dir: Option<PathBuf>,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
     let bound_port = listener.local_addr()?.port();
-    let app = build_router_with_port(state, Some(bound_port));
+    let app = build_router_with_options(state, Some(bound_port), web_dir);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             cancel.cancelled().await;
         })
         .await
+}
+
+/// Spawn a lightweight background loop that queries `AgentCommand::GetStats` on the active target
+/// every `interval` and pushes coalesced `gauge_cpu` / `gauge_ram` [`cyd_protocol::WidgetPatch`]
+/// updates to every connected authenticated deck session.
+#[must_use]
+pub fn spawn_telemetry_patch_loop(
+    state: Arc<HubState>,
+    interval: Duration,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let poll_every = interval.max(Duration::from_millis(50));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(poll_every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // skip immediate tick at t=0
+
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    if state.active_device_count() == 0 {
+                        continue;
+                    }
+                    let scene_rev = state.scene_snapshot().revision;
+                    let deadline = Some(SystemTime::now() + Duration::from_secs(2));
+                    let Ok(ctx) = state.targets().resolve_action_context(
+                        "hub-telemetry",
+                        scene_rev,
+                        None,
+                        deadline,
+                    ) else {
+                        continue;
+                    };
+                    if let Ok(AgentResponse::Stats(stats)) =
+                        state.targets().dispatch(&ctx, AgentCommand::GetStats).await
+                    {
+                        let cpu_pct = stats.cpu_usage_percent.clamp(0.0, 100.0);
+                        let cpu_val = (cpu_pct * 10.0).round() as i32;
+
+                        let (ram_val, ram_sub) = if stats.memory_total_bytes > 0 {
+                            let used_u128 = u128::from(stats.memory_used_bytes);
+                            let total_u128 = u128::from(stats.memory_total_bytes);
+                            let permille = (used_u128.saturating_mul(1000) + (total_u128 / 2))
+                                .checked_div(total_u128)
+                                .unwrap_or(0)
+                                .min(1000);
+                            let ram_val = i32::try_from(permille).unwrap_or(1000);
+                            let used_gb = f64::from(
+                                u32::try_from(stats.memory_used_bytes / (1024 * 1024))
+                                    .unwrap_or(u32::MAX),
+                            ) / 1024.0;
+                            let total_gb = f64::from(
+                                u32::try_from(stats.memory_total_bytes / (1024 * 1024))
+                                    .unwrap_or(u32::MAX),
+                            ) / 1024.0;
+                            (ram_val, format!("{used_gb:.1}/{total_gb:.0} GB"))
+                        } else {
+                            (0, "0/0 GB".to_owned())
+                        };
+
+                        let deltas = [
+                            WidgetDelta {
+                                widget_id: "gauge_cpu".to_owned(),
+                                label: None,
+                                sublabel: Some(format!("{cpu_pct:.0}%")),
+                                bg_rgb: None,
+                                fg_rgb: None,
+                                value: Some(cpu_val.clamp(0, 1000)),
+                                sparkline_push: None,
+                                img_hash16: None,
+                                active: None,
+                                visible: None,
+                                enabled: None,
+                            },
+                            WidgetDelta {
+                                widget_id: "gauge_ram".to_owned(),
+                                label: None,
+                                sublabel: Some(ram_sub),
+                                bg_rgb: None,
+                                fg_rgb: None,
+                                value: Some(ram_val.clamp(0, 1000)),
+                                sparkline_push: None,
+                                img_hash16: None,
+                                active: None,
+                                visible: None,
+                                enabled: None,
+                            },
+                        ];
+                        let _ = state.broadcast_widget_patch(&deltas);
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Continuously supervise USB serial ports (either an explicit `explicit_port` or VID/PID

@@ -1,0 +1,17 @@
+menu "cyd-deck Firmware Configuration"
+
+    config CYD_DEV_BENCH_PSK_ENABLE
+        bool "Enable compile-time development bench PSK fallback (INSECURE - dev only)"
+        default n
+        help
+            Allows falling back to CYD_DEV_BENCH_PSK when no pairing PSK is stored in NVS.
+            MUST remain disabled (n) in production builds.
+
+    config CYD_DEV_BENCH_PSK
+        string "Development bench pre-shared key (>= 16 bytes)"
+        depends on CYD_DEV_BENCH_PSK_ENABLE
+        default "cyd-deck-dev-bench-psk-012345678"
+        help
+            Pre-shared key used for Phase 1B USB bring-up with cyd-hub when NVS has no key.
+
+endmenu

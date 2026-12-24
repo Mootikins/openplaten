@@ -460,7 +460,7 @@ async fn test_2_button_press_deduplication_slider_and_latency_telemetry() {
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 43,
         scene_revision: 1,
-        widget_id: "slider_master_vol".to_owned(),
+        widget_id: "slider_master".to_owned(),
         kind: InputKind::SliderMove,
         value: Some(620),
     }))
@@ -468,7 +468,7 @@ async fn test_2_button_press_deduplication_slider_and_latency_telemetry() {
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 44,
         scene_revision: 1,
-        widget_id: "slider_master_vol".to_owned(),
+        widget_id: "slider_master".to_owned(),
         kind: InputKind::SliderEnd,
         value: Some(750),
     }))
@@ -1194,7 +1194,7 @@ async fn test_9_long_slider_drag_refreshes_deadline_and_preserves_target() {
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 500,
         scene_revision: 1,
-        widget_id: "slider_master_vol".to_owned(),
+        widget_id: "slider_master".to_owned(),
         kind: InputKind::SliderMove,
         value: Some(200),
     }))
@@ -1213,7 +1213,7 @@ async fn test_9_long_slider_drag_refreshes_deadline_and_preserves_target() {
         deck.send_payload(Payload::InputEvent(InputEvent {
             event_id: 501 + idx as u64,
             scene_revision: 1,
-            widget_id: "slider_master_vol".to_owned(),
+            widget_id: "slider_master".to_owned(),
             kind: InputKind::SliderMove,
             value: Some(val),
         }))
@@ -1223,7 +1223,7 @@ async fn test_9_long_slider_drag_refreshes_deadline_and_preserves_target() {
     deck.send_payload(Payload::InputEvent(InputEvent {
         event_id: 510,
         scene_revision: 1,
-        widget_id: "slider_master_vol".to_owned(),
+        widget_id: "slider_master".to_owned(),
         kind: InputKind::SliderEnd,
         value: Some(900),
     }))

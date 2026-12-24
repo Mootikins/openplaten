@@ -366,6 +366,7 @@ dependencies = [
  "bytes",
  "clap",
  "cyd-agent",
+ "cyd-lua",
  "cyd-protocol",
  "futures-util",
  "hex",

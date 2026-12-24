@@ -52,7 +52,24 @@ bool IRAM_ATTR DisplayRgb::on_bounce_frame_finish_isr(
         }
     }
     self->last_frame_us_ = now_us;
-    return false;
+
+    BaseType_t high_task_awoken = pdFALSE;
+    if (self->vsync_sem_ != nullptr) {
+        xSemaphoreGiveFromISR(self->vsync_sem_, &high_task_awoken);
+    }
+    return (high_task_awoken == pdTRUE);
+}
+
+void DisplayRgb::clear_vsync() noexcept {
+    if (vsync_sem_ != nullptr) {
+        (void)xSemaphoreTake(vsync_sem_, 0);
+    }
+}
+
+void DisplayRgb::wait_for_vsync(uint32_t timeout_ms) noexcept {
+    if (vsync_sem_ != nullptr) {
+        (void)xSemaphoreTake(vsync_sem_, pdMS_TO_TICKS(timeout_ms));
+    }
 }
 
 void DisplayRgb::init_task_trampoline(void* arg) {
@@ -162,6 +179,14 @@ esp_err_t DisplayRgb::init_on_current_core() noexcept {
 
     panel_cfg.flags.fb_in_psram      = 1;
 
+    if (vsync_sem_ == nullptr) {
+        vsync_sem_ = xSemaphoreCreateBinaryStatic(&vsync_sem_buf_);
+        if (vsync_sem_ == nullptr) {
+            ESP_LOGE(kTag, "Failed to create VSYNC semaphore");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     esp_err_t err = esp_lcd_new_rgb_panel(&panel_cfg, &panel_);
     if (err != ESP_OK) {
         ESP_LOGE(kTag, "esp_lcd_new_rgb_panel failed: %s", esp_err_to_name(err));
@@ -170,7 +195,7 @@ esp_err_t DisplayRgb::init_on_current_core() noexcept {
     }
 
     esp_lcd_rgb_panel_event_callbacks_t cbs{};
-    cbs.on_bounce_frame_finish = &DisplayRgb::on_bounce_frame_finish_isr;
+    cbs.on_frame_buf_complete = &DisplayRgb::on_bounce_frame_finish_isr;
     err = esp_lcd_rgb_panel_register_event_callbacks(panel_, &cbs, this);
     if (err != ESP_OK) {
         ESP_LOGE(kTag, "register_event_callbacks failed: %s", esp_err_to_name(err));
@@ -211,6 +236,10 @@ void DisplayRgb::deinit() noexcept {
     if (panel_ != nullptr) {
         esp_lcd_panel_del(panel_);
         panel_ = nullptr;
+    }
+    if (vsync_sem_ != nullptr) {
+        vSemaphoreDelete(vsync_sem_);
+        vsync_sem_ = nullptr;
     }
     fbs_[0]        = nullptr;
     fbs_[1]        = nullptr;

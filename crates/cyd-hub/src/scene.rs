@@ -590,7 +590,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
         make_button("btn_cycle_target", "Target", 2, 3, 0x007C_3AED),
         // Column 4 (spanning rows 0..3): Live Master Volume Slider
         WidgetDef {
-            id: "slider_master_vol".to_owned(),
+            id: "slider_master".to_owned(),
             kind: WidgetKind::Slider,
             label: "Master".to_owned(),
             sublabel: Some("50%".to_owned()),
@@ -605,7 +605,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             value: Some(500),
             long_press_ms: None,
         },
-        // Row 3: Telemetry & Clock strip
+        // Row 3: Live Telemetry & Clock strip (0..=1000 per-mille gauge scale)
         WidgetDef {
             id: "gauge_cpu".to_owned(),
             kind: WidgetKind::Gauge,
@@ -618,7 +618,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             bg_rgb: Some(0x000F_172A),
             fg_rgb: Some(0x0022_C55E),
             min_value: Some(0),
-            max_value: Some(100),
+            max_value: Some(1000),
             value: Some(0),
             long_press_ms: None,
         },
@@ -634,12 +634,12 @@ pub fn default_phase1b_scene() -> SceneDocument {
             bg_rgb: Some(0x000F_172A),
             fg_rgb: Some(0x00A8_55F7),
             min_value: Some(0),
-            max_value: Some(100),
+            max_value: Some(1000),
             value: Some(0),
             long_press_ms: None,
         },
         WidgetDef {
-            id: "clock_rtc".to_owned(),
+            id: "clock_main".to_owned(),
             kind: WidgetKind::Clock,
             label: "UTC".to_owned(),
             sublabel: None,
@@ -719,7 +719,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
     );
     actions.insert("btn_cycle_target".to_owned(), ButtonAction::CycleTarget);
     actions.insert(
-        "slider_master_vol".to_owned(),
+        "slider_master".to_owned(),
         ButtonAction::VolumeSlider {
             target: VolumeTarget::Master,
         },

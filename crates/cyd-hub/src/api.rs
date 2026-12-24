@@ -12,10 +12,12 @@
 //! 5. Unconditional `Content-Type: application/json` enforcement on ALL `POST`/`PUT`/`PATCH`/`DELETE`
 //!    mutations (defeating HTML form-POST CSRF) + 64 KiB body limit.
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +40,12 @@ struct ApiMiddlewareState {
     expected_port: Option<u16>,
 }
 
+#[derive(Clone)]
+struct StaticSpaState {
+    web_root: Option<PathBuf>,
+    expected_port: Option<u16>,
+}
+
 #[derive(Debug, Serialize)]
 struct ApiErrorBody {
     error: &'static str,
@@ -56,20 +64,34 @@ fn json_error(status: StatusCode, error: &'static str, message: impl Into<String
 }
 
 /// Build the hardened loopback Control API [`Router`] without binding a fixed port check
-/// (convenient for in-memory `tower::ServiceExt::oneshot` tests).
+/// or static SPA directory (convenient for in-memory `tower::ServiceExt::oneshot` tests).
 pub fn build_router(state: Arc<HubState>) -> Router {
-    build_router_with_port(state, None)
+    build_router_with_options(state, None, None)
 }
 
 /// Build the hardened loopback Control API [`Router`] enforcing an exact bound port on `Host`
 /// when `expected_port` is `Some(port)`.
 pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) -> Router {
+    build_router_with_options(state, expected_port, None)
+}
+
+/// Build the hardened loopback Control API [`Router`] with optional exact port verification
+/// and optional static Config SPA serving (`GET /`, `GET /index.html`, `GET /assets/{*path}`).
+///
+/// Static SPA routes enforce strict loopback `Host` validation without requiring a Bearer token
+/// so browsers can open `http://127.0.0.1:<port>/#token=<token>`; ALL `/api/v1/*` routes enforce
+/// full Bearer token, Host, Origin, and JSON Content-Type security middleware.
+pub fn build_router_with_options(
+    state: Arc<HubState>,
+    expected_port: Option<u16>,
+    web_dir: Option<PathBuf>,
+) -> Router {
     let mw_state = ApiMiddlewareState {
         hub: Arc::clone(&state),
         expected_port,
     };
 
-    Router::new()
+    let api_router = Router::new()
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/devices", get(handle_list_devices))
         .route(
@@ -91,7 +113,129 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
             mw_state,
             security_middleware,
         ))
-        .with_state(state)
+        .with_state(state);
+
+    let canonical_web_root = web_dir.and_then(|dir| std::fs::canonicalize(dir).ok());
+    let static_state = StaticSpaState {
+        web_root: canonical_web_root,
+        expected_port,
+    };
+    let static_router = Router::new()
+        .route("/", get(handle_spa_index))
+        .route("/index.html", get(handle_spa_index))
+        .route("/assets/{*file}", get(handle_spa_asset))
+        .layer(middleware::from_fn_with_state(
+            static_state.clone(),
+            static_host_middleware,
+        ))
+        .with_state(static_state);
+
+    api_router.merge(static_router)
+}
+
+async fn static_host_middleware(
+    State(st): State<StaticSpaState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    if has_duplicate_header(headers, header::HOST) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_host",
+            "duplicate Host header",
+        );
+    }
+    if let Err(msg) = validate_host_header(headers, st.expected_port) {
+        return json_error(StatusCode::FORBIDDEN, "invalid_host", msg);
+    }
+    next.run(req).await
+}
+
+async fn handle_spa_index(State(st): State<StaticSpaState>) -> Response {
+    let Some(ref root) = st.web_root else {
+        return (
+            StatusCode::NOT_FOUND,
+            "Config UI not bundled (run `npm run build` in web/app or pass --web-dir)",
+        )
+            .into_response();
+    };
+    serve_safe_static_file(root, Path::new("index.html"), true).await
+}
+
+async fn handle_spa_asset(
+    State(st): State<StaticSpaState>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let Some(ref root) = st.web_root else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let rel = Path::new("assets").join(file);
+    serve_safe_static_file(root, &rel, false).await
+}
+
+async fn serve_safe_static_file(root: &Path, rel: &Path, is_html: bool) -> Response {
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let candidate = root.join(rel);
+    let root_owned = root.to_path_buf();
+    let read_result = tokio::task::spawn_blocking(move || {
+        let canonical = std::fs::canonicalize(&candidate).ok()?;
+        if !canonical.starts_with(&root_owned) || !canonical.is_file() {
+            return None;
+        }
+        let bytes = std::fs::read(&canonical).ok()?;
+        Some((canonical, bytes))
+    })
+    .await;
+
+    let Ok(Some((canonical, bytes))) = read_result else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let content_type = content_type_for_path(&canonical);
+    let cache_control = if is_html {
+        "no-store"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache_control)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
 }
 
 async fn security_middleware(
@@ -439,7 +583,7 @@ pub struct ReleaseSerialResponse {
 
 async fn handle_release_serial(
     State(state): State<Arc<HubState>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
     Json(body): Json<ReleaseSerialRequest>,
 ) -> Response {
     let clamped = body
@@ -482,7 +626,7 @@ pub struct ReclaimSerialResponse {
 
 async fn handle_reclaim_serial(
     State(state): State<Arc<HubState>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> Json<ReclaimSerialResponse> {
     let had_lease = state.reclaim_serial(&id);
     Json(ReclaimSerialResponse {
@@ -539,7 +683,7 @@ pub struct SceneResyncResponse {
 
 async fn handle_scene_resync(
     State(state): State<Arc<HubState>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.trigger_scene_resync(&id) {
         Ok(scene_revision) => (
