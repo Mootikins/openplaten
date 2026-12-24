@@ -1089,7 +1089,10 @@ extern "C" void app_main(void) {
     configure_wifi_ram_storage();
     log_heap_report("post-wifi-init");
 
-    // 9. Start USB-Serial-JTAG COBS+CBOR session task on Core 0 (8 KiB stack)
+    // 9. Start USB-Serial-JTAG COBS+CBOR session task on Core 0 (8 KiB stack).
+    //    Skipped automatically in Phase 0A text-console probe builds so binary frames
+    //    do not contend with the USB-Serial-JTAG diagnostic console.
+#if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     xTaskCreatePinnedToCore(
         &usb_protocol_task,
         "usb_proto",
@@ -1098,6 +1101,10 @@ extern "C" void app_main(void) {
         5,
         nullptr,
         board::kCoreNetworkUsb);
+#else
+    ESP_LOGW(kTag,
+             "Phase 0A diagnostic console active on USB-Serial-JTAG; binary usb_proto task disabled");
+#endif
 
     // 10. Verified OTA rollback cancellation gate:
     //     Production requires: display_ok && touch_ok && verified Hub HelloAck && first SceneApplied.

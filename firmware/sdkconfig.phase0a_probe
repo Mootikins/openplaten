@@ -1,0 +1,5 @@
+# Phase 0A bench diagnostic overlay: route ESP_LOG to USB-Serial-JTAG (COMx)
+# Usage: idf.py -B build_phase0a -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.phase0a_probe" -p COM9 flash monitor
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
