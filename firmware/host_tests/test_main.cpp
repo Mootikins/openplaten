@@ -7,10 +7,12 @@
 #include <string_view>
 
 #include "board_profile.hpp"
+#include "cyd/asset_cache.hpp"
 #include "cyd/auth.hpp"
 #include "cyd/cbor_codec.hpp"
 #include "cyd/cobs.hpp"
 #include "cyd/crc16.hpp"
+#include "cyd/scene_store.hpp"
 #include "cyd/state_machines.hpp"
 
 namespace {
@@ -1150,6 +1152,468 @@ void test_sha256_hmac_and_mutual_auth() noexcept {
     }
 }
 
+// ============================================================================
+// 8. Transactional Scene Receiver, WireSceneDocument & WidgetPatch Tests
+// ============================================================================
+void test_scene_store() noexcept {
+    static cyd::WireSceneDocument slot_a{};
+    static cyd::WireSceneDocument slot_b{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> staging{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> encoded{};
+    static cyd::WireSceneDocument doc_src{};
+
+    cyd::TransactionalSceneReceiver rx{slot_a, slot_b, staging};
+    CHECK(!rx.has_active_scene() && rx.active_revision() == 0u);
+
+    // Build a realistic 1024x600 WireSceneDocument matching cyd-hub/src/scene.rs
+    doc_src                = cyd::WireSceneDocument{};
+    doc_src.schema_version = cyd::kWireSceneSchemaVersion;
+    doc_src.revision       = 1u;
+    doc_src.screen_w       = 1024u;
+    doc_src.screen_h       = 600u;
+    doc_src.long_press_ms  = 500u;
+
+    cyd::WireTab tab{};
+    CHECK(tab.id.assign("main"));
+    CHECK(tab.title.assign("Deck"));
+    tab.cols = 4u;
+    tab.rows = 3u;
+
+    cyd::WireWidget w_btn{};
+    CHECK(w_btn.id.assign("btn_mute"));
+    w_btn.kind     = cyd::WireWidgetKind::Button;
+    w_btn.col      = 0u;
+    w_btn.row      = 0u;
+    w_btn.col_span = 1u;
+    w_btn.row_span = 1u;
+    CHECK(w_btn.label.assign("Mute"));
+    w_btn.sublabel = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("Mic");
+    w_btn.bg_rgb   = 0x1E293Bu;
+    w_btn.fg_rgb   = 0xF8FAFCu;
+    CHECK(tab.widgets.push_back(w_btn));
+
+    cyd::WireWidget w_slider{};
+    CHECK(w_slider.id.assign("slider_vol"));
+    w_slider.kind          = cyd::WireWidgetKind::Slider;
+    w_slider.col           = 1u;
+    w_slider.row           = 0u;
+    w_slider.col_span      = 3u;
+    w_slider.row_span      = 1u;
+    CHECK(w_slider.label.assign("Master"));
+    w_slider.bg_rgb        = 0x0F172Au;
+    w_slider.fg_rgb        = 0x38BDF8u;
+    w_slider.initial_value = 500;
+    w_slider.min_value     = 0;
+    w_slider.max_value     = 1000;
+    CHECK(tab.widgets.push_back(w_slider));
+
+    cyd::WireWidget w_clock{};
+    CHECK(w_clock.id.assign("clock_utc"));
+    w_clock.kind     = cyd::WireWidgetKind::Clock;
+    w_clock.col      = 0u;
+    w_clock.row      = 2u;
+    w_clock.col_span = 4u;
+    w_clock.row_span = 1u;
+    CHECK(w_clock.label.assign("Clock"));
+    w_clock.bg_rgb   = 0x111827u;
+    w_clock.fg_rgb   = 0xE5E7EBu;
+    CHECK(tab.widgets.push_back(w_clock));
+
+    CHECK(doc_src.tabs.push_back(tab));
+
+    size_t enc_len = 0;
+    CHECK(cyd::encode_wire_scene_document(doc_src, encoded, enc_len) == cyd::CborError::Ok);
+    CHECK(enc_len > 64u);
+    const auto digest = cyd::sha256(std::span<const uint8_t>(encoded.data(), enc_len));
+
+    // Multi-chunk transfer (64-byte chunks) -> SceneBegin -> SceneChunk* -> SceneCommit
+    cyd::SceneBegin begin{1u, static_cast<uint32_t>(enc_len), digest};
+    CHECK(rx.on_scene_begin(begin) == cyd::SceneResult::Ok);
+
+    size_t offset = 0;
+    static cyd::SceneChunk chunk{};
+    while (offset < enc_len) {
+        const size_t n = (enc_len - offset > 64u) ? 64u : (enc_len - offset);
+        chunk          = cyd::SceneChunk{};
+        chunk.rev      = 1u;
+        chunk.offset   = static_cast<uint32_t>(offset);
+        CHECK(chunk.data.assign(std::span<const uint8_t>(encoded.data() + offset, n)));
+        CHECK(rx.on_scene_chunk(chunk) == cyd::SceneResult::Ok);
+        offset += n;
+    }
+
+    CHECK(rx.on_scene_commit(cyd::SceneCommit{1u}) == cyd::SceneResult::Ok);
+    CHECK(rx.has_active_scene() && rx.active_revision() == 1u);
+    CHECK(cyd::ct_eq_32(rx.active_sha256(), digest));
+    CHECK(rx.active_scene() != nullptr && rx.active_scene()->tabs.size() == 1u);
+    CHECK(rx.active_scene()->tabs[0].widgets.size() == 3u);
+    const cyd::WireWidget* found_slider = rx.active_scene()->find_widget("slider_vol");
+    CHECK(found_slider != nullptr && found_slider->initial_value == 500 &&
+          found_slider->min_value == 0 && found_slider->max_value == 1000);
+
+    // Transactional rollback test 1: corrupt SHA-256 on rev 2 MUST retain rev 1 untouched!
+    {
+        auto bad_digest = digest;
+        bad_digest[0] ^= 0xFFu;
+        CHECK(rx.on_scene_begin(cyd::SceneBegin{2u, static_cast<uint32_t>(enc_len), bad_digest}) ==
+              cyd::SceneResult::Ok);
+        chunk        = cyd::SceneChunk{};
+        chunk.rev    = 2u;
+        chunk.offset = 0u;
+        CHECK(chunk.data.assign(std::span<const uint8_t>(encoded.data(), enc_len)));
+        CHECK(rx.on_scene_chunk(chunk) == cyd::SceneResult::Ok);
+        CHECK(rx.on_scene_commit(cyd::SceneCommit{2u}) == cyd::SceneResult::DigestMismatch);
+        CHECK(rx.has_active_scene() && rx.active_revision() == 1u);
+    }
+
+    // Transactional rollback test 2: valid SHA-256 over invalid CBOR (out-of-bounds col_span)
+    // MUST return DecodeFailed and retain rev 1 untouched!
+    {
+        // Minimal wire_scene_document (rev=3) where widget has col=3, col_span=2 on a 4-col tab
+        cyd::CborWriter w(encoded, cyd::kMaxSceneBytes);
+        CHECK(w.write_map_header(6) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_uint(3) == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(1024) == cyd::CborError::Ok);
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(600) == cyd::CborError::Ok);
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_uint(500) == cyd::CborError::Ok);
+        CHECK(w.write_uint(5) == cyd::CborError::Ok && w.write_array_header(1) == cyd::CborError::Ok);
+        CHECK(w.write_map_header(5) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("t1") == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_text("Tab") == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(4) == cyd::CborError::Ok);
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(3) == cyd::CborError::Ok);
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_array_header(1) == cyd::CborError::Ok);
+        CHECK(w.write_map_header(9) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("oob") == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_uint(0) == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(3) == cyd::CborError::Ok);  // col=3
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(0) == cyd::CborError::Ok);  // row=0
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_uint(2) == cyd::CborError::Ok);  // col_span=2 (>4!)
+        CHECK(w.write_uint(5) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(6) == cyd::CborError::Ok && w.write_text("Bad") == cyd::CborError::Ok);
+        CHECK(w.write_uint(8) == cyd::CborError::Ok && w.write_uint(0x112233) == cyd::CborError::Ok);
+        CHECK(w.write_uint(9) == cyd::CborError::Ok && w.write_uint(0xFFFFFF) == cyd::CborError::Ok);
+
+        const auto bad_cbor = w.written();
+        const auto bad_sha  = cyd::sha256(bad_cbor);
+        CHECK(rx.on_scene_begin(cyd::SceneBegin{3u, static_cast<uint32_t>(bad_cbor.size()), bad_sha}) ==
+              cyd::SceneResult::Ok);
+        chunk        = cyd::SceneChunk{};
+        chunk.rev    = 3u;
+        chunk.offset = 0u;
+        CHECK(chunk.data.assign(bad_cbor));
+        CHECK(rx.on_scene_chunk(chunk) == cyd::SceneResult::Ok);
+        CHECK(rx.on_scene_commit(cyd::SceneCommit{3u}) == cyd::SceneResult::DecodeFailed);
+        CHECK(rx.has_active_scene() && rx.active_revision() == 1u);
+    }
+
+    // WidgetPatch tests: valid patch mutates committed scene; stale base_rev rejected!
+    {
+        static cyd::WidgetPatch patch{};
+        patch           = cyd::WidgetPatch{};
+        patch.base_rev  = 1u;
+        patch.patch_seq = 5u;
+
+        cyd::WidgetDelta d{};
+        CHECK(d.widget_id.assign("btn_mute"));
+        d.label   = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("MUTED");
+        d.bg_rgb  = 0xDC2626u;
+        d.active  = true;
+        d.enabled = false;
+        CHECK(patch.deltas.push_back(d));
+
+        size_t applied = 0;
+        CHECK(rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::Ok);
+        CHECK(applied == 1u);
+        const cyd::WireWidget* muted = rx.active_scene()->find_widget("btn_mute");
+        CHECK(muted != nullptr && muted->label.view() == "MUTED" &&
+              muted->bg_rgb == 0xDC2626u && muted->active == true && muted->enabled == false);
+
+        // Stale base_rev -> StaleRevision
+        patch.base_rev = 99u;
+        CHECK(rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::StaleRevision);
+        CHECK(applied == 0u);
+    }
+}
+
+// ============================================================================
+// 9. Reference-Counted Asset Cache & Incremental AssetReceiver Tests
+// ============================================================================
+void test_asset_cache() noexcept {
+    // 1024-byte pool (test also validates 4-byte alignment even on unaligned base!)
+    static std::array<uint8_t, 1028> raw_pool{};
+    const std::span<uint8_t> pool(raw_pool.data(), 1024u);
+    cyd::RefCountedAssetCache cache{pool};
+    cyd::AssetReceiver rx{cache};
+
+    // Verify LVGL v9.3 minimum uncompressed size helper (12B header + w*h*bpp)
+    CHECK(cyd::min_lvgl_asset_bytes(cyd::AssetFormat::Rgb565, 16u, 12u) == 12u + 16u * 12u * 2u);
+    CHECK(cyd::min_lvgl_asset_bytes(cyd::AssetFormat::Rgb565A8, 8u, 8u) == 12u + 8u * 8u * 3u);
+    CHECK(cyd::min_lvgl_asset_bytes(cyd::AssetFormat::Rgb565, 0u, 8u) == 0u);
+
+    auto make_lvgl_payload = [](uint8_t fill_byte,
+                                uint16_t w,
+                                uint16_t h,
+                                cyd::AssetFormat fmt,
+                                uint16_t stride,
+                                size_t len,
+                                std::array<uint8_t, 512>& out) noexcept {
+        out.fill(0u);
+        out[0] = cyd::kLvglImageMagic;  // 0x19
+        out[1] = (fmt == cyd::AssetFormat::Rgb565A8) ? cyd::kLvglCfRgb565A8 : cyd::kLvglCfRgb565;
+        // flags (bytes 2..3) = 0
+        out[4] = static_cast<uint8_t>(w & 0xFFu);
+        out[5] = static_cast<uint8_t>((w >> 8u) & 0xFFu);
+        out[6] = static_cast<uint8_t>(h & 0xFFu);
+        out[7] = static_cast<uint8_t>((h >> 8u) & 0xFFu);
+        out[8] = static_cast<uint8_t>(stride & 0xFFu);
+        out[9] = static_cast<uint8_t>((stride >> 8u) & 0xFFu);
+        // reserved_2 (bytes 10..11) = 0
+        for (size_t i = cyd::kLvglImageHeaderSize; i < len; ++i) {
+            out[i] = static_cast<uint8_t>(fill_byte + (i & 0x0Fu));
+        }
+    };
+
+    auto upload_raw_asset = [&](std::span<const uint8_t> data,
+                                uint16_t w,
+                                uint16_t h,
+                                cyd::AssetFormat fmt,
+                                std::array<uint8_t, 16>& out_h16,
+                                std::array<uint8_t, 32>& out_sha,
+                                bool corrupt_commit = false) -> cyd::AssetError {
+        out_sha = cyd::sha256(data);
+        std::memcpy(out_h16.data(), out_sha.data(), 16u);
+        auto declared_sha = out_sha;
+        if (corrupt_commit) {
+            declared_sha[31] ^= 0x55u;  // Corrupt tail (first 16B still match hash16)
+        }
+
+        cyd::AssetPutStart start{};
+        start.hash16      = out_h16;
+        start.fmt         = fmt;
+        start.width       = w;
+        start.height      = h;
+        start.total_len   = static_cast<uint32_t>(data.size());
+        start.target      = cyd::AssetTarget::Psram;
+        start.sha256_full = declared_sha;
+
+        uint32_t next_off = 0;
+        if (auto e = rx.on_put_start(start, next_off); e != cyd::AssetError::Ok) {
+            return e;
+        }
+        if (next_off < data.size()) {
+            size_t off = 0;
+            static cyd::AssetPutChunk ch{};
+            while (off < data.size()) {
+                const size_t n = (data.size() - off > 128u) ? 128u : (data.size() - off);
+                ch.reset();
+                ch.hash16 = out_h16;
+                ch.offset = static_cast<uint32_t>(off);
+                CHECK(ch.data.assign(data.subspan(off, n)));
+                if (auto e = rx.on_put_chunk(ch, next_off); e != cyd::AssetError::Ok) {
+                    return e;
+                }
+                off += n;
+                CHECK(next_off == off);
+            }
+        }
+        return rx.on_put_commit(cyd::AssetPutCommit{out_h16});
+    };
+
+    auto upload_asset = [&](uint8_t fill_byte,
+                            uint16_t w,
+                            uint16_t h,
+                            cyd::AssetFormat fmt,
+                            size_t len,
+                            std::array<uint8_t, 16>& out_h16,
+                            std::array<uint8_t, 32>& out_sha,
+                            bool corrupt_commit = false) -> cyd::AssetError {
+        std::array<uint8_t, 512> data{};
+        const uint16_t stride = static_cast<uint16_t>(w * 2u);
+        make_lvgl_payload(fill_byte, w, h, fmt, stride, len, data);
+        return upload_raw_asset(std::span<const uint8_t>(data.data(), len),
+                                w, h, fmt, out_h16, out_sha, corrupt_commit);
+    };
+
+    std::array<uint8_t, 16> hA{}, hB{}, hC{}, hD{}, hAlpha{}, hBad{};
+    std::array<uint8_t, 32> shaA{}, shaB{}, shaC{}, shaD{}, shaAlpha{}, shaBad{};
+
+    // Undersized Rgb565 (< 12 + 16*12*2 = 396) and undersized Rgb565A8 (< 12 + 8*8*3 = 204) rejected!
+    CHECK(upload_asset(0x01u, 16u, 12u, cyd::AssetFormat::Rgb565, 395u, hBad, shaBad) ==
+          cyd::AssetError::InvalidArg);
+    CHECK(upload_asset(0x02u, 8u, 8u, cyd::AssetFormat::Rgb565A8, 203u, hBad, shaBad) ==
+          cyd::AssetError::InvalidArg);
+
+    // Valid Rgb565A8 (8x8 = 12 + 192 = 204B) accepted!
+    CHECK(upload_asset(0x05u, 8u, 8u, cyd::AssetFormat::Rgb565A8, 204u, hAlpha, shaAlpha) ==
+          cyd::AssetError::Ok);
+    CHECK(cache.find(hAlpha).has_value());
+
+    // Upload A (16x12 Rgb565 = 396B) and pin it
+    CHECK(upload_asset(0x10u, 16u, 12u, cyd::AssetFormat::Rgb565, 396u, hA, shaA) ==
+          cyd::AssetError::Ok);
+    const auto slotA = cache.pin(hA);
+    CHECK(slotA.has_value() && cache.pinned_count() == 1u);
+    CHECK(cache.slot_bytes(*slotA).size() == 396u &&
+          cache.slot_bytes(*slotA)[0] == 0x19u &&
+          cache.slot_bytes(*slotA)[12] == 0x1Cu);
+
+    // Upload B (16x12 Rgb565 = 396B) and leave it unpinned
+    CHECK(upload_asset(0x20u, 16u, 12u, cyd::AssetFormat::Rgb565, 396u, hB, shaB) ==
+          cyd::AssetError::Ok);
+    CHECK(cache.valid_count() == 3u && cache.pinned_count() == 1u);
+
+    // Upload C (16x12 Rgb565 = 396B): total > 1024 -> evicts unpinned Alpha/B via LRU, keeps pinned A!
+    CHECK(upload_asset(0x30u, 16u, 12u, cyd::AssetFormat::Rgb565, 396u, hC, shaC) ==
+          cyd::AssetError::Ok);
+    CHECK(cache.find(hA).has_value());
+    CHECK(cache.find(hC).has_value());
+    CHECK(cache.slot_bytes(*slotA)[12] == 0x1Cu);
+
+    // Pin C too -> now both A (396B) & C (396B) are pinned (792B pinned, only 232B free)
+    const auto slotC = cache.pin(hC);
+    CHECK(slotC.has_value() && cache.pinned_count() == 2u);
+
+    // Upload D (16x12 Rgb565 = 396B) MUST fail with OutOfMemory because both A & C are pinned!
+    CHECK(upload_asset(0x40u, 16u, 12u, cyd::AssetFormat::Rgb565, 396u, hD, shaD) ==
+          cyd::AssetError::OutOfMemory);
+    CHECK(cache.find(hA).has_value() && cache.find(hC).has_value());
+
+    // Unpin A (and verify double-unpin returns false) -> now D evicts unpinned A, keeps pinned C!
+    CHECK(cache.unpin(*slotA));
+    CHECK(!cache.unpin(*slotA));
+    CHECK(upload_asset(0x40u, 16u, 12u, cyd::AssetFormat::Rgb565, 396u, hD, shaD) ==
+          cyd::AssetError::Ok);
+    CHECK(!cache.find(hA).has_value());
+    CHECK(cache.find(hC).has_value() && cache.slot_bytes(*slotC)[12] == 0x3Cu);
+    CHECK(cache.find(hD).has_value());
+
+    // Dedup hit with exact sha256_full + matching metadata succeeds & bumps LRU tick!
+    {
+        const uint64_t prev_tick = cache.slot_info(*slotC)->last_used_tick;
+        cyd::AssetPutStart dup_ok{hC, cyd::AssetFormat::Rgb565, 16u, 12u, 396u,
+                                  cyd::AssetTarget::Psram, shaC};
+        uint32_t next_off = 0;
+        CHECK(rx.on_put_start(dup_ok, next_off) == cyd::AssetError::Ok);
+        CHECK(next_off == 396u);
+        CHECK(cache.slot_info(*slotC)->last_used_tick > prev_tick);
+        CHECK(rx.on_put_commit(cyd::AssetPutCommit{hC}) == cyd::AssetError::Ok);
+    }
+
+    // Dedup integrity: mismatched sha256_full tail OR mismatched dimensions MUST reject
+    // with HashMismatch and NEVER create a shadowed duplicate hash16 slot!
+    {
+        const size_t valid_before = cache.valid_count();
+        auto spoofed_sha          = shaC;
+        spoofed_sha[31] ^= 0x01u;  // Same hash16 prefix, different full SHA-256!
+        cyd::AssetPutStart dup_bad_sha{hC, cyd::AssetFormat::Rgb565, 16u, 12u, 396u,
+                                       cyd::AssetTarget::Psram, spoofed_sha};
+        uint32_t next_off = 0;
+        CHECK(rx.on_put_start(dup_bad_sha, next_off) == cyd::AssetError::HashMismatch);
+
+        // Same sha256_full but mismatched dimensions (12x16 instead of 16x12)
+        cyd::AssetPutStart dup_bad_dim{hC, cyd::AssetFormat::Rgb565, 12u, 16u, 396u,
+                                       cyd::AssetTarget::Psram, shaC};
+        CHECK(rx.on_put_start(dup_bad_dim, next_off) == cyd::AssetError::HashMismatch);
+        CHECK(cache.valid_count() == valid_before);
+    }
+
+    // Corrupt SHA-256 on commit MUST be rejected and NOT stored in cache
+    CHECK(upload_asset(0x50u, 8u, 8u, cyd::AssetFormat::Rgb565, 140u, hBad, shaBad,
+                       /*corrupt_commit=*/true) == cyd::AssetError::DigestMismatch);
+    CHECK(!cache.find(hBad).has_value());
+
+    // LVGL v9.3 12-byte header validation tests:
+    //   corrupt magic, wrong cf, non-zero flags, mismatched w/h, bad stride -> InvalidFormat!
+    {
+        std::array<uint8_t, 512> hdr_buf{};
+        std::array<uint8_t, 16> hTmp{};
+        std::array<uint8_t, 32> shaTmp{};
+
+        // 1. Corrupt magic (0x18 instead of 0x19)
+        make_lvgl_payload(0x60u, 8u, 8u, cyd::AssetFormat::Rgb565, 16u, 140u, hdr_buf);
+        hdr_buf[0] = 0x18u;
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+        CHECK(!cache.find(hTmp).has_value());
+
+        // 2. Wrong cf (0x14 RGB565A8 when Rgb565 expected)
+        make_lvgl_payload(0x61u, 8u, 8u, cyd::AssetFormat::Rgb565, 16u, 140u, hdr_buf);
+        hdr_buf[1] = cyd::kLvglCfRgb565A8;
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+
+        // 3. Non-zero flags (flags = 1)
+        make_lvgl_payload(0x62u, 8u, 8u, cyd::AssetFormat::Rgb565, 16u, 140u, hdr_buf);
+        hdr_buf[2] = 0x01u;
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+
+        // 4. Mismatched width in header (7 vs expected 8)
+        make_lvgl_payload(0x63u, 7u, 8u, cyd::AssetFormat::Rgb565, 16u, 140u, hdr_buf);
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+
+        // 5. Bad stride (stride=14 < w*2=16, and stride=20 mismatching total_len=140)
+        make_lvgl_payload(0x64u, 8u, 8u, cyd::AssetFormat::Rgb565, 14u, 140u, hdr_buf);
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+        make_lvgl_payload(0x65u, 8u, 8u, cyd::AssetFormat::Rgb565, 20u, 140u, hdr_buf);
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 140u),
+                               8u, 8u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::InvalidFormat);
+
+        // 6. Odd stride for planar Rgb565A8 MUST be rejected (stride=17, w=8, h=4)
+        make_lvgl_payload(0x66u, 8u, 4u, cyd::AssetFormat::Rgb565A8, 17u, 12u + 4u * 25u, hdr_buf);
+        CHECK(!cyd::validate_lvgl_v9_header(
+            std::span<const uint8_t>(hdr_buf.data(), 12u + 4u * 25u),
+            cyd::AssetFormat::Rgb565A8, 8u, 4u));
+
+        // 7. Valid 4-byte padded stride (w=5, h=4, Rgb565, stride=12 -> 12 + 4*12 = 60B) ACCEPTED!
+        make_lvgl_payload(0x67u, 5u, 4u, cyd::AssetFormat::Rgb565, 12u, 60u, hdr_buf);
+        CHECK(upload_raw_asset(std::span<const uint8_t>(hdr_buf.data(), 60u),
+                               5u, 4u, cyd::AssetFormat::Rgb565, hTmp, shaTmp) ==
+              cyd::AssetError::Ok);
+        CHECK(cache.find(hTmp).has_value());
+    }
+
+    // Unaligned base pointer still aligns allocated slot bytes to 4-byte boundary!
+    {
+        const std::span<uint8_t> unaligned_pool(raw_pool.data() + 1u, 512u);
+        cyd::RefCountedAssetCache aligned_cache{unaligned_pool};
+        cyd::AssetReceiver aligned_rx{aligned_cache};
+
+        std::array<uint8_t, 512> data{};
+        make_lvgl_payload(0x77u, 8u, 8u, cyd::AssetFormat::Rgb565, 16u, 140u, data);
+        const auto sha = cyd::sha256(std::span<const uint8_t>(data.data(), 140u));
+        std::array<uint8_t, 16> h16{};
+        std::memcpy(h16.data(), sha.data(), 16u);
+
+        cyd::AssetPutStart st{h16, cyd::AssetFormat::Rgb565, 8u, 8u, 140u,
+                              cyd::AssetTarget::Psram, sha};
+        uint32_t next_off = 0;
+        CHECK(aligned_rx.on_put_start(st, next_off) == cyd::AssetError::Ok);
+        static cyd::AssetPutChunk ch{};
+        ch.reset();
+        ch.hash16 = h16;
+        ch.offset = 0u;
+        CHECK(ch.data.assign(std::span<const uint8_t>(data.data(), 140u)));
+        CHECK(aligned_rx.on_put_chunk(ch, next_off) == cyd::AssetError::Ok);
+        CHECK(aligned_rx.on_put_commit(cyd::AssetPutCommit{h16}) == cyd::AssetError::Ok);
+
+        const auto slot = aligned_cache.pin(h16);
+        CHECK(slot.has_value());
+        const auto bytes = aligned_cache.slot_bytes(*slot);
+        CHECK((reinterpret_cast<uintptr_t>(bytes.data()) % cyd::kAssetBufferAlign) == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1160,6 +1624,8 @@ int main() {
     test_state_machines();
     test_board_profile_constants();
     test_sha256_hmac_and_mutual_auth();
+    test_scene_store();
+    test_asset_cache();
 
     std::printf("\nSummary: %d checks executed, %d failures.\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

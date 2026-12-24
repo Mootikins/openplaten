@@ -11,8 +11,9 @@ use cyd_agent::{
     AgentExecutor, Capability, CapabilityPolicy, HotkeySpec, Modifier, NativeBackend, PhysicalKey,
 };
 use cyd_hub::{
-    ApiToken, DEFAULT_BIND_ADDR, HubConfig, HubFileConfig, HubState, LocalAgentTarget, TargetAgent,
-    TargetRegistry, default_phase1b_scene, run_usb_supervisor, serve_control_api,
+    ApiToken, DEFAULT_BIND_ADDR, HubConfig, HubFileConfig, HubState, HubTlsIdentity,
+    LocalAgentTarget, TargetAgent, TargetRegistry, default_phase1b_scene, run_usb_supervisor,
+    serve_control_api, serve_wss_hub_listener,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,27 @@ struct Cli {
     /// Loopback socket address for the Control API (`127.0.0.1` or `::1` required).
     #[arg(long)]
     bind: Option<SocketAddr>,
+
+    /// Optional socket address for the ECDSA P-256 `wss://` listener (LAN Wi-Fi decks & remote
+    /// outbound OS Agents, e.g. `0.0.0.0:4171`).
+    #[arg(long)]
+    wss_bind: Option<SocketAddr>,
+
+    /// Path to persisted TLS certificate PEM file (defaults to `<tls-dir>/hub.crt`).
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to persisted TLS private key PEM file (defaults to `<tls-dir>/hub.key`).
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Directory used to persist `hub.crt` / `hub.key` across restarts when `--wss-bind` is set.
+    #[arg(long, default_value = "cyd-hub-tls")]
+    tls_dir: PathBuf,
+
+    /// Opt into ephemeral in-memory TLS cert/key generation (fingerprint changes on restart).
+    #[arg(long, default_value_t = false)]
+    ephemeral_tls: bool,
 
     /// Path to a JSON configuration file (paired devices, agent policy, flasher origins).
     #[arg(long)]
@@ -117,12 +139,77 @@ fn build_hub_config(
             .allowed_flasher_origins
             .clone_from(&fcfg.allowed_flasher_origins);
         config.paired_devices = fcfg.parse_paired_devices()?;
+        config.paired_agents = fcfg.parse_paired_agents()?;
     }
     if cli.no_serial_scan {
         config.serial_scan_enabled = false;
     }
 
     Ok((config, ephemeral_generated))
+}
+
+async fn spawn_wss_listener_if_configured(
+    cli: &Cli,
+    file_cfg: Option<&HubFileConfig>,
+    state: &Arc<HubState>,
+    cancel: &CancellationToken,
+) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
+    let wss_bind_addr = cli
+        .wss_bind
+        .or_else(|| file_cfg.and_then(|f| f.wss_bind_addr));
+    let Some(wss_addr) = wss_bind_addr else {
+        return Ok(None);
+    };
+    let mut san_hosts = Vec::new();
+    if !wss_addr.ip().is_unspecified() {
+        san_hosts.push(wss_addr.ip().to_string());
+    }
+
+    let tls_identity = if cli.ephemeral_tls {
+        Arc::new(HubTlsIdentity::generate_ephemeral(
+            &state.config().hub_id,
+            &san_hosts,
+        )?)
+    } else {
+        let cert_path = cli
+            .tls_cert
+            .clone()
+            .or_else(|| file_cfg.and_then(|f| f.tls_cert_path.clone()))
+            .unwrap_or_else(|| cli.tls_dir.join("hub.crt"));
+        let key_path = cli
+            .tls_key
+            .clone()
+            .or_else(|| file_cfg.and_then(|f| f.tls_key_path.clone()))
+            .unwrap_or_else(|| cli.tls_dir.join("hub.key"));
+        Arc::new(HubTlsIdentity::load_or_generate(
+            &cert_path,
+            &key_path,
+            &state.config().hub_id,
+            &san_hosts,
+        )?)
+    };
+
+    let wss_listener = TcpListener::bind(wss_addr).await?;
+    let wss_local = wss_listener.local_addr()?;
+    println!(
+        "[WSS TLS IDENTITY] Listening on wss://{wss_local} | ECDSA P-256 SHA-256: {}",
+        tls_identity.fingerprint_colon_hex()
+    );
+    tracing::info!(
+        wss_bind = %wss_local,
+        cert_sha256 = %tls_identity.fingerprint_colon_hex(),
+        ephemeral = cli.ephemeral_tls,
+        "started ECDSA P-256 wss:// listener (/ws/deck, /ws/agent)"
+    );
+    let wss_state = Arc::clone(state);
+    let wss_cancel = cancel.clone();
+    Ok(Some(tokio::spawn(async move {
+        if let Err(err) =
+            serve_wss_hub_listener(wss_listener, &tls_identity, wss_state, wss_cancel).await
+        {
+            tracing::error!(error = %err, "wss listener exited with error");
+        }
+    })))
 }
 
 #[tokio::main]
@@ -188,6 +275,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cyd-hub started"
     );
 
+    let wss_task =
+        spawn_wss_listener_if_configured(&cli, file_cfg.as_ref(), &state, &cancel).await?;
+
     let usb_task = if cli.serial_port.is_some() || state.config().serial_scan_enabled {
         Some(tokio::spawn(run_usb_supervisor(
             Arc::clone(&state),
@@ -207,6 +297,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("shutdown signal received; stopping cyd-hub");
     cancel.cancel();
 
+    if let Some(handle) = wss_task {
+        let _ = handle.await;
+    }
     if let Some(handle) = usb_task {
         let _ = handle.await;
     }

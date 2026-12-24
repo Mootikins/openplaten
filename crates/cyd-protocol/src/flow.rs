@@ -224,8 +224,9 @@ impl CreditWindow {
 /// with a [`CreditWindow`].
 ///
 /// Scheduling order:
-/// 1. Credit-exempt control frames (`CreditGrant`, `ReleaseAll`, `Hello`, `HelloAck`,
-///    `Superseded`, `Error`) always go first without requiring outbound credits.
+/// 1. Credit-exempt control frames (`CreditGrant`, `Ping`, `Pong`, `ReleaseAll`, `Hello`,
+///    `HelloAck`, `AuthChallenge`, `AuthResponse`, `Superseded`, `Error`) always go first
+///    without requiring outbound credits.
 /// 2. Regular Control lane frames whenever `Control` credits > 0, up to
 ///    `max_control_burst` consecutive sends while Bulk is also ready (prevents
 ///    indefinite bulk starvation under sustained 30-60 Hz control traffic).
@@ -370,7 +371,7 @@ impl PriorityScheduler<Envelope> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AssetPutChunk, Payload, PingPong, ReleaseAll, ReleaseReason};
+    use crate::types::{AssetPutChunk, Payload, PingPong, ReleaseAll, ReleaseReason, Toast};
 
     #[test]
     fn control_strictly_preempts_bulk_and_never_starves() {
@@ -398,21 +399,27 @@ mod tests {
                 .expect("bulk enqueue");
         }
 
-        // Enqueue 2 control pings AFTER bulk
+        // Enqueue 2 regular credit-consuming control frames AFTER bulk
         sched
             .enqueue_envelope(Envelope::new(
                 100,
                 None,
-                Payload::Ping(PingPong { ts_ms: 1 }),
+                Payload::Toast(Toast {
+                    message: "one".to_string(),
+                    duration_ms: 1000,
+                }),
             ))
-            .expect("ping 1");
+            .expect("toast 1");
         sched
             .enqueue_envelope(Envelope::new(
                 101,
                 None,
-                Payload::Ping(PingPong { ts_ms: 2 }),
+                Payload::Toast(Toast {
+                    message: "two".to_string(),
+                    duration_ms: 1000,
+                }),
             ))
-            .expect("ping 2");
+            .expect("toast 2");
 
         // Control frames drain BEFORE any bulk frame
         let (lane1, env1) = sched.pop_next_sendable(&mut credits).expect("1");
@@ -442,12 +449,16 @@ mod tests {
             .enqueue_envelope(Envelope::new(
                 102,
                 None,
-                Payload::Ping(PingPong { ts_ms: 3 }),
+                Payload::Toast(Toast {
+                    message: "three".to_string(),
+                    duration_ms: 1000,
+                }),
             ))
-            .expect("ping 3");
+            .expect("toast 3");
         let (lane5, env5) = sched.pop_next_sendable(&mut credits).expect("5");
         assert_eq!(lane5, Lane::Control);
         assert_eq!(env5.seq, 102);
+        assert_eq!(credits.outbound_credits(Lane::Control), 1);
 
         // Peer grants 2 bulk credits -> bulk resumes
         assert_eq!(
@@ -575,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn release_all_is_credit_exempt_and_inbound_exempt_never_inflates_credits() {
+    fn release_all_and_ping_pong_are_credit_exempt_and_never_inflate_credits() {
         let mut credits = CreditWindow::new(FlowConfig {
             initial_control_credits: 0,
             initial_bulk_credits: 0,
@@ -586,6 +597,9 @@ mod tests {
         .expect("valid");
         let mut sched = PriorityScheduler::new(8, 8);
 
+        assert!(MsgType::Ping.is_credit_exempt());
+        assert!(MsgType::Pong.is_credit_exempt());
+
         sched
             .enqueue_envelope(Envelope::new(
                 9,
@@ -595,6 +609,20 @@ mod tests {
                 }),
             ))
             .expect("enqueue release_all");
+        sched
+            .enqueue_envelope(Envelope::new(
+                10,
+                None,
+                Payload::Ping(PingPong { ts_ms: 1 }),
+            ))
+            .expect("enqueue ping");
+        sched
+            .enqueue_envelope(Envelope::new(
+                11,
+                None,
+                Payload::Pong(PingPong { ts_ms: 1 }),
+            ))
+            .expect("enqueue pong");
 
         let (lane, env) = sched
             .pop_next_sendable(&mut credits)
@@ -602,14 +630,27 @@ mod tests {
         assert_eq!(lane, Lane::Control);
         assert_eq!(env.msg_type(), MsgType::ReleaseAll);
 
+        let (_, keepalive_req) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("Ping must bypass zero credits");
+        assert_eq!(keepalive_req.msg_type(), MsgType::Ping);
+
+        let (_, keepalive_reply) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("Pong must bypass zero credits");
+        assert_eq!(keepalive_reply.msg_type(), MsgType::Pong);
+        assert_eq!(credits.outbound_credits(Lane::Control), 0);
+
         // Exempt inbound messages never emit CreditGrant (prevents credit-inflation loops)
         assert!(credits.on_inbound_msg(MsgType::CreditGrant).is_none());
+        assert!(credits.on_inbound_msg(MsgType::Ping).is_none());
+        assert!(credits.on_inbound_msg(MsgType::Pong).is_none());
         assert!(credits.on_inbound_msg(MsgType::ReleaseAll).is_none());
         assert!(credits.on_inbound_msg(MsgType::Hello).is_none());
 
         // Non-exempt messages still trigger normal grants
         assert_eq!(
-            credits.on_inbound_msg(MsgType::Ping),
+            credits.on_inbound_msg(MsgType::InputEvent),
             Some(CreditGrant {
                 lane: Lane::Control,
                 credits: 1

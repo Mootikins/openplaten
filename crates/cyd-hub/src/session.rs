@@ -5,6 +5,8 @@
 //! Matches `protocol/schema.cddl` and `docs/ARCHITECTURE.md` §2.4, §4.2, §4.3, §4.4, §8.2.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,9 +17,9 @@ use cyd_protocol::{
     ActiveTransport, AuthChallenge, AuthResponse, CreditGrant, CreditWindow,
     DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope, FlowConfig, FrameError,
     HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind, Lane, MAX_WIRE_USB_FRAME,
-    PROTOCOL_VERSION, Payload, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError,
-    ReleaseReason, Superseded, Telemetry, UsbCobsCodec, compute_transcript_mac, decode_envelope,
-    encode_envelope, verify_transcript_mac,
+    PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError, ProtoErrorCode,
+    ProtocolError, ReleaseReason, Superseded, Telemetry, UsbCobsCodec, compute_transcript_mac,
+    decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -63,8 +65,12 @@ const WRITER_CHANNEL_CAPACITY: usize = 128;
 /// Bounded session control channel capacity.
 const SESSION_CTRL_CHANNEL_CAPACITY: usize = 32;
 
-/// Graceful drain timeout for the outbound writer task on shutdown/supersede.
+/// Graceful drain timeout for the outbound writer task on normal shutdown/supersede.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bounded brief flush cap when terminating an authenticated session on `release-serial` / cancel
+/// so firmware receives `Superseded` before the OS COM handle drops.
+const CANCEL_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Errors returned by [`run_deck_session`].
 #[derive(Debug, Error)]
@@ -446,6 +452,19 @@ impl HubState {
         }
     }
 
+    /// Return `true` if `session_id` is still the authoritative active session for `device_id`.
+    ///
+    /// Used as an ownership fence right before dispatching new holds/actions so a displaced
+    /// session can never inject actions after a replacement session has been registered.
+    #[must_use]
+    pub fn is_session_current(&self, device_id: &str, session_id: u64) -> bool {
+        self.sessions.lock().is_ok_and(|g| {
+            g.active
+                .get(device_id)
+                .is_some_and(|h| h.session_id == session_id)
+        })
+    }
+
     /// Return the count of currently connected authenticated devices.
     #[must_use]
     pub fn active_device_count(&self) -> usize {
@@ -588,6 +607,25 @@ struct ActiveInteraction {
     last_activity: Instant,
 }
 
+/// Boxed future type returned by [`FrameReader::next_frame`].
+pub(crate) type FrameReadFuture<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<Bytes, FrameError>>> + Send + 'a>>;
+
+/// Transport-agnostic inbound CBOR frame reader implemented by USB COBS and Wi-Fi WebSocket.
+pub(crate) trait FrameReader: Send + 'static {
+    fn next_frame(&mut self) -> FrameReadFuture<'_>;
+}
+
+/// Transport-agnostic outbound CBOR frame writer implemented by USB COBS and Wi-Fi WebSocket.
+pub(crate) trait FrameWriter: Send + 'static {
+    fn send_frame(
+        &mut self,
+        cbor: Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FrameError>> + Send + '_>>;
+
+    fn flush_writer(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 /// Run a complete per-deck COBS+CBOR session over any `AsyncRead + AsyncWrite` stream
 /// (real `tokio_serial::SerialStream` or in-memory `tokio::io::duplex` for tests).
 pub async fn run_deck_session<S>(
@@ -604,7 +642,6 @@ where
 
 /// Same as [`run_deck_session`], additionally binding an OS serial port path so
 /// `release-serial` can match by either `device_id` or `port_name` and await handle close.
-#[allow(clippy::too_many_lines)]
 pub async fn run_deck_session_with_port<S>(
     stream: S,
     transport_kind: ActiveTransport,
@@ -614,6 +651,34 @@ pub async fn run_deck_session_with_port<S>(
 ) -> Result<SessionOutcome, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
+    let framed_read = CobsFrameReader::new(read_half);
+    let framed_write = CobsFrameWriter(FramedWrite::new(write_half, UsbCobsCodec::new()));
+    run_deck_session_transport(
+        framed_read,
+        framed_write,
+        transport_kind,
+        port_name,
+        hub_state,
+        cancel,
+    )
+    .await
+}
+
+/// Transport-agnostic per-deck session runner shared verbatim between USB COBS and Wi-Fi `wss://`.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_deck_session_transport<R, W>(
+    mut framed_read: R,
+    framed_write: W,
+    transport_kind: ActiveTransport,
+    port_name: Option<String>,
+    hub_state: Arc<HubState>,
+    cancel: CancellationToken,
+) -> Result<SessionOutcome, SessionError>
+where
+    R: FrameReader,
+    W: FrameWriter,
 {
     let session_id = hub_state.allocate_session_id();
     let session_cancel = cancel.child_token();
@@ -632,15 +697,11 @@ where
         None
     };
 
-    let (read_half, write_half) = tokio::io::split(stream);
-    let mut framed_read = CobsFrameReader::new(read_half);
-    let framed_write = FramedWrite::new(write_half, UsbCobsCodec::new());
-
     let flow_config = FlowConfig::default();
     let last_rx_seq = Arc::new(AtomicU64::new(0));
     let (writer_tx, writer_rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
 
-    // Single dedicated outbound writer task: `framed_write.send` is NEVER cancelled mid-frame
+    // Single dedicated outbound writer task: `send_frame` is NEVER cancelled mid-frame
     // during normal operation, and wire `seq` is assigned at actual transmit time.
     let mut writer_handle = tokio::spawn(run_writer_loop(
         framed_write,
@@ -786,12 +847,27 @@ where
         }
     }
 
-    // Phase 3: Authenticated session event loop.
+    // Phase 3: Authenticated session event loop with periodic keepalive Ping and idle read deadline.
     let mut inbound_credits = CreditWindow::new(flow_config)
         .unwrap_or_else(|_| unreachable!("default FlowConfig is valid"));
     let mut dedup = EventDeduplicator::new(DEDUP_RING_CAPACITY);
     let mut active_interactions: HashMap<String, ActiveInteraction> = HashMap::new();
     let mut writer_already_exited = false;
+
+    let ping_dur = hub_state
+        .config
+        .deck_ping_interval
+        .max(Duration::from_millis(20));
+    let idle_dur = hub_state
+        .config
+        .deck_idle_read_timeout
+        .max(Duration::from_millis(50));
+    let mut ping_interval = tokio::time::interval(ping_dur);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await; // consume immediate tick
+
+    let idle_read_deadline = tokio::time::sleep(idle_dur);
+    tokio::pin!(idle_read_deadline);
 
     let termination = loop {
         tokio::select! {
@@ -830,8 +906,22 @@ where
                 }
             }
 
+            // Explicitly terminate authenticated session on `release-serial` / cancel so firmware
+            // leaves Connected mode immediately before the OS COM handle drops!
             () = session_cancel.cancelled() => {
-                signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                let reason = if transport_kind == ActiveTransport::Usb {
+                    "serial_released"
+                } else {
+                    "session_cancelled"
+                };
+                signal_writer_nonblocking(
+                    &writer_tx,
+                    &writer_cancel,
+                    WriterCommand::SendImmediateAndClose(Payload::Superseded(Superseded {
+                        new_session_id: 0,
+                        reason: Some(reason.to_owned()),
+                    })),
+                );
                 break SessionTermination::Cancelled;
             }
 
@@ -846,9 +936,35 @@ where
                 break SessionTermination::TransportClosed;
             }
 
+            // Tear down silent/zombie Wi-Fi or hung USB sessions promptly and release held keys.
+            () = &mut idle_read_deadline => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    session_id,
+                    ?transport_kind,
+                    "deck session idle read deadline expired; closing zombie session"
+                );
+                signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                break SessionTermination::TransportClosed;
+            }
+
+            _ = ping_interval.tick() => {
+                match writer_tx.try_send(WriterCommand::Enqueue(Payload::Ping(PingPong {
+                    ts_ms: utc_now_ms(),
+                }))) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        break SessionTermination::TransportClosed;
+                    }
+                }
+            }
+
             frame = framed_read.next_frame() => {
                 match frame {
                     Some(Ok(cbor_bytes)) => {
+                        idle_read_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + idle_dur);
                         match decode_envelope(&cbor_bytes) {
                             Ok(env) => {
                                 last_rx_seq.store(env.seq, Ordering::Release);
@@ -935,7 +1051,11 @@ where
     drop(framed_read);
     drop(writer_tx);
     if !writer_already_exited {
-        await_writer_drain(writer_handle, &writer_cancel).await;
+        let drain_timeout = match termination {
+            SessionTermination::Cancelled => CANCEL_WRITER_DRAIN_TIMEOUT,
+            _ => WRITER_DRAIN_TIMEOUT,
+        };
+        await_writer_drain_timeout(writer_handle, &writer_cancel, drain_timeout).await;
     }
     drop(usb_guard);
 
@@ -976,14 +1096,14 @@ struct AuthenticatedHandshake {
 async fn perform_two_round_handshake<R>(
     hub_state: &HubState,
     session_id: u64,
-    framed_read: &mut CobsFrameReader<R>,
+    framed_read: &mut R,
     writer_tx: &mpsc::Sender<WriterCommand>,
     writer_cancel: &CancellationToken,
     cancel: &CancellationToken,
     last_rx_seq: &AtomicU64,
 ) -> Result<AuthenticatedHandshake, SessionError>
 where
-    R: AsyncRead + Unpin,
+    R: FrameReader,
 {
     let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -1215,14 +1335,37 @@ impl<R: AsyncRead + Unpin> CobsFrameReader<R> {
     }
 }
 
+impl<R: AsyncRead + Unpin + Send + 'static> FrameReader for CobsFrameReader<R> {
+    fn next_frame(&mut self) -> FrameReadFuture<'_> {
+        Box::pin(Self::next_frame(self))
+    }
+}
+
+struct CobsFrameWriter<W>(FramedWrite<W, UsbCobsCodec>);
+
+impl<W: AsyncWrite + Unpin + Send + 'static> FrameWriter for CobsFrameWriter<W> {
+    fn send_frame(
+        &mut self,
+        cbor: Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FrameError>> + Send + '_>> {
+        Box::pin(async move { self.0.send(cbor).await })
+    }
+
+    fn flush_writer(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = <FramedWrite<W, UsbCobsCodec> as SinkExt<Bytes>>::flush(&mut self.0).await;
+        })
+    }
+}
+
 async fn read_handshake_envelope<R>(
-    framed_read: &mut CobsFrameReader<R>,
+    framed_read: &mut R,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     last_rx_seq: &AtomicU64,
 ) -> Result<Payload, SessionError>
 where
-    R: AsyncRead + Unpin,
+    R: FrameReader,
 {
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
@@ -1392,6 +1535,18 @@ async fn handle_input_event(
             event_id = event.event_id,
             kind = ?event.kind,
             "deduplicated repeated input event"
+        );
+        return;
+    }
+
+    // Ownership fence: a displaced session MUST NEVER dispatch new holds or actions after
+    // a newer authoritative session has registered (keep `Release` exempt for stuck-key safety).
+    if event.kind != InputKind::Release && !hub_state.is_session_current(device_id, session_id) {
+        tracing::debug!(
+            device_id,
+            session_id,
+            widget_id = %event.widget_id,
+            "dropping input event from displaced deck session"
         );
         return;
     }
@@ -1823,13 +1978,18 @@ fn signal_writer_nonblocking(
 }
 
 async fn await_writer_drain(
-    mut handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<()>,
     writer_cancel: &CancellationToken,
 ) {
-    if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut handle)
-        .await
-        .is_err()
-    {
+    await_writer_drain_timeout(handle, writer_cancel, WRITER_DRAIN_TIMEOUT).await;
+}
+
+async fn await_writer_drain_timeout(
+    mut handle: tokio::task::JoinHandle<()>,
+    writer_cancel: &CancellationToken,
+    timeout: Duration,
+) {
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
         writer_cancel.cancel();
         handle.abort();
         let _ = handle.await;
@@ -1847,13 +2007,19 @@ fn utc_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-async fn send_envelope<W: AsyncWrite + Unpin>(
-    framed_write: &mut FramedWrite<W, UsbCobsCodec>,
+fn utc_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn send_envelope<W: FrameWriter>(
+    framed_write: &mut W,
     env: &Envelope,
 ) -> Result<(), SessionError> {
     let cbor = encode_envelope(env)?;
     framed_write
-        .send(Bytes::from(cbor))
+        .send_frame(Bytes::from(cbor))
         .await
         .map_err(|err| match err {
             FrameError::Io(io_err) => SessionError::Io(io_err),
@@ -1861,8 +2027,8 @@ async fn send_envelope<W: AsyncWrite + Unpin>(
         })
 }
 
-async fn flush_writer<W: AsyncWrite + Unpin>(framed_write: &mut FramedWrite<W, UsbCobsCodec>) {
-    let _ = <FramedWrite<W, UsbCobsCodec> as SinkExt<Bytes>>::flush(framed_write).await;
+async fn flush_writer<W: FrameWriter>(framed_write: &mut W) {
+    framed_write.flush_writer().await;
 }
 
 fn enqueue_payload_to_scheduler(scheduler: &mut PriorityScheduler<Payload>, payload: Payload) {
@@ -1899,13 +2065,13 @@ fn pump_coalesced_scene(
 }
 
 async fn run_writer_loop<W>(
-    mut framed_write: FramedWrite<W, UsbCobsCodec>,
+    mut framed_write: W,
     mut rx: mpsc::Receiver<WriterCommand>,
     flow_config: FlowConfig,
     last_rx_seq: Arc<AtomicU64>,
     writer_cancel: CancellationToken,
 ) where
-    W: AsyncWrite + Unpin,
+    W: FrameWriter,
 {
     let Ok(mut credits) = CreditWindow::new(flow_config) else {
         return;

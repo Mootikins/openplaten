@@ -248,7 +248,7 @@ CborError decode_widget_delta_reader(CborReader& r, WidgetDelta& out, uint8_t de
     size_t count = 0;
     if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
 
-    out = WidgetDelta{};
+    out.reset();
     MapKeyTracker seen{};
     const uint8_t next_depth = static_cast<uint8_t>(depth + 1u);
 
@@ -263,15 +263,19 @@ CborError decode_widget_delta_reader(CborReader& r, WidgetDelta& out, uint8_t de
                 if (auto e = read_fixed_string(r, out.widget_id, 1); e != CborError::Ok) return e;
                 break;
             case 1: {
-                FixedString<kMaxLabelLen> s{};
-                if (auto e = read_fixed_string(r, s, 0); e != CborError::Ok) return e;
-                out.label = s;
+                out.label.emplace();
+                if (auto e = read_fixed_string(r, *out.label, 0); e != CborError::Ok) {
+                    out.label.reset();
+                    return e;
+                }
                 break;
             }
             case 2: {
-                FixedString<kMaxLabelLen> s{};
-                if (auto e = read_fixed_string(r, s, 0); e != CborError::Ok) return e;
-                out.sublabel = s;
+                out.sublabel.emplace();
+                if (auto e = read_fixed_string(r, *out.sublabel, 0); e != CborError::Ok) {
+                    out.sublabel.reset();
+                    return e;
+                }
                 break;
             }
             case 3: {
@@ -1909,7 +1913,7 @@ CborError decode_payload(std::span<const uint8_t> cbor, SceneChunk& out, uint8_t
     size_t count = 0;
     if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
 
-    out = SceneChunk{};
+    out.reset();
     MapKeyTracker seen{};
     const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
 
@@ -2053,7 +2057,7 @@ CborError decode_payload(std::span<const uint8_t> cbor, WidgetPatch& out, uint8_
     size_t count = 0;
     if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
 
-    out = WidgetPatch{};
+    out.reset();
     MapKeyTracker seen{};
     const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
 
@@ -2076,11 +2080,13 @@ CborError decode_payload(std::span<const uint8_t> cbor, WidgetPatch& out, uint8_
                 if (arr_len > kMaxPatchesPerFrame) return CborError::InvalidLength;
                 const uint8_t elem_depth = static_cast<uint8_t>(next_depth + 1u);
                 for (size_t j = 0; j < arr_len; ++j) {
-                    WidgetDelta d{};
-                    if (auto e = decode_widget_delta_reader(r, d, elem_depth); e != CborError::Ok) {
+                    if (out.deltas.len >= kMaxPatchesPerFrame) return CborError::InvalidLength;
+                    // Decode directly into target slot (zero WidgetDelta stack temporary!)
+                    WidgetDelta& slot = out.deltas.items[out.deltas.len];
+                    if (auto e = decode_widget_delta_reader(r, slot, elem_depth); e != CborError::Ok) {
                         return e;
                     }
-                    if (!out.deltas.push_back(d)) return CborError::InvalidLength;
+                    ++out.deltas.len;
                 }
                 break;
             }
@@ -2196,7 +2202,7 @@ CborError decode_payload(std::span<const uint8_t> cbor, AssetPutChunk& out, uint
     size_t count = 0;
     if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
 
-    out = AssetPutChunk{};
+    out.reset();
     MapKeyTracker seen{};
     const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
 

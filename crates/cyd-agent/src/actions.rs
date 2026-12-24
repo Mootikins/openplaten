@@ -807,7 +807,7 @@ impl ActionContext {
 
 /// Typed commands dispatched from the Hub (or local standalone runner) to an OS Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentCommand {
     /// Arbitrary hotkey injection (requires `Capability::ArbitraryKeyboard`, disabled by default).
     Hotkey {
@@ -896,7 +896,7 @@ pub struct ForegroundAppInfo {
 
 /// Typed result payload returned by [`crate::AgentExecutor::execute`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentResponse {
     /// Command succeeded with no data payload.
     Ack,

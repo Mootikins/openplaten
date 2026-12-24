@@ -23,6 +23,7 @@ use cyd_agent::{
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Per-target timeout enforced during concurrent teardown/emergency key-lease releases.
@@ -159,18 +160,19 @@ pub struct TargetInfo {
 struct RegisteredTarget {
     generation: u64,
     agent: Arc<dyn TargetAgent>,
+    session_cancel: Option<CancellationToken>,
 }
 
 #[derive(Default)]
 struct RegistryInner {
+    next_generation: u64,
     targets: BTreeMap<String, RegisteredTarget>,
     active_target: Option<String>,
 }
 
-/// Thread-safe registry of named target agents with distinct per-target monotonic
+/// Thread-safe registry of named target agents with atomically allocated per-target monotonic
 /// `target_session` generations and strict non-rerouting dispatch semantics.
 pub struct TargetRegistry {
-    next_target_session: AtomicU64,
     inner: RwLock<RegistryInner>,
 }
 
@@ -198,27 +200,53 @@ impl TargetRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_target_session: AtomicU64::new(1),
             inner: RwLock::new(RegistryInner::default()),
         }
     }
 
-    /// Register or replace a target agent, assigning a fresh monotonic `target_session`
-    /// generation. If no `active_target` is currently set, this target becomes active.
+    /// Register or replace a target agent, atomically allocating a fresh monotonic
+    /// `target_session` generation under the registry write lock.
     pub fn register(&self, target: Arc<dyn TargetAgent>) -> u64 {
-        let generation = self.next_target_session.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.inner.write() {
+        self.register_with_hooks(target, None, |_| {})
+    }
+
+    /// Register or replace a target agent with an optional session [`CancellationToken`]
+    /// (cancelled automatically if a newer connection replaces this `target_id`) and a
+    /// synchronous callback invoked with the newly allocated `generation` **before** the
+    /// target becomes visible to concurrent dispatchers.
+    pub fn register_with_hooks<F>(
+        &self,
+        target: Arc<dyn TargetAgent>,
+        session_cancel: Option<CancellationToken>,
+        on_generation: F,
+    ) -> u64
+    where
+        F: FnOnce(u64),
+    {
+        let (generation, displaced_cancel) = if let Ok(mut guard) = self.inner.write() {
+            guard.next_generation = guard.next_generation.saturating_add(1);
+            let generation = guard.next_generation;
+            on_generation(generation);
+
             let id = target.target_id().to_owned();
-            guard.targets.insert(
+            let displaced = guard.targets.insert(
                 id.clone(),
                 RegisteredTarget {
                     generation,
                     agent: target,
+                    session_cancel,
                 },
             );
             if guard.active_target.is_none() {
                 guard.active_target = Some(id);
             }
+            (generation, displaced.and_then(|d| d.session_cancel))
+        } else {
+            (0, None)
+        };
+
+        if let Some(prev_cancel) = displaced_cancel {
+            prev_cancel.cancel();
         }
         generation
     }
@@ -231,6 +259,24 @@ impl TargetRegistry {
                 guard.active_target = guard.targets.keys().next().cloned();
             }
             removed
+        } else {
+            false
+        }
+    }
+
+    /// Remove a target agent ONLY if its registered `target_session` generation still matches
+    /// `expected_generation` (prevents a slow-closing old remote agent from unregistering a
+    /// newly reconnected session). Note: preserves `active_target` if set to `target_id` so
+    /// subsequent dispatches fail explicitly with `HostOffline` rather than silently rerouting!
+    pub fn unregister_if_generation(&self, target_id: &str, expected_generation: u64) -> bool {
+        if let Ok(mut guard) = self.inner.write()
+            && guard
+                .targets
+                .get(target_id)
+                .is_some_and(|entry| entry.generation == expected_generation)
+        {
+            guard.targets.remove(target_id);
+            true
         } else {
             false
         }
@@ -274,10 +320,10 @@ impl TargetRegistry {
         }
         let keys: Vec<String> = guard.targets.keys().cloned().collect();
         let next = match guard.active_target.as_deref() {
-            Some(current) => {
-                let idx = keys.iter().position(|k| k == current).unwrap_or(0);
-                keys[(idx + 1) % keys.len()].clone()
-            }
+            Some(current) => match keys.iter().position(|k| k == current) {
+                Some(idx) => keys[(idx + 1) % keys.len()].clone(),
+                None => keys[0].clone(),
+            },
             None => keys[0].clone(),
         };
         guard.active_target = Some(next.clone());
@@ -567,5 +613,41 @@ mod tests {
             b.executor().backend().events(),
             vec![MockEvent::Media(MediaCmd::PlayPause)]
         );
+    }
+
+    #[test]
+    fn cycle_active_target_recovers_to_first_when_current_is_offline_and_cancels_displaced() {
+        let registry = TargetRegistry::new();
+        let tok1 = CancellationToken::new();
+        let tok2 = CancellationToken::new();
+
+        let gen1 = registry.register_with_hooks(
+            make_mock_target("alpha") as Arc<dyn TargetAgent>,
+            Some(tok1.clone()),
+            |_| {},
+        );
+        let _ = registry.register(make_mock_target("beta") as Arc<dyn TargetAgent>);
+
+        // Replacing "alpha" MUST cancel tok1!
+        let gen2 = registry.register_with_hooks(
+            make_mock_target("alpha") as Arc<dyn TargetAgent>,
+            Some(tok2.clone()),
+            |_| {},
+        );
+        assert!(gen2 > gen1);
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+
+        // Set active_target to "alpha", then unregister_if_generation so active_target is stale/offline.
+        registry.set_active_target("alpha").expect("set alpha");
+        assert!(registry.unregister_if_generation("alpha", gen2));
+        assert_eq!(registry.active_target_id().as_deref(), Some("alpha"));
+
+        // Register "gamma" -> live targets are ["beta", "gamma"].
+        // Cycling from offline "alpha" MUST land on keys[0] ("beta"), NOT keys[1] ("gamma")!
+        let _ = registry.register(make_mock_target("gamma") as Arc<dyn TargetAgent>);
+        assert_eq!(registry.cycle_active_target().as_deref(), Some("beta"));
+        assert_eq!(registry.cycle_active_target().as_deref(), Some("gamma"));
+        assert_eq!(registry.cycle_active_target().as_deref(), Some("beta"));
     }
 }

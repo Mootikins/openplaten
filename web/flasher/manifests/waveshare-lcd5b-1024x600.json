@@ -1,0 +1,29 @@
+{
+  "name": "cyd-deck — Waveshare ESP32-S3-Touch-LCD-5B (1024×600)",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "new_install_improv_wait_time": 10,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "../firmware/waveshare-lcd5b-1024x600/bootloader.bin",
+          "offset": 0
+        },
+        {
+          "path": "../firmware/waveshare-lcd5b-1024x600/partition-table.bin",
+          "offset": 32768
+        },
+        {
+          "path": "../firmware/waveshare-lcd5b-1024x600/ota_data_initial.bin",
+          "offset": 102400
+        },
+        {
+          "path": "../firmware/waveshare-lcd5b-1024x600/cyd-deck.bin",
+          "offset": 131072
+        }
+      ]
+    }
+  ]
+}

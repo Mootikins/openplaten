@@ -1,0 +1,29 @@
+{
+  "name": "cyd-deck — Waveshare ESP32-S3-Touch-LCD-5 (800×480)",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "new_install_improv_wait_time": 10,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "../firmware/waveshare-lcd5-800x480/bootloader.bin",
+          "offset": 0
+        },
+        {
+          "path": "../firmware/waveshare-lcd5-800x480/partition-table.bin",
+          "offset": 32768
+        },
+        {
+          "path": "../firmware/waveshare-lcd5-800x480/ota_data_initial.bin",
+          "offset": 102400
+        },
+        {
+          "path": "../firmware/waveshare-lcd5-800x480/cyd-deck.bin",
+          "offset": 131072
+        }
+      ]
+    }
+  ]
+}

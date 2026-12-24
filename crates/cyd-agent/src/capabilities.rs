@@ -365,7 +365,7 @@ impl CapabilityPolicy {
 
 /// Shared error taxonomy for OS Agent execution (`docs/ARCHITECTURE.md` §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentError {
     /// Target host or Agent session is unreachable/offline.
     #[error("host offline")]

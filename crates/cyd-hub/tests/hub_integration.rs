@@ -958,7 +958,15 @@ async fn test_6_control_api_hardening_port_mapping_and_close_wait_on_release_ser
         Some(TEST_FLASHER_ORIGIN)
     );
 
-    // By the time 200 OK returns, BOTH device_id AND mapped COM5 are released AND session handle closed!
+    // By the time 200 OK returns, BOTH device_id AND mapped COM5 are released, the firmware
+    // received explicit `Superseded(serial_released)` before COM close, AND session closed!
+    match deck.recv_envelope().await.payload {
+        Payload::Superseded(sup) => {
+            assert_eq!(sup.new_session_id, 0);
+            assert_eq!(sup.reason.as_deref(), Some("serial_released"));
+        }
+        other => panic!("expected Superseded(serial_released) on release-serial, got {other:?}"),
+    }
     assert!(
         state
             .serial_leases()

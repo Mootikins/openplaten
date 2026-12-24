@@ -1,0 +1,17 @@
+[package]
+name = "cyd-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-side image and SVG transcoder targeting LVGL v9.3 native binary formats"
+
+[dependencies]
+cyd-protocol = { path = "../cyd-protocol", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = "0.45"
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

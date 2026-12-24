@@ -1,0 +1,52 @@
+//! Sandboxed, async Lua 5.4 (`mlua`) scripting runtime for `cyd-deck`.
+//!
+//! Architecture reference: `docs/ARCHITECTURE.md` (§6.2 & §6.3).
+//!
+//! # Core Guarantees
+//! - **Dedicated OS Thread + `LocalSet`:** `mlua` is compiled *without* the `send` mutex wrapper;
+//!   all Lua VMs live inside a `tokio::runtime::Builder::new_current_thread()` + `LocalSet` on
+//!   a dedicated supervisor thread communicating with async Hub callers via bounded channels.
+//! - **One VM Per Script & Transactional Hot-Reload:** Each script owns an isolated Lua 5.4 VM,
+//!   generation counter, and `CancellationToken`. Reloads validate a candidate VM with external
+//!   side effects disabled (`staging = true`) before atomically publishing the new generation and
+//!   cancelling the old generation; Rust-owned [`StateStore`] survives reloads cleanly.
+//! - **Allowlist Sandbox & Sticky Budgets:** Globals are constructed from an explicit allowlist
+//!   (blocking `io`, `debug`, `collectgarbage`, `dofile`, `loadfile`, `package`, `string.dump`,
+//!   `os.execute`/`os.getenv`, binary `load`, and path-escaping `require`). Sticky instruction
+//!   and sync wall-clock budgets across all coroutines (paired with yieldable `pcall`/`xpcall`/
+//!   `coroutine.resume` wrappers) terminate runaway scripts including `while true do pcall(f) end`.
+//!
+//! # Lua Yield-Across-C-Boundary Note
+//! Async host/UI/HTTP methods yield the calling Lua coroutine. Standard Lua C iterators such as
+//! `table.sort` comparators and `string.gsub` function replacements cannot yield across C frames.
+
+pub mod bridge;
+pub mod error;
+pub mod runtime;
+pub mod sandbox;
+
+pub use bridge::{
+    BoxFuture, DEFAULT_HTTP_DEFAULT_TIMEOUT_MS, DEFAULT_HTTP_MAX_HEADER_KEY_BYTES,
+    DEFAULT_HTTP_MAX_HEADER_VALUE_BYTES, DEFAULT_HTTP_MAX_HEADERS,
+    DEFAULT_HTTP_MAX_HEADERS_TOTAL_BYTES, DEFAULT_HTTP_MAX_REQUEST_BYTES,
+    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_MAX_TIMEOUT_MS, DEFAULT_STATE_MAX_ENTRIES,
+    DEFAULT_STATE_MAX_KEY_BYTES, DEFAULT_STATE_MAX_SCOPES, DEFAULT_STATE_MAX_VALUE_BYTES,
+    HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse, InteractionMeta, LuaHostBridge,
+    StateStore, StateStoreConfig,
+};
+pub use error::{LuaErrorCode, LuaErrorObj, LuaHostErr, LuaRuntimeError, extract_lua_line};
+pub use runtime::{
+    ConcurrencyPolicy, DEFAULT_ASYNC_TIMEOUT, DEFAULT_COMMAND_QUEUE_CAPACITY,
+    DEFAULT_HANDLER_CONCURRENCY, DEFAULT_MAX_HANDLERS_PER_SCRIPT, DEFAULT_MAX_TIMERS_PER_SCRIPT,
+    DEFAULT_MAX_UI_PATCHES_PER_SEC, DEFAULT_MAX_UI_PAYLOAD_BYTES, DEFAULT_MIN_TIMER_INTERVAL_MS,
+    InvocationOutcome, LoadReport, LuaRuntimeConfig, LuaSupervisor, MAX_HANDLER_CONCURRENCY,
+    MAX_HOTKEY_MODS, MAX_HOTKEY_TOTAL_BYTES,
+};
+pub use sandbox::{
+    BudgetTracker, DEFAULT_HOOK_INSTRUCTION_INTERVAL, DEFAULT_MAX_CHUNK_BYTES,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_PATTERN_LEN, DEFAULT_MAX_STRING_LEN,
+    DEFAULT_MAX_SYNC_DURATION, DEFAULT_MAX_SYNC_INSTRUCTIONS, DEFAULT_MAX_TOTAL_INSTRUCTIONS,
+    LUA_BYTECODE_PREFIX, LogSink, MAX_PATTERN_OPTIONAL_QUANTIFIERS, MAX_PATTERN_SUBJECT_LEN,
+    MAX_PATTERN_UNBOUNDED_QUANTIFIERS, MAX_TABLE_OP_SPAN, SandboxConfig, reject_binary_chunk,
+    resolve_sandboxed_module_path,
+};

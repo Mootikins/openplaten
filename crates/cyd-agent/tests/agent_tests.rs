@@ -11,9 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 use cyd_agent::backend::stub::StubBackend;
 use cyd_agent::{
     ActionContext, ActiveKeyLeaseManager, AgentCommand, AgentError, AgentExecutor, AgentResponse,
-    ApprovedApp, Capability, CapabilityPolicy, CapabilityState, HotkeyMode, HotkeySpec, KeyCode,
-    LogicalKey, MAX_KEYS_PER_LEASE, MediaCmd, MockEvent, MockOsBackend, Modifier, NamedLogicalKey,
-    OsBackend, PhysicalKey, ResolvedModifier, TargetOs, VolumeTarget, WindowsScancode,
+    ApprovedApp, Capability, CapabilityPolicy, CapabilityState, ForegroundAppInfo, HostStats,
+    HotkeyMode, HotkeySpec, KeyCode, LogicalKey, MAX_KEYS_PER_LEASE, MediaCmd, MockEvent,
+    MockOsBackend, Modifier, NamedLogicalKey, OsBackend, PhysicalKey, ResolvedModifier, TargetOs,
+    VolumeState, VolumeTarget, WindowsScancode,
 };
 use cyd_protocol::ProtoErrorCode;
 use uuid::Uuid;
@@ -1608,4 +1609,151 @@ async fn resolve_key_for_hold_pins_scancode_across_layout_switch_mid_hold() {
             MockEvent::KeyUp(KeyCode::Physical(PhysicalKey::LeftControl)),
         ]
     );
+}
+
+#[test]
+fn serde_json_roundtrip_all_agent_commands() {
+    let commands = vec![
+        AgentCommand::Hotkey {
+            physical_or_logical: KeyCode::Physical(PhysicalKey::KeyC),
+            mods: vec![Modifier::Mod, Modifier::Shift],
+            press_or_tap: HotkeyMode::Tap,
+        },
+        AgentCommand::Hotkey {
+            physical_or_logical: KeyCode::Logical(LogicalKey::Char('z')),
+            mods: vec![Modifier::Ctrl],
+            press_or_tap: HotkeyMode::Press {
+                lease_id: Uuid::new_v4(),
+                ttl_ms: Some(2_500),
+            },
+        },
+        AgentCommand::NamedHotkey {
+            id: "mute_discord".to_owned(),
+            press_or_tap: HotkeyMode::Tap,
+        },
+        AgentCommand::KeyHold {
+            lease_id: Uuid::new_v4(),
+            keys: vec![
+                KeyCode::Physical(PhysicalKey::RawScancode {
+                    code: 0x2C,
+                    extended: false,
+                }),
+                KeyCode::Logical(LogicalKey::Named(NamedLogicalKey::Enter)),
+            ],
+            mods: vec![Modifier::Alt],
+            ttl_ms: None,
+        },
+        AgentCommand::KeyRelease {
+            lease_id: Uuid::new_v4(),
+        },
+        AgentCommand::ReleaseAll,
+        AgentCommand::TypeText {
+            text: "hello 🌍".to_owned(),
+        },
+        AgentCommand::LaunchApp {
+            id_or_name: "obs".to_owned(),
+        },
+        AgentCommand::RunProcess {
+            executable: "notepad.exe".to_owned(),
+            args: vec!["notes.txt".to_owned()],
+        },
+        AgentCommand::RunShell {
+            command: "echo ok".to_owned(),
+        },
+        AgentCommand::Media(MediaCmd::PlayPause),
+        AgentCommand::Media(MediaCmd::MuteToggle),
+        AgentCommand::VolumeSet {
+            target: VolumeTarget::Master,
+            level_0_to_1000: 650,
+        },
+        AgentCommand::VolumeStep {
+            target: VolumeTarget::App("Spotify.exe".to_owned()),
+            delta: -50,
+        },
+        AgentCommand::GetStats,
+        AgentCommand::GetIdleMs,
+        AgentCommand::GetForegroundApp,
+    ];
+
+    for cmd in commands {
+        let json = serde_json::to_string(&cmd)
+            .unwrap_or_else(|err| panic!("failed to serialize AgentCommand `{cmd:?}`: {err}"));
+        let decoded: AgentCommand = serde_json::from_str(&json)
+            .unwrap_or_else(|err| panic!("failed to deserialize AgentCommand `{json}`: {err}"));
+        assert_eq!(decoded, cmd);
+    }
+}
+
+#[test]
+fn serde_json_roundtrip_all_agent_responses_and_errors() {
+    let responses = vec![
+        AgentResponse::Ack,
+        AgentResponse::KeyLeaseGranted {
+            lease_id: Uuid::new_v4(),
+            expires_in_ms: 5_000,
+        },
+        AgentResponse::KeysReleased { count: 3 },
+        AgentResponse::Volume(VolumeState {
+            level_0_to_1000: Some(750),
+            muted: Some(false),
+        }),
+        AgentResponse::Stats(HostStats {
+            cpu_usage_percent: 23.5,
+            memory_used_bytes: 4_096,
+            memory_total_bytes: 16_384,
+            uptime_secs: 1_234,
+            hostname: Some("desk-pc".to_owned()),
+            os_name: Some("Windows 11".to_owned()),
+            desktop_locked: false,
+        }),
+        AgentResponse::IdleMs(42_000),
+        AgentResponse::ForegroundApp(Some(ForegroundAppInfo {
+            process_name: "Code.exe".to_owned(),
+            executable_path: Some("C:\\Code.exe".to_owned()),
+            window_title: Some("cyd-deck".to_owned()),
+            pid: 9001,
+        })),
+        AgentResponse::ForegroundApp(None),
+    ];
+
+    for resp in responses {
+        let json = serde_json::to_string(&resp)
+            .unwrap_or_else(|err| panic!("failed to serialize AgentResponse `{resp:?}`: {err}"));
+        let decoded: AgentResponse = serde_json::from_str(&json)
+            .unwrap_or_else(|err| panic!("failed to deserialize AgentResponse `{json}`: {err}"));
+        assert_eq!(decoded, resp);
+    }
+
+    let errors = vec![
+        AgentError::HostOffline,
+        AgentError::PermissionDenied {
+            capability: Capability::ArbitraryKeyboard,
+            reason: "disabled by policy".to_owned(),
+        },
+        AgentError::Unsupported {
+            capability: Capability::MediaControl,
+            reason: "requires SMTC".to_owned(),
+        },
+        AgentError::Timeout {
+            operation: "action_deadline".to_owned(),
+        },
+        AgentError::OutcomeUnknown {
+            reason: "timed out after start".to_owned(),
+        },
+        AgentError::Cancelled {
+            reason: "dropped".to_owned(),
+        },
+        AgentError::StaleContext {
+            reason: "session superseded".to_owned(),
+        },
+        AgentError::Platform("SendInput returned 0".to_owned()),
+    ];
+
+    for err in errors {
+        let json = serde_json::to_string(&err)
+            .unwrap_or_else(|e| panic!("failed to serialize AgentError `{err:?}`: {e}"));
+        let decoded: AgentError = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("failed to deserialize AgentError `{json}`: {e}"));
+        assert_eq!(decoded, err);
+    }
 }

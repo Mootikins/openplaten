@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/cyd-protocol",
     "crates/cyd-agent",
+    "crates/cyd-assets",
+    "crates/cyd-lua",
     "crates/cyd-hub",
 ]
 

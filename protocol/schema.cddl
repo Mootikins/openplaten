@@ -286,6 +286,10 @@ reboot = {
 
 ; --- Wire Scene Document (transferred via SceneBegin/SceneChunk/SceneCommit) ---
 ; Actions stay strictly on the Hub; only visual/layout descriptors cross the wire.
+; Authoritative bounds shared across Hub and Firmware:
+;   - MAX_SCENE_BYTES       = 16384 bytes
+;   - MAX_TABS_PER_SCENE    = 8
+;   - MAX_WIDGETS_PER_TAB   = 24
 
 wire_scene_document = {
   0: uint,                  ; schema_version (1)
@@ -293,7 +297,7 @@ wire_scene_document = {
   2: uint,                  ; screen_w
   3: uint,                  ; screen_h
   4: uint,                  ; long_press_ms
-  5: [* wire_tab],          ; tabs (1..16)
+  5: [* wire_tab],          ; tabs (1..8)
 }
 
 wire_tab = {
@@ -301,7 +305,7 @@ wire_tab = {
   1: tstr .size (1..64),    ; title
   2: uint,                  ; cols (1..16)
   3: uint,                  ; rows (1..12)
-  4: [* wire_widget],       ; widgets
+  4: [* wire_widget],       ; widgets (0..24)
 }
 
 wire_widget = {

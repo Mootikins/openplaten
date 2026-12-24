@@ -214,14 +214,16 @@ impl MsgType {
         }
     }
 
-    /// Whether this message type bypasses outbound credit consumption to prevent deadlocks
-    /// and guarantee immediate emergency input release.
+    /// Whether this message type bypasses outbound credit consumption to prevent deadlocks,
+    /// keepalive credit exhaustion, and stuck-key release blocking.
     #[must_use]
     pub const fn is_credit_exempt(self) -> bool {
         matches!(
             self,
             Self::Hello
                 | Self::HelloAck
+                | Self::Ping
+                | Self::Pong
                 | Self::CreditGrant
                 | Self::Superseded
                 | Self::Error

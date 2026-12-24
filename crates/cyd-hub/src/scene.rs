@@ -20,14 +20,21 @@ use thiserror::Error;
 /// Canonical wire scene schema version matching `protocol/schema.cddl`.
 pub const WIRE_SCENE_SCHEMA_VERSION: u32 = 1;
 
-/// Maximum serialized CBOR byte size for a single scene document (256 KiB).
-pub const MAX_SCENE_DOCUMENT_BYTES: usize = 256 * 1024;
+/// Maximum serialized CBOR byte size for a single scene document matching `protocol/schema.cddl`
+/// and firmware `scene_store.hpp` (`16 KiB`).
+pub const MAX_SCENE_BYTES: usize = 16_384;
+
+/// Alias for [`MAX_SCENE_BYTES`].
+pub const MAX_SCENE_DOCUMENT_BYTES: usize = MAX_SCENE_BYTES;
 
 /// Maximum allowed 24-bit RGB value (`0x00RRGGBB`).
 pub const MAX_RGB_COLOR: u32 = 0x00FF_FFFF;
 
 /// Maximum tabs permitted in a wire scene document (`protocol/schema.cddl`).
-pub const MAX_TABS_PER_SCENE: usize = 16;
+pub const MAX_TABS_PER_SCENE: usize = 8;
+
+/// Maximum widgets permitted in a single tab (`protocol/schema.cddl`).
+pub const MAX_WIDGETS_PER_TAB: usize = 24;
 
 /// Maximum grid columns permitted in a wire tab (`protocol/schema.cddl`).
 pub const MAX_COLS_PER_TAB: u8 = 16;
@@ -308,7 +315,7 @@ impl SceneDocument {
             return Err(SceneError::Validation("screen dimensions must be >= 1"));
         }
         if self.tabs.is_empty() || self.tabs.len() > MAX_TABS_PER_SCENE {
-            return Err(SceneError::Validation("tab count must be in 1..=16"));
+            return Err(SceneError::Validation("tab count must be in 1..=8"));
         }
 
         let mut tab_ids = HashSet::with_capacity(self.tabs.len());
@@ -390,6 +397,11 @@ fn validate_tab<'a>(
     }
     if !tab_ids.insert(tab.id.as_str()) {
         return Err(SceneError::Validation("duplicate tab id in scene"));
+    }
+    if tab.widgets.len() > MAX_WIDGETS_PER_TAB {
+        return Err(SceneError::Validation(
+            "tab widget count exceeds MAX_WIDGETS_PER_TAB (24)",
+        ));
     }
 
     for w in &tab.widgets {
@@ -832,12 +844,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mismatched_digest() {
+    fn rejects_mismatched_digest_and_enforces_schema_scene_limits() {
         let payload = vec![1u8, 2, 3];
         let bad_digest = [0u8; 32];
         assert_eq!(
             build_scene_transfer_messages(1, &payload, bad_digest),
             Err(SceneError::DigestMismatch)
         );
+
+        // Exceeding MAX_SCENE_BYTES (16384) rejected
+        let huge = vec![0x42u8; MAX_SCENE_BYTES + 1];
+        let huge_digest: [u8; 32] = Sha256::digest(&huge).into();
+        assert_eq!(
+            build_scene_transfer_messages(1, &huge, huge_digest),
+            Err(SceneError::TooLarge {
+                len: MAX_SCENE_BYTES + 1,
+                max: MAX_SCENE_BYTES
+            })
+        );
+
+        // Exceeding MAX_TABS_PER_SCENE (8) rejected
+        let mut too_many_tabs = default_phase1b_scene();
+        for i in 1..=MAX_TABS_PER_SCENE {
+            too_many_tabs.tabs.push(TabDef {
+                id: format!("tab_{i}"),
+                title: format!("Tab {i}"),
+                scope: TabScope::Global,
+                cols: 2,
+                rows: 2,
+                widgets: Vec::new(),
+            });
+        }
+        assert!(matches!(
+            encode_scene_cbor(&too_many_tabs),
+            Err(SceneError::Validation(_))
+        ));
+
+        // Exceeding MAX_WIDGETS_PER_TAB (24) rejected
+        let mut too_many_widgets = default_phase1b_scene();
+        too_many_widgets.tabs[0].cols = 8;
+        too_many_widgets.tabs[0].rows = 4;
+        too_many_widgets.tabs[0].widgets = (0..=MAX_WIDGETS_PER_TAB)
+            .map(|i| make_button(&format!("w_{i}"), "Btn", (i / 8) as u8, (i % 8) as u8, 0))
+            .collect();
+        assert!(matches!(
+            encode_scene_cbor(&too_many_widgets),
+            Err(SceneError::Validation(_))
+        ));
     }
 }

@@ -1,0 +1,1940 @@
+//! Comprehensive adversarial and functional tests for `cyd-lua` (`docs/ARCHITECTURE.md` §6.2 & §6.3).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cyd_agent::{AgentError, Capability};
+use cyd_lua::{
+    BoxFuture, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse, InteractionMeta,
+    LuaErrorCode, LuaHostBridge, LuaHostErr, LuaRuntimeConfig, LuaRuntimeError, LuaSupervisor,
+    StateStoreConfig,
+};
+use tokio::sync::Notify;
+
+// ============================================================================
+// Deterministic Mock Host Bridge
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedHostCall {
+    target_id: String,
+    cmd: HostActionCmd,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedUiPatch {
+    widget_id: String,
+    patch: serde_json::Value,
+}
+
+#[derive(Default)]
+struct MockBridgeState {
+    host_calls: Vec<RecordedHostCall>,
+    ui_patches: Vec<RecordedUiPatch>,
+    toasts: Vec<(String, u32)>,
+    tabs: Vec<String>,
+    layers: Vec<serde_json::Value>,
+    pops: Vec<String>,
+    overlays: Vec<serde_json::Value>,
+    http_calls: Vec<HttpRequestOpts>,
+    /// Per-target simulated delay.
+    target_delays: HashMap<String, Duration>,
+    /// Per-target canned result or error.
+    target_results: HashMap<String, Result<serde_json::Value, LuaHostErr>>,
+    /// Optional HTTP response override.
+    http_response: Option<Result<HttpResponse, LuaHostErr>>,
+}
+
+struct MockLuaHostBridge {
+    inner: Mutex<MockBridgeState>,
+    /// Optional barrier triggered when a host call starts, plus release notify.
+    on_call_started: Option<Arc<Notify>>,
+    release_call: Option<Arc<Notify>>,
+    in_flight: AtomicUsize,
+    max_concurrent: AtomicUsize,
+}
+
+impl MockLuaHostBridge {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(MockBridgeState::default()),
+            on_call_started: None,
+            release_call: None,
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        })
+    }
+
+    fn with_gate() -> (Arc<Self>, Arc<Notify>, Arc<Notify>) {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let bridge = Arc::new(Self {
+            inner: Mutex::new(MockBridgeState::default()),
+            on_call_started: Some(Arc::clone(&started)),
+            release_call: Some(Arc::clone(&release)),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        });
+        (bridge, started, release)
+    }
+
+    fn set_target_delay(&self, target: &str, delay: Duration) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .target_delays
+            .insert(target.to_owned(), delay);
+    }
+
+    fn set_target_result(&self, target: &str, res: Result<serde_json::Value, LuaHostErr>) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .target_results
+            .insert(target.to_owned(), res);
+    }
+
+    fn set_http_response(&self, res: Result<HttpResponse, LuaHostErr>) {
+        self.inner.lock().expect("lock").http_response = Some(res);
+    }
+
+    fn host_calls(&self) -> Vec<RecordedHostCall> {
+        self.inner.lock().expect("lock").host_calls.clone()
+    }
+
+    fn ui_patches(&self) -> Vec<RecordedUiPatch> {
+        self.inner.lock().expect("lock").ui_patches.clone()
+    }
+
+    fn http_calls(&self) -> Vec<HttpRequestOpts> {
+        self.inner.lock().expect("lock").http_calls.clone()
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max_concurrent.load(Ordering::SeqCst)
+    }
+}
+
+impl LuaHostBridge for MockLuaHostBridge {
+    fn host_action<'a>(
+        &'a self,
+        _ctx_meta: &'a InteractionMeta,
+        target_id: &'a str,
+        cmd: HostActionCmd,
+    ) -> BoxFuture<'a, Result<serde_json::Value, LuaHostErr>> {
+        Box::pin(async move {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+
+            let (delay, canned) = {
+                let mut g = self.inner.lock().expect("lock");
+                g.host_calls.push(RecordedHostCall {
+                    target_id: target_id.to_owned(),
+                    cmd: cmd.clone(),
+                });
+                (
+                    g.target_delays.get(target_id).copied(),
+                    g.target_results.get(target_id).cloned(),
+                )
+            };
+
+            if let Some(started) = &self.on_call_started {
+                started.notify_one();
+            }
+            if let Some(release) = &self.release_call {
+                release.notified().await;
+            }
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            if let Some(res) = canned {
+                return res;
+            }
+            Ok(serde_json::json!({ "ok": true, "target": target_id }))
+        })
+    }
+
+    fn ui_patch<'a>(
+        &'a self,
+        widget_id: &'a str,
+        patch_json: serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .ui_patches
+                .push(RecordedUiPatch {
+                    widget_id: widget_id.to_owned(),
+                    patch: patch_json,
+                });
+            Ok(())
+        })
+    }
+
+    fn ui_toast<'a>(
+        &'a self,
+        message: &'a str,
+        duration_ms: u32,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .toasts
+                .push((message.to_owned(), duration_ms));
+            Ok(())
+        })
+    }
+
+    fn ui_switch_tab<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .tabs
+                .push(tab_id.to_owned());
+            Ok(())
+        })
+    }
+
+    fn ui_push_layer(
+        &self,
+        layer_json: serde_json::Value,
+    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner.lock().expect("lock").layers.push(layer_json);
+            Ok(())
+        })
+    }
+
+    fn ui_pop_layer<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .pops
+                .push(tab_id.to_owned());
+            Ok(())
+        })
+    }
+
+    fn ui_push_overlay(
+        &self,
+        overlay_json: serde_json::Value,
+    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner.lock().expect("lock").overlays.push(overlay_json);
+            Ok(())
+        })
+    }
+
+    fn http_request(
+        &self,
+        opts: HttpRequestOpts,
+    ) -> BoxFuture<'_, Result<HttpResponse, LuaHostErr>> {
+        Box::pin(async move {
+            let override_res = {
+                let mut g = self.inner.lock().expect("lock");
+                g.http_calls.push(opts);
+                g.http_response.clone()
+            };
+            if let Some(res) = override_res {
+                return res;
+            }
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: r#"{"ok":true}"#.to_owned(),
+            })
+        })
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("cyd-lua-{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("lib")).expect("create temp scripts/lib dir");
+        Self { path: dir }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+// ============================================================================
+// 1. Allowlist Sandbox, Text-Only `load`, and Canonicalized `require`
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sandbox_blocks_dangerous_globals_binary_load_and_path_escaping_require() {
+    let temp = TempDirGuard::new("sandbox");
+    // Legitimate library inside `<scripts_dir>/lib/helpers.lua`.
+    std::fs::write(
+        temp.path.join("lib").join("helpers.lua"),
+        "return { double = function(x) return x * 2 end }",
+    )
+    .expect("write helper");
+    // Secret file outside `lib/` that must NOT be loadable via `..`.
+    std::fs::write(temp.path.join("escape.lua"), "return 'pwned'").expect("write escape");
+    // Binary bytecode file inside `lib/` that must be rejected.
+    std::fs::write(
+        temp.path.join("lib").join("evil_bin.lua"),
+        b"\x1bLua\x54\x00\x19\x93\r\n\x1a\n",
+    )
+    .expect("write binary lib");
+
+    let logs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = Arc::clone(&logs);
+
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(temp.path.clone());
+    cfg.sandbox.log_sink = Some(Arc::new(move |sid, msg| {
+        logs_clone
+            .lock()
+            .expect("lock")
+            .push((sid.to_owned(), msg.to_owned()));
+    }));
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, bridge).expect("spawn supervisor");
+
+    let script = r#"
+        local helpers = require("helpers")
+
+        return {
+            audit = function(ctx)
+                print("audit-log", 123)
+
+                -- Blocked globals must be nil
+                assert(io == nil, "io must be nil")
+                assert(debug == nil, "debug must be nil")
+                assert(collectgarbage == nil, "collectgarbage must be nil")
+                assert(dofile == nil, "dofile must be nil")
+                assert(loadfile == nil, "loadfile must be nil")
+                assert(package == nil, "package must be nil")
+
+                -- Blocked os.* must be nil, safe os.* must work
+                assert(os.execute == nil, "os.execute must be nil")
+                assert(os.getenv == nil, "os.getenv must be nil")
+                assert(os.exit == nil, "os.exit must be nil")
+                assert(os.remove == nil, "os.remove must be nil")
+                assert(os.rename == nil, "os.rename must be nil")
+                assert(os.tmpname == nil, "os.tmpname must be nil")
+                assert(type(os.time()) == "number", "os.time should work")
+                assert(type(os.clock()) == "number", "os.clock should work")
+                assert(type(os.date("%Y")) == "string", "os.date should work")
+
+                -- string.dump and string metatable tampering must be blocked
+                assert(string.dump == nil, "string.dump must be nil")
+                assert(("abc").dump == nil, "string method dump must be nil")
+                assert(getmetatable("") == "protected", "string metatable must be protected")
+
+                -- Bounded string.rep and string.format
+                local rep_ok = pcall(string.rep, "a", 1000000)
+                assert(not rep_ok, "giant string.rep must fail")
+                local fmt_ok = pcall(string.format, "%999999s", "a")
+                assert(not fmt_ok, "giant string.format must fail")
+
+                -- Text-only load: valid text succeeds, binary chunk & binary modes fail
+                local f_ok, f_err = load("return 20 + 22", "ok", "t")
+                assert(f_ok and f_ok() == 42, "text load must work: " .. tostring(f_err))
+
+                local b1, e1 = load("\x1bLua\x54\x00")
+                assert(b1 == nil and type(e1) == "string", "binary chunk must be rejected")
+
+                local b2, e2 = load("return 1", "x", "b")
+                assert(b2 == nil and type(e2) == "string", "mode 'b' must be rejected")
+
+                local b3, e3 = load("return 1", "x", "bt")
+                assert(b3 == nil and type(e3) == "string", "mode 'bt' must be rejected")
+
+                -- Canonicalized require: escaping paths and binary libs must fail
+                local r1 = pcall(require, "../escape")
+                assert(not r1, "require('../escape') must fail")
+                local r2 = pcall(require, "..\\escape")
+                assert(not r2, "require('..\\escape') must fail")
+                local r3 = pcall(require, "/etc/passwd")
+                assert(not r3, "absolute require must fail")
+                local r4 = pcall(require, "evil_bin")
+                assert(not r4, "binary module in lib/ must fail")
+                local r5 = pcall(require, "helpers\0evil")
+                assert(not r5, "null byte in require must fail")
+
+                return { doubled = helpers.double(21) }
+            end
+        }
+    "#;
+
+    let report = sup
+        .load_or_reload_script("sandbox_test", script)
+        .await
+        .expect("load sandbox test script");
+    assert_eq!(report.generation, 1);
+    assert_eq!(report.dependencies.len(), 1);
+
+    let deps = sup
+        .scripts_depending_on(&temp.path.join("lib").join("helpers.lua"))
+        .await
+        .expect("query dependents");
+    assert_eq!(deps, vec!["sandbox_test".to_owned()]);
+
+    let outcome = sup
+        .invoke_widget_event(
+            "sandbox_test",
+            "audit",
+            InteractionMeta::new("deck-1", "gaming-pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke audit");
+
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.error);
+    assert_eq!(outcome.value, Some(serde_json::json!({ "doubled": 42 })));
+
+    let recorded_logs = logs.lock().expect("lock").clone();
+    assert!(
+        recorded_logs
+            .iter()
+            .any(|(sid, msg)| sid == "sandbox_test" && msg == "audit-log\t123"),
+        "expected redirected print log, got: {recorded_logs:?}"
+    );
+
+    // Direct binary bytecode submission to `load_or_reload_script` must also fail.
+    let bin_err = sup
+        .load_or_reload_script("evil_chunk", "\x1bLua\x54\x00")
+        .await
+        .expect_err("binary script must fail");
+    assert!(matches!(bin_err, LuaRuntimeError::CompileError { .. }));
+
+    sup.shutdown().await;
+}
+
+// ============================================================================
+// 2. Sticky Budget Enforcement Across Coroutines & Nested `pcall`/`xpcall`
+// ============================================================================
+
+#[tokio::test]
+async fn sticky_budget_kills_pcall_and_coroutine_infinite_loops_without_blocking_other_scripts() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_sync_duration = Duration::from_millis(30);
+    cfg.sandbox.max_sync_instructions = 200_000;
+    cfg.sandbox.hook_instruction_interval = 10_000;
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, bridge).expect("spawn supervisor");
+
+    let evil_script = r"
+        return {
+            pcall_spin = function(ctx)
+                while true do
+                    pcall(function()
+                        while true do end
+                    end)
+                end
+            end,
+            xpcall_spin = function(ctx)
+                while true do
+                    xpcall(function()
+                        while true do end
+                    end, function(e)
+                        return e
+                    end)
+                end
+            end,
+            coro_spin = function(ctx)
+                while true do
+                    local co = coroutine.create(function()
+                        while true do end
+                    end)
+                    coroutine.resume(co)
+                end
+            end,
+        }
+    ";
+
+    let good_script = r#"
+        return {
+            ping = function(ctx)
+                return { status = "alive" }
+            end
+        }
+    "#;
+
+    sup.load_or_reload_script("evil", evil_script)
+        .await
+        .expect("load evil");
+    sup.load_or_reload_script("good", good_script)
+        .await
+        .expect("load good");
+
+    for handler in ["pcall_spin", "xpcall_spin", "coro_spin"] {
+        let start = Instant::now();
+        let outcome = sup
+            .invoke_widget_event(
+                "evil",
+                handler,
+                InteractionMeta::new("deck-1", "pc", 1),
+                serde_json::Value::Null,
+            )
+            .await
+            .expect("invoke evil handler");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "handler `{handler}` took too long ({elapsed:?}) to terminate"
+        );
+        let err = outcome
+            .error
+            .expect("runaway handler must return BudgetExceeded error");
+        assert_eq!(
+            err.code,
+            LuaErrorCode::BudgetExceeded,
+            "handler `{handler}` returned wrong error: {err:?}"
+        );
+    }
+
+    // Unrelated script remains immediately responsive after runaway script termination.
+    let good_res = sup
+        .invoke_widget_event(
+            "good",
+            "ping",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("good script must still work");
+    assert_eq!(
+        good_res.value,
+        Some(serde_json::json!({ "status": "alive" }))
+    );
+
+    // Runaway top-level init is also aborted cleanly without poisoning the supervisor.
+    let init_err = sup
+        .load_or_reload_script(
+            "good",
+            "while true do pcall(function() while true do end end) end",
+        )
+        .await
+        .expect_err("runaway init must fail");
+    assert!(
+        matches!(init_err, LuaRuntimeError::BudgetExceeded { .. }),
+        "expected BudgetExceeded, got {init_err:?}"
+    );
+    // Previous working generation of `good` survived!
+    assert_eq!(sup.script_generation("good").await.expect("gen"), Some(1));
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn memory_limit_stops_allocation_bomb_cleanly() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_memory_bytes = 512 * 1024; // 512 KiB strict cap for fast test
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, bridge).expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            oom = function(ctx)
+                local t = {}
+                for i = 1, 1000000 do
+                    t[i] = string.rep("x", 1024)
+                end
+                return #t
+            end
+        }
+    "#;
+    sup.load_or_reload_script("mem_bomb", script)
+        .await
+        .expect("load script");
+
+    let outcome = sup
+        .invoke_widget_event(
+            "mem_bomb",
+            "oom",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke oom");
+    assert!(outcome.error.is_some(), "OOM script must error");
+    assert_eq!(
+        outcome.error.as_ref().expect("err").code,
+        LuaErrorCode::BudgetExceeded
+    );
+
+    sup.shutdown().await;
+}
+
+// ============================================================================
+// 3. Concurrent Async Execution Across Scripts (No Serialization Behind Slow RPC)
+// ============================================================================
+
+#[tokio::test]
+async fn async_host_and_ui_calls_run_concurrently_across_scripts_without_serializing() {
+    let mut cfg = LuaRuntimeConfig::default();
+    // Sync slice budget is 30ms, while slow RPC takes 220ms — proves async wait is NOT
+    // miscounted against sync CPU budget!
+    cfg.sandbox.max_sync_duration = Duration::from_millis(30);
+
+    let bridge = MockLuaHostBridge::new();
+    bridge.set_target_delay("gaming-pc", Duration::from_millis(220));
+    bridge.set_target_delay("work-mac", Duration::from_millis(15));
+    bridge.set_target_result(
+        "work-mac",
+        Ok(serde_json::json!({ "cpu": 42, "host": "work-mac" })),
+    );
+
+    let sup = LuaSupervisor::spawn(cfg, Arc::clone(&bridge) as Arc<dyn LuaHostBridge>)
+        .expect("spawn supervisor");
+
+    let slow_script = r#"
+        deck:on("press", function(ctx)
+            local ok, err = ctx:host("gaming-pc"):hotkey("ctrl+shift+m")
+            if err then return nil, err end
+            local uok, uerr = ctx:ui():patch("btn_mute", { active = true, label = "Muted" })
+            if uerr then return nil, uerr end
+            return { done = "slow" }
+        end)
+    "#;
+
+    let fast_script = r#"
+        deck:on("press", function(ctx)
+            local stats, err = ctx:host("work-mac"):stats()
+            if err then return nil, err end
+            local uok, uerr = ctx:ui():patch("cpu_gauge", { value = stats.cpu })
+            if uerr then return nil, uerr end
+            return { done = "fast", cpu = stats.cpu }
+        end)
+    "#;
+
+    sup.load_or_reload_script("slow_s", slow_script)
+        .await
+        .expect("load slow");
+    sup.load_or_reload_script("fast_s", fast_script)
+        .await
+        .expect("load fast");
+
+    let meta_slow = InteractionMeta::new("deck-1", "gaming-pc", 5);
+    let meta_fast = InteractionMeta::new("deck-1", "work-mac", 5);
+
+    let start = Instant::now();
+    let slow_fut = async {
+        let res = sup
+            .invoke_widget_event("slow_s", "press", meta_slow, serde_json::Value::Null)
+            .await;
+        (res, start.elapsed())
+    };
+    let fast_fut = async {
+        // Start slightly after slow_fut so slow_fut definitely enters its RPC first.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let res = sup
+            .invoke_widget_event("fast_s", "press", meta_fast, serde_json::Value::Null)
+            .await;
+        (res, start.elapsed())
+    };
+
+    let ((slow_res, slow_done_at), (fast_res, fast_done_at)) = tokio::join!(slow_fut, fast_fut);
+
+    let slow_outcome = slow_res.expect("slow invoke");
+    let fast_outcome = fast_res.expect("fast invoke");
+
+    assert!(slow_outcome.is_ok(), "slow err: {:?}", slow_outcome.error);
+    assert!(fast_outcome.is_ok(), "fast err: {:?}", fast_outcome.error);
+    assert_eq!(
+        slow_outcome.value,
+        Some(serde_json::json!({ "done": "slow" }))
+    );
+    assert_eq!(
+        fast_outcome.value,
+        Some(serde_json::json!({ "done": "fast", "cpu": 42 }))
+    );
+
+    // Fast script MUST finish well before the 220ms slow script completes!
+    assert!(
+        fast_done_at + Duration::from_millis(50) < slow_done_at,
+        "fast script ({fast_done_at:?}) serialized behind slow script ({slow_done_at:?})!"
+    );
+
+    let calls = bridge.host_calls();
+    assert!(calls.iter().any(|c| {
+        c.target_id == "gaming-pc"
+            && c.cmd
+                == HostActionCmd::Hotkey {
+                    key: "m".to_owned(),
+                    mods: vec!["ctrl".to_owned(), "shift".to_owned()],
+                }
+    }));
+
+    let patches = bridge.ui_patches();
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.widget_id == "btn_mute" && p.patch["active"] == serde_json::json!(true))
+    );
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.widget_id == "cpu_gauge" && p.patch["value"] == serde_json::json!(42))
+    );
+
+    sup.shutdown().await;
+}
+
+// ============================================================================
+// 4. Transactional Hot-Reload, Staging Guard, State Persistence & Stale Drop
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn transactional_hot_reload_preserves_state_and_cancels_obsolete_inflight_rpc() {
+    let (bridge, rpc_started, rpc_release) = MockLuaHostBridge::with_gate();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    // 1. Load Generation 1.
+    let gen1 = r#"
+        deck:on("seed", function(ctx)
+            local ver, err = ctx:state():set("counter", 41)
+            if err then return nil, err end
+            return { version = ver }
+        end)
+
+        deck:on("slow_mutate", function(ctx)
+            local res, err = ctx:host("gaming-pc"):stats()
+            if err then return nil, err end
+            -- Must NEVER execute after gen 2 supersedes gen 1!
+            ctx:state():set("stale_write", "corrupted")
+            ctx:ui():patch("stale_widget", { text = "bad" })
+            return res
+        end)
+    "#;
+    let r1 = sup
+        .load_or_reload_script("counter_script", gen1)
+        .await
+        .expect("load gen 1");
+    assert_eq!(r1.generation, 1);
+
+    // Seed Rust-owned `deck.state` via gen 1.
+    let seed_out = sup
+        .invoke_widget_event(
+            "counter_script",
+            "seed",
+            InteractionMeta::new("deck-1", "gaming-pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("seed");
+    assert!(seed_out.is_ok());
+
+    // 2. Broken syntax reload -> fails with structured line number, keeps gen 1 live!
+    let syntax_err = sup
+        .load_or_reload_script("counter_script", "local x = 1\nlocal y = (\n")
+        .await
+        .expect_err("syntax error must fail");
+    match syntax_err {
+        LuaRuntimeError::CompileError { line, .. } => {
+            assert!(line.is_some(), "compile error should include line number");
+        }
+        other => panic!("expected CompileError, got {other:?}"),
+    }
+    assert_eq!(
+        sup.script_generation("counter_script").await.expect("gen"),
+        Some(1)
+    );
+
+    // 3. Staging side-effect reload (`ctx:host()` / `ctx:ui()` during top-level init) -> fails,
+    //    emits zero side effects, keeps gen 1 live!
+    let staging_host_err = sup
+        .load_or_reload_script("counter_script", "ctx:host('gaming-pc'):stats()\nreturn {}")
+        .await
+        .expect_err("ctx:host during init must fail");
+    assert!(matches!(
+        staging_host_err,
+        LuaRuntimeError::InitError { .. }
+    ));
+
+    let staging_ui_err = sup
+        .load_or_reload_script(
+            "counter_script",
+            "ctx:ui():patch('w', { text = 'x' })\nreturn {}",
+        )
+        .await
+        .expect_err("ctx:ui during init must fail");
+    assert!(matches!(staging_ui_err, LuaRuntimeError::InitError { .. }));
+    assert!(bridge.ui_patches().is_empty());
+
+    // 4. Start an in-flight RPC on gen 1 and wait until the mock bridge receives it,
+    //    then hot-reload gen 2 while gen 1's RPC is still in-flight!
+    let gen2 = r#"
+        deck:on("read_and_inc", function(ctx)
+            local cur = deck.state:get("counter") or 0
+            local next_val = cur + 1
+            local ver, err = deck.state:set("counter", next_val)
+            if err then return nil, err end
+            return { counter = next_val, version = ver }
+        end)
+    "#;
+
+    let (inflight_res, reload_res) = tokio::join!(
+        sup.invoke_widget_event(
+            "counter_script",
+            "slow_mutate",
+            InteractionMeta::new("deck-1", "gaming-pc", 1),
+            serde_json::Value::Null,
+        ),
+        async {
+            rpc_started.notified().await;
+            let report = sup
+                .load_or_reload_script("counter_script", gen2)
+                .await
+                .expect("hot reload gen 2");
+            // Release the mock bridge RPC AFTER gen 2 has been published!
+            rpc_release.notify_waiters();
+            report
+        }
+    );
+
+    assert!(reload_res.generation > 1);
+
+    // Gen 1's in-flight invocation MUST have been cancelled cleanly.
+    let inflight_outcome = inflight_res.expect("inflight returns outcome");
+    assert_eq!(
+        inflight_outcome.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::Cancelled)
+    );
+
+    // Give any stray work a brief moment to settle, then verify ZERO stale UI/state mutations!
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        bridge.ui_patches().is_empty(),
+        "superseded generation must not emit UI patches!"
+    );
+    assert!(
+        sup.state_store()
+            .get("counter_script", "stale_write")
+            .is_none(),
+        "superseded generation must not mutate StateStore!"
+    );
+
+    // Gen 2 reads `counter == 41` preserved across VM reload and increments to `42`.
+    let g2_out = sup
+        .invoke_widget_event(
+            "counter_script",
+            "read_and_inc",
+            InteractionMeta::new("deck-1", "gaming-pc", 2),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke gen 2");
+    assert!(g2_out.is_ok(), "gen 2 error: {:?}", g2_out.error);
+    assert_eq!(
+        g2_out.value,
+        Some(serde_json::json!({ "counter": 42, "version": 2 }))
+    );
+
+    sup.shutdown().await;
+}
+
+// ============================================================================
+// 5. Concurrency Policies (`DropIfRunning`, `ReplacePending`, `QueueOne`, `Bounded`)
+// ============================================================================
+
+#[tokio::test]
+async fn concurrency_policy_drop_if_running_prevents_event_and_timer_pileup() {
+    let (bridge, rpc_started, rpc_release) = MockLuaHostBridge::with_gate();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        deck:on("slow_btn", { concurrency = "drop_if_running" }, function(ctx)
+            local res, err = ctx:host("pc"):stats()
+            if err then return nil, err end
+            return { ok = true }
+        end)
+    "#;
+    sup.load_or_reload_script("policy_test", script)
+        .await
+        .expect("load script");
+
+    let meta1 = InteractionMeta::new("deck-1", "pc", 1);
+    let meta2 = InteractionMeta::new("deck-1", "pc", 1);
+
+    let (first_res, second_res) = tokio::join!(
+        sup.invoke_widget_event("policy_test", "slow_btn", meta1, serde_json::Value::Null),
+        async {
+            rpc_started.notified().await;
+            let dropped = sup
+                .invoke_widget_event("policy_test", "slow_btn", meta2, serde_json::Value::Null)
+                .await;
+            rpc_release.notify_waiters();
+            dropped
+        }
+    );
+
+    assert!(first_res.expect("first invoke").is_ok());
+    assert!(
+        matches!(second_res, Err(LuaRuntimeError::DroppedByPolicy { .. })),
+        "second concurrent call must be DroppedByPolicy, got: {second_res:?}"
+    );
+    assert_eq!(bridge.max_concurrent(), 1);
+
+    // After first finishes, a third invocation succeeds cleanly.
+    let bridge2 = MockLuaHostBridge::new();
+    bridge2.set_target_delay("pc", Duration::from_millis(120));
+    let cfg2 = LuaRuntimeConfig {
+        min_timer_interval_ms: 20,
+        ..LuaRuntimeConfig::default()
+    };
+    let sup2 = LuaSupervisor::spawn(cfg2, Arc::clone(&bridge2) as Arc<dyn LuaHostBridge>)
+        .expect("spawn timer supervisor");
+
+    // Periodic timer firing every 25ms whose handler takes 120ms: default `DropIfRunning`
+    // must guarantee `max_concurrent() == 1` (zero timer pile-up!).
+    let timer_script = r#"
+        deck:every(25, { name = "poll_stats", concurrency = "drop_if_running" }, function(ctx)
+            ctx:host("pc"):stats()
+        end)
+    "#;
+    sup2.load_or_reload_script("timer_s", timer_script)
+        .await
+        .expect("load timer script");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        bridge2.max_concurrent(),
+        1,
+        "timer with DropIfRunning must never overlap!"
+    );
+    assert!(
+        !bridge2.host_calls().is_empty(),
+        "timer should have fired at least once"
+    );
+
+    sup.shutdown().await;
+    sup2.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrency_policy_replace_pending_and_queue_one_behave_deterministically() {
+    let bridge = MockLuaHostBridge::new();
+    bridge.set_target_delay("pc", Duration::from_millis(60));
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        deck:on("replace_h", { concurrency = "replace_pending" }, function(ctx, args)
+            ctx:host("pc"):stats()
+            return { seq = args.seq }
+        end)
+
+        deck:on("queue_h", { concurrency = "queue_one" }, function(ctx, args)
+            ctx:host("pc"):stats()
+            return { seq = args.seq }
+        end)
+    "#;
+    sup.load_or_reload_script("q_test", script)
+        .await
+        .expect("load script");
+
+    // ReplacePending: 1 runs, 2 enters pending, 3 replaces 2 (so 2 is dropped, 1 and 3 succeed).
+    let (r1, r2, r3) = tokio::join!(
+        sup.invoke_widget_event(
+            "q_test",
+            "replace_h",
+            InteractionMeta::new("d", "pc", 1),
+            serde_json::json!({ "seq": 1 }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sup.invoke_widget_event(
+                "q_test",
+                "replace_h",
+                InteractionMeta::new("d", "pc", 1),
+                serde_json::json!({ "seq": 2 }),
+            )
+            .await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sup.invoke_widget_event(
+                "q_test",
+                "replace_h",
+                InteractionMeta::new("d", "pc", 1),
+                serde_json::json!({ "seq": 3 }),
+            )
+            .await
+        }
+    );
+    assert_eq!(r1.expect("r1").value, Some(serde_json::json!({ "seq": 1 })));
+    assert!(matches!(r2, Err(LuaRuntimeError::DroppedByPolicy { .. })));
+    assert_eq!(r3.expect("r3").value, Some(serde_json::json!({ "seq": 3 })));
+
+    // QueueOne: 1 runs, 2 queues, 3 is dropped.
+    let (q1, q2, q3) = tokio::join!(
+        sup.invoke_widget_event(
+            "q_test",
+            "queue_h",
+            InteractionMeta::new("d", "pc", 1),
+            serde_json::json!({ "seq": 1 }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sup.invoke_widget_event(
+                "q_test",
+                "queue_h",
+                InteractionMeta::new("d", "pc", 1),
+                serde_json::json!({ "seq": 2 }),
+            )
+            .await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sup.invoke_widget_event(
+                "q_test",
+                "queue_h",
+                InteractionMeta::new("d", "pc", 1),
+                serde_json::json!({ "seq": 3 }),
+            )
+            .await
+        }
+    );
+    assert_eq!(q1.expect("q1").value, Some(serde_json::json!({ "seq": 1 })));
+    assert_eq!(q2.expect("q2").value, Some(serde_json::json!({ "seq": 2 })));
+    assert!(matches!(q3, Err(LuaRuntimeError::DroppedByPolicy { .. })));
+
+    sup.shutdown().await;
+}
+
+// ============================================================================
+// 6. Uniform `(nil, err)` Taxonomy, HTTP SSRF, Cyclic State, and Rate Limits
+// ============================================================================
+
+#[tokio::test]
+async fn uniform_nil_err_taxonomy_for_host_offline_and_permission_denied() {
+    let bridge = MockLuaHostBridge::new();
+    bridge.set_target_result("offline-pc", Err(LuaHostErr::from(AgentError::HostOffline)));
+    bridge.set_target_result(
+        "locked-pc",
+        Err(LuaHostErr::from(AgentError::PermissionDenied {
+            capability: Capability::ArbitraryKeyboard,
+            reason: "disabled by local policy".to_owned(),
+        })),
+    );
+
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            try_offline = function(ctx)
+                local res, err = ctx:host("offline-pc"):stats()
+                assert(res == nil, "result must be nil on error")
+                assert(type(err) == "table" and err.code == "host_offline", "expected host_offline")
+                return res, err
+            end,
+            try_denied = function(ctx)
+                local res, err = ctx:host("locked-pc"):hotkey("ctrl+alt+del")
+                assert(res == nil, "result must be nil on error")
+                assert(type(err) == "table" and err.code == "permission_denied", "expected permission_denied")
+                return res, err
+            end,
+        }
+    "#;
+
+    sup.load_or_reload_script("err_test", script)
+        .await
+        .expect("load script");
+
+    let off = sup
+        .invoke_widget_event(
+            "err_test",
+            "try_offline",
+            InteractionMeta::new("deck-1", "offline-pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke offline");
+    assert!(off.value.is_none());
+    assert_eq!(
+        off.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::HostOffline)
+    );
+
+    let denied = sup
+        .invoke_widget_event(
+            "err_test",
+            "try_denied",
+            InteractionMeta::new("deck-1", "locked-pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke denied");
+    assert!(denied.value.is_none());
+    assert_eq!(
+        denied.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::PermissionDenied)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_ssrf_and_response_size_and_state_bounds_and_patch_rate_limit() {
+    let cfg = LuaRuntimeConfig {
+        http_policy: HttpPolicy {
+            allow_private_networks: false,
+            max_response_bytes: 32,
+            ..HttpPolicy::default()
+        },
+        state_config: StateStoreConfig {
+            max_entries_per_scope: 2,
+            max_value_bytes: 64,
+            ..StateStoreConfig::default()
+        },
+        max_ui_patches_per_sec: 3,
+        ..LuaRuntimeConfig::default()
+    };
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, Arc::clone(&bridge) as Arc<dyn LuaHostBridge>)
+        .expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            test_security = function(ctx)
+                -- SSRF targets must be rejected before reaching the bridge
+                local r1, e1 = ctx:http():get("http://127.0.0.1:4170/api/v1/secrets")
+                assert(r1 == nil and e1.code == "permission_denied", "loopback must be blocked")
+
+                local r2, e2 = ctx:http():get("http://169.254.169.254/latest/meta-data/")
+                assert(r2 == nil and e2.code == "permission_denied", "metadata IP must be blocked")
+
+                local r3, e3 = ctx:http():get("http://[::ffff:127.0.0.1]/admin")
+                assert(r3 == nil and e3.code == "permission_denied", "IPv4-mapped loopback must be blocked")
+
+                local r4, e4 = ctx:http():get("file:///etc/passwd")
+                assert(r4 == nil and e4.code == "permission_denied", "file:// scheme must be blocked")
+
+                -- Public URL works when response fits limit
+                local ok_resp, ok_err = ctx:http():get("https://api.example.com/status")
+                assert(ok_resp and ok_resp.status == 200 and ok_err == nil, "public GET should work")
+
+                -- Cyclic table rejected safely (no stack overflow)
+                local cyc = {}
+                cyc.self = cyc
+                local _, cyc_err = ctx:state():set("bad", cyc)
+                assert(cyc_err and cyc_err.code == "script_error", "cyclic table must fail cleanly")
+
+                -- StateStore max_entries_per_scope = 2 and max_value_bytes = 64
+                assert(ctx:state():set("k1", "v1"))
+                assert(ctx:state():set("k2", "v2"))
+                local _, cap_err = ctx:state():set("k3", "v3")
+                assert(cap_err and cap_err.code == "budget_exceeded", "max entries must be enforced")
+
+                local _, big_err = ctx:state():set("k1", string.rep("A", 128))
+                assert(big_err and big_err.code == "budget_exceeded", "max value bytes must be enforced")
+
+                -- UI patch rate limit (3/sec): 4th patch must return budget_exceeded
+                assert(ctx:ui():patch("w1", { text = "1" }))
+                assert(ctx:ui():patch("w1", { text = "2" }))
+                assert(ctx:ui():patch("w1", { text = "3" }))
+                local p4, p4_err = ctx:ui():patch("w1", { text = "4" })
+                assert(p4 == nil and p4_err.code == "budget_exceeded", "UI patch rate limit must trigger")
+
+                return { passed = true }
+            end
+        }
+    "#;
+
+    sup.load_or_reload_script("sec", script)
+        .await
+        .expect("load sec");
+
+    let out = sup
+        .invoke_widget_event(
+            "sec",
+            "test_security",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke sec");
+    assert!(out.is_ok(), "security test failed: {:?}", out.error);
+    assert_eq!(out.value, Some(serde_json::json!({ "passed": true })));
+    // Only the 1 legitimate public HTTP request should have reached the bridge!
+    assert_eq!(bridge.http_calls().len(), 1);
+
+    // Oversized HTTP response body from bridge is rejected with `budget_exceeded`.
+    bridge.set_http_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: "x".repeat(128),
+    }));
+    sup.load_or_reload_script(
+        "big_http",
+        r#"return { go = function(ctx) return ctx:http():get("https://api.example.com/big") end }"#,
+    )
+    .await
+    .expect("load big_http");
+
+    let big_out = sup
+        .invoke_widget_event(
+            "big_http",
+            "go",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke big_http");
+    assert_eq!(
+        big_out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::BudgetExceeded)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn async_timeout_cancels_hung_handler() {
+    let cfg = LuaRuntimeConfig {
+        async_timeout: Duration::from_millis(80),
+        ..LuaRuntimeConfig::default()
+    };
+
+    let bridge = MockLuaHostBridge::new();
+    bridge.set_target_delay("slow-pc", Duration::from_secs(5));
+
+    let sup = LuaSupervisor::spawn(cfg, Arc::clone(&bridge) as Arc<dyn LuaHostBridge>)
+        .expect("spawn supervisor");
+
+    sup.load_or_reload_script(
+        "hang",
+        r#"return { run = function(ctx) return ctx:host("slow-pc"):stats() end }"#,
+    )
+    .await
+    .expect("load hang");
+
+    let start = Instant::now();
+    let out = sup
+        .invoke_widget_event(
+            "hang",
+            "run",
+            InteractionMeta::new("deck-1", "slow-pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke hang");
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::Timeout)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn pcall_preserves_async_yieldability_and_full_ui_host_api_works() {
+    let bridge = MockLuaHostBridge::new();
+    bridge.set_target_delay("gaming-pc", Duration::from_millis(10));
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        deck:on("full_api", { concurrency = { bounded = 2 } }, function(ctx, args)
+            -- Verify pcall can yield across async host RPC!
+            local pcall_ok, stats, err = pcall(function()
+                return ctx:host("active"):stats()
+            end)
+            assert(pcall_ok, "pcall must yield cleanly across async host call")
+            assert(err == nil and stats.target == "gaming-pc", "active target must resolve from ctx meta")
+
+            assert(ctx:host("gaming-pc"):type("hello"))
+            assert(ctx:host("gaming-pc"):launch("obs"))
+            assert(ctx:host("gaming-pc"):media("play_pause"))
+            assert(ctx:host("gaming-pc"):volume_set(0.75, "master"))
+            assert(ctx:host("gaming-pc"):audio_outputs())
+
+            local bad_vol, vol_err = ctx:host("gaming-pc"):volume_set(1.5)
+            assert(bad_vol == nil and vol_err.code == "script_error")
+
+            assert(ctx:ui():toast("Saved!", 1500))
+            assert(ctx:ui():switch_tab("media"))
+            assert(ctx:ui():push_layer({ id = "folder_1", title = "Audio" }))
+            assert(ctx:ui():pop_layer("media"))
+            assert(ctx:ui():push_overlay({ id = "modal_1", kind = "sheet" }))
+
+            local meta = ctx:meta()
+            assert(meta.deck_id == "deck-42" and meta.scene_revision == 9)
+            return { arg = args.n, active = meta.active_target_id }
+        end)
+    "#;
+
+    sup.load_or_reload_script("full", script)
+        .await
+        .expect("load full");
+
+    let out = sup
+        .invoke_widget_event(
+            "full",
+            "full_api",
+            InteractionMeta::new("deck-42", "gaming-pc", 9),
+            serde_json::json!({ "n": 7 }),
+        )
+        .await
+        .expect("invoke full_api");
+    assert!(out.is_ok(), "unexpected error: {:?}", out.error);
+    assert_eq!(
+        out.value,
+        Some(serde_json::json!({ "arg": 7, "active": "gaming-pc" }))
+    );
+
+    // Bounded(2): 2 concurrent calls run while a 3rd is dropped.
+    let (gate_bridge, started, release) = MockLuaHostBridge::with_gate();
+    let sup2 = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&gate_bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn sup2");
+    sup2.load_or_reload_script(
+        "bounded",
+        r#"
+            deck:on("go", { concurrency = { bounded = 2 } }, function(ctx)
+                ctx:host("pc"):stats()
+                return true
+            end)
+        "#,
+    )
+    .await
+    .expect("load bounded");
+
+    let (b1, b2, b3) = tokio::join!(
+        sup2.invoke_widget_event(
+            "bounded",
+            "go",
+            InteractionMeta::new("d", "pc", 1),
+            serde_json::Value::Null,
+        ),
+        sup2.invoke_widget_event(
+            "bounded",
+            "go",
+            InteractionMeta::new("d", "pc", 1),
+            serde_json::Value::Null,
+        ),
+        async {
+            started.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let third = sup2
+                .invoke_widget_event(
+                    "bounded",
+                    "go",
+                    InteractionMeta::new("d", "pc", 1),
+                    serde_json::Value::Null,
+                )
+                .await;
+            release.notify_waiters();
+            third
+        }
+    );
+    assert!(b1.expect("b1").is_ok());
+    assert!(b2.expect("b2").is_ok());
+    assert!(matches!(b3, Err(LuaRuntimeError::DroppedByPolicy { .. })));
+
+    // Unload removes script and makes subsequent invokes fail with ScriptNotFound.
+    assert!(sup2.unload_script("bounded").await.expect("unload"));
+    assert!(!sup2.unload_script("bounded").await.expect("unload twice"));
+    let missing = sup2
+        .invoke_widget_event(
+            "bounded",
+            "go",
+            InteractionMeta::new("d", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await;
+    assert!(matches!(
+        missing,
+        Err(LuaRuntimeError::ScriptNotFound { .. })
+    ));
+
+    sup.shutdown().await;
+    sup2.shutdown().await;
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn http_policy_ssrf_and_allowlist_edge_cases() {
+    use std::net::IpAddr;
+
+    let policy = HttpPolicy::default();
+
+    let blocked_urls = [
+        "http://localhost/api",
+        "http://sub.localhost/api",
+        "http://127.0.0.1/api",
+        "http://127.1:4170/",
+        "http://0177.0.0.1/",
+        "http://0x7f.0.0.1/",
+        "http://127.0.0.1\\foo",
+        "http://10.0.0.1/api",
+        "http://172.16.0.5/api",
+        "http://192.168.1.1/api",
+        "http://192.0.0.1/api",
+        "http://198.18.0.1/api",
+        "http://240.0.0.1/api",
+        "http://100.64.0.1/api",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]/api",
+        "http://[::1%25lo0]/",
+        "http://[fe80::1]/api",
+        "http://[fec0::1]/api",
+        "http://[fc00::1]/api",
+        "http://[::ffff:127.0.0.1]/api",
+        "http://[::ffff:8.8.8.8]/api",
+        "http://[64:ff9b::8.8.8.8]/api",
+        "http://[2002:0808:0808::1]/api",
+        "http://[2001:0000:4136:e378::1]/api",
+        "http://[2001:db8::1]/api",
+        "http://2130706433/api",
+        "http://0x7f000001/api",
+        "https://user:pass@example.com/api",
+        "gopher://example.com/",
+    ];
+    for url in blocked_urls {
+        let res = policy.validate_request(HttpRequestOpts {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: None,
+            max_response_bytes: None,
+            follow_redirects: false,
+        });
+        assert!(
+            res.is_err(),
+            "URL `{url}` should have been blocked by SSRF policy"
+        );
+    }
+
+    // Redirects are blocked by default.
+    assert!(
+        policy
+            .validate_request(HttpRequestOpts {
+                method: "GET".to_owned(),
+                url: "https://api.example.com/status".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+                max_response_bytes: None,
+                follow_redirects: true,
+            })
+            .is_err()
+    );
+
+    // DNS-resolved IP validation (`validate_ip`) blocks NAT64, 6to4, Teredo, IPv4-compat/mapped, etc.
+    let blocked_ips = [
+        "127.0.0.1",
+        "10.0.0.1",
+        "192.0.0.1",
+        "198.18.0.1",
+        "240.0.0.1",
+        "::1",
+        "::127.0.0.1",
+        "::8.8.8.8",
+        "::ffff:8.8.8.8",
+        "64:ff9b::8.8.8.8",
+        "64:ff9b:1::1",
+        "2002:0808:0808::1",
+        "2001:0000:4136:e378::1",
+        "2001:db8::1",
+        "fec0::1",
+        "fe80::1",
+        "fc00::1",
+    ];
+    for ip_str in blocked_ips {
+        let ip: IpAddr = ip_str.parse().expect("valid IP literal");
+        assert!(
+            policy.validate_ip(ip).is_err(),
+            "IP `{ip_str}` must be blocked by validate_ip"
+        );
+    }
+
+    // Real public IPs pass `validate_ip`.
+    for ok_ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        let ip: IpAddr = ok_ip.parse().expect("valid IP literal");
+        assert!(
+            policy.validate_ip(ip).is_ok(),
+            "public IP `{ok_ip}` should be allowed"
+        );
+    }
+
+    // Explicit host allowlist permits a specific local Home Assistant instance while blocking others.
+    let ha_policy = HttpPolicy {
+        allow_private_networks: false,
+        allowed_hosts: vec!["192.168.1.50".to_owned()],
+        ..HttpPolicy::default()
+    };
+    assert!(
+        ha_policy
+            .validate_request(HttpRequestOpts {
+                method: "GET".to_owned(),
+                url: "http://192.168.1.50:8123/api/states".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+                max_response_bytes: None,
+                follow_redirects: false,
+            })
+            .is_ok()
+    );
+    assert!(
+        ha_policy
+            .validate_request(HttpRequestOpts {
+                method: "GET".to_owned(),
+                url: "https://example.com/".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+                max_response_bytes: None,
+                follow_redirects: false,
+            })
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn adversarial_gc_metamethod_table_redos_dag_and_ui_bounds_regressions() {
+    let logs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = Arc::clone(&logs);
+
+    let mut cfg = LuaRuntimeConfig {
+        max_ui_patches_per_sec: 4,
+        ..LuaRuntimeConfig::default()
+    };
+    cfg.sandbox.max_sync_duration = Duration::from_millis(30);
+    cfg.sandbox.max_sync_instructions = 200_000;
+    cfg.sandbox.log_sink = Some(Arc::new(move |sid, msg| {
+        logs_clone
+            .lock()
+            .expect("lock")
+            .push((sid.to_owned(), msg.to_owned()));
+    }));
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, bridge).expect("spawn supervisor");
+
+    // 1. Returned handler spec with malicious `__index` must NOT execute `__index` (uses `raw_get`).
+    let index_trap_init = r"
+        local spec = setmetatable({}, {
+            __index = function()
+                while true do end
+            end
+        })
+        return { evil = spec }
+    ";
+    let start = Instant::now();
+    let init_err = sup
+        .load_or_reload_script("index_trap", index_trap_init)
+        .await
+        .expect_err("missing raw handler key must fail immediately");
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "raw_get must not execute __index spin"
+    );
+    assert!(matches!(init_err, LuaRuntimeError::InitError { .. }));
+
+    // 2. Excessively large `Bounded(1000)` concurrency is rejected cleanly during init.
+    let bounded_err = sup
+        .load_or_reload_script(
+            "too_bounded",
+            r#"deck:on("go", { concurrency = { bounded = 1000 } }, function() end)"#,
+        )
+        .await
+        .expect_err("Bounded(1000) must exceed MAX_HANDLER_CONCURRENCY");
+    assert!(matches!(bounded_err, LuaRuntimeError::InitError { .. }));
+
+    // 3. Adversarial handler checks: __gc, table.move/insert/remove, ReDoS, string.pack, DAG, UI limits, print.
+    let script = r#"
+        return {
+            gc_and_stdlib = function(ctx)
+                -- [P0-1] __gc finalizers forbidden
+                local gc_ok = pcall(setmetatable, {}, { __gc = function() while true do end end })
+                assert(not gc_ok, "setmetatable with __gc must be rejected")
+
+                -- [P0-2] table.move 10^12 span rejected immediately
+                local move_ok = pcall(table.move, {}, 1, 1000000000000, 1)
+                assert(not move_ok, "table.move with huge span must be rejected")
+
+                -- [P0-2] table.insert / table.remove ignore custom __len = 10^12
+                local fake_len = setmetatable({ "a", "b" }, { __len = function() return 1000000000000 end })
+                table.insert(fake_len, "c")
+                assert(rawlen(fake_len) == 3 and fake_len[3] == "c", "table.insert must use raw_len")
+                local popped = table.remove(fake_len)
+                assert(popped == "c" and rawlen(fake_len) == 2, "table.remove must use raw_len")
+
+                -- [P0-2] table.concat huge span rejected
+                local cat_ok = pcall(table.concat, {}, "", 1, 1000000000000)
+                assert(not cat_ok, "table.concat huge span must be rejected")
+
+                -- [P0-2] ReDoS patterns (>4 quantifiers, adjacent quantifiers, oversized subject) rejected
+                local redos1 = pcall(string.find, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "a*a*a*a*a*c")
+                assert(not redos1, "ReDoS pattern with >4 quantifiers must be rejected")
+                local redos2 = pcall(string.match, "aaaa", "a**b")
+                assert(not redos2, "adjacent quantifiers must be rejected")
+                local redos3 = pcall(string.find, string.rep("a", 9000), "a+b")
+                assert(not redos3, "non-plain subject > 8192B must be rejected")
+                -- Plain find still works on large subjects
+                local ps = string.find(string.rep("a", 9000) .. "needle", "needle", 1, true)
+                assert(ps == 9001, "plain string.find should succeed")
+
+                -- [P0-2] string.pack huge specifier rejected
+                local pack_ok = pcall(string.pack, "c99999999", "a")
+                assert(not pack_ok, "giant string.pack must be rejected")
+
+                -- [P1-7] UI limits across toast, switch_tab, push_layer
+                local t_ok, t_err = ctx:ui():toast(string.rep("x", 200))
+                assert(t_ok == nil and t_err.code == "script_error", "oversized toast must fail")
+                local tab_ok, tab_err = ctx:ui():switch_tab(string.rep("t", 100))
+                assert(tab_ok == nil and tab_err.code == "script_error", "oversized tab_id must fail")
+                local lay_ok, lay_err = ctx:ui():push_layer({ big = string.rep("z", 20000) })
+                assert(lay_ok == nil and lay_err.code == "budget_exceeded", "oversized layer must fail")
+
+                -- [P1-8] Multibyte UTF-8 truncation respects byte cap (4096 bytes)
+                print(string.rep("🚀", 2000))
+
+                return { ok = true }
+            end,
+
+            -- [P0-1] Returned error table with __index spin must NOT execute __index
+            evil_err_table = function(ctx)
+                local e = setmetatable({}, {
+                    __index = function()
+                        while true do end
+                    end
+                })
+                return nil, e
+            end,
+
+            -- [P0-3] 30-level shared DAG (2^30 leaves) must fail fast via JsonBudget
+            dag_bomb = function(ctx)
+                local t = { 1 }
+                for _ = 1, 30 do
+                    t = { t, t }
+                end
+                return t
+            end,
+
+            -- [P1-8] print() must propagate BudgetExceeded from __tostring instead of swallowing
+            print_spin = function(ctx)
+                local obj = setmetatable({}, {
+                    __tostring = function()
+                        while true do end
+                    end
+                })
+                print(obj)
+                return { unreachable = true }
+            end,
+        }
+    "#;
+
+    sup.load_or_reload_script("adv", script)
+        .await
+        .expect("load adv");
+
+    let stdlib_out = sup
+        .invoke_widget_event(
+            "adv",
+            "gc_and_stdlib",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke gc_and_stdlib");
+    assert!(
+        stdlib_out.is_ok(),
+        "gc_and_stdlib failed: {:?}",
+        stdlib_out.error
+    );
+
+    // Verify UTF-8 print truncation stayed within 4096 + 3 ("...") bytes!
+    {
+        let recorded = logs.lock().expect("lock");
+        let emoji_log = recorded
+            .iter()
+            .find(|(sid, _)| sid == "adv")
+            .expect("expected print log");
+        assert!(
+            emoji_log.1.len() <= 4096 + 3,
+            "multibyte print log exceeded byte cap: {} bytes",
+            emoji_log.1.len()
+        );
+    }
+
+    // Evil error table with __index trap must return immediately without running __index.
+    let err_start = Instant::now();
+    let err_out = sup
+        .invoke_widget_event(
+            "adv",
+            "evil_err_table",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke evil_err_table");
+    assert!(err_start.elapsed() < Duration::from_millis(200));
+    assert!(err_out.is_ok());
+    assert!(err_out.value.is_none());
+
+    // 30-level shared DAG must fail fast with ScriptError (JsonBudget exceeded), no OOM!
+    let dag_start = Instant::now();
+    let dag_out = sup
+        .invoke_widget_event(
+            "adv",
+            "dag_bomb",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke dag_bomb");
+    assert!(dag_start.elapsed() < Duration::from_millis(200));
+    assert_eq!(
+        dag_out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::ScriptError)
+    );
+
+    // print() with spinning __tostring must propagate BudgetExceeded (not swallow into "<unprintable>").
+    let print_out = sup
+        .invoke_widget_event(
+            "adv",
+            "print_spin",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke print_spin");
+    assert_eq!(
+        print_out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::BudgetExceeded)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn memory_error_inside_coroutine_resume_never_disarms_parent_hook() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_memory_bytes = 512 * 1024;
+    cfg.sandbox.max_sync_duration = Duration::from_millis(30);
+    cfg.sandbox.max_sync_instructions = 200_000;
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, bridge).expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            disarm_attempt = function(ctx)
+                -- Trigger MemoryError inside a child coroutine, catch it via pcall,
+                -- then attempt an infinite loop in the parent coroutine!
+                pcall(function()
+                    local co = coroutine.create(function()
+                        local t = {}
+                        for i = 1, 100000 do
+                            t[i] = string.rep("x", 1024)
+                        end
+                    end)
+                    coroutine.resume(co)
+                end)
+                -- Parent hook MUST still be armed via `<close>` guard!
+                while true do end
+            end
+        }
+    "#;
+    sup.load_or_reload_script("rearm", script)
+        .await
+        .expect("load rearm");
+
+    let start = Instant::now();
+    let out = sup
+        .invoke_widget_event(
+            "rearm",
+            "disarm_attempt",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke disarm_attempt");
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "parent hook was disarmed after MemoryError in child coroutine!"
+    );
+    assert_eq!(
+        out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::BudgetExceeded)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn adversarial_empty_rep_backtracking_hook_reset_and_table_oom_regressions() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_sync_duration = Duration::from_millis(30);
+    cfg.sandbox.max_sync_instructions = 500_000;
+    cfg.sandbox.hook_instruction_interval = 10_000;
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(cfg, Arc::clone(&bridge) as Arc<dyn LuaHostBridge>)
+        .expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            checks = function(ctx)
+                -- [P0-1] string.rep("", 10^15) must reject immediately without C loop hang
+                local rep_empty_ok = pcall(string.rep, "", 1000000000000000)
+                assert(not rep_empty_ok, "string.rep('', 10^15) must be rejected")
+                local rep_neg_ok = pcall(string.rep, "a", -1)
+                assert(not rep_neg_ok, "string.rep('a', -1) must be rejected")
+                assert(string.rep("x", 0) == "", "string.rep('x', 0) should return empty string")
+
+                -- [P0-2] Tight pattern backtracking limits: max 1 unbounded (*,+,-), max 2 ?, max 1024B subject
+                local p1 = pcall(function() return ("a"):rep(100):find("a*a*a*a*b") end)
+                assert(not p1, "a*a*a*a*b must be rejected")
+                local p2 = pcall(function() return ("a"):rep(100):find(".-.-.-.-x") end)
+                assert(not p2, ".-.-.-.-x must be rejected")
+                local p3 = pcall(function() return ("ab"):find("a+b+") end)
+                assert(not p3, "two unbounded quantifiers must be rejected")
+                local p4 = pcall(function() return ("abc"):find("a?b?c?") end)
+                assert(not p4, "three optional quantifiers must be rejected")
+                local p5 = pcall(function() return ("a"):rep(1500):find("a+b") end)
+                assert(not p5, "non-plain subject > 1024B must be rejected")
+                -- Valid pattern with 1 unbounded + 2 optional on <= 1024B subject succeeds
+                local ok_s, ok_e = ("hello123"):find("^h?e?%a+%d")
+                assert(ok_s == 1 and ok_e == 6, "valid bounded pattern should succeed")
+
+                -- [P0-4] Oversized repeated-reference HTTP header table rejected BEFORE Rust OOM
+                local big = string.rep("v", 3000)
+                local big_headers = {}
+                for i = 1, 200 do
+                    big_headers["X-Hdr-" .. i] = big
+                end
+                local hr, herr = ctx:http():get("https://api.example.com/test", { headers = big_headers })
+                assert(hr == nil and herr.code == "budget_exceeded", "oversized HTTP headers must be rejected")
+
+                -- [P0-4] Oversized hotkey modifier table rejected BEFORE Rust allocation
+                local big_mods = {}
+                for i = 1, 50 do
+                    big_mods[i] = "ctrl"
+                end
+                local hk1, hk1_err = ctx:host("pc"):hotkey("m", big_mods)
+                assert(hk1 == nil and hk1_err.code == "budget_exceeded", "oversized hotkey mods arg must fail")
+
+                local big_mod_str = string.rep("m", 300)
+                local hk2, hk2_err = ctx:host("pc"):hotkey({ key = "m", mods = { big_mod_str } })
+                assert(hk2 == nil and hk2_err.code == "budget_exceeded", "oversized hotkey total bytes must fail")
+
+                return { passed = true }
+            end,
+
+            -- [P0-3] Repeated short pcall must NOT reset hook countdown to bypass 30ms budget
+            short_pcall_loop = function(ctx)
+                while true do
+                    pcall(function() end)
+                end
+            end,
+
+            -- [P0-3] Same for repeated short xpcall
+            short_xpcall_loop = function(ctx)
+                while true do
+                    xpcall(function() end, function() end)
+                end
+            end,
+        }
+    "#;
+
+    sup.load_or_reload_script("p0_reg", script)
+        .await
+        .expect("load p0_reg");
+
+    let start = Instant::now();
+    let checks_out = sup
+        .invoke_widget_event(
+            "p0_reg",
+            "checks",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke checks");
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "checks took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(checks_out.is_ok(), "checks failed: {:?}", checks_out.error);
+    assert!(
+        bridge.http_calls().is_empty(),
+        "oversized HTTP header request must never reach bridge"
+    );
+
+    for handler in ["short_pcall_loop", "short_xpcall_loop"] {
+        let loop_start = Instant::now();
+        let out = sup
+            .invoke_widget_event(
+                "p0_reg",
+                handler,
+                InteractionMeta::new("deck-1", "pc", 1),
+                serde_json::Value::Null,
+            )
+            .await
+            .expect("invoke loop handler");
+        let elapsed = loop_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "`{handler}` bypassed budget via hook reset (took {elapsed:?})!"
+        );
+        assert_eq!(
+            out.error.as_ref().map(|e| e.code),
+            Some(LuaErrorCode::BudgetExceeded),
+            "`{handler}` returned unexpected outcome: {out:?}"
+        );
+    }
+
+    sup.shutdown().await;
+}

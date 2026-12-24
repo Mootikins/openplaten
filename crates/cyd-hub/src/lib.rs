@@ -5,10 +5,13 @@
 
 pub mod api;
 pub mod config;
+pub mod remote_agent;
 pub mod router;
 pub mod scene;
 pub mod serial;
 pub mod session;
+pub mod tls;
+pub mod ws_deck;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +23,15 @@ use tokio_util::sync::CancellationToken;
 
 pub use api::{build_router, build_router_with_port};
 pub use config::{
-    ApiToken, ConfigError, DEFAULT_BIND_ADDR, HubConfig, HubFileConfig, PairedDevice,
-    PairedDeviceFileEntry, validate_flasher_origin,
+    ApiToken, ConfigError, DEFAULT_BIND_ADDR, DEFAULT_DECK_IDLE_READ_TIMEOUT,
+    DEFAULT_DECK_PING_INTERVAL, HubConfig, HubFileConfig, PairedAgent, PairedAgentFileEntry,
+    PairedDevice, PairedDeviceFileEntry, validate_flasher_origin,
+};
+pub use remote_agent::{
+    AgentWireMsg, DEFAULT_REMOTE_AGENT_RPC_TIMEOUT, DOMAIN_AGENT_CLIENT_AUTH,
+    DOMAIN_AGENT_HUB_AUTH, MAX_AGENT_WS_MESSAGE, MAX_INFLIGHT_RPCS, REMOTE_AGENT_HANDSHAKE_TIMEOUT,
+    REMOTE_AGENT_PING_INTERVAL, REMOTE_AGENT_READ_TIMEOUT, RemoteAgentError, RemoteAgentTarget,
+    WireActionContext, agent_websocket_config, connect_remote_agent, run_remote_agent_ws_session,
 };
 pub use router::{
     LocalAgentTarget, PER_TARGET_RELEASE_TIMEOUT, RouterError, TargetAgent, TargetInfo,
@@ -29,6 +39,7 @@ pub use router::{
 };
 pub use scene::{
     ButtonAction, DEFAULT_LONG_PRESS_MS, DEFAULT_SCREEN_H, DEFAULT_SCREEN_W, MAX_RGB_COLOR,
+    MAX_SCENE_BYTES, MAX_SCENE_DOCUMENT_BYTES, MAX_TABS_PER_SCENE, MAX_WIDGETS_PER_TAB,
     SceneDocument, SceneError, TabDef, TabScope, WIRE_SCENE_SCHEMA_VERSION, WidgetDef, WidgetKind,
     WireSceneDocument, WireTab, WireWidget, build_scene_transfer, build_scene_transfer_messages,
     decode_wire_scene_cbor, default_phase1b_scene, encode_scene_cbor,
@@ -43,6 +54,14 @@ pub use session::{
     DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeviceSnapshot, HUB_SUPPORTED_CAPS,
     HubState, LatencyStats, SLIDER_IDLE_TIMEOUT, SessionControlError, SessionError, SessionOutcome,
     UNIFORM_AUTH_REJECT_REASON, run_deck_session, run_deck_session_with_port,
+};
+pub use tls::{
+    HubTlsIdentity, TlsError, build_pinned_client_config, format_fingerprint_colon_hex,
+    parse_fingerprint_hex,
+};
+pub use ws_deck::{
+    MAX_CONCURRENT_WSS_CONNS, WSS_AGENT_PATH, WSS_DECK_PATH, accept_wss_deck_connection,
+    deck_websocket_config, run_ws_deck_session, serve_wss_deck_listener, serve_wss_hub_listener,
 };
 
 /// Default polling interval for the USB serial candidate scanner.

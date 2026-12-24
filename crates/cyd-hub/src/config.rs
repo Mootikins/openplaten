@@ -2,7 +2,8 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use cyd_agent::CapabilityPolicy;
 use cyd_protocol::{AuthError, MAX_DEVICE_ID_LEN, Psk};
@@ -18,6 +19,12 @@ pub const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::L
 
 /// Minimum allowed length in bytes for a Hub Control API bearer token.
 pub const MIN_API_TOKEN_LEN: usize = 16;
+
+/// Default periodic keepalive ping interval for authenticated deck sessions.
+pub const DEFAULT_DECK_PING_INTERVAL: Duration = Duration::from_secs(8);
+
+/// Default post-auth idle read deadline for authenticated deck sessions (closes zombie Wi-Fi/USB).
+pub const DEFAULT_DECK_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default Hub identifier used when none is configured.
 pub const DEFAULT_HUB_ID: &str = "cyd-hub-local";
@@ -62,6 +69,17 @@ pub enum ConfigError {
     /// Duplicate paired device identifier in configuration.
     #[error("duplicate paired device id `{0}`")]
     DuplicateDeviceId(String),
+
+    /// Paired remote agent identifier is empty or exceeds protocol limits.
+    #[error("invalid paired agent id `{agent_id}`: {reason}")]
+    InvalidAgentId {
+        agent_id: String,
+        reason: &'static str,
+    },
+
+    /// Duplicate paired agent identifier in configuration.
+    #[error("duplicate paired agent id `{0}`")]
+    DuplicateAgentId(String),
 
     /// Failed to read configuration file from disk.
     #[error("failed to read config file: {0}")]
@@ -263,6 +281,35 @@ impl PairedDevice {
     }
 }
 
+/// Cryptographically paired remote OS Agent record (Phase 2B outbound mutual auth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedAgent {
+    /// Stable target/agent identifier (e.g. `"macbook"`, `"workstation"`).
+    pub agent_id: String,
+    /// Per-agent pre-shared key used for 2-round mutual HMAC-SHA256 authentication over `wss://`.
+    pub psk: Psk,
+}
+
+impl PairedAgent {
+    /// Construct and validate a [`PairedAgent`].
+    pub fn new(agent_id: impl Into<String>, psk: Psk) -> Result<Self, ConfigError> {
+        let agent_id = agent_id.into();
+        if agent_id.is_empty() {
+            return Err(ConfigError::InvalidAgentId {
+                agent_id,
+                reason: "agent_id cannot be empty",
+            });
+        }
+        if agent_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(ConfigError::InvalidAgentId {
+                agent_id,
+                reason: "agent_id exceeds MAX_DEVICE_ID_LEN",
+            });
+        }
+        Ok(Self { agent_id, psk })
+    }
+}
+
 /// Runtime configuration for the `cyd-hub` daemon.
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -274,6 +321,8 @@ pub struct HubConfig {
     pub api_token: ApiToken,
     /// Paired deck devices authorized to authenticate with this Hub.
     pub paired_devices: Vec<PairedDevice>,
+    /// Paired remote OS Agents authorized to dial into this Hub over pinned `wss://`.
+    pub paired_agents: Vec<PairedAgent>,
     /// Whether the USB VID/PID candidate scanner runs automatically.
     pub serial_scan_enabled: bool,
     /// Optional POSIX TZ string synced to devices in `HelloAck` for RTC local time.
@@ -281,6 +330,10 @@ pub struct HubConfig {
     /// Optional HTTPS origins permitted to call CORS-enabled `release-serial` / `reclaim-serial`
     /// endpoints (e.g. `https://flash.cyd-deck.example`). Never granted access to other routes.
     pub allowed_flasher_origins: Vec<String>,
+    /// Periodic keepalive `Ping` interval for authenticated deck sessions (default `8s`).
+    pub deck_ping_interval: Duration,
+    /// Post-auth idle read deadline before tearing down silent/zombie deck sessions (default `20s`).
+    pub deck_idle_read_timeout: Duration,
 }
 
 impl HubConfig {
@@ -292,9 +345,12 @@ impl HubConfig {
             bind_addr: DEFAULT_BIND_ADDR,
             api_token,
             paired_devices: Vec::new(),
+            paired_agents: Vec::new(),
             serial_scan_enabled: true,
             posix_tz: Some("UTC0".to_owned()),
             allowed_flasher_origins: Vec::new(),
+            deck_ping_interval: DEFAULT_DECK_PING_INTERVAL,
+            deck_idle_read_timeout: DEFAULT_DECK_IDLE_READ_TIMEOUT,
         }
     }
 
@@ -304,6 +360,14 @@ impl HubConfig {
         self.paired_devices
             .iter()
             .find(|dev| dev.device_id == device_id)
+    }
+
+    /// Look up a paired remote agent by `agent_id`.
+    #[must_use]
+    pub fn find_agent(&self, agent_id: &str) -> Option<&PairedAgent> {
+        self.paired_agents
+            .iter()
+            .find(|agent| agent.agent_id == agent_id)
     }
 
     /// Validate bind address, hub ID, flasher origins, and paired device uniqueness/bounds.
@@ -332,6 +396,19 @@ impl HubConfig {
                 return Err(ConfigError::DuplicateDeviceId(dev.device_id.clone()));
             }
         }
+
+        let mut seen_agents = std::collections::HashSet::with_capacity(self.paired_agents.len());
+        for agent in &self.paired_agents {
+            if agent.agent_id.is_empty() || agent.agent_id.len() > MAX_DEVICE_ID_LEN {
+                return Err(ConfigError::InvalidAgentId {
+                    agent_id: agent.agent_id.clone(),
+                    reason: "agent_id length out of bounds",
+                });
+            }
+            if !seen_agents.insert(agent.agent_id.as_str()) {
+                return Err(ConfigError::DuplicateAgentId(agent.agent_id.clone()));
+            }
+        }
         Ok(())
     }
 }
@@ -345,17 +422,28 @@ pub struct PairedDeviceFileEntry {
     pub name: String,
 }
 
+/// On-disk JSON entry for a paired remote agent loaded via `--config <path.json>`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairedAgentFileEntry {
+    pub agent_id: String,
+    pub psk_hex: String,
+}
+
 /// On-disk JSON configuration file schema loaded by `cyd-hub --config <path.json>`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HubFileConfig {
     pub hub_id: Option<String>,
     pub bind_addr: Option<SocketAddr>,
+    pub wss_bind_addr: Option<SocketAddr>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
     pub api_token: Option<String>,
     pub serial_scan_enabled: Option<bool>,
     pub posix_tz: Option<String>,
     pub allowed_flasher_origins: Vec<String>,
     pub paired_devices: Vec<PairedDeviceFileEntry>,
+    pub paired_agents: Vec<PairedAgentFileEntry>,
     pub agent_policy: Option<CapabilityPolicy>,
 }
 
@@ -378,6 +466,21 @@ impl HubFileConfig {
                 })?;
             let psk = Psk::new(std::mem::take(&mut raw))?;
             out.push(PairedDevice::new(&entry.device_id, psk, &entry.name)?);
+        }
+        Ok(out)
+    }
+
+    /// Decode and validate paired remote agent records.
+    pub fn parse_paired_agents(&self) -> Result<Vec<PairedAgent>, ConfigError> {
+        let mut out = Vec::with_capacity(self.paired_agents.len());
+        for entry in &self.paired_agents {
+            let mut raw =
+                hex::decode(entry.psk_hex.trim()).map_err(|err| ConfigError::InvalidPskHex {
+                    device_id: entry.agent_id.clone(),
+                    reason: err.to_string(),
+                })?;
+            let psk = Psk::new(std::mem::take(&mut raw))?;
+            out.push(PairedAgent::new(&entry.agent_id, psk)?);
         }
         Ok(out)
     }

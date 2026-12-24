@@ -374,6 +374,12 @@ struct SceneChunk {
     uint64_t rev = 0;
     uint32_t offset = 0;
     FixedBytes<kMaxSceneChunk> data{};
+
+    void reset() noexcept {
+        rev      = 0;
+        offset   = 0;
+        data.len = 0;
+    }
 };
 
 struct SceneCommit {
@@ -402,6 +408,20 @@ struct WidgetDelta {
     std::optional<bool> active;
     std::optional<bool> visible;
     std::optional<bool> enabled;
+
+    void reset() noexcept {
+        widget_id.len = 0;
+        label.reset();
+        sublabel.reset();
+        bg_rgb.reset();
+        fg_rgb.reset();
+        value.reset();
+        sparkline_push.reset();
+        img_hash16.reset();
+        active.reset();
+        visible.reset();
+        enabled.reset();
+    }
 };
 
 /// Batched widget state update (`msg_type = 37`).
@@ -411,6 +431,12 @@ struct WidgetPatch {
     uint64_t base_rev = 0;
     uint64_t patch_seq = 0;
     FixedVec<WidgetDelta, kMaxPatchesPerFrame> deltas{};
+
+    void reset() noexcept {
+        base_rev   = 0;
+        patch_seq  = 0;
+        deltas.len = 0;
+    }
 };
 
 struct Toast {
@@ -432,6 +458,12 @@ struct AssetPutChunk {
     std::array<uint8_t, 16> hash16{};
     uint32_t offset = 0;
     FixedBytes<kMaxAssetChunk> data{};
+
+    void reset() noexcept {
+        hash16.fill(0u);
+        offset   = 0;
+        data.len = 0;
+    }
 };
 
 struct AssetPutCommit {
@@ -457,8 +489,8 @@ struct Reboot {
 
 class CborWriter {
 public:
-    explicit CborWriter(std::span<uint8_t> buf) noexcept
-        : buf_(buf.size() > kMaxCborPayload ? buf.subspan(0, kMaxCborPayload) : buf) {}
+    explicit CborWriter(std::span<uint8_t> buf, size_t max_size = kMaxCborPayload) noexcept
+        : buf_(buf.size() > max_size ? buf.subspan(0, max_size) : buf) {}
 
     [[nodiscard]] CborError error() const noexcept { return err_; }
     [[nodiscard]] bool ok() const noexcept { return err_ == CborError::Ok; }
@@ -487,8 +519,9 @@ private:
 
 class CborReader {
 public:
-    explicit CborReader(std::span<const uint8_t> buf) noexcept : buf_(buf) {
-        if (buf.size() > kMaxCborPayload) {
+    explicit CborReader(std::span<const uint8_t> buf, size_t max_size = kMaxCborPayload) noexcept
+        : buf_(buf) {
+        if (buf.size() > max_size) {
             err_ = CborError::PayloadTooLarge;
         }
     }

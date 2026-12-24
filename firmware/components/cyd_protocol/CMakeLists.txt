@@ -6,6 +6,8 @@ if(DEFINED ESP_PLATFORM)
             "src/cbor_codec.cpp"
             "src/state_machines.cpp"
             "src/auth.cpp"
+            "src/scene_store.cpp"
+            "src/asset_cache.cpp"
         INCLUDE_DIRS
             "include"
     )
@@ -26,6 +28,8 @@ else()
         src/cbor_codec.cpp
         src/state_machines.cpp
         src/auth.cpp
+        src/scene_store.cpp
+        src/asset_cache.cpp
     )
 
     target_include_directories(cyd_protocol PUBLIC
