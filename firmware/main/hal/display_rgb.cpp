@@ -39,7 +39,8 @@ bool IRAM_ATTR DisplayRgb::on_bounce_frame_finish_isr(
         return false;
     }
 
-    const uint32_t n = self->frame_count_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint32_t n = self->frame_count_ + 1u;
+    self->frame_count_ = n;
 
     // Detect severe frame-period stalls (> 2.5x expected frame period) as a proxy
     // for DMA/bounce-buffer underrun or bus starvation.
@@ -47,7 +48,7 @@ bool IRAM_ATTR DisplayRgb::on_bounce_frame_finish_isr(
     if (n > 2u && self->last_frame_us_ > 0) {
         const int64_t delta_us = now_us - self->last_frame_us_;
         if (delta_us > self->stall_threshold_us_) {
-            self->underrun_count_.fetch_add(1u, std::memory_order_relaxed);
+            self->underrun_count_ = self->underrun_count_ + 1u;
         }
     }
     self->last_frame_us_ = now_us;
@@ -214,9 +215,9 @@ void DisplayRgb::deinit() noexcept {
     fbs_[0]        = nullptr;
     fbs_[1]        = nullptr;
     num_fbs_       = 0;
-    last_frame_us_ = 0;
-    frame_count_.store(0u, std::memory_order_relaxed);
-    underrun_count_.store(0u, std::memory_order_relaxed);
+    last_frame_us_  = 0;
+    frame_count_    = 0u;
+    underrun_count_ = 0u;
 }
 
 esp_err_t DisplayRgb::fill_solid_rgb565(uint16_t color, size_t fb_index) noexcept {

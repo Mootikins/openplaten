@@ -1,9 +1,9 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
@@ -12,8 +12,6 @@
 
 namespace cyd::hal {
 
-static_assert(std::atomic<uint32_t>::is_always_lock_free,
-              "DisplayRgb ISR atomic counters must be lock-free on ESP32-S3");
 static_assert(board::active::kLcdVRes % board::active::kBounceBufferLines == 0u &&
                   (board::active::kLcdVRes / board::active::kBounceBufferLines) % 2u == 0u,
               "Active board bounce buffer geometry invalid for ESP-IDF RGB panel");
@@ -74,12 +72,8 @@ public:
     [[nodiscard]] esp_lcd_panel_handle_t panel_handle() const noexcept { return panel_; }
     [[nodiscard]] size_t num_framebuffers() const noexcept { return num_fbs_; }
     [[nodiscard]] DisplayRenderMode mode() const noexcept { return cfg_.mode; }
-    [[nodiscard]] uint32_t frame_count() const noexcept {
-        return frame_count_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] uint32_t underrun_count() const noexcept {
-        return underrun_count_.load(std::memory_order_relaxed);
-    }
+    [[nodiscard]] uint32_t frame_count() const noexcept { return frame_count_; }
+    [[nodiscard]] uint32_t underrun_count() const noexcept { return underrun_count_; }
     [[nodiscard]] bool is_initialized() const noexcept { return panel_ != nullptr; }
 
 private:
@@ -95,9 +89,11 @@ private:
     void* fbs_[2]                 = {nullptr, nullptr};
     size_t num_fbs_               = 0;
 
-    std::atomic<uint32_t> frame_count_{0};
-    std::atomic<uint32_t> underrun_count_{0};
-    int64_t last_frame_us_      = 0;
+    // Single-writer (RGB bounce ISR only) aligned 32-bit counters: inline Xtensa
+    // l32i/addi/s32i in IRAM (avoids libatomic calls under -mdisable-hardware-atomics).
+    volatile uint32_t frame_count_    = 0;
+    volatile uint32_t underrun_count_ = 0;
+    int64_t last_frame_us_            = 0;
     int64_t stall_threshold_us_ = 150'000;
 };
 
