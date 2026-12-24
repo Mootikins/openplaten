@@ -971,7 +971,7 @@ void test_board_profile_constants() noexcept {
     CHECK(b::kSingleFbBytes == 1'228'800u);        // ~1.17 MiB PSRAM
     CHECK(b::kDoubleFbBytes == 2'457'600u);        // ~2.34 MiB PSRAM
     CHECK(b::kLcdPclkDefaultHz == 16'000'000u);    // Safer 18.32 Hz Phase 0B default baseline
-    CHECK(b::kHardwareVerifiedPhase0A == false);
+    CHECK(b::kHardwareVerifiedPhase0A == true);
     CHECK(b::kPinI2cSda == 8 && b::kPinI2cScl == 9);
     CHECK(b::kPinTpIrq == 4);
 }

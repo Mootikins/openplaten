@@ -3,7 +3,15 @@
 // ============================================================================
 // Waveshare ESP32-S3-Touch-LCD-5B (1024x600) Board Reference Profile
 //
-// STATUS: REFERENCE PROFILE PENDING PHASE 0A HARDWARE VERIFICATION
+// STATUS: PHASE 0A BENCH-VERIFIED ON PHYSICAL DESKOS UNIT (2026-12-24)
+//   - Chip: ESP32-S3 QFN56 rev v0.2, 8 MiB OPI PSRAM, 16 MiB Flash
+//   - I2C (GPIO8/9): CH422G (WR_SET=0x01, WR_IO=0x1A), PCF85063 @ 0x51,
+//     GT911 @ 0x5D (ProductID="911?", FW=0x1060, Res=1024x600, TP_IRQ=GPIO4).
+//     No external I2C fuel gauge present on stock DeskOS PCB.
+//   - RGB 1024x600 @ 16 MHz PCLK, DIRECT 2-FB PSRAM, 15-line bounce (30 KiB x2):
+//     18.33 Hz measured, 0 underruns across 1,650+ frames.
+//   - Post-RGB + post-Wi-Fi-init + 1 MiB PSRAM asset pool + 2x scene arenas:
+//     internal_free=206,391 B (largest_dma=100,352 B), psram_free=3,989,240 B.
 //
 // HARDWARE DISCOVERY NOTE:
 //   Waveshare shares the same PCB silkscreen across the 800x480 LCD-5 and
@@ -32,7 +40,7 @@
 namespace cyd::board::waveshare_lcd5b_1024x600 {
 
 inline constexpr const char* kBoardName         = "waveshare_lcd5b_1024x600";
-inline constexpr bool kHardwareVerifiedPhase0A  = false;  // Flip to true after Phase 0A bench sign-off
+inline constexpr bool kHardwareVerifiedPhase0A  = true;   // Bench-verified on DeskOS LCD-5B 2026-12-24
 
 // --- Shared I2C Bus (IDF 5.5 driver/i2c_master.h ONLY) ---
 inline constexpr int      kI2cPort          = 0;
