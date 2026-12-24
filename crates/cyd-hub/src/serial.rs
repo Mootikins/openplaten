@@ -3,14 +3,18 @@
 //! (`docs/ARCHITECTURE.md` §4.1 & §4.2).
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
+#[cfg(not(windows))]
 use tokio_serial::{SerialPortBuilderExt, SerialStream};
 use tokio_util::sync::CancellationToken;
 
@@ -50,7 +54,7 @@ pub enum SerialError {
     Open {
         path: String,
         #[source]
-        source: tokio_serial::Error,
+        source: serialport::Error,
     },
 
     /// Configuring explicit non-toggling DTR/RTS control lines failed.
@@ -124,9 +128,258 @@ pub fn scan_usb_candidates() -> Result<Vec<UsbCandidate>, SerialError> {
     Ok(candidates)
 }
 
+/// Cross-platform async USB serial stream for ESP32-S3 USB-Serial-JTAG.
+///
+/// - On Unix, wraps `tokio_serial::SerialStream` (`AsyncFd` over epoll/kqueue).
+/// - On Windows, bridges `serialport::SerialPort` over a dedicated low-latency I/O thread
+///   instead of `tokio-serial`'s `NamedPipeClient` wrapper, avoiding Windows `usbser.sys`
+///   spurious 0-byte EOF completions and `mio-serial` double-open warnings while guaranteeing
+///   deterministic OS COM handle closure on drop (critical for `release-serial`).
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct UsbSerialStream {
+    inner: SerialStream,
+}
+
+#[cfg(not(windows))]
+impl AsyncRead for UsbSerialStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(not(windows))]
+impl AsyncWrite for UsbSerialStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Cross-platform async USB serial stream for ESP32-S3 USB-Serial-JTAG.
+#[cfg(windows)]
+pub struct UsbSerialStream {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    write_waker: Arc<Mutex<Option<std::task::Waker>>>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for UsbSerialStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsbSerialStream")
+            .field(
+                "buffered_rx",
+                &(self.read_buf.len().saturating_sub(self.read_pos)),
+            )
+            .field("worker_alive", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UsbSerialStream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.tx.take();
+        self.rx.close();
+        if let Some(handle) = self.worker.take() {
+            // Worker polls `stop` every <= 2 ms, so joining guarantees the Windows COM
+            // handle is closed before `UsbSessionGuard` reports `all_handles_closed = true`.
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsyncRead for UsbSerialStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let avail = &self.read_buf[self.read_pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.read_pos += n;
+            if self.read_pos >= self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Err(err)),
+            Poll::Ready(Some(Ok(chunk))) => {
+                if chunk.is_empty() {
+                    return Poll::Pending;
+                }
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.read_buf = chunk;
+                    self.read_pos = n;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for UsbSerialStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let Some(ref tx) = self.tx else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "USB serial stream shut down",
+            )));
+        };
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match tx.try_send(buf.to_vec()) {
+            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if let Ok(mut guard) = self.write_waker.lock() {
+                    *guard = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "USB serial worker exited"),
+            )),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let _ = self.tx.take();
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_serial_worker(
+    mut port: Box<dyn SerialPort>,
+    rx_tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+    mut tx_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    write_waker: &Mutex<Option<std::task::Waker>>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::Ordering;
+
+    let mut scratch = [0u8; 4096];
+    while !stop.load(Ordering::Acquire) {
+        let mut did_work = false;
+
+        // 1. Drain outbound Hub -> ESP32 frames immediately.
+        loop {
+            match tx_rx.try_recv() {
+                Ok(out) => {
+                    did_work = true;
+                    if let Ok(mut w) = write_waker.lock()
+                        && let Some(waker) = w.take()
+                    {
+                        waker.wake();
+                    }
+                    if let Err(err) = port.write_all(&out).and_then(|()| port.flush()) {
+                        let _ = rx_tx.try_send(Err(err));
+                        return;
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // 2. Check inbound ESP32 -> Hub bytes (also detects USB unplug immediately).
+        match port.bytes_to_read() {
+            Ok(avail) if avail > 0 => {
+                did_work = true;
+                let to_read = usize::try_from(avail)
+                    .unwrap_or(scratch.len())
+                    .min(scratch.len());
+                match port.read(&mut scratch[..to_read]) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        let mut payload = scratch[..n].to_vec();
+                        loop {
+                            match rx_tx.try_send(Ok(payload)) {
+                                Ok(()) => break,
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(Ok(returned))) => {
+                                    if stop.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    payload = returned;
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(Err(_))) => {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::TimedOut
+                            || err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => {
+                        let _ = rx_tx.try_send(Err(err));
+                        return;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let io_err: std::io::Error = err.into();
+                let _ = rx_tx.try_send(Err(io_err));
+                return;
+            }
+        }
+
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    drop(port);
+}
+
 /// Open an ESP32-S3 USB-Serial-JTAG port asynchronously with explicit non-toggling
 /// `DTR = false` and `RTS = false` line state to avoid accidental auto-reset into ROM bootloader.
-pub fn open_usb_serial(path: &str) -> Result<SerialStream, SerialError> {
+#[cfg(not(windows))]
+pub fn open_usb_serial(path: &str) -> Result<UsbSerialStream, SerialError> {
     let mut stream = tokio_serial::new(path, DEFAULT_USB_BAUD_RATE)
         .data_bits(DataBits::Eight)
         .parity(Parity::None)
@@ -152,7 +405,71 @@ pub fn open_usb_serial(path: &str) -> Result<SerialStream, SerialError> {
         });
     }
 
-    Ok(stream)
+    Ok(UsbSerialStream { inner: stream })
+}
+
+/// Open an ESP32-S3 USB-Serial-JTAG port on Windows using synchronous `serialport::COMPort`
+/// bridged onto a dedicated low-latency worker thread (zero `usbser.sys` spurious 0-byte EOF).
+#[cfg(windows)]
+pub fn open_usb_serial(path: &str) -> Result<UsbSerialStream, SerialError> {
+    let mut port = serialport::new(path, DEFAULT_USB_BAUD_RATE)
+        .data_bits(DataBits::Eight)
+        .parity(Parity::None)
+        .stop_bits(StopBits::One)
+        .flow_control(FlowControl::None)
+        .timeout(Duration::from_millis(20))
+        .dtr_on_open(false)
+        .open()
+        .map_err(|source| SerialError::Open {
+            path: path.to_owned(),
+            source,
+        })?;
+
+    if let Err(source) = port.write_data_terminal_ready(false) {
+        return Err(SerialError::LineControl {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    if let Err(source) = port.write_request_to_send(false) {
+        return Err(SerialError::LineControl {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    // Flush stale pre-open Discovery `Hello` bytes so the first handshake doesn't see duplicates.
+    let _ = port.clear(serialport::ClearBuffer::Input);
+
+    let (rx_tx, rx) = tokio::sync::mpsc::channel(256);
+    let (tx, tx_rx) = tokio::sync::mpsc::channel(256);
+    let write_waker = Arc::new(Mutex::new(None));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let worker_stop = Arc::clone(&stop);
+    let worker_waker = Arc::clone(&write_waker);
+    let worker_name = format!("cyd-usb-{}", normalize_port_name(path));
+    let worker = std::thread::Builder::new()
+        .name(worker_name)
+        .spawn(move || {
+            run_windows_serial_worker(port, &rx_tx, tx_rx, &worker_waker, &worker_stop);
+        })
+        .map_err(|err| SerialError::Open {
+            path: path.to_owned(),
+            source: serialport::Error::new(
+                serialport::ErrorKind::Io(err.kind()),
+                format!("failed to spawn USB serial worker thread: {err}"),
+            ),
+        })?;
+
+    Ok(UsbSerialStream {
+        rx,
+        tx: Some(tx),
+        write_waker,
+        read_buf: Vec::new(),
+        read_pos: 0,
+        stop,
+        worker: Some(worker),
+    })
 }
 
 /// Clamp a requested serial release TTL into [`MIN_RELEASE_TTL_SECS`]..=[`MAX_RELEASE_TTL_SECS`].
