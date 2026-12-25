@@ -61,6 +61,24 @@ pub const MAX_POSIX_TZ_LEN: usize = 64;
 /// Maximum UTF-8 byte length of error/toast/reason messages.
 pub const MAX_MESSAGE_LEN: usize = 128;
 
+/// Maximum UTF-8 byte length of Wi-Fi SSID in [`ProvisionNet`].
+pub const MAX_WIFI_SSID_LEN: usize = 32;
+
+/// Maximum UTF-8 byte length of Wi-Fi passphrase in [`ProvisionNet`].
+pub const MAX_WIFI_PASS_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of `hub_wss_url` in [`ProvisionNet`].
+pub const MAX_HUB_WSS_URL_LEN: usize = 192;
+
+/// Maximum UTF-8 byte length of `hub_cert_pem` in [`ProvisionNet`].
+pub const MAX_HUB_CERT_PEM_LEN: usize = 2048;
+
+/// Maximum byte length of optional PSK rotation material in [`ProvisionNet`].
+pub const MAX_PROVISION_PSK_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of IP address string in [`ProvisionNetAck`].
+pub const MAX_WIFI_IP_LEN: usize = 45;
+
 /// Confirmation magic required for [`EnterBootloader`].
 pub const ENTER_BOOTLOADER_MAGIC: u32 = 0xB007_10AD;
 
@@ -80,8 +98,8 @@ pub use types::{
     ActiveTransport, AssetAck, AssetFormat, AssetPutChunk, AssetPutCommit, AssetPutStart,
     AssetTarget, AuthChallenge, AuthResponse, CreditGrant, DisplayState, EnterBootloader, Envelope,
     Hello, HelloAck, InputEvent, InputKind, Lane, MeasurementSource, MsgType, Payload, PingPong,
-    PowerTelemetry, ProtoError, ProtoErrorCode, ProtocolError, Reboot, ReleaseAll, ReleaseReason,
-    ResyncRequired, SceneApplied, SceneBegin, SceneChunk, SceneCommit, Superseded, Telemetry,
-    Toast, WidgetDelta, WidgetPatch, decode_envelope, encode_envelope, validate_cbor_strict,
-    validate_envelope,
+    PowerTelemetry, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck,
+    Reboot, ReleaseAll, ReleaseReason, ResyncRequired, SceneApplied, SceneBegin, SceneChunk,
+    SceneCommit, Superseded, Telemetry, Toast, WidgetDelta, WidgetPatch, decode_envelope,
+    encode_envelope, validate_cbor_strict, validate_envelope,
 };

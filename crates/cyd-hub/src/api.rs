@@ -24,7 +24,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
+use cyd_protocol::{
+    MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, ProvisionNet,
+};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::assets::{
     AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, IngestAssetOptions, parse_asset_format,
@@ -118,6 +122,10 @@ pub fn build_router_with_options(
         .route(
             "/api/v1/devices/{id}/scene/resync",
             post(handle_scene_resync),
+        )
+        .route(
+            "/api/v1/devices/{id}/provision-net",
+            post(handle_provision_net),
         )
         .route("/api/v1/targets", get(handle_list_targets))
         .route("/api/v1/targets/active", post(handle_set_active_target))
@@ -975,6 +983,191 @@ async fn handle_toast(
     }
 }
 
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ProvisionNetRequest {
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub wifi_pass: Option<String>,
+    #[serde(default)]
+    pub hub_wss_url: Option<String>,
+}
+
+impl std::fmt::Debug for ProvisionNetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionNetRequest")
+            .field("wifi_ssid", &self.wifi_ssid)
+            .field("wifi_pass", &self.wifi_pass.as_ref().map(|_| "[REDACTED]"))
+            .field("hub_wss_url", &self.hub_wss_url)
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvisionNetResponse {
+    pub ok: bool,
+    pub wifi_configured: bool,
+    pub wss_configured: bool,
+    pub hub_wss_url: Option<String>,
+    pub wifi_ip: Option<String>,
+    pub err: Option<String>,
+}
+
+fn validate_hub_wss_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.len() > MAX_HUB_WSS_URL_LEN {
+        return Err("hub_wss_url must be 1..=192 bytes");
+    }
+    let Some(rest) = url.strip_prefix("wss://") else {
+        return Err("hub_wss_url must start with wss://");
+    };
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'#' | b'@'))
+    {
+        return Err("hub_wss_url must be printable ASCII without #, @, whitespace, or controls");
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("hub_wss_url must contain a valid host");
+    }
+    Ok(())
+}
+
+fn validate_provision_net_fields(body: &ProvisionNetRequest) -> Result<(), String> {
+    if body.wifi_pass.is_some() && body.wifi_ssid.is_none() {
+        return Err("wifi_pass requires wifi_ssid".to_owned());
+    }
+    if let Some(ref ssid) = body.wifi_ssid {
+        if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_LEN {
+            return Err(format!("wifi_ssid must be 1..={MAX_WIFI_SSID_LEN} bytes"));
+        }
+        if ssid.as_bytes().contains(&0) {
+            return Err("wifi_ssid cannot contain NUL bytes".to_owned());
+        }
+    }
+    if let Some(ref pass) = body.wifi_pass {
+        if pass.len() > MAX_WIFI_PASS_LEN {
+            return Err(format!("wifi_pass must be 0..={MAX_WIFI_PASS_LEN} bytes"));
+        }
+        if pass.as_bytes().contains(&0) {
+            return Err("wifi_pass cannot contain NUL bytes".to_owned());
+        }
+    }
+    if let Some(ref explicit_url) = body.hub_wss_url {
+        validate_hub_wss_url(explicit_url).map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+async fn handle_provision_net(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut body): Json<ProvisionNetRequest>,
+) -> Response {
+    if let Err(msg) = validate_provision_net_fields(&body) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_provision_request", msg);
+    }
+
+    let pairing = state.pairing_info();
+    let (Some(_wss_port), Some(cert_pem), Some(cert_sha256_hex)) = (
+        pairing.wss_port,
+        pairing.cert_pem.as_deref(),
+        pairing.cert_sha256_hex.as_deref(),
+    ) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "wss_not_configured",
+            "Hub wss:// listener is not active (start cyd-hub with --wss-bind)",
+        );
+    };
+
+    let resolved_wss_url = match body.hub_wss_url.take() {
+        Some(url) => url,
+        None => match pairing.suggested_wss_urls.first() {
+            Some(url) => url.clone(),
+            None => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "wss_not_configured",
+                    "no LAN wss:// URL detected; pass hub_wss_url explicitly or configure --wss-bind / --wss-san",
+                );
+            }
+        },
+    };
+    if let Err(msg) = validate_hub_wss_url(&resolved_wss_url) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_provision_request", msg);
+    }
+    if cert_pem.is_empty() || cert_pem.len() > MAX_HUB_CERT_PEM_LEN {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid_hub_cert",
+            "Hub TLS leaf certificate PEM exceeds protocol bounds",
+        );
+    }
+    let cert_sha256 = match crate::tls::parse_fingerprint_hex(cert_sha256_hex) {
+        Ok(digest) => digest,
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_hub_cert",
+                format!("invalid Hub TLS certificate fingerprint: {err}"),
+            );
+        }
+    };
+
+    let req = ProvisionNet {
+        wifi_ssid: body.wifi_ssid.take(),
+        wifi_pass: body.wifi_pass.take(),
+        hub_wss_url: Some(resolved_wss_url.clone()),
+        hub_cert_pem: Some(cert_pem.to_owned()),
+        hub_cert_sha256: Some(cert_sha256),
+        psk: None,
+    };
+    // Explicitly zeroize and drop request container immediately before awaiting.
+    body.zeroize();
+    drop(body);
+
+    match state.provision_device_net(&id, req).await {
+        Ok(ack) => (
+            StatusCode::OK,
+            Json(ProvisionNetResponse {
+                ok: ack.ok,
+                wifi_configured: ack.wifi_configured,
+                wss_configured: ack.wss_configured,
+                hub_wss_url: Some(resolved_wss_url),
+                wifi_ip: ack.wifi_ip,
+                err: ack.err,
+            }),
+        )
+            .into_response(),
+        Err(SessionControlError::DeviceOffline(dev)) => json_error(
+            StatusCode::NOT_FOUND,
+            "device_offline",
+            format!("device `{dev}` is not currently connected"),
+        ),
+        Err(SessionControlError::UsbRequired(_)) => json_error(
+            StatusCode::CONFLICT,
+            "usb_required",
+            "Wi-Fi & WSS provisioning requires an active USB connection",
+        ),
+        Err(SessionControlError::ProvisionBusy(dev)) => json_error(
+            StatusCode::CONFLICT,
+            "provision_in_progress",
+            format!("provisioning is already in progress for `{dev}`"),
+        ),
+        Err(SessionControlError::ProvisionTimeout(dev)) => json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "provision_timeout",
+            format!("timed out waiting for provisioning acknowledgement from `{dev}`"),
+        ),
+        Err(err) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_unavailable",
+            err.to_string(),
+        ),
+    }
+}
+
 async fn handle_hub_pairing(State(state): State<Arc<HubState>>) -> Json<HubPairingInfo> {
     Json(state.pairing_info())
 }
@@ -1109,6 +1302,9 @@ mod tests {
         ));
         assert!(!is_flasher_serial_path(
             "/api/v1/devices/deck-1/scene/resync"
+        ));
+        assert!(!is_flasher_serial_path(
+            "/api/v1/devices/deck-1/provision-net"
         ));
         assert!(!is_flasher_serial_path("/api/v1/devices//release-serial"));
         assert!(!is_flasher_serial_path("/api/v1/health"));

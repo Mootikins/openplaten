@@ -5,20 +5,27 @@
 //! - Proportional `1024x600` interactive Deck Preview with tab pills and click-to-inspect widgets.
 //! - Widget Inspector with live color preset edits, value steppers, Push Scene (`PUT /api/v1/scene`),
 //!   and deck resync triggers.
-//! - Hub `wss://` pairing metadata card (port + SHA-256 leaf cert fingerprint, never secrets).
+//! - Hub `wss://` pairing metadata card (port + SHA-256 leaf cert fingerprint, never secrets)
+//!   with 1-click USB Wi-Fi & WSS provisioning.
 //! - Live Devices & Telemetry strip with SRAM/PSRAM, RGB underruns, RSSI, latency percentiles,
 //!   and one-click `Resync`, `Release COM`, and `Reclaim COM` buttons.
 
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Task, Window, div, px, rgb, rgba};
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, SharedString, Task, Window,
+    div, px, rgb, rgba,
+};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::hub_client::{
     ActiveTransport, CompositeNodeKind, DeviceSnapshot, HealthResponse, HubClient, HubClientError,
-    HubPairingInfo, LatencyStats, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MetaWidgetSource,
-    MetaWidgetTemplate, SceneDocument, TabDef, TargetInfo, WidgetDef, WidgetKind,
-    generate_lua_preview, summarize_action,
+    HubPairingInfo, LatencyStats, MAX_HUB_WSS_URL_LEN, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR,
+    MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MetaWidgetSource, MetaWidgetTemplate, PowerTelemetry,
+    ProvisionNetRequest, SceneDocument, TabDef, TargetInfo, WidgetDef, WidgetKind,
+    generate_lua_preview, summarize_action, validate_hub_wss_url, validate_provision_net_request,
 };
 use crate::studio::{
     ActionPreset, FONT_SIZE_PRESETS, GROW_PRESETS, SIZE_PX_PRESETS, SPACING_PRESETS, SPAN_PRESETS,
@@ -147,6 +154,116 @@ struct RequestState {
     mutation: bool,
 }
 
+/// Interactive text input fields in the "Wi-Fi & WSS Setup (USB)" card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvisionField {
+    Ssid,
+    Password,
+    WssUrl,
+}
+
+impl ProvisionField {
+    const fn next(self) -> Self {
+        match self {
+            Self::Ssid => Self::Password,
+            Self::Password => Self::WssUrl,
+            Self::WssUrl => Self::Ssid,
+        }
+    }
+
+    const fn prev(self) -> Self {
+        match self {
+            Self::Ssid => Self::WssUrl,
+            Self::Password => Self::Ssid,
+            Self::WssUrl => Self::Password,
+        }
+    }
+}
+
+/// Normalized keyboard action extracted from a GPUI [`KeyDownEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProvisionKeyAction {
+    Insert(String),
+    Backspace,
+    ClearField,
+    Paste,
+    Tab { reverse: bool },
+    Submit,
+    Escape,
+    Ignore,
+}
+
+/// State for the interactive 1-click USB Wi-Fi & WSS provisioning form.
+///
+/// `wifi_pass` is held strictly inside [`Zeroizing<String>`], redacted in `Debug`, rendered
+/// exclusively as bullet dots (`•`), and zeroized & cleared immediately upon clicking Provision.
+struct ProvisionFormState {
+    wifi_ssid: String,
+    wifi_pass: Zeroizing<String>,
+    hub_wss_url: String,
+    wss_url_custom: bool,
+    selected_usb_device_id: Option<String>,
+    submitting: bool,
+    ssid_focus: FocusHandle,
+    pass_focus: FocusHandle,
+    wss_url_focus: FocusHandle,
+}
+
+impl fmt::Debug for ProvisionFormState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionFormState")
+            .field("wifi_ssid", &self.wifi_ssid)
+            .field("wifi_pass", &"[REDACTED]")
+            .field("hub_wss_url", &self.hub_wss_url)
+            .field("wss_url_custom", &self.wss_url_custom)
+            .field("selected_usb_device_id", &self.selected_usb_device_id)
+            .field("submitting", &self.submitting)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProvisionFormState {
+    fn new(cx: &mut Context<ControlConsole>) -> Self {
+        Self {
+            wifi_ssid: String::new(),
+            wifi_pass: Zeroizing::new(String::new()),
+            hub_wss_url: String::new(),
+            wss_url_custom: false,
+            selected_usb_device_id: None,
+            submitting: false,
+            ssid_focus: cx.focus_handle(),
+            pass_focus: cx.focus_handle(),
+            wss_url_focus: cx.focus_handle(),
+        }
+    }
+
+    const fn focus_handle(&self, field: ProvisionField) -> &FocusHandle {
+        match field {
+            ProvisionField::Ssid => &self.ssid_focus,
+            ProvisionField::Password => &self.pass_focus,
+            ProvisionField::WssUrl => &self.wss_url_focus,
+        }
+    }
+
+    fn sync_from_pairing(&mut self, pairing: Option<&HubPairingInfo>) {
+        if !self.wss_url_custom {
+            self.hub_wss_url = pairing
+                .and_then(|p| p.suggested_wss_urls.first())
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+
+    fn reset_wss_url_to_auto(&mut self, pairing: Option<&HubPairingInfo>) {
+        self.wss_url_custom = false;
+        self.sync_from_pairing(pairing);
+    }
+
+    fn clear_password(&mut self) {
+        self.wifi_pass.zeroize();
+    }
+}
+
 /// Root GPUI view entity for the `cyd-deck` native Control Console.
 pub struct ControlConsole {
     client: HubClient,
@@ -162,6 +279,7 @@ pub struct ControlConsole {
     scene_edit_gen: u64,
     poll_epoch: u64,
     pairing: Option<HubPairingInfo>,
+    provision: ProvisionFormState,
     active_tab_id: Option<String>,
     selected_widget_id: Option<String>,
     studio: StudioState,
@@ -230,6 +348,7 @@ impl ControlConsole {
             scene_edit_gen: 0,
             poll_epoch: 0,
             pairing: None,
+            provision: ProvisionFormState::new(cx),
             active_tab_id: None,
             selected_widget_id: None,
             studio: StudioState::new(),
@@ -259,6 +378,10 @@ impl ControlConsole {
                 if is_current_epoch {
                     if let Some(devices) = snapshot.devices {
                         self.devices = devices;
+                        reconcile_usb_device_selection(
+                            &mut self.provision.selected_usb_device_id,
+                            &self.devices,
+                        );
                     }
                     if let Some((active_target, targets)) = snapshot.targets {
                         self.active_target = active_target;
@@ -277,6 +400,7 @@ impl ControlConsole {
                 }
                 if let Some(pairing) = snapshot.pairing {
                     self.pairing = Some(pairing);
+                    self.provision.sync_from_pairing(self.pairing.as_ref());
                 }
 
                 if is_manual {
@@ -716,6 +840,262 @@ impl ControlConsole {
                             BannerTone::Success,
                             format!("Reclaimed COM ownership for `{}`", resp.device_id),
                         );
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- 1-Click USB Wi-Fi & WSS Provisioning Actions ---
+
+    fn focus_provision_field(
+        &mut self,
+        field: ProvisionField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.provision.focus_handle(field).clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn apply_provision_text_insert(&mut self, field: ProvisionField, text: &str) -> bool {
+        match field {
+            ProvisionField::Ssid => push_bounded_utf8(
+                &mut self.provision.wifi_ssid,
+                text,
+                MAX_WIFI_SSID_LEN,
+                false,
+            ),
+            ProvisionField::Password => push_bounded_utf8(
+                &mut self.provision.wifi_pass,
+                text,
+                MAX_WIFI_PASS_LEN,
+                false,
+            ),
+            ProvisionField::WssUrl => {
+                let changed = push_bounded_utf8(
+                    &mut self.provision.hub_wss_url,
+                    text,
+                    MAX_HUB_WSS_URL_LEN,
+                    true,
+                );
+                if changed {
+                    self.provision.wss_url_custom = true;
+                }
+                changed
+            }
+        }
+    }
+
+    fn apply_provision_backspace(&mut self, field: ProvisionField) -> bool {
+        match field {
+            ProvisionField::Ssid => self.provision.wifi_ssid.pop().is_some(),
+            ProvisionField::Password => self.provision.wifi_pass.pop().is_some(),
+            ProvisionField::WssUrl => {
+                let changed = self.provision.hub_wss_url.pop().is_some();
+                if changed {
+                    self.provision.wss_url_custom = true;
+                }
+                changed
+            }
+        }
+    }
+
+    fn apply_provision_clear(&mut self, field: ProvisionField) -> bool {
+        match field {
+            ProvisionField::Ssid => {
+                if self.provision.wifi_ssid.is_empty() {
+                    false
+                } else {
+                    self.provision.wifi_ssid.clear();
+                    true
+                }
+            }
+            ProvisionField::Password => {
+                if self.provision.wifi_pass.is_empty() {
+                    false
+                } else {
+                    self.provision.clear_password();
+                    true
+                }
+            }
+            ProvisionField::WssUrl => {
+                if self.provision.hub_wss_url.is_empty() {
+                    false
+                } else {
+                    self.provision.hub_wss_url.clear();
+                    self.provision.wss_url_custom = true;
+                    true
+                }
+            }
+        }
+    }
+
+    fn handle_provision_key_down(
+        &mut self,
+        field: ProvisionField,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match classify_provision_key(event) {
+            ProvisionKeyAction::Insert(text) => {
+                cx.stop_propagation();
+                if self.apply_provision_text_insert(field, &text) {
+                    cx.notify();
+                }
+            }
+            ProvisionKeyAction::Backspace => {
+                cx.stop_propagation();
+                if self.apply_provision_backspace(field) {
+                    cx.notify();
+                }
+            }
+            ProvisionKeyAction::ClearField => {
+                cx.stop_propagation();
+                if self.apply_provision_clear(field) {
+                    cx.notify();
+                }
+            }
+            ProvisionKeyAction::Paste => {
+                cx.stop_propagation();
+                if let Some(pasted) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .map(Zeroizing::new)
+                    && self.apply_provision_text_insert(field, pasted.as_str())
+                {
+                    cx.notify();
+                }
+            }
+            ProvisionKeyAction::Tab { reverse } => {
+                cx.stop_propagation();
+                let next_field = if reverse { field.prev() } else { field.next() };
+                let handle = self.provision.focus_handle(next_field).clone();
+                window.focus(&handle, cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Submit => {
+                cx.stop_propagation();
+                self.submit_provision_net(cx);
+            }
+            ProvisionKeyAction::Escape => {
+                cx.stop_propagation();
+                window.blur(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Ignore => {}
+        }
+    }
+
+    fn reset_provision_wss_url(&mut self, cx: &mut Context<Self>) {
+        self.provision.reset_wss_url_to_auto(self.pairing.as_ref());
+        cx.notify();
+    }
+
+    fn cycle_provision_usb_device(&mut self, cx: &mut Context<Self>) {
+        if cycle_usb_device_selection(&mut self.provision.selected_usb_device_id, &self.devices) {
+            cx.notify();
+        }
+    }
+
+    fn resolved_usb_target_id(&self) -> Option<String> {
+        let usb_devices: Vec<&DeviceSnapshot> = self
+            .devices
+            .iter()
+            .filter(|d| d.connected && d.transport == Some(ActiveTransport::Usb))
+            .collect();
+        if let Some(ref selected) = self.provision.selected_usb_device_id
+            && usb_devices.iter().any(|d| d.device_id == *selected)
+        {
+            return Some(selected.clone());
+        }
+        usb_devices.first().map(|d| d.device_id.clone())
+    }
+
+    fn submit_provision_net(&mut self, cx: &mut Context<Self>) {
+        let wss_port = self.pairing.as_ref().and_then(|p| p.wss_port);
+        if wss_port.is_none() {
+            self.set_banner(
+                BannerTone::Error,
+                "Hub wss:// listener is not active (start cyd-hub with --wss-bind)",
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some(device_id) = self.resolved_usb_target_id() else {
+            self.set_banner(
+                BannerTone::Error,
+                "Connect a deck over USB before pushing Wi-Fi & WSS settings",
+            );
+            cx.notify();
+            return;
+        };
+
+        if self.in_flight.mutation || self.provision.submitting {
+            return;
+        }
+
+        let suggested_urls: &[String] = self
+            .pairing
+            .as_ref()
+            .map_or(&[], |p| p.suggested_wss_urls.as_slice());
+
+        // Zeroize & clear password from form state IMMEDIATELY upon clicking Provision.
+        let req = match build_provision_request_and_clear_password(
+            &self.provision.wifi_ssid,
+            &mut self.provision.wifi_pass,
+            &self.provision.hub_wss_url,
+            suggested_urls,
+        ) {
+            Ok(req) => req,
+            Err(msg) => {
+                self.set_banner(BannerTone::Error, msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.in_flight.mutation = true;
+        self.provision.submitting = true;
+        self.set_banner(
+            BannerTone::Info,
+            format!("Pushing Wi-Fi & WSS config to `{device_id}` over USB..."),
+        );
+        cx.notify();
+
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = client.provision_net(&device_id, &req);
+                    drop(req);
+                    result
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight.mutation = false;
+                view.provision.submitting = false;
+                match res {
+                    Ok(resp) if resp.ok => {
+                        view.bump_poll_epoch();
+                        let active_port = view.pairing.as_ref().and_then(|p| p.wss_port);
+                        view.set_banner(
+                            BannerTone::Success,
+                            format_provision_success_banner(active_port, resp.wifi_ip.as_deref()),
+                        );
+                    }
+                    Ok(resp) => {
+                        let msg = resp.err.unwrap_or_else(|| {
+                            "Device rejected Wi-Fi & WSS provisioning request".to_owned()
+                        });
+                        view.set_banner(BannerTone::Error, msg);
                     }
                     Err(err) => view.handle_mutation_error(&err),
                 }
@@ -1666,6 +2046,14 @@ impl ControlConsole {
             scene.revision,
             if self.scene_dirty { " (modified)" } else { "" }
         );
+        let active_power = self
+            .devices
+            .iter()
+            .find(|d| d.connected && d.latest_telemetry.is_some())
+            .and_then(|d| d.latest_telemetry.as_ref())
+            .map(|t| &t.power);
+        let power_pill = format_power_pill(active_power);
+        let clock_text = local_clock_hh_mm();
 
         div()
             .flex_1()
@@ -1749,12 +2137,38 @@ impl ControlConsole {
                             )
                             .child(
                                 div()
-                                    .text_color(if self.scene_dirty {
-                                        rgb(WARN)
-                                    } else {
-                                        rgb(TEXT_DIM)
-                                    })
-                                    .child(chrome_right),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_color(if self.scene_dirty {
+                                                rgb(WARN)
+                                            } else {
+                                                rgb(TEXT_DIM)
+                                            })
+                                            .child(chrome_right),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgba(power_pill.bg_rgba))
+                                            .border_1()
+                                            .border_color(rgb(power_pill.border_rgb))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(power_pill.fg_rgb))
+                                            .child(power_pill.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(clock_text),
+                                    ),
                             ),
                     )
                     .child(
@@ -1770,14 +2184,18 @@ impl ControlConsole {
             )
     }
 
-    fn render_inspector_and_pairing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inspector_and_pairing(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .w(px(390.0))
             .flex()
             .flex_col()
             .gap_3()
             .child(self.render_widget_inspector(cx))
-            .child(self.render_pairing_card())
+            .child(self.render_pairing_card(window, cx))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2026,7 +2444,7 @@ impl ControlConsole {
         card
     }
 
-    fn render_pairing_card(&self) -> impl IntoElement {
+    fn render_pairing_card(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let port_text = self.pairing.as_ref().and_then(|p| p.wss_port).map_or_else(
             || "Not enabled".to_owned(),
             |p| format!("wss://:<{p}> (TCP {p})"),
@@ -2102,6 +2520,365 @@ impl ControlConsole {
                     .text_xs()
                     .text_color(rgb(TEXT_DIM))
                     .child("Public TLS pinning info only — PSKs & API tokens are never displayed."),
+            )
+            .child(self.render_provision_net_section(window, cx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_provision_net_section(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let wss_active = self.pairing.as_ref().and_then(|p| p.wss_port).is_some();
+        let has_suggested_url = self
+            .pairing
+            .as_ref()
+            .is_some_and(|p| !p.suggested_wss_urls.is_empty());
+
+        let usb_devices: Vec<&DeviceSnapshot> = self
+            .devices
+            .iter()
+            .filter(|d| d.connected && d.transport == Some(ActiveTransport::Usb))
+            .collect();
+        let selected_usb_idx = self
+            .provision
+            .selected_usb_device_id
+            .as_deref()
+            .and_then(|id| usb_devices.iter().position(|d| d.device_id == id))
+            .or_else(|| (!usb_devices.is_empty()).then_some(0));
+        let selected_usb = selected_usb_idx.and_then(|idx| usb_devices.get(idx).copied());
+
+        let usb_pill = if let (Some(idx), Some(dev)) = (selected_usb_idx, selected_usb) {
+            let can_cycle = usb_devices.len() > 1;
+            let label = if can_cycle {
+                format!(
+                    "USB · {} ({}/{}) ↻",
+                    dev.device_id,
+                    idx + 1,
+                    usb_devices.len()
+                )
+            } else {
+                format!("USB · {}", dev.device_id)
+            };
+            div()
+                .id("provision-usb-target-pill")
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgba(0x38bd_f81c))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ACCENT))
+                .when(can_cycle, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(rgba(0x38bd_f830)))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.cycle_provision_usb_device(cx);
+                        }))
+                })
+                .child(label)
+        } else {
+            div()
+                .id("provision-usb-target-pill")
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgba(0xf59e_0b1c))
+                .border_1()
+                .border_color(rgb(WARN))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(WARN))
+                .child("No USB deck")
+        };
+
+        let can_submit = wss_active
+            && selected_usb.is_some()
+            && !self.provision.submitting
+            && !self.in_flight.mutation;
+
+        let ssid_focused = self.provision.ssid_focus.is_focused(window);
+        let pass_focused = self.provision.pass_focus.is_focused(window);
+        let url_focused = self.provision.wss_url_focus.is_focused(window);
+
+        let masked_pass = mask_password_dots(self.provision.wifi_pass.as_str());
+        let pass_meta = if self.provision.wifi_pass.is_empty() {
+            format!("Optional · 0/{MAX_WIFI_PASS_LEN} B")
+        } else {
+            format!(
+                "Masked · {}/{MAX_WIFI_PASS_LEN} B",
+                self.provision.wifi_pass.len()
+            )
+        };
+
+        let disabled_hint: Option<(u32, &'static str)> = if !wss_active {
+            Some((
+                WARN,
+                "Start cyd-hub with --wss-bind to enable Wi-Fi & WSS provisioning.",
+            ))
+        } else if selected_usb.is_none() {
+            Some((
+                TEXT_MUTED,
+                "Connect a deck over USB to push Wi-Fi & WSS settings.",
+            ))
+        } else {
+            None
+        };
+
+        let submit_label = if self.provision.submitting {
+            "Pushing Wi-Fi & WSS..."
+        } else {
+            "Push Wi-Fi & WSS (USB)"
+        };
+
+        div()
+            .mt_1()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Wi-Fi & WSS Setup (USB)"),
+                    )
+                    .child(usb_pill),
+            )
+            // Wi-Fi SSID (1..32 bytes, plain text)
+            .child(self.render_provision_text_input(
+                "provision-ssid-input",
+                ProvisionField::Ssid,
+                "Wi-Fi SSID",
+                format!("{}/{MAX_WIFI_SSID_LEN} B", self.provision.wifi_ssid.len()),
+                &self.provision.wifi_ssid,
+                "Enter 2.4 GHz Wi-Fi network name",
+                ssid_focused,
+                None,
+                cx,
+            ))
+            // Wi-Fi Password (0..64 bytes, strictly masked bullet dots)
+            .child(self.render_provision_text_input(
+                "provision-pass-input",
+                ProvisionField::Password,
+                "Wi-Fi Password",
+                pass_meta,
+                &masked_pass,
+                "Enter Wi-Fi password (masked, zeroized on push)",
+                pass_focused,
+                None,
+                cx,
+            ))
+            // Hub wss:// URL (auto-pre-filled from suggested_wss_urls[0], editable + Reset Auto)
+            .child(self.render_provision_text_input(
+                "provision-wss-url-input",
+                ProvisionField::WssUrl,
+                "Hub wss:// URL",
+                if !self.provision.wss_url_custom && has_suggested_url {
+                    "Auto".to_owned()
+                } else {
+                    format!(
+                        "{}/{MAX_HUB_WSS_URL_LEN} B",
+                        self.provision.hub_wss_url.len()
+                    )
+                },
+                &self.provision.hub_wss_url,
+                "wss://<hub-lan-ip>:4171/ws/deck",
+                url_focused,
+                (self.provision.wss_url_custom && has_suggested_url).then_some("Reset Auto"),
+                cx,
+            ))
+            .when_some(disabled_hint, |el, (color, text)| {
+                el.child(div().text_xs().text_color(rgb(color)).child(text))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_0p5()
+                    .child(
+                        div()
+                            .id("btn-push-provision-net")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if can_submit {
+                                rgb(ACCENT_STRONG)
+                            } else {
+                                rgb(BG_CARD)
+                            })
+                            .border_color(if can_submit { rgb(ACCENT) } else { rgb(BORDER) })
+                            .text_color(if can_submit {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(TEXT_DIM)
+                            })
+                            .when(can_submit, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x1d_4e_d8)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.submit_provision_net(cx);
+                                    }))
+                            })
+                            .child(submit_label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .child("Tab: next field · Ctrl+V: paste · Enter: push · Esc: blur"),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn render_provision_text_input(
+        &self,
+        id: &'static str,
+        field: ProvisionField,
+        label: &'static str,
+        meta_text: String,
+        display_value: &str,
+        placeholder: &'static str,
+        focused: bool,
+        reset_action_label: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focus_handle = self.provision.focus_handle(field);
+        let is_empty = display_value.is_empty();
+        let align_end = focused && display_value.chars().count() > 34;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if focused {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(TEXT_MUTED)
+                            })
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(reset_action_label, |el, reset_label| {
+                                el.child(
+                                    div()
+                                        .id("provision-reset-wss-auto")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0x38bd_f81c))
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(ACCENT))
+                                        .hover(|s| s.bg(rgba(0x38bd_f830)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.reset_provision_wss_url(cx);
+                                        }))
+                                        .child(reset_label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child(meta_text),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(focus_handle)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(30.0))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if focused {
+                        rgb(0x0c_15_24)
+                    } else {
+                        rgb(BG_SUBTLE)
+                    })
+                    .border_1()
+                    .border_color(if focused { rgb(ACCENT) } else { rgb(BORDER) })
+                    .cursor_text()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .when(align_end, gpui::Styled::justify_end)
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_provision_field(field, window, cx);
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |view, event, window, cx| {
+                        view.handle_provision_key_down(field, event, window, cx);
+                    }))
+                    .child(if is_empty {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .whitespace_nowrap()
+                            .when(focused, |el| {
+                                el.child(div().w(px(1.5)).h(px(13.0)).bg(rgb(ACCENT)))
+                            })
+                            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(placeholder))
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(display_value.to_owned()),
+                            )
+                            .when(focused, |el| {
+                                el.child(div().w(px(1.5)).h(px(13.0)).bg(rgb(ACCENT)))
+                            })
+                    }),
             )
     }
 
@@ -4271,7 +5048,7 @@ impl ControlConsole {
 }
 
 impl Render for ControlConsole {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.active_page {
             ActivePage::DeckConsole => div()
                 .id("cyd-gpui-root")
@@ -4291,7 +5068,7 @@ impl Render for ControlConsole {
                         .items_start()
                         .gap_3p5()
                         .child(self.render_deck_preview(cx))
-                        .child(self.render_inspector_and_pairing(cx)),
+                        .child(self.render_inspector_and_pairing(window, cx)),
                 )
                 .child(self.render_devices_strip(cx))
                 .into_any_element(),
@@ -4816,6 +5593,344 @@ pub fn format_fingerprint_grouped(hex: &str) -> String {
         .join(" ")
 }
 
+// --- Pure Helpers for 1-Click USB Wi-Fi & WSS Provisioning ---
+
+fn classify_provision_key(event: &KeyDownEvent) -> ProvisionKeyAction {
+    let ks = &event.keystroke;
+    let mods = ks.modifiers;
+    let cmd_or_ctrl = (mods.control && !mods.alt) || mods.platform;
+
+    if !event.prefer_character_input {
+        if ks.key == "escape" {
+            return ProvisionKeyAction::Escape;
+        }
+        if ks.key == "enter" {
+            return ProvisionKeyAction::Submit;
+        }
+        if ks.key == "tab" {
+            return ProvisionKeyAction::Tab {
+                reverse: mods.shift,
+            };
+        }
+        if ks.key == "backspace" {
+            return if cmd_or_ctrl {
+                ProvisionKeyAction::ClearField
+            } else {
+                ProvisionKeyAction::Backspace
+            };
+        }
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("v") {
+            return ProvisionKeyAction::Paste;
+        }
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("u") {
+            return ProvisionKeyAction::ClearField;
+        }
+    }
+
+    if event.prefer_character_input || (!mods.control && !mods.alt && !mods.platform) {
+        if let Some(ref text) = ks.key_char {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                return ProvisionKeyAction::Insert(filtered);
+            }
+        }
+        if ks.key == "space" {
+            return ProvisionKeyAction::Insert(" ".to_owned());
+        }
+        let mut chars = ks.key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && !ch.is_control()
+        {
+            let out = if mods.shift {
+                ks.key.to_uppercase()
+            } else {
+                ks.key.clone()
+            };
+            return ProvisionKeyAction::Insert(out);
+        }
+    }
+
+    ProvisionKeyAction::Ignore
+}
+
+fn push_bounded_utf8(
+    buf: &mut String,
+    text: &str,
+    max_bytes: usize,
+    disallow_whitespace: bool,
+) -> bool {
+    let mut changed = false;
+    for ch in text.chars() {
+        if ch.is_control() || (disallow_whitespace && ch.is_whitespace()) {
+            continue;
+        }
+        if buf.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        buf.push(ch);
+        changed = true;
+    }
+    changed
+}
+
+fn mask_password_dots(pass: &str) -> String {
+    "•".repeat(pass.chars().count())
+}
+
+fn reconcile_usb_device_selection(selected: &mut Option<String>, devices: &[DeviceSnapshot]) {
+    let still_usb = selected.as_deref().is_some_and(|id| {
+        devices
+            .iter()
+            .any(|d| d.device_id == id && d.connected && d.transport == Some(ActiveTransport::Usb))
+    });
+    if !still_usb {
+        *selected = devices
+            .iter()
+            .find(|d| d.connected && d.transport == Some(ActiveTransport::Usb))
+            .map(|d| d.device_id.clone());
+    }
+}
+
+fn cycle_usb_device_selection(selected: &mut Option<String>, devices: &[DeviceSnapshot]) -> bool {
+    let usb_ids: Vec<&str> = devices
+        .iter()
+        .filter(|d| d.connected && d.transport == Some(ActiveTransport::Usb))
+        .map(|d| d.device_id.as_str())
+        .collect();
+    if usb_ids.len() <= 1 {
+        return false;
+    }
+    let next_idx = selected
+        .as_deref()
+        .and_then(|cur| usb_ids.iter().position(|&id| id == cur))
+        .map_or(0, |idx| (idx + 1) % usb_ids.len());
+    *selected = Some(usb_ids[next_idx].to_owned());
+    true
+}
+
+fn build_provision_request_and_clear_password(
+    ssid: &str,
+    pass: &mut Zeroizing<String>,
+    wss_url_input: &str,
+    suggested_urls: &[String],
+) -> Result<ProvisionNetRequest, String> {
+    // Immediately take and zeroize the form password buffer on submission attempt.
+    let mut taken_pass = std::mem::take(pass);
+    pass.zeroize();
+
+    if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_LEN {
+        return Err(format!("Wi-Fi SSID must be 1..={MAX_WIFI_SSID_LEN} bytes"));
+    }
+    if ssid.as_bytes().contains(&0) {
+        return Err("Wi-Fi SSID cannot contain NUL bytes".to_owned());
+    }
+    if taken_pass.len() > MAX_WIFI_PASS_LEN {
+        return Err(format!(
+            "Wi-Fi password must be 0..={MAX_WIFI_PASS_LEN} bytes"
+        ));
+    }
+    if taken_pass.as_bytes().contains(&0) {
+        return Err("Wi-Fi password cannot contain NUL bytes".to_owned());
+    }
+
+    let trimmed_url = wss_url_input.trim();
+    let resolved_url = if trimmed_url.is_empty() {
+        let Some(auto_url) = suggested_urls.first() else {
+            return Err(
+                "Enter a Hub wss:// URL (no LAN URL was auto-detected by cyd-hub)".to_owned(),
+            );
+        };
+        validate_hub_wss_url(auto_url).map_err(str::to_owned)?;
+        Some(auto_url.clone())
+    } else {
+        validate_hub_wss_url(trimmed_url).map_err(str::to_owned)?;
+        Some(trimmed_url.to_owned())
+    };
+
+    let req = ProvisionNetRequest {
+        wifi_ssid: Some(ssid.to_owned()),
+        wifi_pass: Some(std::mem::take(&mut *taken_pass)),
+        hub_wss_url: resolved_url,
+    };
+    taken_pass.zeroize();
+    drop(taken_pass);
+
+    validate_provision_net_request(&req).map_err(|err| err.to_string())?;
+    Ok(req)
+}
+
+fn format_provision_success_banner(wss_port: Option<u16>, wifi_ip: Option<&str>) -> String {
+    let port = wss_port.unwrap_or(4171);
+    let mut msg = format!(
+        "Wi-Fi & WSS saved to NVS! Unplug USB anytime to run untethered (allow inbound TCP {port} in Windows Firewall)."
+    );
+    if let Some(ip) = wifi_ip.filter(|s| !s.trim().is_empty()) {
+        let _ = write!(msg, " Deck IP: {}", ip.trim());
+    }
+    msg
+}
+
+// --- Deck Preview Top Chrome Helpers (Local Clock & Battery/Power Pill) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PowerPill {
+    label: String,
+    fg_rgb: u32,
+    bg_rgba: u32,
+    border_rgb: u32,
+}
+
+fn format_power_pill(power: Option<&PowerTelemetry>) -> PowerPill {
+    let Some(p) = power else {
+        return PowerPill {
+            label: "PWR --".to_owned(),
+            fg_rgb: TEXT_MUTED,
+            bg_rgba: 0x6474_8b20,
+            border_rgb: BORDER,
+        };
+    };
+
+    if let Some(soc) = p.state_of_charge {
+        let pct = soc.min(100);
+        if p.charging == Some(true) {
+            return PowerPill {
+                label: format!("CHG {pct}%"),
+                fg_rgb: SUCCESS,
+                bg_rgba: 0x22c5_5e24,
+                border_rgb: SUCCESS,
+            };
+        }
+        let (fg_rgb, bg_rgba, border_rgb) = if pct >= 50 {
+            (SUCCESS, 0x22c5_5e24, SUCCESS)
+        } else if pct >= 20 {
+            (WARN, 0xf59e_0b24, WARN)
+        } else {
+            (DANGER, 0xef44_4428, DANGER)
+        };
+        return PowerPill {
+            label: format!("BAT {pct}%"),
+            fg_rgb,
+            bg_rgba,
+            border_rgb,
+        };
+    }
+
+    if p.usb_bus_active {
+        PowerPill {
+            label: "PWR USB".to_owned(),
+            fg_rgb: ACCENT,
+            bg_rgba: 0x38bd_f820,
+            border_rgb: ACCENT,
+        }
+    } else {
+        PowerPill {
+            label: "BAT".to_owned(),
+            fg_rgb: WARN,
+            bg_rgba: 0xf59e_0b24,
+            border_rgb: WARN,
+        }
+    }
+}
+
+fn format_hh_mm(hour: u16, minute: u16) -> String {
+    format!("{:02}:{:02}", hour.min(23), minute.min(59))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn local_clock_hh_mm() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 1,
+        day_of_week: 0,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    // SAFETY: `st` is a valid, aligned `SYSTEMTIME` struct passed to `GetLocalTime`.
+    unsafe { GetLocalTime(&raw mut st) };
+    format_hh_mm(st.hour, st.minute)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn local_clock_hh_mm() -> String {
+    #[repr(C)]
+    struct PosixTm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+
+    unsafe extern "C" {
+        fn time(tloc: *mut i64) -> i64;
+        fn localtime_r(timep: *const i64, result: *mut PosixTm) -> *mut PosixTm;
+    }
+
+    let mut now: i64 = 0;
+    let mut tm = PosixTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 1,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: `now` and `tm` are valid stack-allocated pointers passed to POSIX `time`/`localtime_r`.
+    unsafe {
+        time(&raw mut now);
+        if localtime_r(&raw const now, &raw mut tm).is_null() {
+            return "--:--".to_owned();
+        }
+    }
+    format_hh_mm(
+        u16::try_from(tm.tm_hour).unwrap_or(0),
+        u16::try_from(tm.tm_min).unwrap_or(0),
+    )
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_clock_hh_mm() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let hour = ((secs / 3600) % 24) as u16;
+    let minute = ((secs / 60) % 60) as u16;
+    format_hh_mm(hour, minute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4998,5 +6113,292 @@ mod tests {
             truncate_asset_hash("🔥🚀✨🎵🎛️🎚️🔊🔇💻🖥️📱⚡🌟"),
             "🔥🚀✨🎵🎛\u{fe0f}🎚\u{fe0f}🔊🔇💻🖥…"
         );
+    }
+
+    fn key_event(
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: gpui::Modifiers,
+        prefer_character_input: bool,
+    ) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input,
+        }
+    }
+
+    fn sample_device(
+        id: &str,
+        connected: bool,
+        transport: Option<ActiveTransport>,
+    ) -> DeviceSnapshot {
+        DeviceSnapshot {
+            device_id: id.to_owned(),
+            name: id.to_owned(),
+            connected,
+            session_id: connected.then_some(1),
+            transport,
+            port_name: None,
+            fw_version: None,
+            screen_w: Some(1024),
+            screen_h: Some(600),
+            applied_scene_rev: Some(1),
+            serial_released: false,
+            latest_telemetry: None,
+            latency: LatencyStats::default(),
+            framing_errors: 0,
+            protocol_errors: 0,
+            events_processed: 0,
+            events_deduplicated: 0,
+        }
+    }
+
+    #[test]
+    fn classify_provision_key_handles_typing_navigation_paste_submit_and_altgr() {
+        let none = gpui::Modifiers::default();
+        let ctrl = gpui::Modifiers {
+            control: true,
+            ..none
+        };
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..none
+        };
+        let altgr = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..none
+        };
+
+        assert_eq!(
+            classify_provision_key(&key_event("a", Some("a"), none, false)),
+            ProvisionKeyAction::Insert("a".to_owned())
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("1", Some("!"), shift, false)),
+            ProvisionKeyAction::Insert("!".to_owned())
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("space", None, none, false)),
+            ProvisionKeyAction::Insert(" ".to_owned())
+        );
+        // Windows AltGr (ctrl+alt with prefer_character_input=true) inserts symbol instead of being ignored
+        assert_eq!(
+            classify_provision_key(&key_event("q", Some("@"), altgr, true)),
+            ProvisionKeyAction::Insert("@".to_owned())
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("backspace", None, none, false)),
+            ProvisionKeyAction::Backspace
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("backspace", None, ctrl, false)),
+            ProvisionKeyAction::ClearField
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("v", None, ctrl, false)),
+            ProvisionKeyAction::Paste
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("tab", None, none, false)),
+            ProvisionKeyAction::Tab { reverse: false }
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("tab", None, shift, false)),
+            ProvisionKeyAction::Tab { reverse: true }
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("enter", None, none, false)),
+            ProvisionKeyAction::Submit
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("escape", None, none, false)),
+            ProvisionKeyAction::Escape
+        );
+        assert_eq!(
+            classify_provision_key(&key_event("f5", None, none, false)),
+            ProvisionKeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn push_bounded_utf8_enforces_byte_limits_and_sanitizes_control_and_whitespace() {
+        let mut ssid = String::new();
+        assert!(push_bounded_utf8(
+            &mut ssid,
+            "My\r\nWiFi\t\0Net",
+            MAX_WIFI_SSID_LEN,
+            false
+        ));
+        assert_eq!(ssid, "MyWiFiNet");
+
+        // Multi-byte UTF-8 stops cleanly without exceeding 32 bytes
+        let mut mb = String::new();
+        assert!(push_bounded_utf8(
+            &mut mb,
+            &"é".repeat(20),
+            MAX_WIFI_SSID_LEN,
+            false
+        ));
+        assert_eq!(mb.len(), 32);
+        assert_eq!(mb.chars().count(), 16);
+
+        // WSS URL strips whitespace & newlines on paste
+        let mut url = String::new();
+        assert!(push_bounded_utf8(
+            &mut url,
+            "  wss://192.168.0.121:4171/ws/deck \r\n",
+            MAX_HUB_WSS_URL_LEN,
+            true
+        ));
+        assert_eq!(url, "wss://192.168.0.121:4171/ws/deck");
+    }
+
+    #[test]
+    fn password_masking_and_immediate_zeroize_on_provision_submit() {
+        assert_eq!(mask_password_dots(""), "");
+        assert_eq!(mask_password_dots("hunter2"), "•••••••");
+        assert!(!mask_password_dots("hunter2").contains('h'));
+
+        let mut pass = Zeroizing::new("secret-pass-42".to_owned());
+        let suggested = vec!["wss://192.168.0.121:4171/ws/deck".to_owned()];
+
+        let req = build_provision_request_and_clear_password(
+            "Studio24G",
+            &mut pass,
+            "wss://192.168.0.121:4171/ws/deck",
+            &suggested,
+        )
+        .expect("valid provision request");
+
+        // Password buffer was immediately cleared & zeroized
+        assert!(pass.is_empty());
+        assert_eq!(req.wifi_ssid.as_deref(), Some("Studio24G"));
+        assert_eq!(req.wifi_pass.as_deref(), Some("secret-pass-42"));
+        assert_eq!(
+            req.hub_wss_url.as_deref(),
+            Some("wss://192.168.0.121:4171/ws/deck")
+        );
+
+        // Even when validation fails (empty SSID), password is still immediately cleared
+        let mut pass2 = Zeroizing::new("do-not-linger".to_owned());
+        assert!(
+            build_provision_request_and_clear_password("", &mut pass2, "", &suggested).is_err()
+        );
+        assert!(pass2.is_empty());
+    }
+
+    #[test]
+    fn usb_device_selection_reconciles_and_cycles_only_connected_usb_devices() {
+        let devices = vec![
+            sample_device("wifi-1", true, Some(ActiveTransport::Wifi)),
+            sample_device("usb-1", true, Some(ActiveTransport::Usb)),
+            sample_device("usb-offline", false, Some(ActiveTransport::Usb)),
+            sample_device("usb-2", true, Some(ActiveTransport::Usb)),
+        ];
+
+        let mut selected = None;
+        reconcile_usb_device_selection(&mut selected, &devices);
+        assert_eq!(selected.as_deref(), Some("usb-1"));
+
+        assert!(cycle_usb_device_selection(&mut selected, &devices));
+        assert_eq!(selected.as_deref(), Some("usb-2"));
+
+        assert!(cycle_usb_device_selection(&mut selected, &devices));
+        assert_eq!(selected.as_deref(), Some("usb-1"));
+
+        // Reconcile clears selection if no USB decks remain connected
+        let wifi_only = vec![sample_device("wifi-1", true, Some(ActiveTransport::Wifi))];
+        reconcile_usb_device_selection(&mut selected, &wifi_only);
+        assert_eq!(selected, None);
+        assert!(!cycle_usb_device_selection(&mut selected, &wifi_only));
+    }
+
+    #[test]
+    fn provision_success_banner_mentions_nvs_unplug_and_firewall_port() {
+        assert_eq!(
+            format_provision_success_banner(Some(4171), None),
+            "Wi-Fi & WSS saved to NVS! Unplug USB anytime to run untethered (allow inbound TCP 4171 in Windows Firewall)."
+        );
+        assert_eq!(
+            format_provision_success_banner(Some(4171), Some("192.168.0.188")),
+            "Wi-Fi & WSS saved to NVS! Unplug USB anytime to run untethered (allow inbound TCP 4171 in Windows Firewall). Deck IP: 192.168.0.188"
+        );
+    }
+
+    fn sample_power(
+        soc: Option<u8>,
+        charging: Option<bool>,
+        usb_bus_active: bool,
+    ) -> PowerTelemetry {
+        PowerTelemetry {
+            battery_present: soc.map(|_| true),
+            external_power: Some(usb_bus_active),
+            charging,
+            usb_bus_active,
+            voltage_mv: None,
+            current_ma: None,
+            state_of_charge: soc,
+            measurement_source: crate::hub_client::MeasurementSource::None,
+            sample_age_ms: 100,
+        }
+    }
+
+    #[test]
+    fn power_pill_maps_all_charging_battery_usb_and_offline_states() {
+        let offline = format_power_pill(None);
+        assert_eq!(offline.label, "PWR --");
+        assert_eq!(offline.fg_rgb, TEXT_MUTED);
+
+        let chg = format_power_pill(Some(&sample_power(Some(84), Some(true), true)));
+        assert_eq!(chg.label, "CHG 84%");
+        assert_eq!(chg.fg_rgb, SUCCESS);
+
+        let chg_clamped = format_power_pill(Some(&sample_power(Some(140), Some(true), true)));
+        assert_eq!(chg_clamped.label, "CHG 100%");
+
+        let bat_high = format_power_pill(Some(&sample_power(Some(50), Some(false), false)));
+        assert_eq!(bat_high.label, "BAT 50%");
+        assert_eq!(bat_high.fg_rgb, SUCCESS);
+
+        let bat_mid = format_power_pill(Some(&sample_power(Some(49), None, false)));
+        assert_eq!(bat_mid.label, "BAT 49%");
+        assert_eq!(bat_mid.fg_rgb, WARN);
+
+        let bat_mid_low = format_power_pill(Some(&sample_power(Some(20), Some(false), false)));
+        assert_eq!(bat_mid_low.label, "BAT 20%");
+        assert_eq!(bat_mid_low.fg_rgb, WARN);
+
+        let bat_low = format_power_pill(Some(&sample_power(Some(19), Some(false), false)));
+        assert_eq!(bat_low.label, "BAT 19%");
+        assert_eq!(bat_low.fg_rgb, DANGER);
+
+        let usb = format_power_pill(Some(&sample_power(None, None, true)));
+        assert_eq!(usb.label, "PWR USB");
+        assert_eq!(usb.fg_rgb, ACCENT);
+
+        let bat_unknown = format_power_pill(Some(&sample_power(None, None, false)));
+        assert_eq!(bat_unknown.label, "BAT");
+        assert_eq!(bat_unknown.fg_rgb, WARN);
+    }
+
+    #[test]
+    fn local_clock_hh_mm_formats_and_clamps_cleanly() {
+        assert_eq!(format_hh_mm(0, 0), "00:00");
+        assert_eq!(format_hh_mm(9, 5), "09:05");
+        assert_eq!(format_hh_mm(23, 59), "23:59");
+        assert_eq!(format_hh_mm(99, 99), "23:59");
+
+        let now = local_clock_hh_mm();
+        let bytes = now.as_bytes();
+        assert_eq!(bytes.len(), 5, "expected HH:MM, got `{now}`");
+        assert_eq!(bytes[2], b':');
+        assert!(bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit());
+        assert!(bytes[3].is_ascii_digit() && bytes[4].is_ascii_digit());
     }
 }

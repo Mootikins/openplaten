@@ -2,17 +2,21 @@
 //! strict pre-decode CBOR structural validator, and semantic field validator.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::encode::{Encoder, Error as EncodeError, Write};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
     ENTER_BOOTLOADER_MAGIC, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN,
-    MAX_FW_VERSION_LEN, MAX_LABEL_LEN, MAX_MESSAGE_LEN, MAX_NESTING_DEPTH, MAX_PATCHES_PER_FRAME,
-    MAX_POSIX_TZ_LEN, MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN,
+    MAX_FW_VERSION_LEN, MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_LABEL_LEN, MAX_MESSAGE_LEN,
+    MAX_NESTING_DEPTH, MAX_PATCHES_PER_FRAME, MAX_POSIX_TZ_LEN, MAX_PROVISION_PSK_LEN,
+    MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, MAX_WIFI_IP_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN,
+    MIN_PSK_LEN,
 };
 
 /// Errors produced while validating, encoding, or decoding CBOR protocol envelopes.
@@ -110,6 +114,8 @@ pub enum MsgType {
     OtaCommit,
     Reboot,
     EnterBootloader,
+    ProvisionNet,
+    ProvisionNetAck,
     /// Forward-compatible unknown message type discriminant.
     Unknown(u32),
 }
@@ -152,6 +158,8 @@ impl MsgType {
             Self::OtaCommit => 67,
             Self::Reboot => 68,
             Self::EnterBootloader => 69,
+            Self::ProvisionNet => 70,
+            Self::ProvisionNetAck => 71,
             Self::Unknown(code) => code,
         }
     }
@@ -193,6 +201,8 @@ impl MsgType {
             67 => Self::OtaCommit,
             68 => Self::Reboot,
             69 => Self::EnterBootloader,
+            70 => Self::ProvisionNet,
+            71 => Self::ProvisionNetAck,
             other => Self::Unknown(other),
         }
     }
@@ -230,6 +240,7 @@ impl MsgType {
                 | Self::AuthChallenge
                 | Self::AuthResponse
                 | Self::ReleaseAll
+                | Self::ProvisionNetAck
         )
     }
 
@@ -263,6 +274,8 @@ impl MsgType {
                 | Self::AssetAck
                 | Self::Reboot
                 | Self::EnterBootloader
+                | Self::ProvisionNet
+                | Self::ProvisionNetAck
         )
     }
 }
@@ -833,6 +846,64 @@ pub struct Reboot {
     pub delay_ms: u32,
 }
 
+/// USB-only authenticated Wi-Fi & Hub `wss://` provisioning request (`msg_type = 70`).
+///
+/// Redacts secret fields (`wifi_pass`, `psk`) in `Debug` output and zeroizes all
+/// sensitive buffers on drop via [`ZeroizeOnDrop`].
+#[derive(Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[cbor(map)]
+pub struct ProvisionNet {
+    #[n(0)]
+    pub wifi_ssid: Option<String>,
+    #[n(1)]
+    pub wifi_pass: Option<String>,
+    #[n(2)]
+    pub hub_wss_url: Option<String>,
+    #[n(3)]
+    pub hub_cert_pem: Option<String>,
+    #[n(4)]
+    #[cbor(with = "minicbor::bytes")]
+    pub hub_cert_sha256: Option<[u8; 32]>,
+    #[n(5)]
+    #[cbor(with = "minicbor::bytes")]
+    pub psk: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for ProvisionNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionNet")
+            .field("wifi_ssid", &self.wifi_ssid)
+            .field("wifi_pass", &self.wifi_pass.as_ref().map(|_| "[REDACTED]"))
+            .field("hub_wss_url", &self.hub_wss_url)
+            .field(
+                "hub_cert_pem",
+                &self
+                    .hub_cert_pem
+                    .as_ref()
+                    .map(|pem| format!("<{} bytes>", pem.len())),
+            )
+            .field("hub_cert_sha256", &self.hub_cert_sha256.is_some())
+            .field("psk", &self.psk.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Device -> Hub confirmation for [`ProvisionNet`] (`msg_type = 71`, credit-exempt on Control lane).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[cbor(map)]
+pub struct ProvisionNetAck {
+    #[n(0)]
+    pub ok: bool,
+    #[n(1)]
+    pub wifi_configured: bool,
+    #[n(2)]
+    pub wss_configured: bool,
+    #[n(3)]
+    pub err: Option<String>,
+    #[n(4)]
+    pub wifi_ip: Option<String>,
+}
+
 /// Typed payload carried in key `3` of [`Envelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
@@ -861,6 +932,8 @@ pub enum Payload {
     AssetAck(AssetAck),
     Reboot(Reboot),
     EnterBootloader(EnterBootloader),
+    ProvisionNet(ProvisionNet),
+    ProvisionNetAck(ProvisionNetAck),
     /// Forward-compatible unknown or unimplemented message type with preserved raw CBOR bytes.
     Unknown {
         msg_type: u32,
@@ -898,6 +971,8 @@ impl Payload {
             Self::AssetAck(_) => MsgType::AssetAck,
             Self::Reboot(_) => MsgType::Reboot,
             Self::EnterBootloader(_) => MsgType::EnterBootloader,
+            Self::ProvisionNet(_) => MsgType::ProvisionNet,
+            Self::ProvisionNetAck(_) => MsgType::ProvisionNetAck,
             Self::Unknown { msg_type, .. } => MsgType::from_u32(*msg_type),
         }
     }
@@ -984,6 +1059,8 @@ impl<C> Encode<C> for Envelope {
             Payload::AssetAck(v) => v.encode(e, ctx)?,
             Payload::Reboot(v) => v.encode(e, ctx)?,
             Payload::EnterBootloader(v) => v.encode(e, ctx)?,
+            Payload::ProvisionNet(v) => v.encode(e, ctx)?,
+            Payload::ProvisionNetAck(v) => v.encode(e, ctx)?,
             Payload::Unknown { raw_cbor, .. } => {
                 e.writer_mut()
                     .write_all(raw_cbor)
@@ -1024,6 +1101,10 @@ fn decode_payload<C>(msg_type_u32: u32, raw: &[u8], ctx: &mut C) -> Result<Paylo
         MsgType::Reboot => Payload::Reboot(Reboot::decode(&mut pd, ctx)?),
         MsgType::EnterBootloader => {
             Payload::EnterBootloader(EnterBootloader::decode(&mut pd, ctx)?)
+        }
+        MsgType::ProvisionNet => Payload::ProvisionNet(ProvisionNet::decode(&mut pd, ctx)?),
+        MsgType::ProvisionNetAck => {
+            Payload::ProvisionNetAck(ProvisionNetAck::decode(&mut pd, ctx)?)
         }
         MsgType::LayerPush
         | MsgType::LayerPop
@@ -1591,6 +1672,90 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), ProtocolError> {
                     reason: "must equal 0xB00710AD",
                 });
             }
+        }
+        Payload::ProvisionNet(p) => {
+            if let Some(ref ssid) = p.wifi_ssid {
+                validate_str_len(ssid, 1, MAX_WIFI_SSID_LEN, "provision_net.wifi_ssid")?;
+                if ssid.as_bytes().contains(&0) {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.wifi_ssid",
+                        reason: "must not contain NUL bytes",
+                    });
+                }
+            }
+            if let Some(ref pass) = p.wifi_pass {
+                validate_str_len(pass, 0, MAX_WIFI_PASS_LEN, "provision_net.wifi_pass")?;
+                if pass.as_bytes().contains(&0) {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.wifi_pass",
+                        reason: "must not contain NUL bytes",
+                    });
+                }
+            }
+            if let Some(ref url) = p.hub_wss_url {
+                validate_str_len(url, 1, MAX_HUB_WSS_URL_LEN, "provision_net.hub_wss_url")?;
+                let Some(rest) = url.strip_prefix("wss://") else {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.hub_wss_url",
+                        reason: "must start with wss://",
+                    });
+                };
+                if url
+                    .bytes()
+                    .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b'#' | b'@'))
+                {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.hub_wss_url",
+                        reason: "must be printable ASCII without whitespace, #, or @",
+                    });
+                }
+                let authority = rest.split(['/', '?']).next().unwrap_or("");
+                if authority.is_empty() || authority.starts_with(':') {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.hub_wss_url",
+                        reason: "must contain a non-empty host",
+                    });
+                }
+            }
+            if let Some(ref pem) = p.hub_cert_pem {
+                validate_str_len(pem, 1, MAX_HUB_CERT_PEM_LEN, "provision_net.hub_cert_pem")?;
+                if pem.as_bytes().contains(&0) {
+                    return Err(ProtocolError::Validation {
+                        field: "provision_net.hub_cert_pem",
+                        reason: "must not contain NUL bytes",
+                    });
+                }
+            }
+            if let Some(sha) = p.hub_cert_sha256
+                && sha == [0u8; 32]
+            {
+                return Err(ProtocolError::Validation {
+                    field: "provision_net.hub_cert_sha256",
+                    reason: "must not be all-zero",
+                });
+            }
+            if let Some(ref psk) = p.psk
+                && !(MIN_PSK_LEN..=MAX_PROVISION_PSK_LEN).contains(&psk.len())
+            {
+                return Err(ProtocolError::Validation {
+                    field: "provision_net.psk",
+                    reason: "must be 16..=64 bytes",
+                });
+            }
+        }
+        Payload::ProvisionNetAck(ack) => {
+            validate_opt_str_len(
+                ack.err.as_ref(),
+                1,
+                MAX_MESSAGE_LEN,
+                "provision_net_ack.err",
+            )?;
+            validate_opt_str_len(
+                ack.wifi_ip.as_ref(),
+                1,
+                MAX_WIFI_IP_LEN,
+                "provision_net_ack.wifi_ip",
+            )?;
         }
         Payload::Unknown { msg_type, raw_cbor } => {
             if MsgType::from_u32(*msg_type).is_modeled() {
@@ -2388,5 +2553,190 @@ mod tests {
         assert!(MsgType::AuthResponse.is_credit_exempt());
         assert!(MsgType::AuthChallenge.is_modeled());
         assert!(MsgType::AuthResponse.is_modeled());
+    }
+
+    #[test]
+    fn provision_net_and_ack_round_trip_bstr_zeroize_and_redacted_debug() {
+        assert_eq!(MsgType::ProvisionNet.as_u32(), 70);
+        assert_eq!(MsgType::ProvisionNetAck.as_u32(), 71);
+        assert_eq!(MsgType::from_u32(70), MsgType::ProvisionNet);
+        assert_eq!(MsgType::from_u32(71), MsgType::ProvisionNetAck);
+        assert_eq!(MsgType::ProvisionNet.lane(), Lane::Control);
+        assert_eq!(MsgType::ProvisionNetAck.lane(), Lane::Control);
+        assert!(!MsgType::ProvisionNet.is_credit_exempt());
+        assert!(MsgType::ProvisionNetAck.is_credit_exempt());
+        assert!(MsgType::ProvisionNet.is_modeled());
+        assert!(MsgType::ProvisionNetAck.is_modeled());
+
+        let sha = [0xCDu8; 32];
+        let secret_pass = "SuperSecretWiFiPass!99";
+        let secret_psk = b"rotation-psk-0123456789abcdef".to_vec();
+        let req = ProvisionNet {
+            wifi_ssid: Some("StudioWiFi".to_owned()),
+            wifi_pass: Some(secret_pass.to_owned()),
+            hub_wss_url: Some("wss://192.168.0.121:4171/ws/deck".to_owned()),
+            hub_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
+            ),
+            hub_cert_sha256: Some(sha),
+            psk: Some(secret_psk.clone()),
+        };
+
+        // Redacted Debug must NEVER contain plaintext wifi_pass or psk!
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains(secret_pass));
+        assert!(!debug_str.contains("rotation-psk"));
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(debug_str.contains("StudioWiFi"));
+
+        let env_req = Envelope::new(70, None, Payload::ProvisionNet(req.clone()));
+        let wire_req = encode_envelope(&env_req).expect("encode ProvisionNet");
+        // Verify key 4 (hub_cert_sha256) encodes as 32-byte CBOR bstr (0x58 0x20)
+        assert!(
+            wire_req.windows(3).any(|w| w == [0x04, 0x58, 0x20]),
+            "expected 32-byte bstr for key 4 in {wire_req:02x?}"
+        );
+        // Verify key 5 (psk) encodes as CBOR bstr (major type 2: 0x58 <len>)
+        assert!(
+            wire_req
+                .windows(3)
+                .any(|w| w == [0x05, 0x58, secret_psk.len() as u8]),
+            "expected bstr for key 5 in {wire_req:02x?}"
+        );
+        let decoded_req = decode_envelope(&wire_req).expect("decode ProvisionNet");
+        assert_eq!(decoded_req, env_req);
+
+        // Open Wi-Fi (empty wifi_pass) + minimal ProvisionNet round-trip
+        let open_wifi = ProvisionNet {
+            wifi_ssid: Some("GuestOpen".to_owned()),
+            wifi_pass: Some(String::new()),
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        assert_round_trip(vec![
+            Envelope::new(71, None, Payload::ProvisionNet(open_wifi)),
+            Envelope::new(
+                72,
+                Some(70),
+                Payload::ProvisionNetAck(ProvisionNetAck {
+                    ok: true,
+                    wifi_configured: true,
+                    wss_configured: true,
+                    err: None,
+                    wifi_ip: Some("192.168.0.55".to_owned()),
+                }),
+            ),
+            Envelope::new(
+                73,
+                Some(71),
+                Payload::ProvisionNetAck(ProvisionNetAck {
+                    ok: false,
+                    wifi_configured: false,
+                    wss_configured: false,
+                    err: Some("NVS write failed".to_owned()),
+                    wifi_ip: None,
+                }),
+            ),
+        ]);
+
+        // Zeroize wipes secret fields cleanly
+        let mut to_wipe = req;
+        to_wipe.zeroize();
+        assert!(to_wipe.wifi_pass.is_none());
+        assert!(to_wipe.psk.is_none());
+        assert!(to_wipe.wifi_ssid.is_none());
+    }
+
+    #[test]
+    fn provision_net_and_ack_validation_enforces_bounds_and_schemes() {
+        type Mutator = fn(&mut ProvisionNet);
+        let cases: &[(&str, Mutator)] = &[
+            ("provision_net.wifi_ssid", |p| {
+                p.wifi_ssid = Some(String::new());
+            }),
+            ("provision_net.wifi_ssid", |p| {
+                p.wifi_ssid = Some("a".repeat(MAX_WIFI_SSID_LEN + 1));
+            }),
+            ("provision_net.wifi_ssid", |p| {
+                p.wifi_ssid = Some("my\x00wifi".to_owned());
+            }),
+            ("provision_net.wifi_pass", |p| {
+                p.wifi_pass = Some("pw\x00123".to_owned());
+            }),
+            ("provision_net.wifi_pass", |p| {
+                p.wifi_pass = Some("p".repeat(MAX_WIFI_PASS_LEN + 1));
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("ws://192.168.0.10:4171/ws/deck".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("wss://".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("wss:///ws/deck".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("wss://user@192.168.0.10:4171/ws/deck".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("wss://192.168.0.10:4171/ws/deck#frag".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some("wss://192.168.0.10:4171/caf\u{00e9}".to_owned());
+            }),
+            ("provision_net.hub_wss_url", |p| {
+                p.hub_wss_url = Some(format!("wss://{}/ws/deck", "a".repeat(190)));
+            }),
+            ("provision_net.hub_cert_pem", |p| {
+                p.hub_cert_pem = Some("x".repeat(MAX_HUB_CERT_PEM_LEN + 1));
+            }),
+            ("provision_net.hub_cert_pem", |p| {
+                p.hub_cert_pem = Some("-----BEGIN CERTIFICATE-----\x00".to_owned());
+            }),
+            ("provision_net.hub_cert_sha256", |p| {
+                p.hub_cert_sha256 = Some([0u8; 32]);
+            }),
+            ("provision_net.psk", |p| p.psk = Some(vec![0xAA; 15])),
+            ("provision_net.psk", |p| p.psk = Some(vec![0xAA; 65])),
+        ];
+
+        for &(expected_field, mutate) in cases {
+            let mut p = ProvisionNet {
+                wifi_ssid: None,
+                wifi_pass: None,
+                hub_wss_url: None,
+                hub_cert_pem: None,
+                hub_cert_sha256: None,
+                psk: None,
+            };
+            mutate(&mut p);
+            let err = validate_envelope(&Envelope::new(1, None, Payload::ProvisionNet(p)))
+                .expect_err("invalid ProvisionNet must fail validation");
+            assert!(
+                matches!(err, ProtocolError::Validation { field, .. } if field == expected_field),
+                "expected {expected_field}, got {err:?}"
+            );
+        }
+
+        // ProvisionNetAck wifi_ip > 45 bytes rejected
+        assert!(matches!(
+            validate_envelope(&Envelope::new(
+                1,
+                None,
+                Payload::ProvisionNetAck(ProvisionNetAck {
+                    ok: true,
+                    wifi_configured: true,
+                    wss_configured: true,
+                    err: None,
+                    wifi_ip: Some("1".repeat(MAX_WIFI_IP_LEN + 1)),
+                })
+            )),
+            Err(ProtocolError::Validation {
+                field: "provision_net_ack.wifi_ip",
+                ..
+            })
+        ));
     }
 }

@@ -830,7 +830,7 @@ input:focus,
   padding: 6px 10px;
   background: #0c1322;
   border-bottom: 1px solid #1e293b;
-  min-height: 34px;
+  min-height: 38px;
   flex-shrink: 0;
 }
 
@@ -862,6 +862,49 @@ input:focus,
   color: #f8fafc;
   background: #1d4ed8;
   border-color: #3b82f6;
+}
+
+.chrome-pill.chrome-clock {
+  color: #f1f5f9;
+  background: #152238;
+  border-color: rgba(148, 163, 184, 0.34);
+  letter-spacing: 0.03em;
+}
+
+.chrome-pill.chrome-power.pwr-charging {
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.45);
+  background: rgba(20, 184, 166, 0.14);
+}
+
+.chrome-pill.chrome-power.pwr-ok {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.42);
+  background: rgba(34, 197, 94, 0.13);
+}
+
+.chrome-pill.chrome-power.pwr-usb {
+  color: #67e8f9;
+  border-color: rgba(34, 211, 238, 0.36);
+  background: rgba(6, 182, 212, 0.11);
+}
+
+.chrome-pill.chrome-power.pwr-warn {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.44);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.chrome-pill.chrome-power.pwr-danger {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.48);
+  background: rgba(239, 68, 68, 0.16);
+}
+
+.chrome-pill.chrome-power.pwr-muted {
+  color: #94a3b8;
+  border-color: #24344d;
+  background: #141f33;
 }
 
 .deck-grid {
@@ -1639,6 +1682,95 @@ input:focus,
   font-size: 11.5px;
   color: var(--text-dim);
   line-height: 1.45;
+}
+
+/* 1-Click Wi-Fi & WSS USB Provisioning Form inside Hub Pairing Card */
+.provision-section {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.provision-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.provision-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.provision-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.provision-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.provision-wifi-row {
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .provision-wifi-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.provision-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
+.provision-hint.hidden {
+  display: none;
+}
+
+.provision-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.provision-suggestions:empty {
+  display: none;
+}
+
+.provision-suggestions-label {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.provision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.provision-status {
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  word-break: break-word;
 }
 
 /* ==========================================================================

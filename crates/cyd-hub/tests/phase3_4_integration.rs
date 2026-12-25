@@ -611,7 +611,7 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
                             | "bar_ram"
                             | "lbl_ram"
                             | "media_title"
-                            | "clock_time"
+                            | "clock_date"
                     ),
                     "absent composite sub-node `{}` must not be emitted on legacy scene",
                     d.widget_id

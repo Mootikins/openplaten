@@ -257,8 +257,10 @@ esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
     notif_queue_       = xQueueCreate(16, sizeof(UiNotification));
     input_queue_       = xQueueCreate(32, sizeof(UiInputItem));
     render_done_queue_ = xQueueCreate(8, sizeof(SceneRenderResult));
-    if (notif_queue_ == nullptr || input_queue_ == nullptr || render_done_queue_ == nullptr) {
-        ESP_LOGE(kTag, "Failed to create UI FreeRTOS queues");
+    notify_mutex_      = xSemaphoreCreateMutexStatic(&notify_mutex_buf_);
+    if (notif_queue_ == nullptr || input_queue_ == nullptr ||
+        render_done_queue_ == nullptr || notify_mutex_ == nullptr) {
+        ESP_LOGE(kTag, "Failed to create UI FreeRTOS queues/mutex");
         return ESP_ERR_NO_MEM;
     }
 
@@ -409,6 +411,29 @@ void LvglSceneUi::notify_status(bool connected,
     (void)xQueueSend(notif_queue_, &n, 0);
 }
 
+void LvglSceneUi::notify_clock_text(std::string_view text) noexcept {
+    if (notify_mutex_ == nullptr || text.empty()) return;
+    if (xSemaphoreTake(notify_mutex_, pdMS_TO_TICKS(5)) == pdTRUE) {
+        copy_cstr(pending_clock_, sizeof(pending_clock_), text);
+        pending_clock_dirty_ = true;
+        xSemaphoreGive(notify_mutex_);
+    }
+}
+
+void LvglSceneUi::notify_power_state(bool usb_bus_active,
+                                     bool has_soc,
+                                     uint8_t soc_pct,
+                                     bool charging) noexcept {
+    const uint8_t clamped_soc = (soc_pct > 100u) ? 100u : soc_pct;
+    const uint32_t packed =
+        (uint32_t{1} << 31u) |
+        (usb_bus_active ? uint32_t{1} : uint32_t{0}) |
+        (has_soc ? (uint32_t{1} << 1u) : uint32_t{0}) |
+        (charging ? (uint32_t{1} << 2u) : uint32_t{0}) |
+        (static_cast<uint32_t>(clamped_soc) << 8u);
+    pending_power_state_.store(packed, std::memory_order_release);
+}
+
 bool LvglSceneUi::poll_input_event(UiInputItem& out) noexcept {
     if (input_queue_ == nullptr) return false;
     return xQueueReceive(input_queue_, &out, 0) == pdTRUE;
@@ -456,7 +481,7 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_pad_all(root_scr_, 0, 0);
     lv_obj_set_style_border_width(root_scr_, 0, 0);
 
-    // --- Top Chrome Bar (1024x48) ---
+    // --- Top Chrome Bar (1024x48, flex row: left=brand+tabs, right=clock+power+link) ---
     chrome_bar_ = lv_obj_create(root_scr_);
     lv_obj_remove_flag(chrome_bar_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(chrome_bar_, 0, 0);
@@ -469,15 +494,76 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_border_color(chrome_bar_, lv_color_hex(kColBorderSubtle), 0);
     lv_obj_set_style_pad_hor(chrome_bar_, 14, 0);
     lv_obj_set_style_pad_ver(chrome_bar_, 0, 0);
+    lv_obj_set_style_pad_column(chrome_bar_, 12, 0);
+    lv_obj_set_flex_flow(chrome_bar_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        chrome_bar_, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    // Left: Brand + live status pill
-    lv_obj_t* brand = lv_label_create(chrome_bar_);
+    // Left cluster: Brand + Interactive Tab Strip (flex-grow prevents collision with right cluster)
+    lv_obj_t* chrome_left = lv_obj_create(chrome_bar_);
+    lv_obj_remove_flag(chrome_left, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chrome_left, 0, 38);
+    lv_obj_set_flex_grow(chrome_left, 1);
+    lv_obj_set_style_min_width(chrome_left, 0, 0);
+    lv_obj_set_style_bg_opa(chrome_left, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(chrome_left, 0, 0);
+    lv_obj_set_style_pad_all(chrome_left, 0, 0);
+    lv_obj_set_style_pad_column(chrome_left, 12, 0);
+    lv_obj_set_flex_flow(chrome_left, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        chrome_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* brand = lv_label_create(chrome_left);
     lv_label_set_text(brand, "cyd-deck");
     lv_obj_set_style_text_font(brand, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(brand, lv_color_hex(kColTextPrimary), 0);
-    lv_obj_align(brand, LV_ALIGN_LEFT_MID, 0, 0);
 
-    status_pill_ = lv_obj_create(chrome_bar_);
+    tab_strip_ = lv_obj_create(chrome_left);
+    lv_obj_remove_flag(tab_strip_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(tab_strip_, LV_SIZE_CONTENT, 34);
+    lv_obj_set_style_bg_opa(tab_strip_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(tab_strip_, 0, 0);
+    lv_obj_set_style_pad_all(tab_strip_, 0, 0);
+    lv_obj_set_style_pad_column(tab_strip_, 8, 0);
+    lv_obj_set_flex_flow(tab_strip_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        tab_strip_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    // Right cluster: Live Clock (HH:MM) + Battery/Power Pill + USB/Wi-Fi Link Pill
+    lv_obj_t* chrome_right = lv_obj_create(chrome_bar_);
+    lv_obj_remove_flag(chrome_right, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chrome_right, LV_SIZE_CONTENT, 38);
+    lv_obj_set_style_bg_opa(chrome_right, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(chrome_right, 0, 0);
+    lv_obj_set_style_pad_all(chrome_right, 0, 0);
+    lv_obj_set_style_pad_column(chrome_right, 10, 0);
+    lv_obj_set_flex_flow(chrome_right, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        chrome_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    chrome_clock_lbl_ = lv_label_create(chrome_right);
+    lv_label_set_text(chrome_clock_lbl_, "--:--");
+    lv_obj_set_style_text_font(chrome_clock_lbl_, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(chrome_clock_lbl_, lv_color_hex(kColTextPrimary), 0);
+
+    chrome_power_pill_ = lv_obj_create(chrome_right);
+    lv_obj_remove_flag(chrome_power_pill_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chrome_power_pill_, LV_SIZE_CONTENT, 28);
+    lv_obj_set_style_bg_color(chrome_power_pill_, lv_color_hex(0x0E2338u), 0);
+    lv_obj_set_style_bg_opa(chrome_power_pill_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(chrome_power_pill_, 1, 0);
+    lv_obj_set_style_border_color(chrome_power_pill_, lv_color_hex(kColBorderAccent), 0);
+    lv_obj_set_style_radius(chrome_power_pill_, 8, 0);
+    lv_obj_set_style_pad_hor(chrome_power_pill_, 10, 0);
+    lv_obj_set_style_pad_ver(chrome_power_pill_, 3, 0);
+
+    chrome_power_lbl_ = lv_label_create(chrome_power_pill_);
+    lv_label_set_text(chrome_power_lbl_, "PWR USB");
+    lv_obj_set_style_text_font(chrome_power_lbl_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(chrome_power_lbl_, lv_color_hex(kColBorderAccent), 0);
+    lv_obj_center(chrome_power_lbl_);
+
+    status_pill_ = lv_obj_create(chrome_right);
     lv_obj_remove_flag(status_pill_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(status_pill_, LV_SIZE_CONTENT, 28);
     lv_obj_set_style_bg_color(status_pill_, lv_color_hex(0x2B2110u), 0);
@@ -487,40 +573,12 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_radius(status_pill_, 14, 0);
     lv_obj_set_style_pad_hor(status_pill_, 12, 0);
     lv_obj_set_style_pad_ver(status_pill_, 3, 0);
-    lv_obj_align(status_pill_, LV_ALIGN_LEFT_MID, 114, 0);
 
     status_label_ = lv_label_create(status_pill_);
     lv_label_set_text(status_label_, "Waiting for Hub · USB");
     lv_obj_set_style_text_font(status_label_, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusWait), 0);
     lv_obj_center(status_label_);
-
-    // Center: Interactive Tab Strip (populated when scene has >1 tabs)
-    tab_strip_ = lv_obj_create(chrome_bar_);
-    lv_obj_remove_flag(tab_strip_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(tab_strip_, LV_SIZE_CONTENT, 34);
-    lv_obj_set_style_bg_opa(tab_strip_, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(tab_strip_, 0, 0);
-    lv_obj_set_style_pad_all(tab_strip_, 0, 0);
-    lv_obj_set_style_pad_column(tab_strip_, 8, 0);
-    lv_obj_set_flex_flow(tab_strip_, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(tab_strip_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_align(tab_strip_, LV_ALIGN_CENTER, 30, 0);
-
-    // Right: Live Clock + Device ID
-    chrome_clock_label_ = lv_label_create(chrome_bar_);
-    lv_label_set_text(chrome_clock_label_, "--:--:--");
-    lv_obj_set_style_text_font(chrome_clock_label_, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(chrome_clock_label_, lv_color_hex(kColTextPrimary), 0);
-    lv_obj_align(chrome_clock_label_, LV_ALIGN_RIGHT_MID, 0, 0);
-
-    chrome_devid_label_ = lv_label_create(chrome_bar_);
-    char dev_cstr[kMaxDeviceIdLen + 1]{};
-    copy_cstr(dev_cstr, sizeof(dev_cstr), device_id_.view());
-    lv_label_set_text(chrome_devid_label_, dev_cstr);
-    lv_obj_set_style_text_font(chrome_devid_label_, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(chrome_devid_label_, lv_color_hex(kColTextMuted), 0);
-    lv_obj_align(chrome_devid_label_, LV_ALIGN_RIGHT_MID, -94, 0);
 
     // --- Dynamic Scene Grid Panel (1024x552, hidden until first scene commits) ---
     grid_panel_ = lv_obj_create(root_scr_);
@@ -2290,18 +2348,16 @@ void LvglSceneUi::toast_hide_timer_cb(lv_timer_t* timer) {
 void LvglSceneUi::update_status_locked(const UiNotification& notif) noexcept {
     if (notif.text[0] != '\0') {
         (void)device_id_.assign(notif.text);
-        if (chrome_devid_label_ != nullptr) {
-            lv_label_set_text(chrome_devid_label_, notif.text);
-        }
         if (standby_devid_label_ != nullptr) {
             lv_label_set_text_fmt(standby_devid_label_, "Device ID: %s", notif.text);
         }
     }
 
     if (notif.utc_epoch_secs > 0u) {
-        synced_utc_secs_ = notif.utc_epoch_secs;
-        synced_mono_ms_  = now_ms();
-        has_utc_sync_    = true;
+        synced_utc_secs_    = notif.utc_epoch_secs;
+        synced_mono_ms_     = now_ms();
+        has_utc_sync_       = true;
+        last_utc_clock_min_ = UINT64_MAX;
         update_clocks_locked();
     }
 
@@ -2346,17 +2402,80 @@ void LvglSceneUi::format_clock_hms(char* out, size_t out_len) const noexcept {
     std::snprintf(out, out_len, "%02u:%02u:%02u", hh, mm, ss);
 }
 
+void LvglSceneUi::update_power_pill_locked(uint32_t packed_state) noexcept {
+    if (chrome_power_pill_ == nullptr || chrome_power_lbl_ == nullptr) return;
+
+    const bool usb_bus_active = (packed_state & uint32_t{1}) != 0u;
+    const bool has_soc        = (packed_state & (uint32_t{1} << 1u)) != 0u;
+    const bool charging       = (packed_state & (uint32_t{1} << 2u)) != 0u;
+    const uint8_t soc_pct     = static_cast<uint8_t>((packed_state >> 8u) & 0xFFu);
+
+    char txt[16]{};
+    uint32_t bg_hex     = 0x0E2338u;
+    uint32_t accent_hex = kColBorderAccent;
+
+    if (has_soc) {
+        if (charging) {
+            std::snprintf(txt, sizeof(txt), "CHG %u%%", static_cast<unsigned>(soc_pct));
+            bg_hex     = 0x0D2926u;
+            accent_hex = 0x10B981u;
+        } else {
+            std::snprintf(txt, sizeof(txt), "BAT %u%%", static_cast<unsigned>(soc_pct));
+            if (soc_pct >= 50u) {
+                bg_hex     = 0x0D2926u;
+                accent_hex = 0x10B981u;
+            } else if (soc_pct >= 20u) {
+                bg_hex     = 0x2D200Eu;
+                accent_hex = 0xF59E0Bu;
+            } else {
+                bg_hex     = 0x2D1215u;
+                accent_hex = 0xEF4444u;
+            }
+        }
+    } else if (usb_bus_active) {
+        std::snprintf(txt, sizeof(txt), "PWR USB");
+        bg_hex     = 0x0E2338u;
+        accent_hex = 0x38BDF8u;
+    } else {
+        std::snprintf(txt, sizeof(txt), "BAT");
+        bg_hex     = 0x2D200Eu;
+        accent_hex = 0xF59E0Bu;
+    }
+
+    set_label_text_if_changed(chrome_power_lbl_, txt);
+    lv_obj_set_style_text_color(chrome_power_lbl_, lv_color_hex(accent_hex), 0);
+    lv_obj_set_style_border_color(chrome_power_pill_, lv_color_hex(accent_hex), 0);
+    lv_obj_set_style_bg_color(chrome_power_pill_, lv_color_hex(bg_hex), 0);
+}
+
 void LvglSceneUi::update_clocks_locked() noexcept {
+    // Top-bar clock: prefer Hub local "clock_time" patch; fall back to UTC HH:MM once per minute.
+    if (!has_hub_clock_text_ && chrome_clock_lbl_ != nullptr) {
+        if (has_utc_sync_) {
+            const uint64_t t_now     = now_ms();
+            const uint64_t elapsed_s = (t_now >= synced_mono_ms_)
+                                           ? ((t_now - synced_mono_ms_) / 1000ull)
+                                           : 0ull;
+            const uint64_t total_min = (synced_utc_secs_ + elapsed_s) / 60ull;
+            if (total_min != last_utc_clock_min_) {
+                last_utc_clock_min_ = total_min;
+                const unsigned hh   = static_cast<unsigned>((total_min / 60ull) % 24ull);
+                const unsigned mm   = static_cast<unsigned>(total_min % 60ull);
+                char hm[8]{};
+                std::snprintf(hm, sizeof(hm), "%02u:%02u", hh, mm);
+                set_label_text_if_changed(chrome_clock_lbl_, hm);
+            }
+        } else {
+            set_label_text_if_changed(chrome_clock_lbl_, "--:--");
+        }
+    }
+
     char hms[16]{};
     format_clock_hms(hms, sizeof(hms));
-
-    if (chrome_clock_label_ != nullptr) {
-        lv_label_set_text(chrome_clock_label_, hms);
-    }
     for (size_t i = 0; i < rendered_widget_count_; ++i) {
         if (rendered_widgets_[i].kind == WireWidgetKind::Clock &&
             rendered_widgets_[i].sub_label != nullptr) {
-            lv_label_set_text(rendered_widgets_[i].sub_label, hms);
+            set_label_text_if_changed(rendered_widgets_[i].sub_label, hms);
         }
     }
 }
@@ -2365,7 +2484,30 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
     // 0. Flush any deferred asset unpins from previous busy ticks (bounded, non-blocking)
     flush_deferred_unpins_locked(pdMS_TO_TICKS(5));
 
-    // 1. Drain bounded toast / status notifications
+    // 1. Drain top-bar clock & power pill updates (only mutate LVGL when changed)
+    if (notify_mutex_ != nullptr && xSemaphoreTake(notify_mutex_, pdMS_TO_TICKS(2)) == pdTRUE) {
+        char clock_buf[16]{};
+        bool got_clock = false;
+        if (pending_clock_dirty_) {
+            std::memcpy(clock_buf, pending_clock_, sizeof(clock_buf));
+            clock_buf[sizeof(clock_buf) - 1u] = '\0';
+            pending_clock_dirty_              = false;
+            got_clock                         = true;
+        }
+        xSemaphoreGive(notify_mutex_);
+        if (got_clock && clock_buf[0] != '\0') {
+            has_hub_clock_text_ = true;
+            set_label_text_if_changed(chrome_clock_lbl_, clock_buf);
+        }
+    }
+
+    const uint32_t pwr = pending_power_state_.load(std::memory_order_acquire);
+    if (pwr != 0u && pwr != applied_power_state_) {
+        applied_power_state_ = pwr;
+        update_power_pill_locked(pwr);
+    }
+
+    // 2. Drain bounded toast / status notifications
     if (notif_queue_ != nullptr) {
         UiNotification notif{};
         while (xQueueReceive(notif_queue_, &notif, 0) == pdTRUE) {

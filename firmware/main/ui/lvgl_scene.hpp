@@ -91,6 +91,11 @@ public:
                        bool wifi_connected,
                        std::string_view device_id,
                        uint64_t utc_epoch_secs) noexcept;
+    void notify_clock_text(std::string_view text) noexcept;
+    void notify_power_state(bool usb_bus_active,
+                            bool has_soc,
+                            uint8_t soc_pct,
+                            bool charging) noexcept;
 
     // --- Core 0 Safe Queue Consumers (Non-blocking) ---
     [[nodiscard]] bool poll_input_event(UiInputItem& out) noexcept;
@@ -222,6 +227,7 @@ private:
     void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
     void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
     void update_status_locked(const UiNotification& notif) noexcept;
+    void update_power_pill_locked(uint32_t packed_state) noexcept;
     void update_clocks_locked() noexcept;
     void format_clock_hms(char* out, size_t out_len) const noexcept;
     void enqueue_input(std::string_view widget_id,
@@ -245,11 +251,17 @@ private:
     QueueHandle_t notif_queue_       = nullptr;
     QueueHandle_t input_queue_       = nullptr;
     QueueHandle_t render_done_queue_ = nullptr;
+    StaticSemaphore_t notify_mutex_buf_{};
+    SemaphoreHandle_t notify_mutex_  = nullptr;
 
-    // Coalescing Core 0 -> Core 1 atomic flags (can never be dropped on queue bursts)
+    // Coalescing Core 0 -> Core 1 atomic / mutex-guarded chrome state (zero queue drops)
     std::atomic<uint64_t> pending_render_rev_{0};
     std::atomic<uint64_t> pending_dirty_rev_{0};
     std::atomic<int8_t> pending_hub_tab_switch_{-1};
+    char pending_clock_[16]{};
+    bool pending_clock_dirty_        = false;
+    std::atomic<uint32_t> pending_power_state_{0};
+    uint32_t applied_power_state_    = 0;
 
     lv_timer_t* drain_timer_ = nullptr;
     lv_timer_t* clock_timer_ = nullptr;
@@ -261,8 +273,9 @@ private:
     lv_obj_t* status_pill_         = nullptr;
     lv_obj_t* status_label_        = nullptr;
     lv_obj_t* tab_strip_           = nullptr;
-    lv_obj_t* chrome_clock_label_  = nullptr;
-    lv_obj_t* chrome_devid_label_  = nullptr;
+    lv_obj_t* chrome_clock_lbl_    = nullptr;
+    lv_obj_t* chrome_power_pill_   = nullptr;
+    lv_obj_t* chrome_power_lbl_    = nullptr;
     lv_obj_t* standby_panel_       = nullptr;
     lv_obj_t* standby_devid_label_ = nullptr;
     lv_obj_t* standby_touch_label_ = nullptr;
@@ -291,8 +304,10 @@ private:
 
     // Clock & standby status (Core 1 only)
     bool has_utc_sync_           = false;
+    bool has_hub_clock_text_     = false;
     uint64_t synced_utc_secs_    = 0;
     uint64_t synced_mono_ms_     = 0;
+    uint64_t last_utc_clock_min_ = UINT64_MAX;
     uint32_t standby_tap_count_  = 0;
     FixedString<kMaxDeviceIdLen> device_id_{};
 

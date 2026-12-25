@@ -113,6 +113,7 @@ cyd::SceneChunk* g_scene_chunk_rx          = nullptr;
 cyd::WidgetPatch* g_widget_patch_rx        = nullptr;
 uint8_t* g_psram_asset_pool                = nullptr;
 cyd::AssetPutChunk* g_asset_chunk_rx       = nullptr;
+cyd::ProvisionNet* g_provision_rx          = nullptr;
 
 cyd::TransactionalSceneReceiver* g_scene_rx = nullptr;
 cyd::RefCountedAssetCache* g_asset_cache    = nullptr;
@@ -156,6 +157,7 @@ bool init_psram_arenas() noexcept {
     g_scene_chunk_rx    = alloc_psram_object<cyd::SceneChunk>();
     g_widget_patch_rx   = alloc_psram_object<cyd::WidgetPatch>();
     g_asset_chunk_rx    = alloc_psram_object<cyd::AssetPutChunk>();
+    g_provision_rx      = alloc_psram_object<cyd::ProvisionNet>();
     g_scene_staging_buf = static_cast<uint8_t*>(
         heap_caps_aligned_alloc(4u, cyd::kMaxSceneBytes, MALLOC_CAP_SPIRAM));
     g_psram_asset_pool  = static_cast<uint8_t*>(
@@ -163,8 +165,8 @@ bool init_psram_arenas() noexcept {
 
     if (g_ui == nullptr || g_scene_slot_a == nullptr || g_scene_slot_b == nullptr ||
         g_scene_chunk_rx == nullptr || g_widget_patch_rx == nullptr ||
-        g_asset_chunk_rx == nullptr || g_scene_staging_buf == nullptr ||
-        g_psram_asset_pool == nullptr) {
+        g_asset_chunk_rx == nullptr || g_provision_rx == nullptr ||
+        g_scene_staging_buf == nullptr || g_psram_asset_pool == nullptr) {
         ESP_LOGE(kTag, "FATAL: PSRAM arena allocation failed!");
         return false;
     }
@@ -363,6 +365,7 @@ struct ProtocolRuntimeState {
     std::array<uint8_t, cyd::kMaxWireUsbFrame> wire_tx{};
     std::array<uint8_t, cyd::kImprovMaxPacketBytes> improv_tx{};
     std::array<uint8_t, 256> usb_rx_chunk{};
+    bool scrub_usb_rx_chunk = false;
 
     LinkKind active_link      = LinkKind::None;
     uint64_t tx_seq           = 0;
@@ -431,6 +434,7 @@ LinkHandshake& handshake_for(LinkKind link) noexcept {
         case cyd::MsgType::Pong:
         case cyd::MsgType::ReleaseAll:
         case cyd::MsgType::AssetAck:
+        case cyd::MsgType::ProvisionNetAck:
             return true;
         default:
             return false;
@@ -559,6 +563,16 @@ void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
                             g_wifi_wss.has_ip(),
                             g_device_id.view(),
                             utc_epoch_secs);
+    }
+}
+
+void sync_ui_power_state(const cyd::PowerTelemetry& pwr) noexcept {
+    if (g_ui != nullptr) {
+        g_ui->notify_power_state(
+            pwr.usb_bus_active,
+            pwr.state_of_charge.has_value(),
+            pwr.state_of_charge.value_or(0u),
+            pwr.charging.value_or(false));
     }
 }
 
@@ -1172,6 +1186,16 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
                 break;
             }
+            // Capture Hub local clock_time delta for the persistent 48px top chrome bar
+            // even if the active scene does not contain a "clock_time" widget.
+            if (g_ui != nullptr) {
+                for (const auto& delta : g_widget_patch_rx->deltas) {
+                    if (delta.widget_id.view() == "clock_time" &&
+                        delta.label.has_value() && !delta.label->empty()) {
+                        g_ui->notify_clock_text(delta.label->view());
+                    }
+                }
+            }
             cyd::SceneResult res = cyd::SceneResult::InvalidState;
             uint64_t active_rev  = 0;
             std::optional<uint8_t> switched_tab{};
@@ -1308,6 +1332,175 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             esp_restart();
             break;
         }
+        case cyd::MsgType::ProvisionNet: {
+            // Always zeroize PSRAM ProvisionNet secrets AND USB RX SRAM buffers on scope exit
+            // regardless of path (including auth/decode/validation failures).
+            struct ProvisionResetGuard {
+                cyd::ProvisionNet* ptr = nullptr;
+                bool over_usb          = false;
+                ~ProvisionResetGuard() noexcept {
+                    if (ptr != nullptr) {
+                        ptr->reset();
+                    }
+                    if (over_usb) {
+                        g_proto.usb_decoder.secure_zero_buffers();
+                        g_proto.scrub_usb_rx_chunk = true;
+                    }
+                }
+            };
+            ProvisionResetGuard reset_guard{g_provision_rx, link == LinkKind::Usb};
+
+            // STRICT SECURITY GATE: ProvisionNet is ONLY permitted over an authenticated USB session!
+            if (link != LinkKind::Usb ||
+                g_proto.active_link != LinkKind::Usb ||
+                g_serial_mux.mode() != cyd::SerialMode::Connected) {
+                ESP_LOGW(kTag, "Rejecting ProvisionNet: requires authenticated USB session");
+                cyd::ProtoError err{
+                    static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+                    env.header.seq,
+                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("usb_auth_required")};
+                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                break;
+            }
+            if (g_provision_rx == nullptr) {
+                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Oom),
+                                    env.header.seq, std::nullopt};
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                break;
+            }
+
+            if (cyd::decode_payload(env.payload_cbor, *g_provision_rx, 1u) != cyd::CborError::Ok) {
+                cyd::ProtoError err{
+                    static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+                    env.header.seq,
+                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("bad provision_net")};
+                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                break;
+            }
+
+            auto send_provision_ack = [&](bool ok, const char* err_msg) noexcept {
+                cyd::ProvisionNetAck ack{};
+                ack.ok              = ok;
+                ack.wifi_configured = g_net_config.has_wifi_credentials();
+                ack.wss_configured  = g_net_config.has_hub_wss_config();
+                if (err_msg != nullptr && err_msg[0] != '\0') {
+                    ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(err_msg);
+                }
+                char ip_buf[46]{};
+                if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
+                    ack.wifi_ip.emplace();
+                    if (!ack.wifi_ip->assign(ip_buf)) {
+                        ack.wifi_ip.reset();
+                    }
+                }
+                (void)send_active_message(cyd::MsgType::ProvisionNetAck, env.header.seq, ack);
+            };
+
+            const cyd::ProvisionNet& req = *g_provision_rx;
+            const bool want_wifi         = req.wifi_ssid.has_value();
+            const bool want_wss          = req.hub_wss_url.has_value() || req.hub_cert_pem.has_value();
+            const bool want_psk          = req.has_psk;
+
+            // Validate ALL supplied fields BEFORE writing anything to NVS.
+            if (req.wifi_pass.has_value() && !want_wifi) {
+                send_provision_ack(false, "wifi_pass requires wifi_ssid");
+                break;
+            }
+            if (req.hub_cert_sha256.has_value() && !want_wss) {
+                send_provision_ack(false, "hub_cert_sha256 requires hub_cert_pem");
+                break;
+            }
+            if (!want_wifi && !want_wss && !want_psk) {
+                send_provision_ack(false, "no provisioning fields supplied");
+                break;
+            }
+
+            std::string_view eff_url{};
+            std::string_view eff_pem{};
+            const std::array<uint8_t, 32>* eff_fp = nullptr;
+            if (want_wss) {
+                eff_url = req.hub_wss_url.has_value() ? req.hub_wss_url->view()
+                                                      : g_net_config.hub_wss_url.view();
+                eff_pem = req.hub_cert_pem.has_value() ? req.hub_cert_pem->view()
+                                                       : g_net_config.hub_cert_pem.view();
+                if (eff_url.empty() || !cyd::transport::is_valid_wss_url(eff_url)) {
+                    send_provision_ack(false, "invalid hub_wss_url (wss:// required)");
+                    break;
+                }
+                if (eff_pem.empty() || !cyd::transport::is_single_cert_pem(eff_pem)) {
+                    send_provision_ack(false, "invalid hub_cert_pem");
+                    break;
+                }
+                if (req.hub_cert_sha256.has_value()) {
+                    if (cyd::is_all_zero_32(*req.hub_cert_sha256) ||
+                        !cyd::transport::pem_cert_matches_sha256(eff_pem, *req.hub_cert_sha256)) {
+                        send_provision_ack(false, "hub_cert_sha256 mismatch");
+                        break;
+                    }
+                    eff_fp = &(*req.hub_cert_sha256);
+                } else if (!req.hub_cert_pem.has_value() && g_net_config.has_cert_sha256) {
+                    if (!cyd::transport::pem_cert_matches_sha256(eff_pem,
+                                                                 g_net_config.hub_cert_sha256)) {
+                        send_provision_ack(false, "hub_cert_sha256 mismatch");
+                        break;
+                    }
+                    eff_fp = &g_net_config.hub_cert_sha256;
+                }
+            }
+
+            if (want_psk &&
+                (req.psk_len < cyd::kMinPskLen || req.psk_len > cyd::transport::kMaxPskLen)) {
+                send_provision_ack(false, "invalid psk length");
+                break;
+            }
+
+            // Persist validated fields to NVS (g_net_config still holds prior values until reload).
+            if (want_wss) {
+                if (cyd::transport::save_hub_wss_config(eff_url, eff_pem, eff_fp) != ESP_OK) {
+                    ESP_LOGE(kTag, "ProvisionNet: save_hub_wss_config failed");
+                    cyd::transport::load_net_config(g_net_config);
+                    send_provision_ack(false, "nvs_save_wss_failed");
+                    break;
+                }
+            }
+            if (want_wifi) {
+                const std::string_view pass_sv =
+                    req.wifi_pass.has_value() ? req.wifi_pass->view() : std::string_view{};
+                if (cyd::transport::save_wifi_credentials(req.wifi_ssid->view(), pass_sv) !=
+                    ESP_OK) {
+                    ESP_LOGE(kTag, "ProvisionNet: save_wifi_credentials failed");
+                    cyd::transport::load_net_config(g_net_config);
+                    send_provision_ack(false, "nvs_save_wifi_failed");
+                    break;
+                }
+            }
+            if (want_psk) {
+                if (cyd::transport::save_psk(req.psk_span()) != ESP_OK) {
+                    ESP_LOGE(kTag, "ProvisionNet: save_psk failed");
+                    cyd::transport::load_net_config(g_net_config);
+                    send_provision_ack(false, "nvs_save_psk_failed");
+                    break;
+                }
+            }
+
+            cyd::transport::load_net_config(g_net_config);
+            if (want_wifi) {
+                g_physical_improv_armed.store(false, std::memory_order_release);
+                // Associate STA in background (WIFI_STORAGE_RAM); USB session stays uninterrupted.
+                (void)g_wifi_wss.connect_wifi_sta(g_net_config.wifi_ssid.view(),
+                                                  g_net_config.wifi_pass.view());
+            }
+
+            ESP_LOGI(kTag, "ProvisionNet applied over USB (wifi=%s, wss=%s, psk_rotated=%s)",
+                     g_net_config.has_wifi_credentials() ? "yes" : "no",
+                     g_net_config.has_hub_wss_config() ? "yes" : "no",
+                     want_psk ? "yes" : "no");
+            send_provision_ack(true, nullptr);
+            if (g_ui != nullptr) {
+                g_ui->notify_toast("Wi-Fi & WSS Configured!", 3000u);
+            }
+            break;
+        }
         default:
             break;
     }
@@ -1392,7 +1585,10 @@ void transport_protocol_task(void* /*arg*/) {
     ESP_LOGI(kTag, "Unified USB + Wi-Fi WSS + Improv protocol task active on Core %d (USJ=%u B)",
              xPortGetCoreID(), static_cast<unsigned>(kUsjRingSize));
 
-    uint64_t last_telemetry_ms = monotonic_ms();
+    uint64_t last_telemetry_ms  = monotonic_ms();
+    uint64_t last_power_poll_ms = 0u;
+    bool power_ui_synced        = false;
+    bool last_power_usb         = false;
 
     while (true) {
         const int n = usb_serial_jtag_read_bytes(
@@ -1421,6 +1617,14 @@ void transport_protocol_task(void* /*arg*/) {
 
         g_power_ctrl.tick(now);
         g_power_ctrl.set_usb_bus_active(usb_connected);
+        if (!power_ui_synced ||
+            usb_connected != last_power_usb ||
+            (now >= last_power_poll_ms && (now - last_power_poll_ms) >= 5000u)) {
+            power_ui_synced    = true;
+            last_power_usb     = usb_connected;
+            last_power_poll_ms = now;
+            sync_ui_power_state(g_power_source.sample(now));
+        }
         const auto prev_serial_mode = g_serial_mux.mode();
         g_serial_mux.tick(now);
         if (prev_serial_mode == cyd::SerialMode::Provisioning &&
@@ -1446,6 +1650,10 @@ void transport_protocol_task(void* /*arg*/) {
             process_usb_rx_bytes(
                 std::span<const uint8_t>(g_proto.usb_rx_chunk.data(), static_cast<size_t>(n)),
                 now);
+            if (g_proto.scrub_usb_rx_chunk) {
+                g_proto.scrub_usb_rx_chunk = false;
+                cyd::secure_zero(g_proto.usb_rx_chunk.data(), g_proto.usb_rx_chunk.size());
+            }
         }
 
         // 2. Tick Improv STA connect completion/timeout
@@ -1607,9 +1815,11 @@ void transport_protocol_task(void* /*arg*/) {
         if (g_proto.active_link != LinkKind::None &&
             now_post_rx >= last_telemetry_ms &&
             (now_post_rx - last_telemetry_ms) >= 5000u) {
-            last_telemetry_ms = now_post_rx;
+            last_telemetry_ms  = now_post_rx;
+            last_power_poll_ms = now_post_rx;
             cyd::Telemetry tel{};
             tel.power = g_power_source.sample(now_post_rx);
+            sync_ui_power_state(tel.power);
             if (const auto rssi = g_wifi_wss.sample_rssi_dbm(); rssi.has_value()) {
                 tel.wifi_rssi_dbm = static_cast<int32_t>(*rssi);
             }

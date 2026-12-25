@@ -227,6 +227,7 @@ export interface DeckCanvasContext {
   readonly selectedWidgetId: string | null;
   readonly activeTarget: string | null;
   readonly devices: readonly DeviceSummary[];
+  readonly selectedDeviceId?: string;
   readonly onSelectTab: (tabId: string) => void;
   readonly onSelectWidget: (widgetId: string) => void;
 }
@@ -253,15 +254,91 @@ function formatUtcClock(now: Date): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function buildChromePowerLabel(device: DeviceSummary | undefined): string {
-  const pwr = device?.latest_telemetry?.power;
+function formatLocalHmClock(now: Date): string {
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+type ChromePowerTone =
+  | "pwr-charging"
+  | "pwr-ok"
+  | "pwr-usb"
+  | "pwr-warn"
+  | "pwr-danger"
+  | "pwr-muted";
+
+interface ChromePowerPillState {
+  readonly label: string;
+  readonly tone: ChromePowerTone;
+  readonly title: string;
+}
+
+function resolvePreviewDevice(
+  devices: readonly DeviceSummary[],
+  selectedDeviceId?: string
+): DeviceSummary | undefined {
+  if (selectedDeviceId) {
+    const selectedConnected = devices.find(
+      (d) => d.device_id === selectedDeviceId && d.connected
+    );
+    if (selectedConnected) {
+      return selectedConnected;
+    }
+  }
+  return devices.find((d) => d.connected) ?? devices[0];
+}
+
+function buildChromePowerPillState(device: DeviceSummary | undefined): ChromePowerPillState {
+  const pwr = device?.connected ? device.latest_telemetry?.power : undefined;
   if (!pwr) {
-    return "PWR: --";
+    return {
+      label: "PWR --",
+      tone: "pwr-muted",
+      title: "Waiting for connected device power telemetry",
+    };
   }
+
+  const voltageNote =
+    pwr.voltage_mv !== null ? ` · ${(pwr.voltage_mv / 1000).toFixed(2)} V` : "";
+
   if (pwr.state_of_charge !== null) {
-    return pwr.charging === true ? `BAT ${pwr.state_of_charge}% CHG` : `BAT ${pwr.state_of_charge}%`;
+    const soc = Math.max(0, Math.min(100, Math.round(pwr.state_of_charge)));
+    if (pwr.charging === true) {
+      return {
+        label: `CHG ${soc}%`,
+        tone: "pwr-charging",
+        title: `Battery charging (${soc}%${voltageNote})`,
+      };
+    }
+    const tone: ChromePowerTone =
+      soc >= 50 ? "pwr-ok" : soc >= 20 ? "pwr-warn" : "pwr-danger";
+    return {
+      label: `BAT ${soc}%`,
+      tone,
+      title: `Battery level ${soc}%${voltageNote}`,
+    };
   }
-  return pwr.usb_bus_active ? "USB HOST" : "PWR: N/A";
+
+  if (pwr.usb_bus_active) {
+    return {
+      label: "PWR USB",
+      tone: "pwr-usb",
+      title: `USB bus powered (no fuel gauge${voltageNote})`,
+    };
+  }
+
+  return {
+    label: "BAT",
+    tone: "pwr-warn",
+    title: `Untethered battery power (no fuel gauge${voltageNote})`,
+  };
+}
+
+function applyChromePowerPill(pill: HTMLElement, state: ChromePowerPillState): void {
+  pill.textContent = state.label;
+  pill.title = state.title;
+  pill.className = `chrome-pill chrome-power ${state.tone}`;
 }
 
 function buildChromeTransportLabel(device: DeviceSummary | undefined): string {
@@ -627,7 +704,7 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
 
   const screenW = Math.max(1, ctx.scene.screen_w || DEFAULT_SCREEN_W);
   const screenH = Math.max(1, ctx.scene.screen_h || DEFAULT_SCREEN_H);
-  const activeDevice = ctx.devices.find((d) => d.connected) ?? ctx.devices[0];
+  const activeDevice = resolvePreviewDevice(ctx.devices, ctx.selectedDeviceId);
 
   const bezel = el("div", "deck-bezel");
 
@@ -677,10 +754,12 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
   const now = new Date();
   const xportPill = el("span", "chrome-pill", buildChromeTransportLabel(activeDevice));
   xportPill.setAttribute("data-chrome-transport", "true");
-  const pwrPill = el("span", "chrome-pill", buildChromePowerLabel(activeDevice));
+  const pwrPill = el("span", "chrome-pill chrome-power");
   pwrPill.setAttribute("data-chrome-power", "true");
-  const clockPill = el("span", "chrome-pill mono-val", `${formatUtcClock(now)} UTC`);
-  clockPill.setAttribute("data-live-utc-clock", "true");
+  applyChromePowerPill(pwrPill, buildChromePowerPillState(activeDevice));
+  const clockPill = el("span", "chrome-pill chrome-clock mono-val", formatLocalHmClock(now));
+  clockPill.setAttribute("data-chrome-clock", "local");
+  clockPill.title = "Local time";
   chromeRight.append(xportPill, pwrPill, clockPill);
   chrome.append(chromeLeft, chromeRight);
 
@@ -869,14 +948,15 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
 }
 
 /**
- * Updates live telemetry pills in the deck chrome without touching inspector inputs.
+ * Updates live telemetry pills and local HH:MM clock in the deck chrome without touching inspector inputs.
  */
 export function updateDeckChromeTelemetry(
   root: ParentNode,
   activeTarget: string | null,
-  devices: readonly DeviceSummary[]
+  devices: readonly DeviceSummary[],
+  selectedDeviceId?: string
 ): void {
-  const activeDevice = devices.find((d) => d.connected) ?? devices[0];
+  const activeDevice = resolvePreviewDevice(devices, selectedDeviceId);
   const targetEl = root.querySelector<HTMLElement>("[data-chrome-target]");
   if (targetEl) {
     targetEl.textContent = `TARGET: ${activeTarget ?? "unassigned"}`;
@@ -887,18 +967,35 @@ export function updateDeckChromeTelemetry(
   }
   const pwrEl = root.querySelector<HTMLElement>("[data-chrome-power]");
   if (pwrEl) {
-    pwrEl.textContent = buildChromePowerLabel(activeDevice);
+    applyChromePowerPill(pwrEl, buildChromePowerPillState(activeDevice));
+  }
+  const clockEl = root.querySelector<HTMLElement>("[data-chrome-clock]");
+  if (clockEl) {
+    const localHm = formatLocalHmClock(new Date());
+    if (clockEl.textContent !== localHm) {
+      clockEl.textContent = localHm;
+    }
   }
 }
 
 /**
- * Updates live UTC clock nodes inside the deck preview without forcing a full DOM re-render.
+ * Updates live local chrome clock (HH:MM) and UTC clock widget nodes inside the deck preview
+ * without forcing a full DOM re-render.
  */
 export function tickPreviewClocks(root: ParentNode): void {
   const now = new Date();
+  const localHm = formatLocalHmClock(now);
+  root.querySelectorAll<HTMLElement>("[data-chrome-clock]").forEach((node) => {
+    if (node.textContent !== localHm) {
+      node.textContent = localHm;
+    }
+  });
   const shortTime = formatUtcClock(now);
   const fullTime = `${shortTime} UTC`;
   root.querySelectorAll<HTMLElement>("[data-live-utc-clock]").forEach((node) => {
-    node.textContent = node.getAttribute("data-live-utc-clock") === "short" ? shortTime : fullTime;
+    const nextText = node.getAttribute("data-live-utc-clock") === "short" ? shortTime : fullTime;
+    if (node.textContent !== nextText) {
+      node.textContent = nextText;
+    }
   });
 }

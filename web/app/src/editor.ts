@@ -739,7 +739,7 @@ export class DeckEditorView {
       resyncDeviceId,
       resyncBusy,
     };
-    updateDeckChromeTelemetry(this.canvasMount, activeTarget, devices);
+    updateDeckChromeTelemetry(this.canvasMount, activeTarget, devices, resyncDeviceId);
     this.syncToolbarButtonsOnly();
     this.renderToolbarResyncControls();
   }
@@ -1311,6 +1311,7 @@ export class DeckEditorView {
       selectedWidgetId: this.props.selectedWidgetId,
       activeTarget: this.props.activeTarget,
       devices: this.props.devices,
+      selectedDeviceId: this.props.resyncDeviceId,
       onSelectTab: (tabId) => this.props.onSelectTab(tabId),
       onSelectWidget: (widgetId) => this.props.onSelectWidget(widgetId),
     });

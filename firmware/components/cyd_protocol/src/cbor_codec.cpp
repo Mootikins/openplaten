@@ -127,6 +127,20 @@ CborError read_fixed_string(CborReader& r, FixedString<N>& out, size_t min_len =
     return CborError::Ok;
 }
 
+[[nodiscard]] bool has_nul_byte(std::string_view sv) noexcept {
+    return sv.find('\0') != std::string_view::npos;
+}
+
+template <size_t N>
+CborError read_fixed_string_no_nul(CborReader& r, FixedString<N>& out, size_t min_len = 1) noexcept {
+    std::string_view sv{};
+    if (auto e = r.read_text(sv); e != CborError::Ok) return e;
+    if (sv.size() < min_len || sv.size() > N) return CborError::InvalidLength;
+    if (has_nul_byte(sv)) return CborError::OutOfRange;
+    if (!out.assign(sv)) return CborError::InvalidLength;
+    return CborError::Ok;
+}
+
 template <size_t N>
 CborError read_exact_bytes(CborReader& r, std::array<uint8_t, N>& out) noexcept {
     std::span<const uint8_t> sp{};
@@ -1339,6 +1353,113 @@ CborError encode_payload(CborWriter& w, const Reboot& v) noexcept {
     return w.write_uint(v.delay_ms);
 }
 
+ProvisionNet::~ProvisionNet() noexcept {
+    reset();
+}
+
+void ProvisionNet::reset() noexcept {
+    if (wifi_pass.has_value()) {
+        secure_zero(wifi_pass->data.data(), wifi_pass->data.size());
+        wifi_pass->len = 0;
+        wifi_pass.reset();
+    }
+    secure_zero(psk.data(), psk.size());
+    has_psk = false;
+    psk_len = 0;
+    wifi_ssid.reset();
+    hub_wss_url.reset();
+    hub_cert_pem.reset();
+    hub_cert_sha256.reset();
+}
+
+CborError encode_payload(CborWriter& w, const ProvisionNet& v) noexcept {
+    size_t n = 0;
+    if (v.wifi_ssid.has_value()) {
+        const auto sv = v.wifi_ssid->view();
+        if (sv.empty() || sv.size() > 32u) return CborError::InvalidLength;
+        if (has_nul_byte(sv)) return CborError::OutOfRange;
+        ++n;
+    }
+    if (v.wifi_pass.has_value()) {
+        const auto sv = v.wifi_pass->view();
+        if (sv.size() > 64u) return CborError::InvalidLength;
+        if (has_nul_byte(sv)) return CborError::OutOfRange;
+        ++n;
+    }
+    if (v.hub_wss_url.has_value()) {
+        const auto sv = v.hub_wss_url->view();
+        if (sv.empty() || sv.size() > 192u) return CborError::InvalidLength;
+        if (has_nul_byte(sv)) return CborError::OutOfRange;
+        ++n;
+    }
+    if (v.hub_cert_pem.has_value()) {
+        const auto sv = v.hub_cert_pem->view();
+        if (sv.empty() || sv.size() > 2048u) return CborError::InvalidLength;
+        if (has_nul_byte(sv)) return CborError::OutOfRange;
+        ++n;
+    }
+    if (v.hub_cert_sha256.has_value()) {
+        ++n;
+    }
+    if (v.has_psk) {
+        if (v.psk_len < kMinPskLen || v.psk_len > v.psk.size()) return CborError::InvalidLength;
+        ++n;
+    }
+
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
+    if (v.wifi_ssid.has_value()) {
+        if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.wifi_ssid->view()); e != CborError::Ok) return e;
+    }
+    if (v.wifi_pass.has_value()) {
+        if (auto e = w.write_uint(1); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.wifi_pass->view()); e != CborError::Ok) return e;
+    }
+    if (v.hub_wss_url.has_value()) {
+        if (auto e = w.write_uint(2); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.hub_wss_url->view()); e != CborError::Ok) return e;
+    }
+    if (v.hub_cert_pem.has_value()) {
+        if (auto e = w.write_uint(3); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.hub_cert_pem->view()); e != CborError::Ok) return e;
+    }
+    if (v.hub_cert_sha256.has_value()) {
+        if (auto e = w.write_uint(4); e != CborError::Ok) return e;
+        if (auto e = w.write_bytes(*v.hub_cert_sha256); e != CborError::Ok) return e;
+    }
+    if (v.has_psk) {
+        if (auto e = w.write_uint(5); e != CborError::Ok) return e;
+        if (auto e = w.write_bytes(v.psk_span()); e != CborError::Ok) return e;
+    }
+    return CborError::Ok;
+}
+
+CborError encode_payload(CborWriter& w, const ProvisionNetAck& v) noexcept {
+    if (v.err.has_value() && (v.err->empty() || v.err->size() > kMaxLabelLen)) {
+        return CborError::InvalidLength;
+    }
+    if (v.wifi_ip.has_value() && (v.wifi_ip->empty() || v.wifi_ip->size() > 45u)) {
+        return CborError::InvalidLength;
+    }
+    const size_t n = 3u + (v.err.has_value() ? 1u : 0u) + (v.wifi_ip.has_value() ? 1u : 0u);
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+    if (auto e = w.write_bool(v.ok); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(1); e != CborError::Ok) return e;
+    if (auto e = w.write_bool(v.wifi_configured); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(2); e != CborError::Ok) return e;
+    if (auto e = w.write_bool(v.wss_configured); e != CborError::Ok) return e;
+    if (v.err.has_value()) {
+        if (auto e = w.write_uint(3); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.err->view()); e != CborError::Ok) return e;
+    }
+    if (v.wifi_ip.has_value()) {
+        if (auto e = w.write_uint(4); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.wifi_ip->view()); e != CborError::Ok) return e;
+    }
+    return CborError::Ok;
+}
+
 // ============================================================================
 // Payload Decoders (with Semantic Validation Parity)
 // ============================================================================
@@ -2374,6 +2495,137 @@ CborError decode_payload(std::span<const uint8_t> cbor, Reboot& out, uint8_t ini
 
     if (!r.eof()) return CborError::TrailingBytes;
     return seen.has(0) ? CborError::Ok : CborError::MissingRequiredField;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, ProvisionNet& out, uint8_t initial_depth) noexcept {
+    out.reset();
+    if (initial_depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    auto fail = [&](CborError e) noexcept -> CborError {
+        out.reset();
+        return e;
+    };
+
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return fail(e);
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return fail(e);
+        switch (schema_key(is_neg, arg)) {
+            case 0: {
+                out.wifi_ssid.emplace();
+                if (auto e = read_fixed_string_no_nul(r, *out.wifi_ssid, 1); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            }
+            case 1: {
+                out.wifi_pass.emplace();
+                if (auto e = read_fixed_string_no_nul(r, *out.wifi_pass, 0); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            }
+            case 2: {
+                out.hub_wss_url.emplace();
+                if (auto e = read_fixed_string_no_nul(r, *out.hub_wss_url, 1); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            }
+            case 3: {
+                out.hub_cert_pem.emplace();
+                if (auto e = read_fixed_string_no_nul(r, *out.hub_cert_pem, 1); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            }
+            case 4: {
+                std::array<uint8_t, 32> fp{};
+                if (auto e = read_exact_bytes(r, fp); e != CborError::Ok) return fail(e);
+                out.hub_cert_sha256 = fp;
+                break;
+            }
+            case 5: {
+                std::span<const uint8_t> sp{};
+                if (auto e = r.read_bytes(sp); e != CborError::Ok) return fail(e);
+                if (sp.size() < kMinPskLen || sp.size() > out.psk.size()) {
+                    return fail(CborError::InvalidLength);
+                }
+                std::memcpy(out.psk.data(), sp.data(), sp.size());
+                out.psk_len = sp.size();
+                out.has_psk = true;
+                break;
+            }
+            default:
+                if (auto e = r.skip_value(next_depth); e != CborError::Ok) return fail(e);
+                break;
+        }
+    }
+
+    if (!r.eof()) return fail(CborError::TrailingBytes);
+    return CborError::Ok;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, ProvisionNetAck& out, uint8_t initial_depth) noexcept {
+    if (initial_depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    out = ProvisionNetAck{};
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return e;
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return e;
+        switch (schema_key(is_neg, arg)) {
+            case 0:
+                if (auto e = r.read_bool(out.ok); e != CborError::Ok) return e;
+                break;
+            case 1:
+                if (auto e = r.read_bool(out.wifi_configured); e != CborError::Ok) return e;
+                break;
+            case 2:
+                if (auto e = r.read_bool(out.wss_configured); e != CborError::Ok) return e;
+                break;
+            case 3: {
+                out.err.emplace();
+                if (auto e = read_fixed_string(r, *out.err, 1); e != CborError::Ok) {
+                    out.err.reset();
+                    return e;
+                }
+                break;
+            }
+            case 4: {
+                out.wifi_ip.emplace();
+                if (auto e = read_fixed_string(r, *out.wifi_ip, 1); e != CborError::Ok) {
+                    out.wifi_ip.reset();
+                    return e;
+                }
+                break;
+            }
+            default:
+                if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
+                break;
+        }
+    }
+
+    if (!r.eof()) return CborError::TrailingBytes;
+    return ((seen.low_mask & 0x07u) == 0x07u) ? CborError::Ok : CborError::MissingRequiredField;
 }
 
 }  // namespace cyd

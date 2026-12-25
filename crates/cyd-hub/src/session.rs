@@ -20,9 +20,9 @@ use cyd_protocol::{
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
     Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
     Lane, MAX_ASSET_CHUNK, MAX_PATCHES_PER_FRAME, MAX_WIRE_USB_FRAME, PROTOCOL_VERSION, Payload,
-    PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ReleaseReason,
-    Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta, WidgetPatch, compute_transcript_mac,
-    decode_envelope, encode_envelope, verify_transcript_mac,
+    PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet,
+    ProvisionNetAck, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta,
+    WidgetPatch, compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -30,7 +30,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::codec::{Decoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -113,6 +113,9 @@ const MAX_PENDING_ASSETS_PER_SESSION: usize = 32;
 /// unresponsive device can never stall Bulk scene delivery forever.
 const ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Timeout waiting for a device `ProvisionNetAck` correlated to a transmitted `ProvisionNet`.
+pub const PROVISION_NET_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Errors returned by [`run_deck_session`].
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -137,12 +140,29 @@ pub enum SessionError {
     Scene(#[from] SceneError),
 }
 
-/// Errors returned by Hub-to-session control commands (such as API-triggered scene resync).
+/// Errors returned by Hub-to-session control commands (such as API-triggered scene resync
+/// or USB-only Wi-Fi & WSS provisioning).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SessionControlError {
     /// Device does not have an active authenticated session.
     #[error("device `{0}` is not connected")]
     DeviceOffline(String),
+
+    /// Provisioning attempted while device is connected over Wi-Fi rather than USB.
+    #[error("Wi-Fi & WSS provisioning requires an active USB connection")]
+    UsbRequired(String),
+
+    /// Another provisioning request is already in flight on this session.
+    #[error("a provisioning request is already in flight for `{0}`")]
+    ProvisionBusy(String),
+
+    /// Device did not reply with a correlated `ProvisionNetAck` before the timeout expired.
+    #[error("timed out waiting for provisioning acknowledgement from `{0}`")]
+    ProvisionTimeout(String),
+
+    /// Device session closed or was superseded before acknowledging provisioning.
+    #[error("device `{0}` disconnected before acknowledging provisioning")]
+    ProvisionCancelled(String),
 
     /// Session control channel is full or closed.
     #[error("session control channel unavailable for `{0}`")]
@@ -172,6 +192,10 @@ pub struct HubPairingInfo {
     pub cert_sha256_hex: Option<String>,
     /// PEM-encoded public Hub certificate.
     pub cert_pem: Option<String>,
+    /// Auto-detected and explicitly configured `wss://` deck URLs prioritized for LAN IPv4
+    /// reachability (e.g. `["wss://192.168.0.121:4171/ws/deck"]`).
+    #[serde(default)]
+    pub suggested_wss_urls: Vec<String>,
 }
 
 /// Terminal reason reported when [`run_deck_session`] finishes cleanly.
@@ -384,6 +408,10 @@ enum SessionControl {
     ResyncScene,
     SendWidgetPatch(WidgetPatch),
     SendToast(Toast),
+    ProvisionNet {
+        req: Box<ProvisionNet>,
+        reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1182,6 +1210,48 @@ impl HubState {
         Ok(self.scene_snapshot().revision)
     }
 
+    /// Send an authenticated USB-only [`ProvisionNet`] request to `device_id` and await its
+    /// sequence-correlated [`ProvisionNetAck`] (bounded by [`PROVISION_NET_TIMEOUT`]).
+    ///
+    /// Strictly refuses non-USB sessions (`ActiveTransport::Wifi`) with
+    /// [`SessionControlError::UsbRequired`]. Never logs `wifi_pass` or `psk`.
+    pub async fn provision_device_net(
+        &self,
+        device_id: &str,
+        req: ProvisionNet,
+    ) -> Result<ProvisionNetAck, SessionControlError> {
+        let ctrl_tx = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
+            let Some(handle) = guard.active.get(device_id) else {
+                return Err(SessionControlError::DeviceOffline(device_id.to_owned()));
+            };
+            if handle.transport != ActiveTransport::Usb {
+                return Err(SessionControlError::UsbRequired(device_id.to_owned()));
+            }
+            handle.ctrl_tx.clone()
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        ctrl_tx
+            .try_send(SessionControl::ProvisionNet {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
+
+        let outer_timeout = PROVISION_NET_TIMEOUT * 2 + Duration::from_millis(500);
+        match tokio::time::timeout(outer_timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SessionControlError::ProvisionCancelled(
+                device_id.to_owned(),
+            )),
+            Err(_) => Err(SessionControlError::ProvisionTimeout(device_id.to_owned())),
+        }
+    }
+
     /// Release USB serial ownership for flashing, cancelling matching active USB sessions
     /// and awaiting OS handle close completion (bounded 2s timeout).
     pub async fn release_serial_and_wait(
@@ -1291,16 +1361,28 @@ enum WriterCommand {
     Enqueue(Payload),
     QueueAsset(Arc<EncodedAsset>),
     QueueScene(Vec<Payload>),
+    ProvisionNet {
+        device_id: String,
+        req: Box<ProvisionNet>,
+        reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    },
     SendImmediateAndClose(Payload),
     Shutdown,
 }
 
 /// Lossless high-priority inbound feedback forwarded to the writer via a dedicated channel
-/// so `CreditGrant` and correlated `AssetAck` are NEVER silently dropped.
+/// so `CreditGrant`, correlated `AssetAck`, and correlated `ProvisionNetAck` are NEVER dropped.
 #[derive(Debug)]
 enum WriterPriorityCommand {
     PeerCreditGrant(CreditGrant),
-    AssetAck { ack_seq: Option<u64>, ack: AssetAck },
+    AssetAck {
+        ack_seq: Option<u64>,
+        ack: AssetAck,
+    },
+    ProvisionNetAck {
+        ack_seq: Option<u64>,
+        ack: ProvisionNetAck,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1677,6 +1759,36 @@ where
                     }
                     Some(SessionControl::SendToast(toast)) => {
                         let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Toast(toast)));
+                    }
+                    Some(SessionControl::ProvisionNet { req, reply }) => {
+                        if transport_kind != ActiveTransport::Usb {
+                            let _ = reply.send(Err(SessionControlError::UsbRequired(
+                                device_id.clone(),
+                            )));
+                            continue;
+                        }
+                        if let Err(err) = writer_tx.try_send(WriterCommand::ProvisionNet {
+                            device_id: device_id.clone(),
+                            req,
+                            reply,
+                        }) {
+                            let failed_reply = match err {
+                                mpsc::error::TrySendError::Full(WriterCommand::ProvisionNet {
+                                    reply,
+                                    ..
+                                })
+                                | mpsc::error::TrySendError::Closed(WriterCommand::ProvisionNet {
+                                    reply,
+                                    ..
+                                }) => Some(reply),
+                                _ => None,
+                            };
+                            if let Some(reply) = failed_reply {
+                                let _ = reply.send(Err(SessionControlError::ChannelUnavailable(
+                                    device_id.clone(),
+                                )));
+                            }
+                        }
                     }
                     None => {
                         signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
@@ -2220,6 +2332,14 @@ async fn handle_inbound_envelope(
         Payload::AssetAck(ack) => {
             let _ = ack_credit_tx
                 .send(WriterPriorityCommand::AssetAck {
+                    ack_seq: env_ack,
+                    ack,
+                })
+                .await;
+        }
+        Payload::ProvisionNetAck(ack) => {
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::ProvisionNetAck {
                     ack_seq: env_ack,
                     ack,
                 })
@@ -3385,10 +3505,152 @@ fn record_asset_frame_transmitted(
     }
 }
 
+#[derive(Debug)]
+struct InFlightProvision {
+    device_id: String,
+    /// Exact transmitted `Envelope.seq` of `ProvisionNet` (populated at transmit time).
+    sent_seq: Option<u64>,
+    /// Deadline waiting for correlated `ProvisionNetAck` (armed on enqueue, reset at transmit time).
+    deadline: tokio::time::Instant,
+    reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+}
+
+fn prune_closed_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if in_flight_provision
+        .as_ref()
+        .is_some_and(|pending| pending.reply.is_closed())
+        && let Some(dropped) = in_flight_provision.take()
+    {
+        tracing::debug!(
+            device_id = %dropped.device_id,
+            sent_seq = ?dropped.sent_seq,
+            "clearing in-flight ProvisionNet because caller closed reply channel"
+        );
+        if dropped.sent_seq.is_none() {
+            scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        }
+    }
+}
+
+fn start_provision_net(
+    device_id: String,
+    req: ProvisionNet,
+    reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    prune_closed_in_flight_provision(in_flight_provision, scheduler);
+    if reply.is_closed() {
+        return;
+    }
+    if in_flight_provision.is_some() {
+        let _ = reply.send(Err(SessionControlError::ProvisionBusy(device_id)));
+        return;
+    }
+    if let Err(err) = scheduler.enqueue(Lane::Control, Payload::ProvisionNet(req)) {
+        tracing::warn!(device_id = %device_id, error = %err, "control queue full; rejecting ProvisionNet");
+        let _ = reply.send(Err(SessionControlError::ChannelUnavailable(device_id)));
+        return;
+    }
+    *in_flight_provision = Some(InFlightProvision {
+        device_id,
+        sent_seq: None,
+        deadline: tokio::time::Instant::now() + PROVISION_NET_TIMEOUT,
+        reply,
+    });
+}
+
+fn record_provision_frame_transmitted(
+    payload: &Payload,
+    seq: u64,
+    in_flight_provision: &mut Option<InFlightProvision>,
+) {
+    if matches!(payload, Payload::ProvisionNet(_))
+        && let Some(pending) = in_flight_provision.as_mut()
+    {
+        pending.sent_seq = Some(seq);
+        pending.deadline = tokio::time::Instant::now() + PROVISION_NET_TIMEOUT;
+    }
+}
+
+fn handle_writer_provision_net_ack(
+    ack_seq: Option<u64>,
+    ack: ProvisionNetAck,
+    in_flight_provision: &mut Option<InFlightProvision>,
+) {
+    let Some(pending) = in_flight_provision.as_ref() else {
+        tracing::debug!(?ack_seq, "ignoring unsolicited ProvisionNetAck");
+        return;
+    };
+    if pending.sent_seq.is_none() || ack_seq != pending.sent_seq {
+        tracing::debug!(
+            device_id = %pending.device_id,
+            ?ack_seq,
+            expected_seq = ?pending.sent_seq,
+            "ignoring uncorrelated ProvisionNetAck"
+        );
+        return;
+    }
+    if let Some(done) = in_flight_provision.take() {
+        let _ = done.reply.send(Ok(ack));
+    }
+}
+
+fn expire_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if let Some(pending) = in_flight_provision.take() {
+        tracing::warn!(
+            device_id = %pending.device_id,
+            sent_seq = ?pending.sent_seq,
+            "timed out waiting for ProvisionNetAck"
+        );
+        if pending.sent_seq.is_none() {
+            scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        }
+        let _ = pending
+            .reply
+            .send(Err(SessionControlError::ProvisionTimeout(
+                pending.device_id,
+            )));
+    }
+}
+
+fn cancel_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if let Some(pending) = in_flight_provision.take() {
+        scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        let _ = pending
+            .reply
+            .send(Err(SessionControlError::ProvisionCancelled(
+                pending.device_id,
+            )));
+    }
+}
+
+fn earliest_deadline(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 fn handle_priority_cmd(
     cmd: WriterPriorityCommand,
     credits: &mut CreditWindow,
     active_asset: &mut Option<ActiveAssetUpload>,
+    in_flight_provision: &mut Option<InFlightProvision>,
     scheduler: &mut PriorityScheduler<Payload>,
     known_assets: &Arc<Mutex<KnownAssetsLru>>,
 ) {
@@ -3398,6 +3660,9 @@ fn handle_priority_cmd(
         }
         WriterPriorityCommand::AssetAck { ack_seq, ack } => {
             handle_writer_asset_ack(ack_seq, &ack, active_asset, scheduler, known_assets);
+        }
+        WriterPriorityCommand::ProvisionNetAck { ack_seq, ack } => {
+            handle_writer_provision_net_ack(ack_seq, ack, in_flight_provision);
         }
     }
 }
@@ -3420,6 +3685,7 @@ async fn run_writer_loop<W>(
     let mut scheduler: PriorityScheduler<Payload> = PriorityScheduler::new(128, 256);
     let mut pending_assets: VecDeque<Arc<EncodedAsset>> = VecDeque::new();
     let mut active_asset: Option<ActiveAssetUpload> = None;
+    let mut in_flight_provision: Option<InFlightProvision> = None;
     let mut active_scene: Option<VecDeque<Payload>> = None;
     let mut queued_scene: Option<Vec<Payload>> = None;
     let mut next_seq: u64 = 1;
@@ -3432,12 +3698,13 @@ async fn run_writer_loop<W>(
         let mut shutdown_requested = false;
         let mut immediate_final: Option<Payload> = None;
 
-        // Always drain lossless peer credit grants and correlated AssetAcks FIRST.
+        // Always drain lossless peer credit grants, AssetAcks, and ProvisionNetAcks FIRST.
         while let Ok(prio) = ack_credit_rx.try_recv() {
             handle_priority_cmd(
                 prio,
                 &mut credits,
                 &mut active_asset,
+                &mut in_flight_provision,
                 &mut scheduler,
                 &known_assets,
             );
@@ -3465,6 +3732,19 @@ async fn run_writer_loop<W>(
                         queued_scene = Some(payloads);
                     }
                 }
+                WriterCommand::ProvisionNet {
+                    device_id,
+                    req,
+                    reply,
+                } => {
+                    start_provision_net(
+                        device_id,
+                        *req,
+                        reply,
+                        &mut in_flight_provision,
+                        &mut scheduler,
+                    );
+                }
                 WriterCommand::SendImmediateAndClose(payload) => {
                     immediate_final = Some(payload);
                     shutdown_requested = true;
@@ -3484,16 +3764,28 @@ async fn run_writer_loop<W>(
             break;
         }
 
+        let now = tokio::time::Instant::now();
+
         // Expire any hung AssetAck wait (only armed after actual transmission) and purge bulk.
         if let Some(ref upload) = active_asset
             && let Some(deadline) = upload.ack_deadline
-            && tokio::time::Instant::now() >= deadline
+            && now >= deadline
         {
             tracing::warn!(
                 hash16 = %hex::encode(upload.asset.hash16),
                 "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
             );
             abort_active_asset(&mut active_asset, &mut scheduler);
+        }
+
+        // Clear any in-flight ProvisionNet whose caller already dropped/cancelled before transmit.
+        prune_closed_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+
+        // Expire any hung ProvisionNetAck wait so single-flight slot and oneshot never leak.
+        if let Some(ref pending) = in_flight_provision
+            && now >= pending.deadline
+        {
+            expire_in_flight_provision(&mut in_flight_provision, &mut scheduler);
         }
 
         pump_bulk_transfers(
@@ -3510,6 +3802,7 @@ async fn run_writer_loop<W>(
             let seq = next_seq;
             next_seq = next_seq.saturating_add(1);
             record_asset_frame_transmitted(&payload, seq, &mut active_asset);
+            record_provision_frame_transmitted(&payload, seq, &mut in_flight_provision);
             let env = Envelope::new(seq, load_ack(&last_rx_seq), payload);
             if let Err(err) = send_envelope(&mut framed_write, &env).await {
                 tracing::debug!(error = %err, "outbound writer stopped on transport error");
@@ -3523,8 +3816,11 @@ async fn run_writer_loop<W>(
             break;
         }
 
-        let ack_deadline = active_asset.as_ref().and_then(|u| u.ack_deadline);
-        let next_event = match ack_deadline {
+        let wake_deadline = earliest_deadline(
+            active_asset.as_ref().and_then(|u| u.ack_deadline),
+            in_flight_provision.as_ref().map(|p| p.deadline),
+        );
+        let next_event = match wake_deadline {
             Some(deadline) => {
                 let sleep = tokio::time::sleep_until(deadline);
                 tokio::pin!(sleep);
@@ -3536,6 +3832,7 @@ async fn run_writer_loop<W>(
                             prio,
                             &mut credits,
                             &mut active_asset,
+                            &mut in_flight_provision,
                             &mut scheduler,
                             &known_assets,
                         );
@@ -3543,13 +3840,22 @@ async fn run_writer_loop<W>(
                     }
                     msg = rx.recv() => msg,
                     () = &mut sleep => {
-                        if let Some(ref upload) = active_asset {
+                        let expired_now = tokio::time::Instant::now();
+                        if let Some(ref upload) = active_asset
+                            && let Some(asset_dl) = upload.ack_deadline
+                            && expired_now >= asset_dl
+                        {
                             tracing::warn!(
                                 hash16 = %hex::encode(upload.asset.hash16),
                                 "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
                             );
+                            abort_active_asset(&mut active_asset, &mut scheduler);
                         }
-                        abort_active_asset(&mut active_asset, &mut scheduler);
+                        if let Some(ref pending) = in_flight_provision
+                            && expired_now >= pending.deadline
+                        {
+                            expire_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+                        }
                         continue;
                     }
                 }
@@ -3563,6 +3869,7 @@ async fn run_writer_loop<W>(
                             prio,
                             &mut credits,
                             &mut active_asset,
+                            &mut in_flight_provision,
                             &mut scheduler,
                             &known_assets,
                         );
@@ -3592,6 +3899,19 @@ async fn run_writer_loop<W>(
                     queued_scene = Some(payloads);
                 }
             }
+            Some(WriterCommand::ProvisionNet {
+                device_id,
+                req,
+                reply,
+            }) => {
+                start_provision_net(
+                    device_id,
+                    *req,
+                    reply,
+                    &mut in_flight_provision,
+                    &mut scheduler,
+                );
+            }
             Some(WriterCommand::SendImmediateAndClose(payload)) => {
                 let env = Envelope::new(next_seq, load_ack(&last_rx_seq), payload);
                 let _ = send_envelope(&mut framed_write, &env).await;
@@ -3604,6 +3924,8 @@ async fn run_writer_loop<W>(
             }
         }
     }
+
+    cancel_in_flight_provision(&mut in_flight_provision, &mut scheduler);
 }
 
 #[cfg(test)]
@@ -3792,5 +4114,159 @@ mod tests {
         assert!(!known.lock().unwrap().contains(&[0xAB; 16]));
         assert_eq!(sched.pending_len(Lane::Bulk), 0);
         assert_eq!(sched.pending_len(Lane::Control), 1);
+    }
+
+    #[test]
+    fn provision_net_ack_correlation_enforces_single_flight_and_seq_match() {
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut in_flight: Option<InFlightProvision> = None;
+
+        let req1 = ProvisionNet {
+            wifi_ssid: Some("LabNet".to_owned()),
+            wifi_pass: Some("secret".to_owned()),
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx1, mut rx1) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req1, tx1, &mut in_flight, &mut sched);
+        assert!(in_flight.is_some());
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+
+        // Second concurrent provisioning request MUST fail with ProvisionBusy
+        let req2 = ProvisionNet {
+            wifi_ssid: Some("LabNet2".to_owned()),
+            wifi_pass: None,
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx2, mut rx2) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req2, tx2, &mut in_flight, &mut sched);
+        assert_eq!(
+            rx2.try_recv().expect("busy reply"),
+            Err(SessionControlError::ProvisionBusy("deck-1".to_owned()))
+        );
+
+        // Uncorrelated ACK before transmit (sent_seq is None) MUST be ignored
+        handle_writer_provision_net_ack(
+            Some(42),
+            ProvisionNetAck {
+                ok: true,
+                wifi_configured: true,
+                wss_configured: false,
+                err: None,
+                wifi_ip: None,
+            },
+            &mut in_flight,
+        );
+        assert!(in_flight.is_some());
+
+        // Simulate transmit at seq=42
+        let mut credits = CreditWindow::new(FlowConfig::default()).expect("flow cfg");
+        let (_, payload) = sched.pop_next_sendable(&mut credits).expect("pop");
+        record_provision_frame_transmitted(&payload, 42, &mut in_flight);
+
+        // Stale ACK with wrong seq=41 MUST be ignored
+        handle_writer_provision_net_ack(
+            Some(41),
+            ProvisionNetAck {
+                ok: false,
+                wifi_configured: false,
+                wss_configured: false,
+                err: Some("stale".to_owned()),
+                wifi_ip: None,
+            },
+            &mut in_flight,
+        );
+        assert!(in_flight.is_some());
+
+        // Matching ACK with seq=42 completes the request and clears in_flight
+        let expected_ack = ProvisionNetAck {
+            ok: true,
+            wifi_configured: true,
+            wss_configured: true,
+            err: None,
+            wifi_ip: Some("192.168.0.50".to_owned()),
+        };
+        handle_writer_provision_net_ack(Some(42), expected_ack.clone(), &mut in_flight);
+        assert!(in_flight.is_none());
+        assert_eq!(rx1.try_recv().expect("ok reply"), Ok(expected_ack));
+    }
+
+    #[test]
+    fn expire_and_prune_in_flight_provision_purges_unsent_frame_preserving_other_control() {
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut in_flight: Option<InFlightProvision> = None;
+
+        // Enqueue a regular Control Toast alongside an unsent ProvisionNet
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep-me".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue toast");
+
+        let req = ProvisionNet {
+            wifi_ssid: Some("UnsentNet".to_owned()),
+            wifi_pass: Some("secret".to_owned()),
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx, mut rx) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req, tx, &mut in_flight, &mut sched);
+        assert_eq!(sched.pending_len(Lane::Control), 2);
+
+        // Expire before transmit (sent_seq is None) -> purges ProvisionNet, keeps Toast
+        expire_in_flight_provision(&mut in_flight, &mut sched);
+        assert!(in_flight.is_none());
+        assert_eq!(
+            rx.try_recv().expect("timeout reply"),
+            Err(SessionControlError::ProvisionTimeout("deck-1".to_owned()))
+        );
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+        let mut credits = CreditWindow::new(FlowConfig::default()).expect("flow cfg");
+        let (_, remaining) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("toast preserved");
+        assert!(matches!(remaining, Payload::Toast(_)));
+
+        // Caller dropping reply_rx before transmit -> prune clears slot & purges unsent frame
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep-me-2".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue toast 2");
+        let req2 = ProvisionNet {
+            wifi_ssid: Some("DroppedCaller".to_owned()),
+            wifi_pass: None,
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx2, rx2) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req2, tx2, &mut in_flight, &mut sched);
+        assert_eq!(sched.pending_len(Lane::Control), 2);
+        drop(rx2);
+
+        prune_closed_in_flight_provision(&mut in_flight, &mut sched);
+        assert!(in_flight.is_none());
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+        let (_, remaining2) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("toast 2 preserved");
+        assert!(matches!(remaining2, Payload::Toast(_)));
     }
 }

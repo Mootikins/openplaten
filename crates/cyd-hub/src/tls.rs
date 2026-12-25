@@ -12,7 +12,7 @@
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
-use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -273,7 +273,15 @@ pub fn detect_lan_san_hosts() -> Vec<String> {
         }
     }
 
-    for probe in ["8.8.8.8:80", "1.1.1.1:80"] {
+    // Probe public + RFC1918 prefixes without early break (deduplicating via `push_unique`)
+    // so hosts with a VPN/Tailscale/Hyper-V default route still discover their real LAN IPv4.
+    for probe in [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "192.168.0.1:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+    ] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect(probe).is_ok()
             && let Ok(local) = sock.local_addr()
@@ -281,7 +289,6 @@ pub fn detect_lan_san_hosts() -> Vec<String> {
             let ip = local.ip();
             if !ip.is_unspecified() && !ip.is_loopback() {
                 push_unique(ip.to_string());
-                break;
             }
         }
     }
@@ -300,6 +307,170 @@ pub fn detect_lan_san_hosts() -> Vec<String> {
     }
 
     sans
+}
+
+fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xFFC0) == 0xFE80
+}
+
+fn is_valid_dns_san_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 128
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+enum WssCandidateTier {
+    PrimaryLanV4(String),
+    OtherV4(String),
+    Detected172V4(String),
+    ExplicitDns(String),
+    MdnsLocal(String),
+    Ipv6(String),
+}
+
+fn classify_wss_candidate(raw: &str, is_explicit: bool) -> Option<WssCandidateTier> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                {
+                    return None;
+                }
+                let octets = v4.octets();
+                let authority = v4.to_string();
+                if octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) {
+                    Some(WssCandidateTier::PrimaryLanV4(authority))
+                } else if octets[0] == 172 && (16..=31).contains(&octets[1]) && !is_explicit {
+                    Some(WssCandidateTier::Detected172V4(authority))
+                } else {
+                    Some(WssCandidateTier::OtherV4(authority))
+                }
+            }
+            IpAddr::V6(v6) => {
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ipv6_link_local(v6)
+                {
+                    return None;
+                }
+                Some(WssCandidateTier::Ipv6(format!("[{v6}]")))
+            }
+        };
+    }
+
+    if trimmed.eq_ignore_ascii_case("localhost") || !is_valid_dns_san_host(trimmed) {
+        return None;
+    }
+    if is_explicit {
+        Some(WssCandidateTier::ExplicitDns(trimmed.to_owned()))
+    } else if trimmed
+        .rsplit_once('.')
+        .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("local"))
+    {
+        Some(WssCandidateTier::MdnsLocal(trimmed.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// Construct prioritized `wss://<host>:<port>/ws/deck` URLs for `GET /api/v1/hub/pairing`
+/// and 1-click USB Wi-Fi & WSS provisioning.
+///
+/// Prioritization & filtering rules:
+/// - Skips loopback (`127.0.0.0/8`, `::1`, `localhost`), unspecified (`0.0.0.0`, `::`),
+///   link-local (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast, and malformed hosts.
+/// - Prioritizes primary private LAN IPv4 addresses (`192.168.0.0/16`, `10.0.0.0/8`) first.
+/// - Skips auto-detected `172.16.0.0/12` virtual-switch addresses (Hyper-V / WSL / Docker)
+///   when a `192.168.x` or `10.x` LAN IPv4 is present, while preserving explicit `--wss-san` /
+///   `--wss-bind` `172.x` entries and falling back to auto-detected `172.x` if no primary LAN
+///   IPv4 exists.
+/// - Appends explicit DNS `--wss-san` hostnames, auto-detected `.local` mDNS hostnames, and
+///   non-link-local IPv6 addresses (`wss://[addr]:port/ws/deck`).
+#[must_use]
+pub fn build_suggested_wss_urls(
+    wss_bind_addr: SocketAddr,
+    explicit_sans: &[String],
+    detected_hosts: &[String],
+) -> Vec<String> {
+    let port = wss_bind_addr.port();
+    if port == 0 {
+        return Vec::new();
+    }
+
+    let mut tier1_lan_v4: Vec<String> = Vec::new();
+    let mut tier2_other_v4: Vec<String> = Vec::new();
+    let mut tier2_detected_172_v4: Vec<String> = Vec::new();
+    let mut tier3_explicit_dns: Vec<String> = Vec::new();
+    let mut tier3_mdns: Vec<String> = Vec::new();
+    let mut tier4_v6: Vec<String> = Vec::new();
+
+    let bind_ip_str = (!wss_bind_addr.ip().is_unspecified() && !wss_bind_addr.ip().is_loopback())
+        .then(|| wss_bind_addr.ip().to_string());
+    let all_candidates = bind_ip_str
+        .iter()
+        .map(|s| (s.as_str(), true))
+        .chain(explicit_sans.iter().map(|s| (s.as_str(), true)))
+        .chain(detected_hosts.iter().map(|s| (s.as_str(), false)));
+
+    let allow_ipv6 = wss_bind_addr.is_ipv6();
+    for (raw, is_explicit) in all_candidates {
+        match classify_wss_candidate(raw, is_explicit) {
+            Some(WssCandidateTier::PrimaryLanV4(a)) => tier1_lan_v4.push(a),
+            Some(WssCandidateTier::OtherV4(a)) => tier2_other_v4.push(a),
+            Some(WssCandidateTier::Detected172V4(a)) => tier2_detected_172_v4.push(a),
+            Some(WssCandidateTier::ExplicitDns(a)) => tier3_explicit_dns.push(a),
+            Some(WssCandidateTier::MdnsLocal(a)) => tier3_mdns.push(a),
+            Some(WssCandidateTier::Ipv6(a)) if allow_ipv6 => tier4_v6.push(a),
+            Some(WssCandidateTier::Ipv6(_)) | None => {}
+        }
+    }
+
+    let include_detected_172 = tier1_lan_v4.is_empty();
+    let mut ordered_authorities: Vec<String> = Vec::new();
+    for authority in tier1_lan_v4
+        .into_iter()
+        .chain(tier2_other_v4)
+        .chain(if include_detected_172 {
+            tier2_detected_172_v4
+        } else {
+            Vec::new()
+        })
+        .chain(tier3_explicit_dns)
+        .chain(tier3_mdns)
+        .chain(tier4_v6)
+    {
+        if !ordered_authorities
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&authority))
+        {
+            ordered_authorities.push(authority);
+        }
+    }
+
+    ordered_authorities
+        .into_iter()
+        .map(|authority| format!("wss://{authority}:{port}{}", crate::ws_deck::WSS_DECK_PATH))
+        .collect()
 }
 
 fn write_private_key_file(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
@@ -611,5 +782,70 @@ mod tests {
         );
         assert!(bad_connector.connect(server_name, c_io2).await.is_err());
         let _ = server_task2.await;
+    }
+
+    #[test]
+    fn build_suggested_wss_urls_prioritizes_lan_ipv4_and_skips_loopback_and_hyperv_172() {
+        let bind: SocketAddr = "0.0.0.0:4171".parse().expect("addr");
+        let explicit = vec![
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+            "localhost".to_owned(),
+            "hub.home.lan".to_owned(),
+        ];
+        let detected = vec![
+            "WORKSTATION".to_owned(),
+            "WORKSTATION.local".to_owned(),
+            "172.28.144.1".to_owned(),
+            "192.168.0.121".to_owned(),
+            "169.254.12.34".to_owned(),
+            "fe80::1".to_owned(),
+            "fd00::42".to_owned(),
+        ];
+
+        // IPv4-only 0.0.0.0 bind MUST skip IPv6 candidates so unreachable IPv6 URLs are never suggested
+        let urls = build_suggested_wss_urls(bind, &explicit, &detected);
+        assert_eq!(
+            urls,
+            vec![
+                "wss://192.168.0.121:4171/ws/deck".to_owned(),
+                "wss://hub.home.lan:4171/ws/deck".to_owned(),
+                "wss://WORKSTATION.local:4171/ws/deck".to_owned(),
+            ]
+        );
+
+        // IPv6 wildcard [::]:4171 bind includes non-link-local IPv6 candidates after IPv4/DNS
+        let bind_v6: SocketAddr = "[::]:4171".parse().expect("addr v6");
+        let urls_v6 = build_suggested_wss_urls(bind_v6, &explicit, &detected);
+        assert_eq!(
+            urls_v6,
+            vec![
+                "wss://192.168.0.121:4171/ws/deck".to_owned(),
+                "wss://hub.home.lan:4171/ws/deck".to_owned(),
+                "wss://WORKSTATION.local:4171/ws/deck".to_owned(),
+                "wss://[fd00::42]:4171/ws/deck".to_owned(),
+            ]
+        );
+
+        // When no 192.168.x / 10.x IP exists, falls back to auto-detected 172.x
+        let urls_172_only = build_suggested_wss_urls(bind, &[], &["172.20.10.2".to_owned()]);
+        assert_eq!(
+            urls_172_only,
+            vec!["wss://172.20.10.2:4171/ws/deck".to_owned()]
+        );
+
+        // Explicit --wss-bind IP is included first; loopback-only bind yields empty list
+        let specific_bind: SocketAddr = "10.0.1.50:4171".parse().expect("addr");
+        let urls_specific = build_suggested_wss_urls(specific_bind, &[], &[]);
+        assert_eq!(
+            urls_specific,
+            vec!["wss://10.0.1.50:4171/ws/deck".to_owned()]
+        );
+
+        let loopback_bind: SocketAddr = "127.0.0.1:4171".parse().expect("addr");
+        assert_eq!(
+            build_suggested_wss_urls(loopback_bind, &[], &[]),
+            Vec::<String>::new()
+        );
     }
 }

@@ -70,6 +70,11 @@ public:
     /// Reset internal accumulation state (preserves stats unless `clear_stats` is true).
     void reset(bool clear_stats = false) noexcept;
 
+    /// Securely zeroize `rx_buf_` and `decode_buf_` via `cyd::secure_zero` without
+    /// disturbing `rx_len_`, `overflowed_`, or `stats_` (call right after handling a
+    /// sensitive frame such as `ProvisionNet` once `out_payload` is no longer needed).
+    void secure_zero_buffers() noexcept;
+
     /// Feed a single byte from the USB stream.
     /// When returning UsbDecodeEvent::FrameReady, `out_payload` points into internal
     /// static storage valid until the next `feed_byte` / `feed` / `reset` call.

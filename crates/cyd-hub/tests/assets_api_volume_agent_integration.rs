@@ -942,6 +942,7 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
         wss_port: Some(4171),
         cert_sha256_hex: Some(expected_fp.clone()),
         cert_pem: Some(tls_id.cert_pem().to_owned()),
+        suggested_wss_urls: vec!["wss://192.168.0.121:4171/ws/deck".to_owned()],
     });
 
     let router = build_router_with_port(Arc::clone(&state), Some(4170));

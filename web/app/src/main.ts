@@ -18,7 +18,10 @@ import {
   templateFromCompositeWidget,
 } from "./studio.ts";
 import {
+  MAX_HUB_WSS_URL_LEN,
   MAX_MESSAGE_LEN,
+  MAX_WIFI_PASS_LEN,
+  MAX_WIFI_SSID_LEN,
   type AssetMetadata,
   type Capability,
   type CapabilityState,
@@ -28,6 +31,7 @@ import {
   type MeasurementSource,
   type MetaWidgetTemplate,
   type PowerTelemetry,
+  type ProvisionNetRequest,
   type SceneDocument,
   type TargetSummary,
   type UploadAssetRequest,
@@ -71,6 +75,7 @@ interface AppState {
   pushBusy: boolean;
   uploadBusy: boolean;
   toastBusy: boolean;
+  provisionBusy: boolean;
   editorError: string | null;
   notice: NoticeBanner | null;
   busyDevices: Set<string>;
@@ -95,6 +100,54 @@ function hasControlChars(text: string): boolean {
     }
   }
   return false;
+}
+
+function hasNulByte(text: string): boolean {
+  return text.includes("\0");
+}
+
+function validateHubWssUrl(url: string): string | null {
+  const bytes = utf8ByteLength(url);
+  if (bytes === 0 || bytes > MAX_HUB_WSS_URL_LEN) {
+    return `Hub wss:// URL must be 1..=${MAX_HUB_WSS_URL_LEN} UTF-8 bytes.`;
+  }
+  if (!url.startsWith("wss://")) {
+    return "Hub URL must start with wss://.";
+  }
+  for (let i = 0; i < url.length; i++) {
+    const ch = url.charAt(i);
+    const code = url.charCodeAt(i);
+    if (
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      /\s/.test(ch) ||
+      ch === "#" ||
+      ch === "@"
+    ) {
+      return "Hub wss:// URL cannot contain whitespace, #, @, or control characters.";
+    }
+  }
+  const rest = url.slice("wss://".length);
+  const authority = rest.split(/[/?]/, 1)[0] ?? "";
+  if (authority.length === 0 || authority.startsWith(":")) {
+    return "Hub wss:// URL must contain a valid host.";
+  }
+  return null;
+}
+
+function extractWssPort(url: string, fallbackPort: number | null): number {
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) {
+      const port = Number.parseInt(parsed.port, 10);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return port;
+      }
+    }
+  } catch {
+    // Fall back to pairing port or default 4171.
+  }
+  return fallbackPort ?? 4171;
 }
 
 function assetsEqual(a: readonly AssetMetadata[], b: readonly AssetMetadata[]): boolean {
@@ -251,6 +304,20 @@ class HubConsoleApp {
   private readonly toastSendBtn: HTMLButtonElement;
   private readonly toastStatusEl: HTMLDivElement;
 
+  // Persistent Wi-Fi & WSS USB Provisioning controls (never torn down on 5s poll)
+  private readonly provisionDeviceSelect: HTMLSelectElement;
+  private readonly provisionUsbNoteEl: HTMLDivElement;
+  private readonly provisionSsidInput: HTMLInputElement;
+  private readonly provisionPassInput: HTMLInputElement;
+  private readonly provisionPassToggleBtn: HTMLButtonElement;
+  private readonly provisionWssUrlInput: HTMLInputElement;
+  private readonly provisionSuggestionsEl: HTMLDivElement;
+  private readonly provisionSubmitBtn: HTMLButtonElement;
+  private readonly provisionStatusEl: HTMLDivElement;
+  private provisionWssUrlTouched = false;
+  private lastPairingRenderKey = "";
+  private lastSuggestedUrlsKey = "";
+
   // Interactive Scene Editor & Meta-Widget Studio views
   private readonly editorView: DeckEditorView;
   private readonly studioView: MetaWidgetStudioView;
@@ -288,6 +355,7 @@ class HubConsoleApp {
       pushBusy: false,
       uploadBusy: false,
       toastBusy: false,
+      provisionBusy: false,
       editorError: null,
       notice: initialCreds.token
         ? null
@@ -385,6 +453,15 @@ class HubConsoleApp {
       this.state.activeTarget = null;
       this.state.pairing = null;
       this.state.pairingFetched = false;
+      this.lastPairingRenderKey = "";
+      this.lastSuggestedUrlsKey = "";
+      this.provisionWssUrlTouched = false;
+      this.provisionWssUrlInput.value = "";
+      this.provisionPassInput.value = "";
+      this.provisionPassInput.type = "password";
+      this.provisionPassToggleBtn.textContent = "Show";
+      this.provisionStatusEl.textContent = "";
+      this.provisionStatusEl.className = "provision-status mono-val";
       this.state.assets = [];
       this.state.metaWidgets = createBuiltinMetaWidgetTemplates();
       this.state.metaWidgetsFetched = false;
@@ -592,12 +669,121 @@ class HubConsoleApp {
       el(
         "p",
         "panel-sub",
-        "Public TLS listener port and ECDSA P-256 certificate fingerprint from GET /api/v1/hub/pairing."
+        "Public TLS listener port, ECDSA P-256 certificate pin, and 1-click USB provisioning for untethered Wi-Fi operation."
       )
     );
     pairingHead.appendChild(pairingHeadText);
     this.pairingMount = el("div", "pairing-body");
-    pairingPanel.append(pairingHead, this.pairingMount);
+
+    // Persistent Wi-Fi & WSS USB Provisioning Form (mounted once, survives 5s polls)
+    const provisionSection = el("div", "provision-section");
+    const provisionHead = el("div", "provision-head");
+    provisionHead.append(
+      el("h3", "provision-title", "1-Click Wi-Fi & WSS Provisioning (USB)"),
+      el(
+        "p",
+        "provision-sub",
+        "Push Wi-Fi credentials, Hub wss:// URL, and pinned TLS certificate directly to NVS over USB."
+      )
+    );
+
+    const provisionForm = el("form", "provision-form");
+    provisionForm.autocomplete = "off";
+    provisionForm.addEventListener("submit", (evt) => {
+      evt.preventDefault();
+      void this.handleProvisionNet();
+    });
+
+    const provDevField = el("div", "field");
+    const provDevLbl = el("label", undefined, "Target USB Device");
+    provDevLbl.htmlFor = "provision-device-select";
+    this.provisionDeviceSelect = el("select", "inspector-select");
+    this.provisionDeviceSelect.id = "provision-device-select";
+    const emptyUsbOpt = el("option", undefined, "No USB deck connected");
+    emptyUsbOpt.value = "";
+    this.provisionDeviceSelect.appendChild(emptyUsbOpt);
+    this.provisionDeviceSelect.disabled = true;
+    this.provisionUsbNoteEl = el(
+      "div",
+      "provision-hint warn-text",
+      "No USB deck connected. Plug your deck in via USB-C to push Wi-Fi & WSS settings."
+    );
+    provDevField.append(provDevLbl, this.provisionDeviceSelect, this.provisionUsbNoteEl);
+
+    const wifiRow = el("div", "field-pair provision-wifi-row");
+
+    const ssidField = el("div", "field");
+    const ssidLbl = el("label", undefined, "Wi-Fi SSID (optional if WSS only)");
+    ssidLbl.htmlFor = "provision-ssid-input";
+    this.provisionSsidInput = el("input");
+    this.provisionSsidInput.id = "provision-ssid-input";
+    this.provisionSsidInput.type = "text";
+    this.provisionSsidInput.maxLength = MAX_WIFI_SSID_LEN;
+    this.provisionSsidInput.placeholder = "Your Wi-Fi network name";
+    this.provisionSsidInput.autocomplete = "off";
+    this.provisionSsidInput.spellcheck = false;
+    ssidField.append(ssidLbl, this.provisionSsidInput);
+
+    const passField = el("div", "field");
+    const passLbl = el("label", undefined, "Wi-Fi Password");
+    passLbl.htmlFor = "provision-pass-input";
+    const passInputRow = el("div", "input-row");
+    this.provisionPassInput = el("input");
+    this.provisionPassInput.id = "provision-pass-input";
+    this.provisionPassInput.type = "password";
+    this.provisionPassInput.maxLength = MAX_WIFI_PASS_LEN;
+    this.provisionPassInput.placeholder = "Wi-Fi password (blank if open)";
+    this.provisionPassInput.autocomplete = "off";
+    this.provisionPassInput.spellcheck = false;
+
+    this.provisionPassToggleBtn = el("button", "btn btn-ghost btn-sm", "Show");
+    this.provisionPassToggleBtn.type = "button";
+    this.provisionPassToggleBtn.addEventListener("click", () => {
+      const hidden = this.provisionPassInput.type === "password";
+      this.provisionPassInput.type = hidden ? "text" : "password";
+      this.provisionPassToggleBtn.textContent = hidden ? "Hide" : "Show";
+    });
+    passInputRow.append(this.provisionPassInput, this.provisionPassToggleBtn);
+    passField.append(passLbl, passInputRow);
+
+    wifiRow.append(ssidField, passField);
+
+    const wssField = el("div", "field");
+    const wssLbl = el("label", undefined, "Hub wss:// URL");
+    wssLbl.htmlFor = "provision-wss-url-input";
+    this.provisionWssUrlInput = el("input");
+    this.provisionWssUrlInput.id = "provision-wss-url-input";
+    this.provisionWssUrlInput.type = "text";
+    this.provisionWssUrlInput.maxLength = MAX_HUB_WSS_URL_LEN;
+    this.provisionWssUrlInput.placeholder = "wss://192.168.x.x:4171/ws/deck";
+    this.provisionWssUrlInput.autocomplete = "off";
+    this.provisionWssUrlInput.spellcheck = false;
+    this.provisionWssUrlInput.addEventListener("input", () => {
+      this.provisionWssUrlTouched = this.provisionWssUrlInput.value.trim().length > 0;
+    });
+    this.provisionSuggestionsEl = el("div", "provision-suggestions");
+    wssField.append(wssLbl, this.provisionWssUrlInput, this.provisionSuggestionsEl);
+
+    const provisionActions = el("div", "provision-actions");
+    this.provisionSubmitBtn = el("button", "btn btn-primary", "Push Wi-Fi & WSS to Deck (USB)");
+    this.provisionSubmitBtn.type = "submit";
+    this.provisionSubmitBtn.disabled = true;
+    provisionActions.appendChild(this.provisionSubmitBtn);
+
+    this.provisionStatusEl = el("div", "provision-status mono-val");
+    this.provisionStatusEl.setAttribute("role", "status");
+    this.provisionStatusEl.setAttribute("aria-live", "polite");
+
+    provisionForm.append(
+      provDevField,
+      wifiRow,
+      wssField,
+      provisionActions,
+      this.provisionStatusEl
+    );
+    provisionSection.append(provisionHead, provisionForm);
+
+    pairingPanel.append(pairingHead, this.pairingMount, provisionSection);
 
     rightCol.append(targetsPanel, pairingPanel);
 
@@ -888,10 +1074,17 @@ class HubConsoleApp {
     try {
       const normalizedUrl = normalizeHubBaseUrl(this.urlInput.value);
       const token = this.tokenInput.value.trim();
+      const hubChanged = normalizedUrl !== this.state.baseUrl;
       this.urlInput.value = normalizedUrl;
       this.state.baseUrl = normalizedUrl;
       this.state.token = token;
       this.state.pairingFetched = false;
+      if (hubChanged) {
+        this.provisionWssUrlTouched = false;
+        this.provisionWssUrlInput.value = "";
+        this.lastPairingRenderKey = "";
+        this.lastSuggestedUrlsKey = "";
+      }
       this.api.setCredentials(normalizedUrl, token);
       persistCredentials({ baseUrl: normalizedUrl, token });
 
@@ -1213,6 +1406,128 @@ class HubConsoleApp {
     }
   }
 
+  private async handleProvisionNet(): Promise<void> {
+    // Capture password into a local variable and IMMEDIATELY clear the input & mask visibility.
+    const rawPass = this.provisionPassInput.value;
+    this.provisionPassInput.value = "";
+    this.provisionPassInput.type = "password";
+    this.provisionPassToggleBtn.textContent = "Show";
+
+    if (this.state.provisionBusy) {
+      return;
+    }
+
+    if (this.state.connectionState !== "connected") {
+      this.provisionStatusEl.textContent = "Connect to cyd-hub before provisioning a deck.";
+      this.provisionStatusEl.className = "provision-status mono-val warn-text";
+      return;
+    }
+
+    const deviceId = this.provisionDeviceSelect.value;
+    const usbDevice = this.state.devices.find(
+      (d) => d.device_id === deviceId && d.connected && d.transport === "Usb"
+    );
+    if (!usbDevice) {
+      this.provisionStatusEl.textContent =
+        "No connected USB deck selected. Connect your deck over USB-C to provision Wi-Fi & WSS.";
+      this.provisionStatusEl.className = "provision-status mono-val warn-text";
+      return;
+    }
+
+    if (this.state.pairing === null || this.state.pairing.wss_port === null) {
+      this.provisionStatusEl.textContent =
+        "Hub wss:// listener is not active (start cyd-hub with --wss-bind).";
+      this.provisionStatusEl.className = "provision-status mono-val danger-text";
+      return;
+    }
+
+    const wssUrl = this.provisionWssUrlInput.value.trim();
+    const wssErr = validateHubWssUrl(wssUrl);
+    if (wssErr !== null) {
+      this.provisionStatusEl.textContent = wssErr;
+      this.provisionStatusEl.className = "provision-status mono-val danger-text";
+      return;
+    }
+
+    const rawSsid = this.provisionSsidInput.value;
+    const ssid = rawSsid.trim().length === 0 ? "" : rawSsid;
+    if (ssid.length === 0 && rawPass.length > 0) {
+      this.provisionStatusEl.textContent =
+        "Enter a Wi-Fi SSID when providing a Wi-Fi password.";
+      this.provisionStatusEl.className = "provision-status mono-val danger-text";
+      return;
+    }
+    if (ssid.length > 0) {
+      if (utf8ByteLength(ssid) > MAX_WIFI_SSID_LEN) {
+        this.provisionStatusEl.textContent = `Wi-Fi SSID exceeds ${MAX_WIFI_SSID_LEN} UTF-8 bytes (${utf8ByteLength(ssid)} bytes).`;
+        this.provisionStatusEl.className = "provision-status mono-val danger-text";
+        return;
+      }
+      if (hasNulByte(ssid)) {
+        this.provisionStatusEl.textContent = "Wi-Fi SSID cannot contain NUL bytes.";
+        this.provisionStatusEl.className = "provision-status mono-val danger-text";
+        return;
+      }
+    }
+    if (rawPass.length > 0) {
+      if (utf8ByteLength(rawPass) > MAX_WIFI_PASS_LEN) {
+        this.provisionStatusEl.textContent = `Wi-Fi password exceeds ${MAX_WIFI_PASS_LEN} UTF-8 bytes (${utf8ByteLength(rawPass)} bytes).`;
+        this.provisionStatusEl.className = "provision-status mono-val danger-text";
+        return;
+      }
+      if (hasNulByte(rawPass)) {
+        this.provisionStatusEl.textContent = "Wi-Fi password cannot contain NUL bytes.";
+        this.provisionStatusEl.className = "provision-status mono-val danger-text";
+        return;
+      }
+    }
+
+    const payload: ProvisionNetRequest =
+      ssid.length > 0
+        ? {
+            wifi_ssid: ssid,
+            wifi_pass: rawPass,
+            hub_wss_url: wssUrl,
+          }
+        : {
+            hub_wss_url: wssUrl,
+          };
+
+    this.state.provisionBusy = true;
+    this.syncProvisionControls();
+    this.provisionStatusEl.textContent = `Pushing network config to "${usbDevice.name}" over USB…`;
+    this.provisionStatusEl.className = "provision-status mono-val";
+
+    try {
+      const res = await this.api.provisionNet(usbDevice.device_id, payload);
+      if (res.ok) {
+        const savedUrl = res.hub_wss_url ?? wssUrl;
+        const port = extractWssPort(savedUrl, this.state.pairing?.wss_port ?? null);
+        const ipPart = res.wifi_ip ? ` Deck Wi-Fi IP: ${res.wifi_ip}.` : "";
+        const lead =
+          res.wifi_configured && res.wss_configured
+            ? "Wi-Fi & WSS saved to NVS!"
+            : res.wss_configured
+              ? "WSS URL & TLS pin saved to NVS!"
+              : "Wi-Fi credentials saved to NVS!";
+        this.provisionStatusEl.textContent = `${lead} Unplug USB anytime to run untethered over ${savedUrl}.${ipPart} (Make sure Windows Firewall allows inbound TCP ${port} on your Private network.)`;
+        this.provisionStatusEl.className = "provision-status mono-val ok-text";
+        void this.refreshAll(true, false);
+      } else {
+        this.provisionStatusEl.textContent = res.err
+          ? `Provisioning rejected by deck: ${res.err}`
+          : "Provisioning failed on deck.";
+        this.provisionStatusEl.className = "provision-status mono-val danger-text";
+      }
+    } catch (err) {
+      this.provisionStatusEl.textContent = formatErrorMessage(err);
+      this.provisionStatusEl.className = "provision-status mono-val danger-text";
+    } finally {
+      this.state.provisionBusy = false;
+      this.syncProvisionControls();
+    }
+  }
+
   private async handleReleaseSerial(deviceId: string): Promise<void> {
     this.state.busyDevices.add(deviceId);
     this.renderTelemetryAndStatus();
@@ -1312,6 +1627,7 @@ class HubConsoleApp {
     this.syncToastControls();
     this.renderTargets();
     this.renderPairing();
+    this.syncProvisionControls();
   }
 
   private renderStatusBar(): void {
@@ -1697,8 +2013,23 @@ class HubConsoleApp {
   }
 
   private renderPairing(): void {
-    this.pairingMount.replaceChildren();
     const p = this.state.pairing;
+    const renderKey = p
+      ? JSON.stringify([
+          this.state.connectionState,
+          p.wss_port,
+          p.cert_sha256_hex,
+          p.cert_pem,
+          p.suggested_wss_urls ?? [],
+        ])
+      : `none:${this.state.connectionState}`;
+
+    if (renderKey === this.lastPairingRenderKey) {
+      return;
+    }
+    this.lastPairingRenderKey = renderKey;
+
+    this.pairingMount.replaceChildren();
 
     if (!p) {
       const empty = el("div", "empty-state");
@@ -1779,6 +2110,103 @@ class HubConsoleApp {
         "Public TLS pinning metadata only — device PSKs and Control API Bearer tokens are never exposed by /api/v1/hub/pairing."
       )
     );
+  }
+
+  private syncProvisionControls(): void {
+    const connected = this.state.connectionState === "connected";
+    const usbDevs = this.state.devices.filter((d) => d.connected && d.transport === "Usb");
+
+    // Update USB device selector options only when connected USB devices change
+    const prevSelected = this.provisionDeviceSelect.value;
+    const expectedEntries =
+      usbDevs.length > 0
+        ? usbDevs.map((dev) => ({
+            value: dev.device_id,
+            label: `${dev.name} (${dev.device_id}${dev.port_name ? ` · ${dev.port_name}` : ""})`,
+          }))
+        : [{ value: "", label: "No USB deck connected" }];
+
+    const currentOptions = Array.from(this.provisionDeviceSelect.options);
+    const optionsChanged =
+      expectedEntries.length !== currentOptions.length ||
+      expectedEntries.some(
+        (entry, idx) =>
+          currentOptions[idx]?.value !== entry.value ||
+          currentOptions[idx]?.textContent !== entry.label
+      );
+
+    if (optionsChanged) {
+      this.provisionDeviceSelect.replaceChildren();
+      expectedEntries.forEach((entry) => {
+        const opt = el("option", undefined, entry.label);
+        opt.value = entry.value;
+        this.provisionDeviceSelect.appendChild(opt);
+      });
+      if (usbDevs.some((d) => d.device_id === prevSelected)) {
+        this.provisionDeviceSelect.value = prevSelected;
+      } else {
+        this.provisionDeviceSelect.value = expectedEntries[0]?.value ?? "";
+      }
+    }
+
+    const wssReady = this.state.pairing !== null && this.state.pairing.wss_port !== null;
+    this.provisionDeviceSelect.disabled = !connected || usbDevs.length === 0 || this.state.provisionBusy;
+
+    if (!connected) {
+      this.provisionUsbNoteEl.textContent =
+        "Connect to cyd-hub above to detect USB-connected decks and Hub wss:// endpoints.";
+      this.provisionUsbNoteEl.className = "provision-hint";
+    } else if (usbDevs.length === 0) {
+      this.provisionUsbNoteEl.textContent =
+        "No USB deck connected. Plug your deck in via USB-C to push Wi-Fi & WSS credentials.";
+      this.provisionUsbNoteEl.className = "provision-hint warn-text";
+    } else if (!wssReady) {
+      this.provisionUsbNoteEl.textContent =
+        "Hub wss:// listener is disabled. Start cyd-hub with --wss-bind to enable Wi-Fi provisioning.";
+      this.provisionUsbNoteEl.className = "provision-hint warn-text";
+    } else {
+      this.provisionUsbNoteEl.textContent = "";
+      this.provisionUsbNoteEl.className = "provision-hint hidden";
+    }
+
+    // Auto-pre-fill Hub wss:// URL from pairing.suggested_wss_urls[0] without disrupting user edits
+    const suggestedUrls = this.state.pairing?.suggested_wss_urls ?? [];
+    const firstSuggested = suggestedUrls[0];
+    if (
+      !this.provisionWssUrlTouched &&
+      firstSuggested &&
+      document.activeElement !== this.provisionWssUrlInput &&
+      this.provisionWssUrlInput.value !== firstSuggested
+    ) {
+      this.provisionWssUrlInput.value = firstSuggested;
+    }
+
+    // Render quick-pick suggestion chips only when suggested_wss_urls changes
+    const suggestedKey = suggestedUrls.join("\n");
+    if (suggestedKey !== this.lastSuggestedUrlsKey) {
+      this.lastSuggestedUrlsKey = suggestedKey;
+      this.provisionSuggestionsEl.replaceChildren();
+      if (suggestedUrls.length > 1) {
+        const label = el("span", "provision-suggestions-label", "Detected LAN URLs:");
+        this.provisionSuggestionsEl.appendChild(label);
+        suggestedUrls.forEach((url) => {
+          const chip = el("button", "preset-chip", url);
+          chip.type = "button";
+          chip.addEventListener("click", () => {
+            this.provisionWssUrlInput.value = url;
+            this.provisionWssUrlTouched = true;
+            this.provisionWssUrlInput.focus();
+          });
+          this.provisionSuggestionsEl.appendChild(chip);
+        });
+      }
+    }
+
+    this.provisionSubmitBtn.disabled =
+      !connected || !wssReady || usbDevs.length === 0 || this.state.provisionBusy;
+    this.provisionSubmitBtn.textContent = this.state.provisionBusy
+      ? "Pushing to Deck…"
+      : "Push Wi-Fi & WSS to Deck (USB)";
   }
 }
 

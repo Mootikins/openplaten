@@ -191,6 +191,8 @@ enum class MsgType : uint32_t {
     OtaCommit       = 67,
     Reboot          = 68,
     EnterBootloader = 69,
+    ProvisionNet    = 70,
+    ProvisionNetAck = 71,
 };
 
 enum class MeasurementSource : uint8_t {
@@ -487,6 +489,44 @@ struct Reboot {
     uint32_t delay_ms = 0;
 };
 
+/// USB-only authenticated Wi-Fi + Hub `wss://` provisioning request (`msg_type = 70`).
+/// WARNING: sizeof(ProvisionNet) is ~2.4 KiB due to the 2 KiB pinned PEM certificate buffer.
+/// NEVER stack-allocate ProvisionNet on FreeRTOS tasks! Store in PSRAM via `alloc_psram_object`.
+struct ProvisionNet {
+    std::optional<FixedString<32>> wifi_ssid;
+    std::optional<FixedString<64>> wifi_pass;
+    std::optional<FixedString<192>> hub_wss_url;
+    std::optional<FixedString<2048>> hub_cert_pem;
+    std::optional<std::array<uint8_t, 32>> hub_cert_sha256;
+    bool has_psk = false;
+    std::array<uint8_t, 64> psk{};
+    size_t psk_len = 0;
+
+    ProvisionNet() noexcept = default;
+    ~ProvisionNet() noexcept;
+
+    ProvisionNet(const ProvisionNet&)            = delete;
+    ProvisionNet& operator=(const ProvisionNet&) = delete;
+    ProvisionNet(ProvisionNet&&)                 = delete;
+    ProvisionNet& operator=(ProvisionNet&&)      = delete;
+
+    /// Securely zeroizes `wifi_pass` and `psk` via `cyd::secure_zero` and clears all fields.
+    void reset() noexcept;
+
+    [[nodiscard]] std::span<const uint8_t> psk_span() const noexcept {
+        return std::span<const uint8_t>(psk.data(), psk_len);
+    }
+};
+
+/// Device -> Hub provisioning confirmation (`msg_type = 71`, credit-exempt).
+struct ProvisionNetAck {
+    bool ok = false;
+    bool wifi_configured = false;
+    bool wss_configured = false;
+    std::optional<FixedString<kMaxLabelLen>> err;
+    std::optional<FixedString<45>> wifi_ip;
+};
+
 // --- Low-Level Bounded RFC 8949 Canonical CBOR Writer & Reader ---
 
 class CborWriter {
@@ -594,6 +634,8 @@ CborError encode_payload(CborWriter& w, const AssetPutCommit& v) noexcept;
 CborError encode_payload(CborWriter& w, const AssetAck& v) noexcept;
 CborError encode_payload(CborWriter& w, const EnterBootloader& v) noexcept;
 CborError encode_payload(CborWriter& w, const Reboot& v) noexcept;
+CborError encode_payload(CborWriter& w, const ProvisionNet& v) noexcept;
+CborError encode_payload(CborWriter& w, const ProvisionNetAck& v) noexcept;
 
 // Payload decoders (initial_depth = 1 when decoding payload extracted from an EnvelopeView)
 CborError decode_payload(std::span<const uint8_t> cbor, Hello& out, uint8_t initial_depth = 1) noexcept;
@@ -622,6 +664,8 @@ CborError decode_payload(std::span<const uint8_t> cbor, AssetPutCommit& out, uin
 CborError decode_payload(std::span<const uint8_t> cbor, AssetAck& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, EnterBootloader& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, Reboot& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, ProvisionNet& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, ProvisionNetAck& out, uint8_t initial_depth = 1) noexcept;
 
 /// Encode a full Envelope + typed payload into `out_buf` in a single pass.
 template <typename PayloadT>

@@ -9,6 +9,8 @@ import type {
   MetaWidgetsListResponse,
   MetaWidgetTemplate,
   MetaWidgetUpsertResponse,
+  ProvisionNetRequest,
+  ProvisionNetResponse,
   ReclaimSerialResponse,
   ReleaseSerialRequest,
   ReleaseSerialResponse,
@@ -441,6 +443,15 @@ export class HubApiClient {
 
   getHubPairing(): Promise<HubPairingInfo> {
     return this.requestJson<HubPairingInfo>("GET", "/api/v1/hub/pairing");
+  }
+
+  provisionNet(deviceId: string, req: ProvisionNetRequest): Promise<ProvisionNetResponse> {
+    const encodedId = encodeURIComponent(deviceId);
+    return this.requestJson<ProvisionNetResponse>(
+      "POST",
+      `/api/v1/devices/${encodedId}/provision-net`,
+      req
+    );
   }
 
   async listMetaWidgets(): Promise<MetaWidgetTemplate[]> {

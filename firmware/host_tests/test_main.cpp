@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "board_profile.hpp"
 #include "cyd/asset_cache.hpp"
@@ -1742,6 +1744,481 @@ void test_asset_cache() noexcept {
     }
 }
 
+// ============================================================================
+// 10. ProvisionNet (70) & ProvisionNetAck (71) CBOR Codec & Validation Tests
+// ============================================================================
+void test_provision_net_codec() noexcept {
+    static std::array<uint8_t, cyd::kMaxCborPayload> buf{};
+    static cyd::ProvisionNet src{};
+    static cyd::ProvisionNet dec{};
+
+    CHECK(static_cast<uint32_t>(cyd::MsgType::ProvisionNet) == 70u);
+    CHECK(static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck) == 71u);
+
+    // 10A. Full round-trip with all 6 ProvisionNet fields populated
+    {
+        src.reset();
+        dec.reset();
+        src.wifi_ssid.emplace();
+        CHECK(src.wifi_ssid->assign("StudioWiFi-5G"));
+        src.wifi_pass.emplace();
+        CHECK(src.wifi_pass->assign("sup3r-s3cr3t-wifi-pass!"));
+        src.hub_wss_url.emplace();
+        CHECK(src.hub_wss_url->assign("wss://192.168.1.50:8443/ws"));
+        src.hub_cert_pem.emplace();
+        CHECK(src.hub_cert_pem->assign(
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestcertbody\n"
+            "-----END CERTIFICATE-----\n"));
+        std::array<uint8_t, 32> fp{};
+        for (size_t i = 0; i < fp.size(); ++i) fp[i] = static_cast<uint8_t>(0x30u + i);
+        src.hub_cert_sha256 = fp;
+        src.has_psk         = true;
+        src.psk_len         = 32u;
+        for (size_t i = 0; i < 32u; ++i) src.psk[i] = static_cast<uint8_t>(0xA0u + i);
+
+        size_t len = 0;
+        CHECK(cyd::encode_envelope(
+                  {77u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::Ok);
+
+        cyd::EnvelopeView env{};
+        CHECK(cyd::decode_envelope(std::span<const uint8_t>(buf.data(), len), env) ==
+              cyd::CborError::Ok);
+        CHECK(env.header.seq == 77u && env.header.typed() == cyd::MsgType::ProvisionNet);
+        CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+
+        CHECK(dec.wifi_ssid.has_value() && dec.wifi_ssid->view() == "StudioWiFi-5G");
+        CHECK(dec.wifi_pass.has_value() && dec.wifi_pass->view() == "sup3r-s3cr3t-wifi-pass!");
+        CHECK(dec.hub_wss_url.has_value() &&
+              dec.hub_wss_url->view() == "wss://192.168.1.50:8443/ws");
+        CHECK(dec.hub_cert_pem.has_value() &&
+              dec.hub_cert_pem->view() == src.hub_cert_pem->view());
+        CHECK(dec.hub_cert_sha256.has_value() && cyd::ct_eq_32(*dec.hub_cert_sha256, fp));
+        CHECK(dec.has_psk && dec.psk_len == 32u &&
+              std::memcmp(dec.psk.data(), src.psk.data(), 32u) == 0);
+
+        // Verify reset() zeroizes psk and clears wifi_pass
+        dec.reset();
+        CHECK(!dec.wifi_ssid.has_value() && !dec.wifi_pass.has_value() &&
+              !dec.hub_wss_url.has_value() && !dec.hub_cert_pem.has_value() &&
+              !dec.hub_cert_sha256.has_value() && !dec.has_psk && dec.psk_len == 0u);
+        bool all_psk_zero = true;
+        for (uint8_t b : dec.psk) {
+            if (b != 0u) all_psk_zero = false;
+        }
+        CHECK(all_psk_zero);
+    }
+
+    // 10B. Destructor zeroizes wifi_pass and psk in raw backing memory
+    {
+        static alignas(cyd::ProvisionNet) std::array<uint8_t, sizeof(cyd::ProvisionNet)> raw{};
+        raw.fill(0xCCu);
+        auto* p = ::new (raw.data()) cyd::ProvisionNet{};
+        p->wifi_pass.emplace();
+        CHECK(p->wifi_pass->assign("SecretPassPhrase123456"));
+        p->has_psk = true;
+        p->psk_len = 24u;
+        p->psk.fill(0x5Au);
+
+        const uint8_t* pass_ptr = reinterpret_cast<const uint8_t*>(p->wifi_pass->data.data());
+        const size_t pass_cap   = p->wifi_pass->data.size();
+        const uint8_t* psk_ptr  = p->psk.data();
+        const size_t psk_cap    = p->psk.size();
+
+        p->~ProvisionNet();
+
+        bool pass_zeroed = true;
+        for (size_t i = 0; i < pass_cap; ++i) {
+            if (pass_ptr[i] != 0u) pass_zeroed = false;
+        }
+        bool psk_zeroed = true;
+        for (size_t i = 0; i < psk_cap; ++i) {
+            if (psk_ptr[i] != 0u) psk_zeroed = false;
+        }
+        CHECK(pass_zeroed);
+        CHECK(psk_zeroed);
+    }
+
+    // 10C. Open Wi-Fi (empty wifi_pass = ""), empty map {}, and exact max boundaries
+    {
+        src.reset();
+        src.wifi_ssid.emplace();
+        CHECK(src.wifi_ssid->assign("OpenCafe"));
+        src.wifi_pass.emplace();  // length 0 allowed for open networks
+
+        size_t len = 0;
+        CHECK(cyd::encode_envelope(
+                  {78u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::Ok);
+        cyd::EnvelopeView env{};
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.wifi_ssid.has_value() && dec.wifi_ssid->view() == "OpenCafe");
+        CHECK(dec.wifi_pass.has_value() && dec.wifi_pass->empty());
+
+        // Empty map {} decodes at codec level (semantic layer in main.cpp requires >= 1 field)
+        src.reset();
+        CHECK(cyd::encode_envelope(
+                  {79u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(!dec.wifi_ssid.has_value() && !dec.wifi_pass.has_value() &&
+              !dec.hub_wss_url.has_value() && !dec.hub_cert_pem.has_value() &&
+              !dec.hub_cert_sha256.has_value() && !dec.has_psk);
+
+        // Exact max boundaries: 32B SSID, 64B pass, 192B URL, 2048B PEM, 64B PSK
+        static std::array<char, 2049> big_str{};
+        big_str.fill('A');
+        src.reset();
+        src.wifi_ssid.emplace();
+        CHECK(src.wifi_ssid->assign(std::string_view(big_str.data(), 32u)));
+        src.wifi_pass.emplace();
+        CHECK(src.wifi_pass->assign(std::string_view(big_str.data(), 64u)));
+        src.hub_wss_url.emplace();
+        CHECK(src.hub_wss_url->assign(std::string_view(big_str.data(), 192u)));
+        src.hub_cert_pem.emplace();
+        CHECK(src.hub_cert_pem->assign(std::string_view(big_str.data(), 2048u)));
+        src.has_psk = true;
+        src.psk_len = 64u;
+        src.psk.fill(0x77u);
+
+        CHECK(cyd::encode_envelope(
+                  {80u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::Ok);
+        CHECK(len <= cyd::kMaxCborPayload);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.wifi_ssid->size() == 32u && dec.wifi_pass->size() == 64u &&
+              dec.hub_wss_url->size() == 192u && dec.hub_cert_pem->size() == 2048u &&
+              dec.has_psk && dec.psk_len == 64u);
+
+        // Exact min PSK boundary: 16B
+        src.reset();
+        src.has_psk = true;
+        src.psk_len = 16u;
+        src.psk.fill(0x42u);
+        CHECK(cyd::encode_envelope(
+                  {81u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+        CHECK(dec.has_psk && dec.psk_len == 16u && dec.psk[0] == 0x42u && dec.psk[15] == 0x42u);
+    }
+
+    // 10D. Negative validation on ProvisionNet (NUL bytes, oversized fields, bad PSK/SHA256, cleanup)
+    {
+        size_t len = 0;
+
+        // NUL byte in wifi_ssid, wifi_pass, hub_wss_url, hub_cert_pem rejected on encode AND decode
+        const char with_nul[] = {'a', 'b', '\0', 'c'};
+        const std::string_view nul_sv(with_nul, sizeof(with_nul));
+
+        src.reset();
+        src.wifi_ssid.emplace();
+        CHECK(src.wifi_ssid->assign(nul_sv));
+        CHECK(cyd::encode_envelope(
+                  {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::OutOfRange);
+
+        src.reset();
+        src.wifi_pass.emplace();
+        CHECK(src.wifi_pass->assign(nul_sv));
+        CHECK(cyd::encode_envelope(
+                  {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::OutOfRange);
+
+        src.reset();
+        src.hub_wss_url.emplace();
+        CHECK(src.hub_wss_url->assign(nul_sv));
+        CHECK(cyd::encode_envelope(
+                  {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::OutOfRange);
+
+        src.reset();
+        src.hub_cert_pem.emplace();
+        CHECK(src.hub_cert_pem->assign(nul_sv));
+        CHECK(cyd::encode_envelope(
+                  {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, len) == cyd::CborError::OutOfRange);
+
+        // Decode raw CBOR with NUL byte in each string key (0, 1, 2, 3)
+        for (uint64_t key : {0ull, 1ull, 2ull, 3ull}) {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(key) == cyd::CborError::Ok);
+            CHECK(w.write_text(nul_sv) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::OutOfRange);
+        }
+
+        // Empty wifi_ssid / hub_wss_url / hub_cert_pem rejected
+        for (uint64_t key : {0ull, 2ull, 3ull}) {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(key) == cyd::CborError::Ok);
+            CHECK(w.write_text("") == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::InvalidLength);
+        }
+
+        // Oversized SSID (33B), pass (65B), URL (193B), PEM (2049B) rejected on decode
+        static std::array<char, 2049> over_str{};
+        over_str.fill('X');
+        const std::pair<uint64_t, size_t> oversize_cases[] = {
+            {0ull, 33u},
+            {1ull, 65u},
+            {2ull, 193u},
+            {3ull, 2049u},
+        };
+        for (const auto& [key, bad_len] : oversize_cases) {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(key) == cyd::CborError::Ok);
+            CHECK(w.write_text(std::string_view(over_str.data(), bad_len)) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::InvalidLength);
+        }
+
+        // Invalid hub_cert_sha256 lengths (31B and 33B) rejected
+        std::array<uint8_t, 65> bbuf{};
+        bbuf.fill(0x55u);
+        for (size_t bad_fp_len : {0u, 31u, 33u}) {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(4) == cyd::CborError::Ok);
+            CHECK(w.write_bytes(std::span<const uint8_t>(bbuf.data(), bad_fp_len)) ==
+                  cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::InvalidLength);
+        }
+
+        // Invalid PSK length (< 16 or > 64) rejected on encode AND decode
+        for (size_t bad_psk_len : {0u, 15u, 65u}) {
+            src.reset();
+            src.has_psk = true;
+            src.psk_len = bad_psk_len;
+            CHECK(cyd::encode_envelope(
+                      {1u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                      src, buf, len) == cyd::CborError::InvalidLength);
+
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(1) == cyd::CborError::Ok);
+            CHECK(w.write_uint(5) == cyd::CborError::Ok);
+            CHECK(w.write_bytes(std::span<const uint8_t>(bbuf.data(), bad_psk_len)) ==
+                  cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::InvalidLength);
+        }
+
+        // Failed decode after parsing valid wifi_pass & psk MUST zeroize secrets in `dec`!
+        {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(3) == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok &&
+                  w.write_text("LeakedPass?") == cyd::CborError::Ok);
+            CHECK(w.write_uint(5) == cyd::CborError::Ok &&
+                  w.write_bytes(std::span<const uint8_t>(bbuf.data(), 32u)) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok &&
+                  w.write_text("") == cyd::CborError::Ok);  // Empty SSID forces failure
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::InvalidLength);
+            CHECK(!dec.wifi_pass.has_value() && !dec.has_psk && dec.psk_len == 0u);
+            bool zeroed = true;
+            for (uint8_t b : dec.psk) {
+                if (b != 0u) zeroed = false;
+            }
+            CHECK(zeroed);
+        }
+
+        // Duplicate key & unknown key forward-compat
+        {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(2) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("A") == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("B") == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::DuplicateKey);
+        }
+        {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(2) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("MyNet") == cyd::CborError::Ok);
+            CHECK(w.write_uint(99) == cyd::CborError::Ok && w.write_uint(1234) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), dec, 1u) == cyd::CborError::Ok);
+            CHECK(dec.wifi_ssid.has_value() && dec.wifi_ssid->view() == "MyNet");
+        }
+    }
+
+    // 10E. ProvisionNetAck (71) round-trips (without/with err & wifi_ip) + negative validation
+    {
+        size_t len = 0;
+        cyd::EnvelopeView env{};
+        cyd::ProvisionNetAck ack_dec{};
+
+        // Minimal ack: no err, no wifi_ip
+        cyd::ProvisionNetAck ack_min{true, true, false, std::nullopt, std::nullopt};
+        CHECK(cyd::encode_envelope(
+                  {90u, 77u, static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck)},
+                  ack_min, buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(env.header.seq == 90u && env.header.ack == std::optional<uint64_t>{77u} &&
+              env.header.typed() == cyd::MsgType::ProvisionNetAck);
+        CHECK(cyd::decode_payload(env.payload_cbor, ack_dec, 1u) == cyd::CborError::Ok);
+        CHECK(ack_dec.ok && ack_dec.wifi_configured && !ack_dec.wss_configured &&
+              !ack_dec.err.has_value() && !ack_dec.wifi_ip.has_value());
+
+        // Error ack with err only
+        cyd::ProvisionNetAck ack_err{};
+        ack_err.ok              = false;
+        ack_err.wifi_configured = false;
+        ack_err.wss_configured  = false;
+        ack_err.err             = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
+            "wifi_pass requires wifi_ssid");
+        CHECK(cyd::encode_envelope(
+                  {91u, 78u, static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck)},
+                  ack_err, buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, ack_dec, 1u) == cyd::CborError::Ok);
+        CHECK(!ack_dec.ok && !ack_dec.wifi_configured && !ack_dec.wss_configured &&
+              ack_dec.err.has_value() && ack_dec.err->view() == "wifi_pass requires wifi_ssid" &&
+              !ack_dec.wifi_ip.has_value());
+
+        // Full ack with err AND max 45-byte IPv6 wifi_ip
+        cyd::ProvisionNetAck ack_full{};
+        ack_full.ok              = true;
+        ack_full.wifi_configured = true;
+        ack_full.wss_configured  = true;
+        ack_full.err             = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("warn");
+        ack_full.wifi_ip.emplace();
+        CHECK(ack_full.wifi_ip->assign("0000:0000:0000:0000:0000:ffff:192.168.100.228"));
+        CHECK(ack_full.wifi_ip->size() == 45u);
+        CHECK(cyd::encode_envelope(
+                  {92u, 79u, static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck)},
+                  ack_full, buf, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_envelope({buf.data(), len}, env) == cyd::CborError::Ok);
+        CHECK(cyd::decode_payload(env.payload_cbor, ack_dec, 1u) == cyd::CborError::Ok);
+        CHECK(ack_dec.ok && ack_dec.wifi_configured && ack_dec.wss_configured &&
+              ack_dec.err.has_value() && ack_dec.err->view() == "warn" &&
+              ack_dec.wifi_ip.has_value() &&
+              ack_dec.wifi_ip->view() == "0000:0000:0000:0000:0000:ffff:192.168.100.228");
+
+        // Negative: empty err / empty wifi_ip rejected on encode
+        cyd::ProvisionNetAck bad_ack = ack_min;
+        bad_ack.err.emplace();
+        CHECK(cyd::encode_envelope(
+                  {93u, 80u, static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck)},
+                  bad_ack, buf, len) == cyd::CborError::InvalidLength);
+        bad_ack = ack_min;
+        bad_ack.wifi_ip.emplace();
+        CHECK(cyd::encode_envelope(
+                  {94u, 81u, static_cast<uint32_t>(cyd::MsgType::ProvisionNetAck)},
+                  bad_ack, buf, len) == cyd::CborError::InvalidLength);
+
+        // Negative: missing required key 2 on decode -> MissingRequiredField
+        {
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(2) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_bool(true) == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_bool(true) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), ack_dec, 1u) ==
+                  cyd::CborError::MissingRequiredField);
+        }
+
+        // Negative: oversized wifi_ip (46B) and oversized err (129B) on decode -> InvalidLength
+        {
+            std::array<char, 130> long_s{};
+            long_s.fill('9');
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(4) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_bool(true) == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_bool(true) == cyd::CborError::Ok);
+            CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_bool(true) == cyd::CborError::Ok);
+            CHECK(w.write_uint(4) == cyd::CborError::Ok &&
+                  w.write_text(std::string_view(long_s.data(), 46u)) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), ack_dec, 1u) == cyd::CborError::InvalidLength);
+        }
+        {
+            std::array<char, 130> long_s{};
+            long_s.fill('e');
+            cyd::CborWriter w(buf);
+            CHECK(w.write_map_header(4) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_bool(false) == cyd::CborError::Ok);
+            CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_bool(false) == cyd::CborError::Ok);
+            CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_bool(false) == cyd::CborError::Ok);
+            CHECK(w.write_uint(3) == cyd::CborError::Ok &&
+                  w.write_text(std::string_view(long_s.data(), 129u)) == cyd::CborError::Ok);
+            CHECK(cyd::decode_payload(w.written(), ack_dec, 1u) == cyd::CborError::InvalidLength);
+        }
+    }
+
+    // 10F. UsbFrameDecoder::secure_zero_buffers() scrubs secrets & preserves back-to-back streaming
+    {
+        static cyd::UsbFrameDecoder usb_dec{};
+        static std::array<uint8_t, cyd::kMaxWireUsbFrame> wire1{};
+        static std::array<uint8_t, cyd::kMaxWireUsbFrame> wire2{};
+        static std::array<uint8_t, 2u * cyd::kMaxWireUsbFrame> combined{};
+
+        usb_dec.reset(true);
+        src.reset();
+        src.wifi_ssid.emplace();
+        CHECK(src.wifi_ssid->assign("ScrubSSID"));
+        src.wifi_pass.emplace();
+        CHECK(src.wifi_pass->assign("ScrubSecretPass999!"));
+
+        size_t cbor1_len = 0;
+        CHECK(cyd::encode_envelope(
+                  {101u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::ProvisionNet)},
+                  src, buf, cbor1_len) == cyd::CborError::Ok);
+        const auto w1_len =
+            cyd::usb_frame_encode(std::span<const uint8_t>(buf.data(), cbor1_len), wire1);
+        CHECK(w1_len.has_value());
+
+        size_t cbor2_len = 0;
+        CHECK(cyd::encode_envelope(
+                  {102u, std::nullopt, static_cast<uint32_t>(cyd::MsgType::Ping)},
+                  cyd::PingPong{54321u}, buf, cbor2_len) == cyd::CborError::Ok);
+        const auto w2_len =
+            cyd::usb_frame_encode(std::span<const uint8_t>(buf.data(), cbor2_len), wire2);
+        CHECK(w2_len.has_value());
+
+        std::memcpy(combined.data(), wire1.data(), *w1_len);
+        std::memcpy(combined.data() + *w1_len, wire2.data(), *w2_len);
+
+        size_t frames_seen    = 0;
+        bool scrubbed_ok      = false;
+        bool second_frame_ok  = false;
+        for (size_t i = 0; i < *w1_len + *w2_len; ++i) {
+            std::span<const uint8_t> frame{};
+            if (usb_dec.feed_byte(combined[i], frame) == cyd::UsbDecodeEvent::FrameReady) {
+                ++frames_seen;
+                cyd::EnvelopeView env{};
+                CHECK(cyd::decode_envelope(frame, env) == cyd::CborError::Ok);
+                if (frames_seen == 1u) {
+                    CHECK(env.header.typed() == cyd::MsgType::ProvisionNet);
+                    CHECK(cyd::decode_payload(env.payload_cbor, dec, 1u) == cyd::CborError::Ok);
+                    CHECK(dec.wifi_pass.has_value() &&
+                          dec.wifi_pass->view() == "ScrubSecretPass999!");
+                    // Scrub decoder buffers immediately after handling ProvisionNet
+                    const uint8_t* ptr = frame.data();
+                    const size_t n     = frame.size();
+                    usb_dec.secure_zero_buffers();
+                    scrubbed_ok = true;
+                    for (size_t j = 0; j < n; ++j) {
+                        if (ptr[j] != 0u) scrubbed_ok = false;
+                    }
+                } else if (frames_seen == 2u) {
+                    CHECK(env.header.typed() == cyd::MsgType::Ping);
+                    cyd::PingPong ping{};
+                    CHECK(cyd::decode_payload(env.payload_cbor, ping, 1u) == cyd::CborError::Ok);
+                    second_frame_ok = (ping.ts_ms == 54321u);
+                }
+            }
+        }
+        CHECK(frames_seen == 2u);
+        CHECK(scrubbed_ok);
+        CHECK(second_frame_ok);
+        CHECK(usb_dec.stats().frames_ok == 2u);
+    }
+
+    src.reset();
+    dec.reset();
+}
+
 }  // namespace
 
 int main() {
@@ -1754,6 +2231,7 @@ int main() {
     test_sha256_hmac_and_mutual_auth();
     test_scene_store();
     test_asset_cache();
+    test_provision_net_codec();
 
     std::printf("\nSummary: %d checks executed, %d failures.\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

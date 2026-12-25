@@ -1,4 +1,5 @@
 #include "cyd/cobs.hpp"
+#include "cyd/auth.hpp"
 #include "cyd/crc16.hpp"
 
 namespace cyd {
@@ -213,6 +214,11 @@ void UsbFrameDecoder::reset(bool clear_stats) noexcept {
     if (clear_stats) {
         stats_ = UsbDecoderStats{};
     }
+}
+
+void UsbFrameDecoder::secure_zero_buffers() noexcept {
+    secure_zero(rx_buf_.data(), rx_buf_.size());
+    secure_zero(decode_buf_.data(), decode_buf_.size());
 }
 
 UsbDecodeEvent UsbFrameDecoder::feed_byte(uint8_t byte,

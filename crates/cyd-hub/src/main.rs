@@ -219,11 +219,16 @@ async fn spawn_wss_listener_if_configured(
     let Some(wss_addr) = wss_bind_addr else {
         return Ok(None);
     };
+    let detected_sans = if wss_addr.ip().is_unspecified() {
+        cyd_hub::detect_lan_san_hosts()
+    } else {
+        Vec::new()
+    };
     let mut san_hosts: Vec<String> = cli.wss_sans.clone();
     if wss_addr.ip().is_unspecified() {
-        for detected in cyd_hub::detect_lan_san_hosts() {
-            if !san_hosts.iter().any(|existing| existing == &detected) {
-                san_hosts.push(detected);
+        for detected in &detected_sans {
+            if !san_hosts.iter().any(|existing| existing == detected) {
+                san_hosts.push(detected.clone());
             }
         }
     } else {
@@ -259,10 +264,13 @@ async fn spawn_wss_listener_if_configured(
 
     let wss_listener = TcpListener::bind(wss_addr).await?;
     let wss_local = wss_listener.local_addr()?;
+    let suggested_wss_urls =
+        cyd_hub::build_suggested_wss_urls(wss_local, &cli.wss_sans, &detected_sans);
     state.set_pairing_info(HubPairingInfo {
         wss_port: Some(wss_local.port()),
         cert_sha256_hex: Some(hex::encode(tls_identity.fingerprint_sha256())),
         cert_pem: Some(tls_identity.cert_pem().to_owned()),
+        suggested_wss_urls,
     });
     eprintln!(
         "[WSS TLS IDENTITY] Listening on wss://{wss_local} | ECDSA P-256 SHA-256: {}",

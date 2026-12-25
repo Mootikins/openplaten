@@ -225,8 +225,8 @@ impl CreditWindow {
 ///
 /// Scheduling order:
 /// 1. Credit-exempt control frames (`CreditGrant`, `Ping`, `Pong`, `ReleaseAll`, `Hello`,
-///    `HelloAck`, `AuthChallenge`, `AuthResponse`, `Superseded`, `Error`) always go first
-///    without requiring outbound credits.
+///    `HelloAck`, `AuthChallenge`, `AuthResponse`, `Superseded`, `Error`, `ProvisionNetAck`)
+///    always go first without requiring outbound credits.
 /// 2. Regular Control lane frames whenever `Control` credits > 0, up to
 ///    `max_control_burst` consecutive sends while Bulk is also ready (prevents
 ///    indefinite bulk starvation under sustained 30-60 Hz control traffic).
@@ -352,6 +352,14 @@ impl<T> PriorityScheduler<T> {
         self.control.clear();
         self.bulk.clear();
         self.consecutive_control_sends = 0;
+    }
+
+    /// Retain only regular Control-lane frames matching `predicate`, leaving exempt and Bulk queues untouched.
+    pub fn retain_control<F>(&mut self, predicate: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.control.retain(predicate);
     }
 
     /// Retain only Bulk-lane frames matching `predicate`, leaving Control-lane queues untouched.
@@ -655,8 +663,16 @@ mod tests {
         assert!(credits.on_inbound_msg(MsgType::Pong).is_none());
         assert!(credits.on_inbound_msg(MsgType::ReleaseAll).is_none());
         assert!(credits.on_inbound_msg(MsgType::Hello).is_none());
+        assert!(credits.on_inbound_msg(MsgType::ProvisionNetAck).is_none());
 
         // Non-exempt messages still trigger normal grants
+        assert_eq!(
+            credits.on_inbound_msg(MsgType::ProvisionNet),
+            Some(CreditGrant {
+                lane: Lane::Control,
+                credits: 1
+            })
+        );
         assert_eq!(
             credits.on_inbound_msg(MsgType::InputEvent),
             Some(CreditGrant {

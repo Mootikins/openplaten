@@ -24,6 +24,9 @@ export const MAX_TEMPLATE_DESCRIPTION_LEN = 512;
 export const MAX_WIDGET_ID_LEN = 64;
 export const MAX_LABEL_LEN = 128;
 export const MAX_MESSAGE_LEN = 128;
+export const MAX_WIFI_SSID_LEN = 32;
+export const MAX_WIFI_PASS_LEN = 64;
+export const MAX_HUB_WSS_URL_LEN = 192;
 export const MAX_RGB_COLOR = 0x00ff_ffff;
 export const DEFAULT_SCREEN_W = 1024;
 export const DEFAULT_SCREEN_H = 600;
@@ -227,6 +230,22 @@ export interface HubPairingInfo {
   readonly wss_port: number | null;
   readonly cert_sha256_hex: string | null;
   readonly cert_pem: string | null;
+  readonly suggested_wss_urls?: string[];
+}
+
+export interface ProvisionNetRequest {
+  readonly wifi_ssid?: string | null;
+  readonly wifi_pass?: string | null;
+  readonly hub_wss_url?: string | null;
+}
+
+export interface ProvisionNetResponse {
+  readonly ok: boolean;
+  readonly wifi_configured: boolean;
+  readonly wss_configured: boolean;
+  readonly hub_wss_url: string | null;
+  readonly wifi_ip: string | null;
+  readonly err: string | null;
 }
 
 // --- Live Scene Document & Hub-Side Action Bindings (matching scene.rs & actions.rs 1:1) ---

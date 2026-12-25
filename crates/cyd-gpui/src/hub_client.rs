@@ -19,13 +19,26 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Default Hub Control API loopback URL (`docs/ARCHITECTURE.md` §7.3).
 pub const DEFAULT_HUB_URL: &str = "http://127.0.0.1:4170";
 
 /// Default HTTP request timeout for loopback Hub Control API requests.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Extended HTTP request timeout for `POST /api/v1/devices/{id}/provision-net` so the client
+/// waits cleanly past the Hub's 5-second firmware `ProvisionNetAck` deadline.
+const PROVISION_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Maximum UTF-8 byte length for a Wi-Fi SSID (`cyd_protocol::MAX_WIFI_SSID_LEN`).
+pub const MAX_WIFI_SSID_LEN: usize = 32;
+
+/// Maximum UTF-8 byte length for a Wi-Fi passphrase (`cyd_protocol::MAX_WIFI_PASS_LEN`).
+pub const MAX_WIFI_PASS_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length for a Hub `wss://` URL (`cyd_protocol::MAX_HUB_WSS_URL_LEN`).
+pub const MAX_HUB_WSS_URL_LEN: usize = 192;
 
 /// Default display width in pixels (`1024x600` primary panel).
 pub const DEFAULT_SCREEN_W: u16 = 1024;
@@ -91,6 +104,10 @@ pub enum HubClientError {
     /// Invalid meta-widget template identifier path segment.
     #[error("invalid meta-widget template id: {0}")]
     InvalidTemplateId(&'static str),
+
+    /// Invalid Wi-Fi & WSS provisioning request payload.
+    #[error("invalid provision request: {0}")]
+    InvalidProvisionRequest(String),
 
     /// Hub rejected the Bearer token (HTTP 401/403).
     #[error("authentication failed (HTTP {status}): {message}")]
@@ -814,6 +831,101 @@ pub struct HubPairingInfo {
     pub wss_port: Option<u16>,
     pub cert_sha256_hex: Option<String>,
     pub cert_pem: Option<String>,
+    #[serde(default)]
+    pub suggested_wss_urls: Vec<String>,
+}
+
+/// Request body for `POST /api/v1/devices/{id}/provision-net`.
+///
+/// Zeroizes Wi-Fi credential material on drop and strictly redacts `wifi_pass` in `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ProvisionNetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_ssid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_pass: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_wss_url: Option<String>,
+}
+
+impl fmt::Debug for ProvisionNetRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionNetRequest")
+            .field("wifi_ssid", &self.wifi_ssid)
+            .field("wifi_pass", &self.wifi_pass.as_ref().map(|_| "[REDACTED]"))
+            .field("hub_wss_url", &self.hub_wss_url)
+            .finish()
+    }
+}
+
+/// Response from `POST /api/v1/devices/{id}/provision-net`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionNetResponse {
+    pub ok: bool,
+    pub wifi_configured: bool,
+    pub wss_configured: bool,
+    pub hub_wss_url: Option<String>,
+    pub wifi_ip: Option<String>,
+    pub err: Option<String>,
+}
+
+/// Validate a Hub `wss://` deck URL matching `crates/cyd-hub/src/api.rs`.
+pub fn validate_hub_wss_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.len() > MAX_HUB_WSS_URL_LEN {
+        return Err("hub_wss_url must be 1..=192 bytes");
+    }
+    let Some(rest) = url.strip_prefix("wss://") else {
+        return Err("hub_wss_url must start with wss://");
+    };
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '#' | '@'))
+    {
+        return Err("hub_wss_url cannot contain #, @, whitespace, or control characters");
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("hub_wss_url must contain a valid host");
+    }
+    Ok(())
+}
+
+/// Validate a [`ProvisionNetRequest`] client-side matching `crates/cyd-hub/src/api.rs`.
+pub fn validate_provision_net_request(req: &ProvisionNetRequest) -> Result<(), HubClientError> {
+    if req.wifi_pass.is_some() && req.wifi_ssid.is_none() {
+        return Err(HubClientError::InvalidProvisionRequest(
+            "wifi_pass requires wifi_ssid".to_owned(),
+        ));
+    }
+    if let Some(ref ssid) = req.wifi_ssid {
+        if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_LEN {
+            return Err(HubClientError::InvalidProvisionRequest(format!(
+                "wifi_ssid must be 1..={MAX_WIFI_SSID_LEN} bytes"
+            )));
+        }
+        if ssid.as_bytes().contains(&0) {
+            return Err(HubClientError::InvalidProvisionRequest(
+                "wifi_ssid cannot contain NUL bytes".to_owned(),
+            ));
+        }
+    }
+    if let Some(ref pass) = req.wifi_pass {
+        if pass.len() > MAX_WIFI_PASS_LEN {
+            return Err(HubClientError::InvalidProvisionRequest(format!(
+                "wifi_pass must be 0..={MAX_WIFI_PASS_LEN} bytes"
+            )));
+        }
+        if pass.as_bytes().contains(&0) {
+            return Err(HubClientError::InvalidProvisionRequest(
+                "wifi_pass cannot contain NUL bytes".to_owned(),
+            ));
+        }
+    }
+    if let Some(ref explicit_url) = req.hub_wss_url {
+        validate_hub_wss_url(explicit_url)
+            .map_err(|msg| HubClientError::InvalidProvisionRequest(msg.to_owned()))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1264,6 +1376,35 @@ impl HubClient {
         self.post_json(&path, &serde_json::json!({}))
     }
 
+    /// `POST /api/v1/devices/{id}/provision-net`
+    ///
+    /// Pushes Wi-Fi credentials and Hub `wss://` endpoint metadata to a USB-connected deck.
+    /// The serialized JSON body is wrapped in [`Zeroizing`] so `wifi_pass` bytes are scrubbed
+    /// immediately after transmission; redirects and proxies remain disabled on the agent.
+    pub fn provision_net(
+        &self,
+        device_id: &str,
+        req: &ProvisionNetRequest,
+    ) -> Result<ProvisionNetResponse, HubClientError> {
+        let id = validate_device_id(device_id)?;
+        validate_provision_net_request(req)?;
+        let path = format!("/api/v1/devices/{id}/provision-net");
+        let auth = self.token.authorization_header();
+        let payload = Zeroizing::new(serde_json::to_vec(req)?);
+        let response = self
+            .agent
+            .post(&self.endpoint(&path))
+            .config()
+            .timeout_global(Some(PROVISION_REQUEST_TIMEOUT))
+            .build()
+            .header("Authorization", auth.as_str())
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .send(payload.as_slice())
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+        parse_json_response(response)
+    }
+
     /// `GET /api/v1/hub/pairing`
     pub fn hub_pairing(&self) -> Result<HubPairingInfo, HubClientError> {
         self.get_json("/api/v1/hub/pairing")
@@ -1314,7 +1455,7 @@ impl HubClient {
         body: &B,
     ) -> Result<T, HubClientError> {
         let auth = self.token.authorization_header();
-        let payload = serde_json::to_vec(body)?;
+        let payload = Zeroizing::new(serde_json::to_vec(body)?);
         let response = self
             .agent
             .post(&self.endpoint(path))
@@ -1653,12 +1794,27 @@ mod tests {
         let pairing_json = r#"{
             "wss_port": 4171,
             "cert_sha256_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "cert_pem": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+            "cert_pem": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            "suggested_wss_urls": ["wss://192.168.1.42:4171/ws/deck", "wss://10.0.0.5:4171/ws/deck"]
         }"#;
         let pairing: HubPairingInfo =
             serde_json::from_str(pairing_json).expect("deserialize pairing");
         assert_eq!(pairing.wss_port, Some(4171));
         assert_eq!(pairing.cert_sha256_hex.as_deref().map(str::len), Some(64));
+        assert_eq!(
+            pairing.suggested_wss_urls,
+            vec![
+                "wss://192.168.1.42:4171/ws/deck".to_owned(),
+                "wss://10.0.0.5:4171/ws/deck".to_owned()
+            ]
+        );
+
+        // Older Hub responses omitting suggested_wss_urls still deserialize cleanly via #[serde(default)]
+        let legacy_pairing: HubPairingInfo = serde_json::from_str(
+            r#"{"wss_port": 4171, "cert_sha256_hex": null, "cert_pem": null}"#,
+        )
+        .expect("deserialize legacy pairing");
+        assert_eq!(legacy_pairing.suggested_wss_urls, Vec::<String>::new());
     }
 
     fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
@@ -2271,5 +2427,219 @@ mod tests {
         assert_eq!(first_line, "-- cyd-deck meta-widget: Evilos.execute('pwn')");
         let second_line = safe_lua.lines().nth(1).expect("define_widget line");
         assert!(second_line.starts_with("deck:define_widget("));
+    }
+
+    #[test]
+    fn provision_net_request_redacts_password_in_debug_and_validates_bounds() {
+        let req = ProvisionNetRequest {
+            wifi_ssid: Some("StudioNet".to_owned()),
+            wifi_pass: Some("super-secret-passphrase-99".to_owned()),
+            hub_wss_url: Some("wss://192.168.1.50:4171/ws/deck".to_owned()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("StudioNet"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-passphrase-99"));
+        assert!(validate_provision_net_request(&req).is_ok());
+
+        // Open Wi-Fi (0-byte password) is valid
+        let open_net = ProvisionNetRequest {
+            wifi_ssid: Some("GuestWiFi".to_owned()),
+            wifi_pass: Some(String::new()),
+            hub_wss_url: None,
+        };
+        assert!(validate_provision_net_request(&open_net).is_ok());
+
+        // Boundary lengths (32-byte SSID, 64-byte pass, 192-byte URL)
+        let exact_max = ProvisionNetRequest {
+            wifi_ssid: Some("s".repeat(MAX_WIFI_SSID_LEN)),
+            wifi_pass: Some("p".repeat(MAX_WIFI_PASS_LEN)),
+            hub_wss_url: Some(format!("wss://h/{}", "a".repeat(MAX_HUB_WSS_URL_LEN - 8))),
+        };
+        assert_eq!(
+            exact_max.hub_wss_url.as_ref().map(String::len),
+            Some(MAX_HUB_WSS_URL_LEN)
+        );
+        assert!(validate_provision_net_request(&exact_max).is_ok());
+
+        // Invalid cases
+        let invalid_cases = [
+            ProvisionNetRequest {
+                wifi_ssid: None,
+                wifi_pass: Some("orphan".to_owned()),
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some(String::new()),
+                wifi_pass: None,
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("s".repeat(MAX_WIFI_SSID_LEN + 1)),
+                wifi_pass: None,
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("bad\0ssid".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: Some("p".repeat(MAX_WIFI_PASS_LEN + 1)),
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: Some("bad\0pass".to_owned()),
+                hub_wss_url: None,
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: Some("ws://192.168.1.10:4171/ws/deck".to_owned()),
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: Some("wss://:4171/ws/deck".to_owned()),
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: Some("wss://user@192.168.1.10:4171/ws/deck".to_owned()),
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: Some("wss://192.168.1.10:4171/ws/deck#frag".to_owned()),
+            },
+            ProvisionNetRequest {
+                wifi_ssid: Some("OkNet".to_owned()),
+                wifi_pass: None,
+                hub_wss_url: Some(format!("wss://h/{}", "a".repeat(MAX_HUB_WSS_URL_LEN - 7))),
+            },
+        ];
+        for case in &invalid_cases {
+            assert!(
+                validate_provision_net_request(case).is_err(),
+                "expected invalid request: {case:?}"
+            );
+        }
+    }
+
+    fn write_mock_json_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn provision_net_sends_auth_json_body_and_handles_success_errors_and_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. Happy path 200 OK
+            let (mut stream, _) = listener.accept().expect("accept provision_net ok");
+            let req = read_full_http_request(&mut stream);
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                req.starts_with("POST /api/v1/devices/desk-1/provision-net HTTP/1.1"),
+                "unexpected request line: {req}"
+            );
+            assert!(
+                lower.contains("authorization: bearer prov-tok-77"),
+                "missing bearer auth: {req}"
+            );
+            assert!(
+                lower.contains("content-type: application/json"),
+                "missing JSON content-type: {req}"
+            );
+            let (_, body_raw) = req.split_once("\r\n\r\n").expect("split headers/body");
+            let parsed: ProvisionNetRequest =
+                serde_json::from_str(body_raw).expect("parse provision body");
+            assert_eq!(parsed.wifi_ssid.as_deref(), Some("LabWiFi"));
+            assert_eq!(parsed.wifi_pass.as_deref(), Some("hunter2"));
+            assert_eq!(
+                parsed.hub_wss_url.as_deref(),
+                Some("wss://192.168.0.121:4171/ws/deck")
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{"ok":true,"wifi_configured":true,"wss_configured":true,"hub_wss_url":"wss://192.168.0.121:4171/ws/deck","wifi_ip":"192.168.0.188","err":null}"#,
+            );
+
+            // 2. 409 Conflict (usb_required)
+            let (mut stream, _) = listener.accept().expect("accept provision_net 409");
+            let _req = read_full_http_request(&mut stream);
+            write_mock_json_response(
+                &mut stream,
+                "409 Conflict",
+                r#"{"error":"usb_required","message":"Wi-Fi & WSS provisioning requires an active USB connection"}"#,
+            );
+
+            // 3. 302 Redirect must NOT be followed
+            let (mut stream, _) = listener.accept().expect("accept provision_net 302");
+            let _req = read_full_http_request(&mut stream);
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).expect("write 302 resp");
+            let _ = stream.flush();
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("prov-tok-77".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let req = ProvisionNetRequest {
+            wifi_ssid: Some("LabWiFi".to_owned()),
+            wifi_pass: Some("hunter2".to_owned()),
+            hub_wss_url: Some("wss://192.168.0.121:4171/ws/deck".to_owned()),
+        };
+
+        let ok_resp = client
+            .provision_net("desk-1", &req)
+            .expect("provision_net ok");
+        assert!(ok_resp.ok);
+        assert!(ok_resp.wifi_configured);
+        assert!(ok_resp.wss_configured);
+        assert_eq!(
+            ok_resp.hub_wss_url.as_deref(),
+            Some("wss://192.168.0.121:4171/ws/deck")
+        );
+        assert_eq!(ok_resp.wifi_ip.as_deref(), Some("192.168.0.188"));
+        assert!(ok_resp.err.is_none());
+
+        let conflict = client
+            .provision_net("desk-1", &req)
+            .expect_err("expected 409 error");
+        assert!(matches!(
+            conflict,
+            HubClientError::ApiError {
+                status: 409,
+                ref code,
+                ..
+            } if code == "usb_required"
+        ));
+
+        let redir = client
+            .provision_net("desk-1", &req)
+            .expect_err("302 must not be followed");
+        assert!(matches!(
+            redir,
+            HubClientError::ApiError { status: 302, .. }
+        ));
+
+        // Path traversal rejected client-side before sending HTTP
+        assert!(matches!(
+            client.provision_net("../bad", &req),
+            Err(HubClientError::InvalidDeviceId(_))
+        ));
+
+        server.join().expect("server thread");
     }
 }

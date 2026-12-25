@@ -62,6 +62,8 @@ msg_type = uint .default 0
 ; 67 = OtaCommit
 ; 68 = Reboot
 ; 69 = EnterBootloader
+; 70 = ProvisionNet         ; USB-only authenticated Wi-Fi + Hub wss:// provisioning
+; 71 = ProvisionNetAck      ; Device -> Hub provisioning confirmation (credit-exempt)
 
 ; --- Session & Control (0..15) ---
 ;
@@ -283,6 +285,23 @@ enter_bootloader = {
 
 reboot = {
   0: uint,                  ; delay_ms
+}
+
+provision_net = {
+  ? 0: tstr .size (1..32),   ; wifi_ssid (optional; no NUL)
+  ? 1: tstr .size (0..64),   ; wifi_pass (optional; empty allowed for open networks; no NUL)
+  ? 2: tstr .size (1..192),  ; hub_wss_url (must use wss://)
+  ? 3: tstr .size (1..2048), ; hub_cert_pem (single canonical leaf X.509 PEM)
+  ? 4: bstr .size 32,        ; hub_cert_sha256 (verified in constant time against hub_cert_pem)
+  ? 5: bstr .size (16..64),  ; psk (optional pairing key rotation)
+}
+
+provision_net_ack = {
+  0: bool,                   ; ok
+  1: bool,                   ; wifi_configured
+  2: bool,                   ; wss_configured
+  ? 3: tstr .size (1..128),  ; err
+  ? 4: tstr .size (1..45),   ; wifi_ip
 }
 
 ; --- Wire Scene Document (transferred via SceneBegin/SceneChunk/SceneCommit) ---
