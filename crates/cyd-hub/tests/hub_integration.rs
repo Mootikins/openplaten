@@ -375,7 +375,17 @@ async fn test_1_two_round_mutual_handshake_and_transactional_scene_transfer() {
     assert_eq!(wire_scene.revision, 1);
     assert_eq!(wire_scene.active_tab_index, Some(0));
     assert_eq!(wire_scene.tabs.len(), 2);
-    assert_eq!(wire_scene.tabs[0].widgets.len(), 18);
+    assert_eq!(wire_scene.tabs[0].widgets.len(), 9);
+    assert_eq!(
+        wire_scene.tabs[0].widgets[0].kind,
+        cyd_hub::WidgetKind::Composite
+    );
+    assert!(
+        wire_scene.tabs[0].widgets[0]
+            .nodes
+            .as_ref()
+            .is_some_and(|n| n.len() == 12)
+    );
 
     deck.send_payload(Payload::SceneApplied(SceneApplied {
         rev,

@@ -34,6 +34,10 @@ use crate::sandbox::{
     ActiveBudgetGuard, ActiveBudgetSlot, BudgetTracker, SandboxConfig, arm_coroutine_hook,
     arm_main_thread_hook, create_sandboxed_vm, reject_binary_chunk,
 };
+use crate::ui_builder::{
+    LuaWidgetTemplateDef, MAX_WIDGET_TEMPLATES_PER_SCRIPT, UiNode, install_ui_builder_global,
+    parse_widget_meta_opts,
+};
 
 /// Default asynchronous handler execution timeout (15 seconds).
 pub const DEFAULT_ASYNC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -178,6 +182,9 @@ pub struct LoadReport {
     pub timer_count: usize,
     /// Canonicalized `scripts/lib` paths `require()`d during initialization.
     pub dependencies: Vec<PathBuf>,
+    /// Meta-widget templates defined via `deck:define_widget(...)` during initialization.
+    #[serde(default)]
+    pub widget_templates: Vec<LuaWidgetTemplateDef>,
 }
 
 /// Handle to the dedicated-thread Lua 5.4 scripting supervisor.
@@ -619,6 +626,7 @@ async fn supervisor_loop(
 struct StagingRegistry {
     handlers: Vec<(String, ConcurrencyPolicy, RegistryKey)>,
     timers: Vec<(String, u64, ConcurrencyPolicy, RegistryKey)>,
+    widget_templates: Vec<LuaWidgetTemplateDef>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -709,6 +717,11 @@ fn handle_load_or_reload(
         .map_err(|e| LuaRuntimeError::RuntimeInit {
             message: format!("failed to install `deck` global: {e}"),
         })?;
+    install_ui_builder_global(&vm.lua, Rc::clone(&staging_flag)).map_err(|e| {
+        LuaRuntimeError::RuntimeInit {
+            message: format!("failed to install `ui` global: {e}"),
+        }
+    })?;
     vm.lua
         .globals()
         .set("ctx", staging_ctx)
@@ -809,6 +822,13 @@ fn handle_load_or_reload(
             func_key: Rc::new(key),
         })
         .collect();
+    let mut widget_templates: Vec<LuaWidgetTemplateDef> =
+        std::mem::take(&mut reg_borrow.widget_templates);
+    // Attach full script source only for single-template scripts <= 16 KiB; multi-template or
+    // larger scripts leave `lua_code = None` so Hub generates concise per-template Lua code.
+    if widget_templates.len() == 1 && source.len() <= DEFAULT_MAX_UI_PAYLOAD_BYTES {
+        widget_templates[0].lua_code = Some(source.to_owned());
+    }
     drop(reg_borrow);
 
     let dependencies = vm.dependencies.borrow().clone();
@@ -855,6 +875,7 @@ fn handle_load_or_reload(
         generation = next_gen,
         handlers = handler_names.len(),
         timers = timer_count,
+        widget_templates = widget_templates.len(),
         "committed script generation"
     );
 
@@ -864,6 +885,7 @@ fn handle_load_or_reload(
         handlers: handler_names,
         timer_count,
         dependencies,
+        widget_templates,
     })
 }
 
@@ -1428,6 +1450,7 @@ impl UserData for DeckHandle {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // `deck:on(event_name, [opts,] fn)`
         methods.add_method(
@@ -1524,6 +1547,89 @@ impl UserData for DeckHandle {
 
                 let key = lua.create_registry_value(func)?;
                 reg.timers.push((timer_name, ms, policy, key));
+                Ok(())
+            },
+        );
+
+        // `deck:define_widget(id, [meta_opts,] builder_fn)`
+        methods.add_method(
+            "define_widget",
+            |lua, this, (widget_id, second, third): (String, Value, Option<Function>)| {
+                if !this.guard.staging.get() {
+                    return Err(mlua::Error::RuntimeError(
+                        "deck:define_widget() can only be called during script initialization"
+                            .to_owned(),
+                    ));
+                }
+
+                let (opts_tbl, builder_fn) = match (second, third) {
+                    (Value::Function(f), None) => (None, f),
+                    (Value::Table(t), Some(f)) => (Some(t), f),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "deck:define_widget() expects (id, builder_fn) or (id, meta_opts, builder_fn)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+
+                let meta = parse_widget_meta_opts(&widget_id, opts_tbl.as_ref())
+                    .map_err(mlua::Error::RuntimeError)?;
+
+                {
+                    let reg = this.registry.borrow();
+                    if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
+                        )));
+                    }
+                    if reg.widget_templates.iter().any(|t| t.id == widget_id) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "duplicate widget template id `{widget_id}`"
+                        )));
+                    }
+                }
+
+                // Invoke `builder_fn({})` immediately under the already-armed staging instruction
+                // and wall-clock budget (without holding `this.registry` borrowed).
+                let empty_props = lua.create_table()?;
+                let built: Value = builder_fn.call(empty_props)?;
+                let Value::UserData(ud) = built else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "deck:define_widget(`{widget_id}`) builder must return a ui.* node, got {}",
+                        built.type_name()
+                    )));
+                };
+                let root_node = ud.borrow::<UiNode>().map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "deck:define_widget(`{widget_id}`) builder did not return a valid ui.* node"
+                    ))
+                })?;
+                let flat_nodes = root_node.flatten().map_err(mlua::Error::RuntimeError)?;
+
+                let mut reg = this.registry.borrow_mut();
+                if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
+                    )));
+                }
+                if reg.widget_templates.iter().any(|t| t.id == widget_id) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "duplicate widget template id `{widget_id}`"
+                    )));
+                }
+
+                reg.widget_templates.push(LuaWidgetTemplateDef {
+                    id: widget_id,
+                    name: meta.name,
+                    description: meta.description,
+                    col_span: meta.col_span,
+                    row_span: meta.row_span,
+                    bg_rgb: meta.bg_rgb,
+                    fg_rgb: meta.fg_rgb,
+                    nodes: flat_nodes,
+                    lua_code: None,
+                });
                 Ok(())
             },
         );

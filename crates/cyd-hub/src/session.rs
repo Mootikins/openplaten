@@ -4,7 +4,7 @@
 //!
 //! Matches `protocol/schema.cddl` and `docs/ARCHITECTURE.md` §2.4, §4.2, §4.3, §4.4, §8.2.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,11 @@ use uuid::Uuid;
 
 use crate::assets::HubAssetStore;
 use crate::config::{ConfigError, HubConfig};
+use crate::meta_widgets::{
+    MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
+    builtin_meta_widgets, from_lua_template, generate_lua_code, is_builtin_meta_widget_id,
+    validate_meta_widget_id, validate_meta_widget_template,
+};
 use crate::router::TargetRegistry;
 use crate::scene::{
     ButtonAction, SceneDocument, SceneError, build_scene_transfer, encode_scene_cbor,
@@ -469,6 +474,9 @@ pub struct HubState {
     pairing_info: RwLock<HubPairingInfo>,
     scene: RwLock<Arc<SceneDocument>>,
     scene_mutation_lock: tokio::sync::Mutex<()>,
+    user_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
+    lua_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
+    meta_widgets_mutation_lock: tokio::sync::Mutex<()>,
     lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
@@ -509,6 +517,7 @@ impl HubState {
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let assets = Arc::new(HubAssetStore::default());
+        let mut initial_user_meta_widgets = BTreeMap::new();
         if let Some(ref disk_store) = store {
             match disk_store.load_asset_blobs() {
                 Ok(blobs) => {
@@ -533,6 +542,28 @@ impl HubState {
                     );
                 }
             }
+            match disk_store.load_meta_widgets() {
+                Ok(Some(templates)) => {
+                    let loaded_count = templates.len();
+                    for tpl in templates {
+                        initial_user_meta_widgets.insert(tpl.id.clone(), tpl);
+                    }
+                    if loaded_count > 0 {
+                        tracing::info!(
+                            count = loaded_count,
+                            path = %disk_store.meta_widgets_path().display(),
+                            "preloaded persisted user meta-widget templates"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted meta_widgets.json; starting with built-in templates only"
+                    );
+                }
+            }
         }
         Ok(Self {
             config,
@@ -544,6 +575,9 @@ impl HubState {
             pairing_info: RwLock::new(HubPairingInfo::default()),
             scene: RwLock::new(Arc::new(scene)),
             scene_mutation_lock: tokio::sync::Mutex::new(()),
+            user_meta_widgets: RwLock::new(initial_user_meta_widgets),
+            lua_meta_widgets: RwLock::new(BTreeMap::new()),
+            meta_widgets_mutation_lock: tokio::sync::Mutex::new(()),
             lua_dispatch: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
@@ -579,9 +613,11 @@ impl HubState {
 
     /// Attach a running [`LuaSupervisor`] and its loaded script handler index so deck widget
     /// presses (such as `btn_focus_pomo`) automatically invoke matching `deck:on(widget_id, ...)`
-    /// Lua handlers.
+    /// Lua handlers, and any `deck:define_widget(...)` templates are published into the Hub's
+    /// meta-widget library (`source: "lua"`).
     pub fn attach_lua_supervisor(&self, supervisor: Arc<LuaSupervisor>, reports: &[LoadReport]) {
         let mut handlers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut lua_templates: BTreeMap<String, MetaWidgetTemplate> = BTreeMap::new();
         for report in reports {
             for handler in &report.handlers {
                 handlers
@@ -589,6 +625,32 @@ impl HubState {
                     .or_default()
                     .push(report.script_id.clone());
             }
+            for def in &report.widget_templates {
+                if is_builtin_meta_widget_id(&def.id) {
+                    tracing::warn!(
+                        script_id = %report.script_id,
+                        template_id = %def.id,
+                        "ignoring Lua widget template conflicting with built-in meta-widget"
+                    );
+                    continue;
+                }
+                match from_lua_template(def) {
+                    Ok(tpl) => {
+                        lua_templates.insert(tpl.id.clone(), tpl);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            script_id = %report.script_id,
+                            template_id = %def.id,
+                            error = %err,
+                            "ignoring invalid Lua widget template"
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.lua_meta_widgets.write() {
+            *guard = lua_templates;
         }
         if let Ok(mut guard) = self.lua_dispatch.write() {
             if let Some(prev) = guard.take() {
@@ -605,11 +667,136 @@ impl HubState {
     /// Cancel any in-flight Lua widget dispatch tasks and detach [`LuaSupervisor`] prior to
     /// clean Hub shutdown.
     pub fn detach_lua_supervisor(&self) {
+        if let Ok(mut guard) = self.lua_meta_widgets.write() {
+            guard.clear();
+        }
         if let Ok(mut guard) = self.lua_dispatch.write()
             && let Some(prev) = guard.take()
         {
             prev.cancel.cancel();
         }
+    }
+
+    /// Return all available composable meta-widget templates in deterministic order:
+    /// built-in templates first, followed by persisted user templates, followed by Lua-defined
+    /// templates (skipping any Lua ID shadowed by a built-in or user template).
+    #[must_use]
+    pub fn list_meta_widgets(&self) -> Vec<MetaWidgetTemplate> {
+        let mut out = builtin_meta_widgets();
+        let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+
+        if let Ok(user_guard) = self.user_meta_widgets.read() {
+            for tpl in user_guard.values() {
+                if seen.insert(tpl.id.clone()) {
+                    out.push(tpl.clone());
+                }
+            }
+        }
+        if let Ok(lua_guard) = self.lua_meta_widgets.read() {
+            for tpl in lua_guard.values() {
+                if seen.insert(tpl.id.clone()) {
+                    out.push(tpl.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate, atomically persist (when [`HubStore`] is configured), and upsert a user-defined
+    /// meta-widget template under `id`. Rejects overwriting built-in templates.
+    pub async fn upsert_user_meta_widget(
+        &self,
+        id: &str,
+        mut template: MetaWidgetTemplate,
+    ) -> Result<MetaWidgetTemplate, MetaWidgetError> {
+        let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
+
+        validate_meta_widget_id(id)?;
+        if is_builtin_meta_widget_id(id) {
+            return Err(MetaWidgetError::CannotModifyBuiltin(id.to_owned()));
+        }
+        if !template.id.is_empty() && template.id != id {
+            return Err(MetaWidgetError::Validation(format!(
+                "body template id `{}` does not match path id `{id}`",
+                template.id
+            )));
+        }
+        template.id = id.to_owned();
+        template.source = MetaWidgetSource::User;
+        validate_meta_widget_template(&template)?;
+        // Always regenerate canonical Lua code from validated nodes; never persist arbitrary caller Lua.
+        template.lua_code = Some(generate_lua_code(&template));
+        // Re-validate after regeneration so an overly large generated Lua output returns 400 (Validation).
+        validate_meta_widget_template(&template)?;
+
+        let next_list: Vec<MetaWidgetTemplate> = {
+            let guard = self.user_meta_widgets.read().map_err(|_| {
+                MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+            })?;
+            if !guard.contains_key(id) && guard.len() >= MAX_USER_META_WIDGETS {
+                return Err(MetaWidgetError::TooManyTemplates);
+            }
+            let mut copy = guard.clone();
+            copy.insert(id.to_owned(), template.clone());
+            copy.into_values().collect()
+        };
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let to_save = next_list;
+            tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                .await
+                .map_err(|err| {
+                    MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "meta-widget persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.user_meta_widgets.write() {
+            guard.insert(id.to_owned(), template.clone());
+        }
+        Ok(template)
+    }
+
+    /// Delete a user-defined meta-widget template and persist atomically.
+    ///
+    /// Returns `Ok(true)` if deleted, `Ok(false)` if not found, or
+    /// `Err(MetaWidgetError::CannotModifyBuiltin)` if `id` is a built-in template.
+    pub async fn delete_user_meta_widget(&self, id: &str) -> Result<bool, MetaWidgetError> {
+        let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
+
+        validate_meta_widget_id(id)?;
+        if is_builtin_meta_widget_id(id) {
+            return Err(MetaWidgetError::CannotModifyBuiltin(id.to_owned()));
+        }
+
+        let next_list: Vec<MetaWidgetTemplate> = {
+            let guard = self.user_meta_widgets.read().map_err(|_| {
+                MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+            })?;
+            if !guard.contains_key(id) {
+                return Ok(false);
+            }
+            let mut copy = guard.clone();
+            copy.remove(id);
+            copy.into_values().collect()
+        };
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let to_save = next_list;
+            tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                .await
+                .map_err(|err| {
+                    MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "meta-widget persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.user_meta_widgets.write() {
+            guard.remove(id);
+        }
+        Ok(true)
     }
 
     fn lua_dispatch_snapshot(&self) -> Option<Arc<LuaDispatchTable>> {
@@ -2232,7 +2419,7 @@ async fn handle_input_event(
                 )
                 .await;
             }
-            dispatch_lua_widget_press(hub_state, device_id, &event);
+            dispatch_lua_widget_event(hub_state, device_id, &event);
         }
         InputKind::Release => {
             if let Some(interaction) = active_interactions.remove(&event.widget_id)
@@ -2246,20 +2433,20 @@ async fn handle_input_event(
             }
         }
         InputKind::SliderMove | InputKind::SliderEnd => {
-            let Some(ButtonAction::VolumeSlider { target }) = action else {
-                return;
-            };
-            handle_slider_action(
-                hub_state,
-                device_id,
-                env_seq,
-                &event,
-                target,
-                writer_tx,
-                active_interactions,
-                started,
-            )
-            .await;
+            if let Some(ButtonAction::VolumeSlider { target }) = action {
+                handle_slider_action(
+                    hub_state,
+                    device_id,
+                    env_seq,
+                    &event,
+                    target,
+                    writer_tx,
+                    active_interactions,
+                    started,
+                )
+                .await;
+            }
+            dispatch_lua_widget_event(hub_state, device_id, &event);
         }
         InputKind::TargetSelect => match action {
             Some(ButtonAction::SwitchTarget { target_id }) => {
@@ -2282,7 +2469,20 @@ async fn handle_input_event(
     }
 }
 
-fn dispatch_lua_widget_press(hub_state: &HubState, device_id: &str, event: &InputEvent) {
+const fn input_kind_name(kind: InputKind) -> &'static str {
+    match kind {
+        InputKind::Press => "press",
+        InputKind::Release => "release",
+        InputKind::LongPress => "long_press",
+        InputKind::SliderMove => "slider_move",
+        InputKind::SliderEnd => "slider_end",
+        InputKind::Swipe => "swipe",
+        InputKind::TabSelect => "tab_select",
+        InputKind::TargetSelect => "target_select",
+    }
+}
+
+fn dispatch_lua_widget_event(hub_state: &HubState, device_id: &str, event: &InputEvent) {
     let Some(dispatch) = hub_state.lua_dispatch_snapshot() else {
         return;
     };
@@ -2313,6 +2513,7 @@ fn dispatch_lua_widget_press(hub_state: &HubState, device_id: &str, event: &Inpu
     let args = serde_json::json!({
         "widget_id": event.widget_id,
         "event_id": event.event_id,
+        "kind": input_kind_name(event.kind),
         "value": event.value,
     });
     for script_id in script_ids {

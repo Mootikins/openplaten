@@ -8,11 +8,14 @@ import {
   rgbU32ToHex,
   updateDeckChromeTelemetry,
 } from "./scenePreview.ts";
+import { instantiateMetaWidgetForScene, validateCompositeNodesClient } from "./studio.ts";
 import {
   DEFAULT_LONG_PRESS_MS,
   MAX_CLIENT_ASSET_BYTES,
   MAX_COLS_PER_TAB,
+  MAX_COMPOSITE_NODES_PER_TAB,
   MAX_LABEL_LEN,
+  MAX_NODES_PER_COMPOSITE,
   MAX_RGB_COLOR,
   MAX_ROWS_PER_TAB,
   MAX_TABS_PER_SCENE,
@@ -24,6 +27,7 @@ import {
   type DeviceSummary,
   type DisplayProfileId,
   type MediaCmd,
+  type MetaWidgetTemplate,
   type Modifier,
   type NamedPhysicalKey,
   type SceneDocument,
@@ -135,6 +139,8 @@ export function validateSceneClient(scene: SceneDocument): string[] {
       );
     }
 
+    let totalCompositeNodes = 0;
+
     for (const w of tab.widgets) {
       if (!w.id || utf8ByteLen(w.id) > MAX_WIDGET_ID_LEN) {
         errors.push(`Widget ID "${w.id}" must be 1..=${MAX_WIDGET_ID_LEN} UTF-8 bytes.`);
@@ -193,6 +199,28 @@ export function validateSceneClient(scene: SceneDocument): string[] {
       if (w.img_hash16 && !/^[0-9a-fA-F]{32}$/.test(w.img_hash16)) {
         errors.push(`Widget "${w.id}" img_hash16 must be 32 hex characters.`);
       }
+      if (
+        w.template_id !== undefined &&
+        w.template_id !== null &&
+        (w.template_id.length === 0 ||
+          utf8ByteLen(w.template_id) > MAX_WIDGET_ID_LEN ||
+          containsNul(w.template_id))
+      ) {
+        errors.push(`Widget "${w.id}" template_id is invalid or out of bounds.`);
+      }
+
+      if (w.kind === "composite") {
+        const compNodes = w.nodes ?? [];
+        errors.push(...validateCompositeNodesClient(compNodes, widgetIds, `Widget "${w.id}"`));
+        totalCompositeNodes += compNodes.length;
+        if (totalCompositeNodes > MAX_COMPOSITE_NODES_PER_TAB) {
+          errors.push(
+            `Tab "${tab.id}" exceeds ${MAX_COMPOSITE_NODES_PER_TAB} total composite nodes (${totalCompositeNodes}).`
+          );
+        }
+      } else if (w.nodes && w.nodes.length > 0) {
+        errors.push(`Widget "${w.id}" has composite nodes but kind is "${w.kind}".`);
+      }
     }
   }
 
@@ -216,6 +244,13 @@ function isIdUsedByOtherWidget(scene: SceneDocument, self: WidgetDef, candidateI
     for (const w of tab.widgets) {
       if (w !== self && w.id === candidateId) {
         return true;
+      }
+      if (w.nodes) {
+        for (const n of w.nodes) {
+          if (n.id === candidateId) {
+            return true;
+          }
+        }
       }
     }
   }
@@ -258,6 +293,13 @@ export function generateUniqueWidgetId(scene: SceneDocument, prefix = "btn_custo
   for (const tab of scene.tabs) {
     for (const w of tab.widgets) {
       used.add(w.id);
+      if (w.nodes) {
+        for (const n of w.nodes) {
+          if (n.id) {
+            used.add(n.id);
+          }
+        }
+      }
     }
   }
   for (let n = 1; n < 10000; n++) {
@@ -581,6 +623,7 @@ export interface DeckEditorCallbacks {
   readonly onRevertScene: () => void;
   readonly onUploadAsset: (req: UploadAssetRequest) => Promise<AssetMetadata>;
   readonly onResyncDevice: (deviceId: string) => void;
+  readonly onEditCompositeInStudio: (widget: WidgetDef) => void;
 }
 
 export interface DeckEditorProps {
@@ -589,6 +632,7 @@ export interface DeckEditorProps {
   readonly activeTabId: string;
   readonly selectedWidgetId: string | null;
   readonly assets: readonly AssetMetadata[];
+  readonly metaWidgets: readonly MetaWidgetTemplate[];
   readonly devices: readonly DeviceSummary[];
   readonly targets: readonly TargetSummary[];
   readonly activeTarget: string | null;
@@ -624,10 +668,25 @@ export class DeckEditorView {
   private revertBtnEl: HTMLButtonElement | null = null;
   private resyncControlsMount: HTMLDivElement | null = null;
   private widgetPickerSelect: HTMLSelectElement | null = null;
+  private metaMenuOpen = false;
+  private readonly handleOutsideClick: (evt: MouseEvent) => void;
 
   constructor(container: HTMLElement, initialProps: DeckEditorProps, callbacks: DeckEditorCallbacks) {
     this.props = initialProps;
     this.callbacks = callbacks;
+
+    this.handleOutsideClick = (evt: MouseEvent) => {
+      if (!this.metaMenuOpen) {
+        return;
+      }
+      const target = evt.target as Node | null;
+      if (target && this.canvasHeaderMount.contains(target)) {
+        return;
+      }
+      this.metaMenuOpen = false;
+      this.renderCanvasHeader();
+    };
+    document.addEventListener("click", this.handleOutsideClick);
 
     const root = el("div", "editor-root");
 
@@ -1100,6 +1159,13 @@ export class DeckEditorView {
       if (removed) {
         for (const w of removed.widgets) {
           delete scene.actions[w.id];
+          if (w.nodes) {
+            for (const n of w.nodes) {
+              if (n.id) {
+                delete scene.actions[n.id];
+              }
+            }
+          }
         }
         // Clean up any dangling switch_tab actions targeting the deleted tab
         for (const [actWidgetId, act] of Object.entries(scene.actions)) {
@@ -1136,6 +1202,70 @@ export class DeckEditorView {
       `Tab "${activeTab.id}" · ${activeTab.widgets.length} / ${MAX_WIDGETS_PER_TAB} widgets`
     );
 
+    const actionRow = el("div", "canvas-subbar-actions");
+
+    // "Insert Meta-Widget ▾" toolbar picker
+    const metaPickerWrap = el("div", "meta-picker-wrap");
+    const metaPickerBtn = el("button", "btn btn-sm btn-meta", "Insert Meta-Widget ▾");
+    metaPickerBtn.type = "button";
+    metaPickerBtn.disabled = atCap || this.props.metaWidgets.length === 0;
+    metaPickerBtn.setAttribute("aria-expanded", this.metaMenuOpen ? "true" : "false");
+    metaPickerBtn.title = atCap
+      ? `Maximum ${MAX_WIDGETS_PER_TAB} widgets per tab reached`
+      : "Place a built-in, Lua, or custom composite meta-widget onto the active tab";
+    metaPickerBtn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      this.metaMenuOpen = !this.metaMenuOpen;
+      this.renderCanvasHeader();
+    });
+    metaPickerWrap.appendChild(metaPickerBtn);
+
+    if (this.metaMenuOpen && !atCap) {
+      const menu = el("div", "meta-picker-menu studio-scroll-pane");
+      menu.setAttribute("role", "menu");
+      this.props.metaWidgets.forEach((tpl) => {
+        const itemBtn = el("button", "meta-picker-item");
+        itemBtn.type = "button";
+        itemBtn.setAttribute("role", "menuitem");
+
+        const top = el("div", "meta-picker-item-top");
+        top.appendChild(el("span", "meta-picker-item-name", tpl.name));
+        const badges = el("div", "meta-picker-item-badges");
+        const srcCls = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
+        const srcTxt = tpl.source === "builtin" ? "BUILTIN" : tpl.source === "lua" ? "LUA" : "USER";
+        badges.append(
+          el("span", `tag ${srcCls}`, srcTxt),
+          el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
+        );
+        top.appendChild(badges);
+
+        const sub = el(
+          "div",
+          "meta-picker-item-sub",
+          tpl.description || `${tpl.id} · ${tpl.nodes.length} nodes`
+        );
+        itemBtn.append(top, sub);
+
+        itemBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          this.metaMenuOpen = false;
+          const result = instantiateMetaWidgetForScene(this.props.draftScene, activeTab, tpl);
+          if (!result.ok) {
+            this.props.onSetEditorError(result.error);
+            this.renderErrorBanner();
+            this.renderCanvasHeader();
+            return;
+          }
+          this.props.onSetEditorError(null);
+          this.props.onDraftMutated();
+          this.props.onSelectWidget(result.widget.id);
+        });
+
+        menu.appendChild(itemBtn);
+      });
+      metaPickerWrap.appendChild(menu);
+    }
+
     const addWidgetBtn = el("button", "btn btn-sm btn-primary", "+ Add Widget");
     addWidgetBtn.type = "button";
     addWidgetBtn.disabled = atCap;
@@ -1169,7 +1299,8 @@ export class DeckEditorView {
       this.props.onSelectWidget(newId);
     });
 
-    this.canvasHeaderMount.append(info, addWidgetBtn);
+    actionRow.append(metaPickerWrap, addWidgetBtn);
+    this.canvasHeaderMount.append(info, actionRow);
   }
 
   private renderCanvasOnly(): void {
@@ -1240,6 +1371,16 @@ export class DeckEditorView {
     head.appendChild(headText);
 
     if (widget) {
+      const headActions = el("div", "inspector-head-actions");
+      if (widget.kind === "composite") {
+        const editStudioBtn = el("button", "btn btn-sm btn-primary", "Edit in Studio");
+        editStudioBtn.type = "button";
+        editStudioBtn.title = "Open this composite meta-widget inside Meta-Widget Studio";
+        editStudioBtn.addEventListener("click", () => {
+          this.callbacks.onEditCompositeInStudio(widget);
+        });
+        headActions.appendChild(editStudioBtn);
+      }
       const deleteBtn = el("button", "btn btn-sm btn-danger", "Delete");
       deleteBtn.type = "button";
       deleteBtn.title = `Delete widget "${widget.id}" and its Hub action binding`;
@@ -1251,11 +1392,19 @@ export class DeckEditorView {
         if (ownedActionKey && !isIdUsedByOtherWidget(scene, widget, ownedActionKey)) {
           delete scene.actions[ownedActionKey];
         }
+        if (widget.nodes) {
+          for (const n of widget.nodes) {
+            if (n.id) {
+              delete scene.actions[n.id];
+            }
+          }
+        }
         const nextSel = activeTab.widgets[Math.max(0, idx - 1)]?.id ?? activeTab.widgets[0]?.id ?? null;
         this.props.onDraftMutated();
         this.props.onSelectWidget(nextSel);
       });
-      head.appendChild(deleteBtn);
+      headActions.appendChild(deleteBtn);
+      head.appendChild(headActions);
     }
 
     this.inspectorMount.appendChild(head);
@@ -1346,6 +1495,7 @@ export class DeckEditorView {
       ["gauge", "Gauge"],
       ["clock", "Clock"],
       ["media_card", "Media Card"],
+      ["composite", "Composite (Meta-Widget)"],
     ];
     kindOptions.forEach(([k, lbl]) => {
       const opt = el("option", undefined, lbl);
@@ -1363,6 +1513,17 @@ export class DeckEditorView {
       }
       if (nextKind === "button" && widget.long_press_ms === null) {
         widget.long_press_ms = DEFAULT_LONG_PRESS_MS;
+      }
+      if (nextKind === "composite") {
+        if (!widget.nodes || widget.nodes.length === 0) {
+          widget.nodes = [
+            { kind: "col", gap_px: 6, pad_px: 8 },
+            { kind: "label", parent_idx: 0, text: widget.label || "Composite", font_size: 16 },
+          ];
+        }
+      } else {
+        delete widget.nodes;
+        delete widget.template_id;
       }
       this.props.onDraftMutated();
       this.renderAll();
@@ -1532,11 +1693,52 @@ export class DeckEditorView {
 
     this.inspectorMount.appendChild(formGrid);
 
-    // --- Section 2: LVGL Icon Asset Upload & Picker ---
-    this.inspectorMount.appendChild(this.buildIconSection(activeTab.id, widget));
+    if (widget.kind === "composite") {
+      const compBox = el("div", "inspector-section");
+      const compHead = el("div", "inspector-section-head");
+      compHead.appendChild(el("span", "inspector-section-title", "Composite Flexbox Structure"));
+      const nodeCount = widget.nodes?.length ?? 0;
+      compHead.appendChild(
+        el("span", "tag usb", `${nodeCount} / ${MAX_NODES_PER_COMPOSITE} nodes`)
+      );
+      compBox.appendChild(compHead);
 
-    // --- Section 3: Hub-Side Action Binding Editor ---
-    this.inspectorMount.appendChild(this.buildActionSection(getOwnedActionKey));
+      if (widget.template_id) {
+        compBox.appendChild(
+          el("div", "asset-current-pill mono-val", `template_id: ${widget.template_id}`)
+        );
+      }
+
+      const subNodeBindings = (widget.nodes ?? []).filter((n) => Boolean(n.id));
+      if (subNodeBindings.length > 0) {
+        const list = el("div", "comp-inspector-nodelist");
+        subNodeBindings.forEach((n) => {
+          const nid = n.id ?? "";
+          const boundAct = scene.actions[nid];
+          const row = el("div", "comp-inspector-noderow");
+          row.append(
+            el("span", `studio-kind-pill kind-${n.kind}`, n.kind.toUpperCase()),
+            el("span", "mono-val comp-inspector-nid", nid),
+            el("span", boundAct ? "tag ok" : "tag", boundAct ? classifyAction(boundAct) : "display")
+          );
+          list.appendChild(row);
+        });
+        compBox.appendChild(list);
+      }
+
+      const studioCta = el("button", "btn btn-sm btn-primary", "Open in Meta-Widget Studio");
+      studioCta.type = "button";
+      studioCta.addEventListener("click", () => this.callbacks.onEditCompositeInStudio(widget));
+      compBox.appendChild(studioCta);
+
+      this.inspectorMount.appendChild(compBox);
+    } else {
+      // --- Section 2: LVGL Icon Asset Upload & Picker ---
+      this.inspectorMount.appendChild(this.buildIconSection(activeTab.id, widget));
+
+      // --- Section 3: Hub-Side Action Binding Editor ---
+      this.inspectorMount.appendChild(this.buildActionSection(getOwnedActionKey));
+    }
   }
 
   private buildColorField(

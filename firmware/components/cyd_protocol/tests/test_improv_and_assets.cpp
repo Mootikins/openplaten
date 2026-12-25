@@ -362,12 +362,27 @@ public:
         if (tab_idx >= doc.tabs.size()) {
             return;
         }
+        active_tab_             = tab_idx;
         const cyd::WireTab& tab = doc.tabs[tab_idx];
         for (size_t i = 0; i < tab.widgets.size() && i < slots_.size(); ++i) {
             WidgetSlot& ws = slots_[count_++];
             ws             = WidgetSlot{};
             ws.id          = tab.widgets[i].id;
             sync_widget(ws, tab.widgets[i].img_hash16);
+        }
+        const size_t nc = tab.composite_node_count <= cyd::kMaxCompositeNodesPerTab
+                              ? static_cast<size_t>(tab.composite_node_count)
+                              : cyd::kMaxCompositeNodesPerTab;
+        for (size_t i = 0; i < nc && sub_count_ < sub_slots_.size(); ++i) {
+            const cyd::WireNode& n = tab.composite_nodes[i];
+            if (n.kind != cyd::WireNodeKind::Image && n.kind != cyd::WireNodeKind::Button) {
+                continue;
+            }
+            WidgetSlot& sn    = sub_slots_[sub_count_++];
+            sn                = WidgetSlot{};
+            sn.id             = n.id;
+            sn.tab_node_index = static_cast<uint16_t>(i);
+            sync_widget(sn, n.img_hash16);
         }
     }
 
@@ -378,13 +393,29 @@ public:
                 sync_widget(slots_[i], w->img_hash16);
             }
         }
+        if (active_tab_ < doc.tabs.size()) {
+            const cyd::WireTab& tab = doc.tabs[active_tab_];
+            const size_t nc         = tab.composite_node_count <= cyd::kMaxCompositeNodesPerTab
+                                          ? static_cast<size_t>(tab.composite_node_count)
+                                          : cyd::kMaxCompositeNodesPerTab;
+            for (size_t i = 0; i < sub_count_; ++i) {
+                if (static_cast<size_t>(sub_slots_[i].tab_node_index) < nc) {
+                    sync_widget(sub_slots_[i],
+                                tab.composite_nodes[sub_slots_[i].tab_node_index].img_hash16);
+                }
+            }
+        }
     }
 
     void unpin_all() noexcept {
         for (size_t i = 0; i < count_; ++i) {
             unpin_one(slots_[i]);
         }
-        count_ = 0;
+        for (size_t i = 0; i < sub_count_; ++i) {
+            unpin_one(sub_slots_[i]);
+        }
+        count_     = 0;
+        sub_count_ = 0;
     }
 
     [[nodiscard]] size_t bound_count() const noexcept {
@@ -392,15 +423,19 @@ public:
         for (size_t i = 0; i < count_; ++i) {
             if (slots_[i].has_pin) ++n;
         }
+        for (size_t i = 0; i < sub_count_; ++i) {
+            if (sub_slots_[i].has_pin) ++n;
+        }
         return n;
     }
 
 private:
     struct WidgetSlot {
         cyd::FixedString<cyd::kMaxWidgetIdLen> id{};
-        uint8_t slot_id = cyd::kInvalidAssetSlot;
+        uint16_t tab_node_index = 0u;
+        uint8_t slot_id         = cyd::kInvalidAssetSlot;
         std::array<uint8_t, 16> hash16{};
-        bool has_pin = false;
+        bool has_pin            = false;
         cyd::ParsedLvglImageHeader parsed_hdr{};
     };
 
@@ -448,8 +483,11 @@ private:
     }
 
     cyd::RefCountedAssetCache& cache_;
+    size_t active_tab_ = 0;
     std::array<WidgetSlot, cyd::kMaxWidgetsPerTab> slots_{};
-    size_t count_ = 0;
+    size_t count_      = 0;
+    std::array<WidgetSlot, cyd::kMaxCompositeNodesPerTab> sub_slots_{};
+    size_t sub_count_  = 0;
 };
 
 void test_asset_pin_unpin_scene_and_patch() noexcept {
@@ -1039,6 +1077,1108 @@ void test_active_tab_and_switch_tab() noexcept {
     CHECK(scene_rx.active_scene()->active_tab_index == std::optional<uint8_t>{uint8_t{1}});
 }
 
+// ============================================================================
+// 5. Composable Flexbox Composite Widgets (`WidgetKind::Composite = 5`)
+// ============================================================================
+void test_composite_widgets() noexcept {
+    static cyd::WireSceneDocument slot_a{};
+    static cyd::WireSceneDocument slot_b{};
+    static cyd::WireSceneDocument doc_src{};
+    static cyd::WireSceneDocument doc_dec{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> staging{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> enc{};
+    static cyd::WidgetPatch patch{};
+
+    // Verify PSRAM-friendly document footprint
+    static_assert(sizeof(cyd::WireSceneDocument) < 350u * 1024u,
+                  "WireSceneDocument must stay comfortably inside PSRAM budget");
+
+    auto make_hash = [](uint8_t seed) noexcept -> std::array<uint8_t, 16> {
+        std::array<uint8_t, 16> h{};
+        for (size_t i = 0; i < 16u; ++i) {
+            h[i] = static_cast<uint8_t>(seed + i);
+        }
+        return h;
+    };
+
+    const auto h_art_init = make_hash(0xA0u);
+    const auto h_art_next = make_hash(0xB0u);
+    const auto h_play_ico = make_hash(0xC0u);
+
+    // 5A. Build realistic 3-composite studio tab:
+    //     - volume_strip (8 nodes)
+    //     - media_player (9 nodes)
+    //     - sys_monitor  (8 nodes)
+    doc_src.reset();
+    doc_src.revision = 10u;
+    doc_src.screen_w = 1024u;
+    doc_src.screen_h = 600u;
+    {
+        cyd::WireTab& tab = doc_src.tabs.items[0];
+        tab.reset();
+        CHECK(tab.id.assign("studio"));
+        CHECK(tab.title.assign("Studio"));
+        tab.cols = 6u;
+        tab.rows = 4u;
+
+        auto push_node = [&](const cyd::WireNode& n) noexcept -> bool {
+            if (tab.composite_node_count >= cyd::kMaxCompositeNodesPerTab) return false;
+            tab.composite_nodes[tab.composite_node_count++] = n;
+            return true;
+        };
+
+        // --- Composite 1: volume_strip (8 nodes) ---
+        {
+            cyd::WireWidget w{};
+            w.reset();
+            CHECK(w.id.assign("comp_volume_strip"));
+            w.kind        = cyd::WireWidgetKind::Composite;
+            w.col         = 0u;
+            w.row         = 0u;
+            w.col_span    = 2u;
+            w.row_span    = 4u;
+            CHECK(w.label.assign("Volume"));
+            w.bg_rgb      = 0x0F172Au;
+            w.fg_rgb      = 0xF8FAFCu;
+            w.node_offset = tab.composite_node_count;
+            w.node_count  = 8u;
+
+            // 0: Col root
+            cyd::WireNode n0{};
+            n0.kind   = cyd::WireNodeKind::Col;
+            n0.pad_px = 10u;
+            n0.gap_px = 8u;
+            CHECK(push_node(n0));
+
+            // 1: Row header
+            cyd::WireNode n1{};
+            n1.kind       = cyd::WireNodeKind::Row;
+            n1.parent_idx = 0;
+            n1.gap_px     = 4u;
+            CHECK(push_node(n1));
+
+            // 2: Label title
+            cyd::WireNode n2{};
+            n2.kind       = cyd::WireNodeKind::Label;
+            n2.parent_idx = 1;
+            CHECK(n2.text.assign("MASTER"));
+            n2.font_size  = 14u;
+            n2.fg_rgb     = 0x94A3B8u;
+            CHECK(push_node(n2));
+
+            // 3: Spacer
+            cyd::WireNode n3{};
+            n3.kind       = cyd::WireNodeKind::Spacer;
+            n3.parent_idx = 1;
+            n3.grow       = 1u;
+            CHECK(push_node(n3));
+
+            // 4: Label percentage
+            cyd::WireNode n4{};
+            n4.kind       = cyd::WireNodeKind::Label;
+            n4.parent_idx = 1;
+            CHECK(n4.id.assign("vol_master_pct"));
+            CHECK(n4.text.assign("75%"));
+            n4.font_size  = 16u;
+            n4.fg_rgb     = 0x38BDF8u;
+            CHECK(push_node(n4));
+
+            // 5: Vertical Slider
+            cyd::WireNode n5{};
+            n5.kind       = cyd::WireNodeKind::Slider;
+            n5.parent_idx = 0;
+            CHECK(n5.id.assign("vol_master_slider"));
+            n5.vertical   = true;
+            n5.grow       = 1u;
+            n5.w_px       = 24u;
+            n5.min_value  = 0;
+            n5.max_value  = 1000;
+            n5.value      = 750;
+            n5.fg_rgb     = 0x38BDF8u;
+            CHECK(push_node(n5));
+
+            // 6: Peak Bar
+            cyd::WireNode n6{};
+            n6.kind       = cyd::WireNodeKind::Bar;
+            n6.parent_idx = 0;
+            CHECK(n6.id.assign("vol_master_meter"));
+            n6.h_px       = 10u;
+            n6.min_value  = 0;
+            n6.max_value  = 100;
+            n6.value      = 60;
+            n6.fg_rgb     = 0x10B981u;
+            CHECK(push_node(n6));
+
+            // 7: Mute Button
+            cyd::WireNode n7{};
+            n7.kind       = cyd::WireNodeKind::Button;
+            n7.parent_idx = 0;
+            CHECK(n7.id.assign("vol_master_mute"));
+            CHECK(n7.text.assign("MUTE"));
+            n7.h_px       = 42u;
+            n7.bg_rgb     = 0x1E293Bu;
+            n7.fg_rgb     = 0xF8FAFCu;
+            n7.font_size  = 16u;
+            CHECK(push_node(n7));
+
+            CHECK(tab.widgets.push_back(w));
+        }
+
+        // --- Composite 2: media_player (9 nodes) ---
+        {
+            cyd::WireWidget w{};
+            w.reset();
+            CHECK(w.id.assign("comp_media_player"));
+            w.kind        = cyd::WireWidgetKind::Composite;
+            w.col         = 2u;
+            w.row         = 0u;
+            w.col_span    = 4u;
+            w.row_span    = 2u;
+            CHECK(w.label.assign("Media"));
+            w.bg_rgb      = 0x0F172Au;
+            w.fg_rgb      = 0xF8FAFCu;
+            w.node_offset = tab.composite_node_count;
+            w.node_count  = 9u;
+
+            // 0: Col root
+            cyd::WireNode m0{};
+            m0.kind   = cyd::WireNodeKind::Col;
+            m0.pad_px = 12u;
+            m0.gap_px = 10u;
+            CHECK(push_node(m0));
+
+            // 1: Row top (art + metadata)
+            cyd::WireNode m1{};
+            m1.kind       = cyd::WireNodeKind::Row;
+            m1.parent_idx = 0;
+            m1.grow       = 1u;
+            m1.gap_px     = 12u;
+            CHECK(push_node(m1));
+
+            // 2: Image album art
+            cyd::WireNode m2{};
+            m2.kind       = cyd::WireNodeKind::Image;
+            m2.parent_idx = 1;
+            CHECK(m2.id.assign("media_art"));
+            m2.w_px       = 84u;
+            m2.h_px       = 84u;
+            m2.img_hash16 = h_art_init;
+            CHECK(push_node(m2));
+
+            // 3: Col metadata (depth 2)
+            cyd::WireNode m3{};
+            m3.kind       = cyd::WireNodeKind::Col;
+            m3.parent_idx = 1;
+            m3.grow       = 1u;
+            m3.gap_px     = 4u;
+            CHECK(push_node(m3));
+
+            // 4: Title Label (depth 3)
+            cyd::WireNode m4{};
+            m4.kind       = cyd::WireNodeKind::Label;
+            m4.parent_idx = 3;
+            CHECK(m4.id.assign("media_title"));
+            CHECK(m4.text.assign("Midnight City"));
+            m4.font_size  = 24u;
+            m4.fg_rgb     = 0xF8FAFCu;
+            CHECK(push_node(m4));
+
+            // 5: Artist Label (depth 3)
+            cyd::WireNode m5{};
+            m5.kind       = cyd::WireNodeKind::Label;
+            m5.parent_idx = 3;
+            CHECK(m5.id.assign("media_artist"));
+            CHECK(m5.text.assign("M83"));
+            m5.font_size  = 16u;
+            m5.fg_rgb     = 0x94A3B8u;
+            CHECK(push_node(m5));
+
+            // 6: Row transport buttons
+            cyd::WireNode m6{};
+            m6.kind       = cyd::WireNodeKind::Row;
+            m6.parent_idx = 0;
+            m6.h_px       = 46u;
+            m6.gap_px     = 8u;
+            CHECK(push_node(m6));
+
+            // 7: Play/Pause Button with icon
+            cyd::WireNode m7{};
+            m7.kind       = cyd::WireNodeKind::Button;
+            m7.parent_idx = 6;
+            CHECK(m7.id.assign("media_play"));
+            CHECK(m7.text.assign("Play"));
+            m7.grow       = 2u;
+            m7.bg_rgb     = 0x1D4ED8u;
+            m7.fg_rgb     = 0xFFFFFFu;
+            m7.img_hash16 = h_play_ico;
+            CHECK(push_node(m7));
+
+            // 8: Next Button
+            cyd::WireNode m8{};
+            m8.kind       = cyd::WireNodeKind::Button;
+            m8.parent_idx = 6;
+            CHECK(m8.id.assign("media_next"));
+            CHECK(m8.text.assign("Next"));
+            m8.grow       = 1u;
+            m8.bg_rgb     = 0x1E293Bu;
+            m8.fg_rgb     = 0xF8FAFCu;
+            CHECK(push_node(m8));
+
+            CHECK(tab.widgets.push_back(w));
+        }
+
+        // --- Composite 3: sys_monitor (8 nodes) ---
+        {
+            cyd::WireWidget w{};
+            w.reset();
+            CHECK(w.id.assign("comp_sys_monitor"));
+            w.kind        = cyd::WireWidgetKind::Composite;
+            w.col         = 2u;
+            w.row         = 2u;
+            w.col_span    = 4u;
+            w.row_span    = 2u;
+            CHECK(w.label.assign("System"));
+            w.bg_rgb      = 0x0F172Au;
+            w.fg_rgb      = 0xF8FAFCu;
+            w.node_offset = tab.composite_node_count;
+            w.node_count  = 8u;
+
+            // 0: Col root
+            cyd::WireNode s0{};
+            s0.kind   = cyd::WireNodeKind::Col;
+            s0.pad_px = 12u;
+            s0.gap_px = 8u;
+            CHECK(push_node(s0));
+
+            // 1: CPU header Row
+            cyd::WireNode s1{};
+            s1.kind       = cyd::WireNodeKind::Row;
+            s1.parent_idx = 0;
+            CHECK(push_node(s1));
+
+            // 2: CPU Label
+            cyd::WireNode s2{};
+            s2.kind       = cyd::WireNodeKind::Label;
+            s2.parent_idx = 1;
+            CHECK(s2.text.assign("CPU"));
+            s2.font_size  = 14u;
+            CHECK(push_node(s2));
+
+            // 3: CPU value Label
+            cyd::WireNode s3{};
+            s3.kind       = cyd::WireNodeKind::Label;
+            s3.parent_idx = 1;
+            CHECK(s3.id.assign("sys_cpu_lbl"));
+            CHECK(s3.text.assign("38%"));
+            s3.font_size  = 20u;
+            s3.fg_rgb     = 0x38BDF8u;
+            CHECK(push_node(s3));
+
+            // 4: CPU Bar
+            cyd::WireNode s4{};
+            s4.kind       = cyd::WireNodeKind::Bar;
+            s4.parent_idx = 0;
+            CHECK(s4.id.assign("sys_cpu_bar"));
+            s4.h_px       = 14u;
+            s4.min_value  = 0;
+            s4.max_value  = 100;
+            s4.value      = 38;
+            s4.fg_rgb     = 0x38BDF8u;
+            CHECK(push_node(s4));
+
+            // 5: RAM header Row
+            cyd::WireNode s5{};
+            s5.kind       = cyd::WireNodeKind::Row;
+            s5.parent_idx = 0;
+            CHECK(push_node(s5));
+
+            // 6: RAM value Label
+            cyd::WireNode s6{};
+            s6.kind       = cyd::WireNodeKind::Label;
+            s6.parent_idx = 5;
+            CHECK(s6.id.assign("sys_ram_lbl"));
+            CHECK(s6.text.assign("64%"));
+            s6.font_size  = 20u;
+            s6.fg_rgb     = 0x10B981u;
+            CHECK(push_node(s6));
+
+            // 7: RAM Bar
+            cyd::WireNode s7{};
+            s7.kind       = cyd::WireNodeKind::Bar;
+            s7.parent_idx = 0;
+            CHECK(s7.id.assign("sys_ram_bar"));
+            s7.h_px       = 14u;
+            s7.min_value  = 0;
+            s7.max_value  = 100;
+            s7.value      = 64;
+            s7.fg_rgb     = 0x10B981u;
+            CHECK(push_node(s7));
+
+            CHECK(tab.widgets.push_back(w));
+        }
+
+        doc_src.tabs.len = 1u;
+    }
+
+    size_t enc_len = 0;
+    CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::Ok);
+    CHECK(enc_len > 0u && enc_len < cyd::kMaxSceneBytes);
+    CHECK(cyd::decode_wire_scene_document({enc.data(), enc_len}, doc_dec) == cyd::CborError::Ok);
+
+    CHECK(doc_dec.tabs.size() == 1u);
+    CHECK(doc_dec.tabs[0].widgets.size() == 3u);
+    CHECK(doc_dec.tabs[0].composite_node_count == 25u);
+    CHECK(doc_dec.tabs[0].widgets[0].node_offset == 0u && doc_dec.tabs[0].widgets[0].node_count == 8u);
+    CHECK(doc_dec.tabs[0].widgets[1].node_offset == 8u && doc_dec.tabs[0].widgets[1].node_count == 9u);
+    CHECK(doc_dec.tabs[0].widgets[2].node_offset == 17u && doc_dec.tabs[0].widgets[2].node_count == 8u);
+
+    // Spot-check decoded node fields across all 3 composites
+    const cyd::WireNode* vol_slider = doc_dec.find_composite_node("vol_master_slider");
+    CHECK(vol_slider != nullptr && vol_slider->kind == cyd::WireNodeKind::Slider &&
+          vol_slider->vertical && vol_slider->grow == 1u && vol_slider->w_px == 24u &&
+          vol_slider->min_value == 0 && vol_slider->max_value == 1000 && vol_slider->value == 750);
+    const cyd::WireNode* media_art = doc_dec.find_composite_node("media_art");
+    CHECK(media_art != nullptr && media_art->kind == cyd::WireNodeKind::Image &&
+          media_art->w_px == 84u && media_art->h_px == 84u && media_art->img_hash16 == h_art_init);
+    const cyd::WireNode* media_play = doc_dec.find_composite_node("media_play");
+    CHECK(media_play != nullptr && media_play->img_hash16 == h_play_ico && media_play->grow == 2u);
+    const cyd::WireNode* cpu_bar = doc_dec.find_composite_node("sys_cpu_bar");
+    CHECK(cpu_bar != nullptr && cpu_bar->kind == cyd::WireNodeKind::Bar &&
+          cpu_bar->value == 38 && cpu_bar->max_value == 100);
+
+    // 5B. Commit scene & test live WidgetPatch mutating composite sub-nodes!
+    cyd::TransactionalSceneReceiver scene_rx{slot_a, slot_b, staging};
+    const auto sha = cyd::sha256({enc.data(), enc_len});
+    CHECK(scene_rx.on_scene_begin(cyd::SceneBegin{10u, static_cast<uint32_t>(enc_len), sha}) ==
+          cyd::SceneResult::Ok);
+    static cyd::SceneChunk sc{};
+    sc.reset();
+    sc.rev    = 10u;
+    sc.offset = 0u;
+    CHECK(sc.data.assign({enc.data(), enc_len}));
+    CHECK(scene_rx.on_scene_chunk(sc) == cyd::SceneResult::Ok);
+    CHECK(scene_rx.on_scene_commit(cyd::SceneCommit{10u}) == cyd::SceneResult::Ok);
+
+    // Patch Label.text, Slider.value, Bar.value, Image.img_hash16 swap, Button.active/bg/enabled
+    patch.reset();
+    patch.base_rev  = 10u;
+    patch.patch_seq = 1u;
+    {
+        cyd::WidgetDelta d_lbl{};
+        CHECK(d_lbl.widget_id.assign("media_title"));
+        d_lbl.label  = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("Outro");
+        d_lbl.fg_rgb = 0x38BDF8u;
+        CHECK(patch.deltas.push_back(d_lbl));
+
+        cyd::WidgetDelta d_sl{};
+        CHECK(d_sl.widget_id.assign("vol_master_slider"));
+        d_sl.value = 420;
+        CHECK(patch.deltas.push_back(d_sl));
+
+        cyd::WidgetDelta d_bar{};
+        CHECK(d_bar.widget_id.assign("sys_cpu_bar"));
+        d_bar.value  = 87;
+        d_bar.fg_rgb = 0xEF4444u;
+        CHECK(patch.deltas.push_back(d_bar));
+
+        cyd::WidgetDelta d_img{};
+        CHECK(d_img.widget_id.assign("media_art"));
+        d_img.img_hash16 = h_art_next;
+        CHECK(patch.deltas.push_back(d_img));
+
+        cyd::WidgetDelta d_btn{};
+        CHECK(d_btn.widget_id.assign("vol_master_mute"));
+        d_btn.active  = true;
+        d_btn.bg_rgb  = 0xDC2626u;
+        d_btn.enabled = false;
+        d_btn.visible = true;
+        CHECK(patch.deltas.push_back(d_btn));
+    }
+    size_t applied = 0;
+    CHECK(scene_rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::Ok);
+    CHECK(applied == 5u);
+
+    const cyd::WireSceneDocument* active = scene_rx.active_scene();
+    CHECK(active != nullptr);
+    CHECK(active->find_composite_node("media_title")->text.view() == "Outro");
+    CHECK(active->find_composite_node("media_title")->fg_rgb == std::optional<uint32_t>{0x38BDF8u});
+    CHECK(active->find_composite_node("vol_master_slider")->value == 420);
+    CHECK(active->find_composite_node("sys_cpu_bar")->value == 87);
+    CHECK(active->find_composite_node("sys_cpu_bar")->fg_rgb == std::optional<uint32_t>{0xEF4444u});
+    CHECK(active->find_composite_node("media_art")->img_hash16 == h_art_next);
+    CHECK(active->find_composite_node("vol_master_mute")->active == true);
+    CHECK(active->find_composite_node("vol_master_mute")->bg_rgb == std::optional<uint32_t>{0xDC2626u});
+    CHECK(active->find_composite_node("vol_master_mute")->enabled == false);
+
+    // Clear Image.img_hash16 via all-zero [0; 16] sentinel in WidgetPatch!
+    patch.reset();
+    patch.base_rev  = 10u;
+    patch.patch_seq = 2u;
+    {
+        cyd::WidgetDelta d_clr{};
+        CHECK(d_clr.widget_id.assign("media_art"));
+        d_clr.img_hash16 = std::array<uint8_t, 16>{};
+        CHECK(patch.deltas.push_back(d_clr));
+    }
+    CHECK(scene_rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::Ok);
+    CHECK(applied == 1u);
+    CHECK(!scene_rx.active_scene()->find_composite_node("media_art")->img_hash16.has_value());
+
+    // 5C. Negative validation tests via raw CBOR wire payloads!
+    auto build_single_widget_scene = [&](uint8_t widget_kind,
+                                         bool include_key14,
+                                         auto&& write_nodes_fn) noexcept -> size_t {
+        cyd::CborWriter w(enc, cyd::kMaxSceneBytes);
+        (void)w.write_map_header(6);
+        (void)w.write_uint(0); (void)w.write_uint(1);
+        (void)w.write_uint(1); (void)w.write_uint(1);
+        (void)w.write_uint(2); (void)w.write_uint(1024);
+        (void)w.write_uint(3); (void)w.write_uint(600);
+        (void)w.write_uint(4); (void)w.write_uint(500);
+        (void)w.write_uint(5); (void)w.write_array_header(1);
+        // Tab
+        (void)w.write_map_header(5);
+        (void)w.write_uint(0); (void)w.write_text("t0");
+        (void)w.write_uint(1); (void)w.write_text("T0");
+        (void)w.write_uint(2); (void)w.write_uint(4);
+        (void)w.write_uint(3); (void)w.write_uint(3);
+        (void)w.write_uint(4); (void)w.write_array_header(1);
+        // Widget
+        (void)w.write_map_header(include_key14 ? 10u : 9u);
+        (void)w.write_uint(0); (void)w.write_text("w0");
+        (void)w.write_uint(1); (void)w.write_uint(widget_kind);
+        (void)w.write_uint(2); (void)w.write_uint(0);
+        (void)w.write_uint(3); (void)w.write_uint(0);
+        (void)w.write_uint(4); (void)w.write_uint(2);
+        (void)w.write_uint(5); (void)w.write_uint(2);
+        (void)w.write_uint(6); (void)w.write_text("Card");
+        (void)w.write_uint(8); (void)w.write_uint(0x0F172Au);
+        (void)w.write_uint(9); (void)w.write_uint(0xF8FAFCu);
+        if (include_key14) {
+            (void)w.write_uint(14);
+            write_nodes_fn(w);
+        }
+        return w.size();
+    };
+
+    // (1) Empty composite (0 nodes) -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(0);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::InvalidLength);
+    }
+
+    // (2) Composite missing key 14 entirely -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, false, [](cyd::CborWriter&) {});
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::MissingRequiredField);
+    }
+
+    // (3) Key 14 on non-composite widget (Button = 0) -> rejected
+    {
+        const size_t n = build_single_widget_scene(0u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(0);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+    }
+
+    // (4) parent_idx >= self_idx (node 1 references self = 1) -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(2);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(1);  // Col root
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);  // Label
+            (void)w.write_uint(1); (void)w.write_int(1);   // INVALID self parent!
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+    }
+
+    // (5) Root node 0 with parent_idx != -1 -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            (void)w.write_uint(1); (void)w.write_int(0);  // INVALID root parent!
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+    }
+
+    // (6) Non-container parent (Label node 1 used as parent of node 2) -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(3);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(1);  // 0: Col
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);  // 1: Label
+            (void)w.write_uint(1); (void)w.write_int(0);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);  // 2: Label under Label!
+            (void)w.write_uint(1); (void)w.write_int(1);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+    }
+
+    // (7) Exact max depth 4 ACCEPTED; depth 5 REJECTED!
+    {
+        // Depth 4: 0(Col) -> 1(Row) -> 2(Col) -> 3(Row) -> 4(Label)
+        const size_t n_ok = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(5);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            for (int i = 1; i < 4; ++i) {
+                (void)w.write_map_header(2);
+                (void)w.write_uint(0); (void)w.write_uint(static_cast<uint64_t>(i & 1));
+                (void)w.write_uint(1); (void)w.write_int(i - 1);
+            }
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(1); (void)w.write_int(3);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_ok}, doc_dec) == cyd::CborError::Ok);
+
+        // Depth 5: 0(Col) -> 1(Row) -> 2(Col) -> 3(Row) -> 4(Col) -> 5(Label)
+        const size_t n_deep = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(6);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            for (int i = 1; i < 5; ++i) {
+                (void)w.write_map_header(2);
+                (void)w.write_uint(0); (void)w.write_uint(static_cast<uint64_t>(i & 1));
+                (void)w.write_uint(1); (void)w.write_int(i - 1);
+            }
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(1); (void)w.write_int(4);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_deep}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+    }
+
+    // (8) > 24 nodes (25 nodes) -> rejected
+    {
+        const size_t n = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(25);
+            (void)w.write_map_header(1);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            for (size_t i = 1; i < 25u; ++i) {
+                (void)w.write_map_header(2);
+                (void)w.write_uint(0); (void)w.write_uint(7);  // Spacer
+                (void)w.write_uint(1); (void)w.write_int(0);
+            }
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n}, doc_dec) ==
+              cyd::CborError::InvalidLength);
+    }
+
+    // (9) Bad bg_rgb, bad gap_px, bad pad_px, bad font_size, min > max, embedded NUL, all-zero img_hash16
+    {
+        // Bad bg_rgb (> 0x00FFFFFF)
+        const size_t n_rgb = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            (void)w.write_uint(4); (void)w.write_uint(0x01000000u);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_rgb}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+
+        // Bad gap_px (> 64)
+        const size_t n_gap = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            (void)w.write_uint(9); (void)w.write_uint(65);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_gap}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+
+        // Bad pad_px (> 64)
+        const size_t n_pad = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            (void)w.write_uint(10); (void)w.write_uint(65);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_pad}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+
+        // Bad font_size (18 not in {0, 14, 16, 20, 24, 32})
+        const size_t n_fs = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(11); (void)w.write_uint(18);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_fs}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+
+        // min_value > max_value
+        const size_t n_mm = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(3);
+            (void)w.write_uint(0); (void)w.write_uint(3);
+            (void)w.write_uint(14); (void)w.write_int(100);
+            (void)w.write_uint(15); (void)w.write_int(50);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_mm}, doc_dec) ==
+              cyd::CborError::OutOfRange);
+
+        // Embedded NUL in text
+        const size_t n_nul = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(3);
+            const char bad_txt[] = {'o', 'k', '\0', '!'};
+            (void)w.write_text(std::string_view(bad_txt, 4u));
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_nul}, doc_dec) ==
+              cyd::CborError::InvalidUtf8);
+
+        // All-zero [0; 16] img_hash16 on wire -> decoded as std::nullopt!
+        const size_t n_zero_img = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(5);
+            (void)w.write_uint(16);
+            const std::array<uint8_t, 16> zeros{};
+            (void)w.write_bytes(zeros);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_zero_img}, doc_dec) ==
+              cyd::CborError::Ok);
+        CHECK(!doc_dec.tabs[0].composite_nodes[0].img_hash16.has_value());
+
+        // Duplicate sub-node ID colliding with top-level widget ID ("w0") -> DuplicateKey
+        const size_t n_dup = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(2); (void)w.write_text("w0");
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_dup}, doc_dec) ==
+              cyd::CborError::DuplicateKey);
+
+        // Embedded NUL in sub-node `id` -> InvalidUtf8
+        const size_t n_nul_id = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(4);
+            (void)w.write_uint(2);
+            const char bad_id[] = {'i', 'd', '\0', '1'};
+            (void)w.write_text(std::string_view(bad_id, 4u));
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_nul_id}, doc_dec) ==
+              cyd::CborError::InvalidUtf8);
+
+        // Single-sided min_value <= 1000 retains default max_value = 1000 (0..1000 parity!)
+        const size_t n_min_250 = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(3);   // Slider
+            (void)w.write_uint(14); (void)w.write_int(250); // min_value only (<= 1000)
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_min_250}, doc_dec) ==
+              cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_nodes[0].min_value == 250 &&
+              doc_dec.tabs[0].composite_nodes[0].max_value == 1000);
+
+        // Single-sided min_value > 1000 resolves max_value = min_value (Ok!)
+        const size_t n_min_only = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(3);    // Slider
+            (void)w.write_uint(14); (void)w.write_int(1250); // min_value only (> 1000)
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_min_only}, doc_dec) ==
+              cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_nodes[0].min_value == 1250 &&
+              doc_dec.tabs[0].composite_nodes[0].max_value == 1250);
+
+        // Single-sided max_value < 0 resolves min_value = max_value (Ok!)
+        const size_t n_max_only = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(6);   // Bar
+            (void)w.write_uint(15); (void)w.write_int(-25); // max_value only (< 0)
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_max_only}, doc_dec) ==
+              cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_nodes[0].min_value == -25 &&
+              doc_dec.tabs[0].composite_nodes[0].max_value == -25);
+
+        // Single-sided min_value == INT32_MAX resolves max_value == INT32_MAX without UB
+        const size_t n_intmax = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
+            (void)w.write_array_header(1);
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(3);
+            (void)w.write_uint(14); (void)w.write_int(2147483647);
+        });
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n_intmax}, doc_dec) ==
+              cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_nodes[0].min_value == 2147483647 &&
+              doc_dec.tabs[0].composite_nodes[0].max_value == 2147483647);
+    }
+
+    // (10) Rollback of tab.composite_node_count & doc state on failed mid-tab decode!
+    {
+        // First populate doc_dec with a valid composite scene (25 nodes)
+        CHECK(cyd::encode_wire_scene_document(doc_src, enc, enc_len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_wire_scene_document({enc.data(), enc_len}, doc_dec) == cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_node_count == 25u);
+
+        // Build a 2-widget tab where widget 0 succeeds (4 nodes) and widget 1 fails validation!
+        cyd::CborWriter w(enc, cyd::kMaxSceneBytes);
+        (void)w.write_map_header(6);
+        (void)w.write_uint(0); (void)w.write_uint(1);
+        (void)w.write_uint(1); (void)w.write_uint(99);
+        (void)w.write_uint(2); (void)w.write_uint(1024);
+        (void)w.write_uint(3); (void)w.write_uint(600);
+        (void)w.write_uint(4); (void)w.write_uint(500);
+        (void)w.write_uint(5); (void)w.write_array_header(1);
+        (void)w.write_map_header(5);
+        (void)w.write_uint(0); (void)w.write_text("t0");
+        (void)w.write_uint(1); (void)w.write_text("T0");
+        (void)w.write_uint(2); (void)w.write_uint(4);
+        (void)w.write_uint(3); (void)w.write_uint(3);
+        (void)w.write_uint(4); (void)w.write_array_header(2);
+        // Widget 0: valid 4-node composite
+        (void)w.write_map_header(10);
+        (void)w.write_uint(0); (void)w.write_text("w0");
+        (void)w.write_uint(1); (void)w.write_uint(5);
+        (void)w.write_uint(2); (void)w.write_uint(0);
+        (void)w.write_uint(3); (void)w.write_uint(0);
+        (void)w.write_uint(4); (void)w.write_uint(1);
+        (void)w.write_uint(5); (void)w.write_uint(1);
+        (void)w.write_uint(6); (void)w.write_text("W0");
+        (void)w.write_uint(8); (void)w.write_uint(0x0F172Au);
+        (void)w.write_uint(9); (void)w.write_uint(0xF8FAFCu);
+        (void)w.write_uint(14); (void)w.write_array_header(4);
+        (void)w.write_map_header(1); (void)w.write_uint(0); (void)w.write_uint(1);
+        for (int j = 0; j < 3; ++j) {
+            (void)w.write_map_header(2);
+            (void)w.write_uint(0); (void)w.write_uint(7);
+            (void)w.write_uint(1); (void)w.write_int(0);
+        }
+        // Widget 1: invalid composite (node 1 parent_idx == 1)
+        (void)w.write_map_header(10);
+        (void)w.write_uint(0); (void)w.write_text("w1");
+        (void)w.write_uint(1); (void)w.write_uint(5);
+        (void)w.write_uint(2); (void)w.write_uint(1);
+        (void)w.write_uint(3); (void)w.write_uint(0);
+        (void)w.write_uint(4); (void)w.write_uint(1);
+        (void)w.write_uint(5); (void)w.write_uint(1);
+        (void)w.write_uint(6); (void)w.write_text("W1");
+        (void)w.write_uint(8); (void)w.write_uint(0x0F172Au);
+        (void)w.write_uint(9); (void)w.write_uint(0xF8FAFCu);
+        (void)w.write_uint(14); (void)w.write_array_header(2);
+        (void)w.write_map_header(1); (void)w.write_uint(0); (void)w.write_uint(1);
+        (void)w.write_map_header(2); (void)w.write_uint(0); (void)w.write_uint(4);
+        (void)w.write_uint(1); (void)w.write_int(1);
+
+        CHECK(cyd::decode_wire_scene_document(w.written(), doc_dec) == cyd::CborError::OutOfRange);
+        CHECK(doc_dec.tabs.empty());
+        CHECK(doc_dec.tabs.items[0].composite_node_count == 0u);
+    }
+
+    // (11) Tab cumulative composite node cap: 96 OK vs 97 rejected!
+    {
+        auto build_tab_with_n_nodes = [&](size_t extra_widget_nodes) noexcept -> size_t {
+            const size_t n_widgets = 4u + (extra_widget_nodes > 0u ? 1u : 0u);
+            cyd::CborWriter w(enc, cyd::kMaxSceneBytes);
+            (void)w.write_map_header(6);
+            (void)w.write_uint(0); (void)w.write_uint(1);
+            (void)w.write_uint(1); (void)w.write_uint(11);
+            (void)w.write_uint(2); (void)w.write_uint(1024);
+            (void)w.write_uint(3); (void)w.write_uint(600);
+            (void)w.write_uint(4); (void)w.write_uint(500);
+            (void)w.write_uint(5); (void)w.write_array_header(1);
+            (void)w.write_map_header(5);
+            (void)w.write_uint(0); (void)w.write_text("cap");
+            (void)w.write_uint(1); (void)w.write_text("Cap");
+            (void)w.write_uint(2); (void)w.write_uint(6);
+            (void)w.write_uint(3); (void)w.write_uint(2);
+            (void)w.write_uint(4); (void)w.write_array_header(n_widgets);
+            for (size_t wi = 0; wi < n_widgets; ++wi) {
+                const size_t cnt = (wi < 4u) ? 24u : extra_widget_nodes;
+                char wid[16]{};
+                std::snprintf(wid, sizeof(wid), "c_%zu", wi);
+                (void)w.write_map_header(10);
+                (void)w.write_uint(0); (void)w.write_text(wid);
+                (void)w.write_uint(1); (void)w.write_uint(5);
+                (void)w.write_uint(2); (void)w.write_uint(wi);
+                (void)w.write_uint(3); (void)w.write_uint(0);
+                (void)w.write_uint(4); (void)w.write_uint(1);
+                (void)w.write_uint(5); (void)w.write_uint(1);
+                (void)w.write_uint(6); (void)w.write_text("C");
+                (void)w.write_uint(8); (void)w.write_uint(0x0F172Au);
+                (void)w.write_uint(9); (void)w.write_uint(0xF8FAFCu);
+                (void)w.write_uint(14); (void)w.write_array_header(cnt);
+                (void)w.write_map_header(1); (void)w.write_uint(0); (void)w.write_uint(1);
+                for (size_t j = 1; j < cnt; ++j) {
+                    (void)w.write_map_header(2);
+                    (void)w.write_uint(0); (void)w.write_uint(7);
+                    (void)w.write_uint(1); (void)w.write_int(0);
+                }
+            }
+            return w.size();
+        };
+
+        const size_t n96 = build_tab_with_n_nodes(0u);
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n96}, doc_dec) == cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_node_count == 96u);
+
+        const size_t n97 = build_tab_with_n_nodes(1u);
+        CHECK(cyd::decode_wire_scene_document({enc.data(), n97}, doc_dec) ==
+              cyd::CborError::InvalidLength);
+        CHECK(doc_dec.tabs.empty());
+        CHECK(doc_dec.tabs.items[0].composite_node_count == 0u);
+    }
+
+    // (12) Duplicate sub-node IDs: same-tab AND cross-tab rejected with DuplicateKey!
+    {
+        // Same-tab duplicate across two composite widgets
+        cyd::CborWriter w_same(enc, cyd::kMaxSceneBytes);
+        (void)w_same.write_map_header(6);
+        (void)w_same.write_uint(0); (void)w_same.write_uint(1);
+        (void)w_same.write_uint(1); (void)w_same.write_uint(12);
+        (void)w_same.write_uint(2); (void)w_same.write_uint(1024);
+        (void)w_same.write_uint(3); (void)w_same.write_uint(600);
+        (void)w_same.write_uint(4); (void)w_same.write_uint(500);
+        (void)w_same.write_uint(5); (void)w_same.write_array_header(1);
+        (void)w_same.write_map_header(5);
+        (void)w_same.write_uint(0); (void)w_same.write_text("t0");
+        (void)w_same.write_uint(1); (void)w_same.write_text("T0");
+        (void)w_same.write_uint(2); (void)w_same.write_uint(4);
+        (void)w_same.write_uint(3); (void)w_same.write_uint(2);
+        (void)w_same.write_uint(4); (void)w_same.write_array_header(2);
+        for (size_t wi = 0; wi < 2u; ++wi) {
+            (void)w_same.write_map_header(10);
+            (void)w_same.write_uint(0); (void)w_same.write_text(wi == 0u ? "c0" : "c1");
+            (void)w_same.write_uint(1); (void)w_same.write_uint(5);
+            (void)w_same.write_uint(2); (void)w_same.write_uint(wi);
+            (void)w_same.write_uint(3); (void)w_same.write_uint(0);
+            (void)w_same.write_uint(4); (void)w_same.write_uint(1);
+            (void)w_same.write_uint(5); (void)w_same.write_uint(1);
+            (void)w_same.write_uint(6); (void)w_same.write_text("C");
+            (void)w_same.write_uint(8); (void)w_same.write_uint(0x0F172Au);
+            (void)w_same.write_uint(9); (void)w_same.write_uint(0xF8FAFCu);
+            (void)w_same.write_uint(14); (void)w_same.write_array_header(2);
+            (void)w_same.write_map_header(1); (void)w_same.write_uint(0); (void)w_same.write_uint(1);
+            (void)w_same.write_map_header(3);
+            (void)w_same.write_uint(0); (void)w_same.write_uint(4);
+            (void)w_same.write_uint(1); (void)w_same.write_int(0);
+            (void)w_same.write_uint(2); (void)w_same.write_text("dup_sub");
+        }
+        CHECK(cyd::decode_wire_scene_document(w_same.written(), doc_dec) ==
+              cyd::CborError::DuplicateKey);
+
+        // Cross-tab duplicate sub-node ID across tab 0 and tab 1
+        cyd::CborWriter w_cross(enc, cyd::kMaxSceneBytes);
+        (void)w_cross.write_map_header(6);
+        (void)w_cross.write_uint(0); (void)w_cross.write_uint(1);
+        (void)w_cross.write_uint(1); (void)w_cross.write_uint(13);
+        (void)w_cross.write_uint(2); (void)w_cross.write_uint(1024);
+        (void)w_cross.write_uint(3); (void)w_cross.write_uint(600);
+        (void)w_cross.write_uint(4); (void)w_cross.write_uint(500);
+        (void)w_cross.write_uint(5); (void)w_cross.write_array_header(2);
+        for (size_t ti = 0; ti < 2u; ++ti) {
+            (void)w_cross.write_map_header(5);
+            (void)w_cross.write_uint(0); (void)w_cross.write_text(ti == 0u ? "t0" : "t1");
+            (void)w_cross.write_uint(1); (void)w_cross.write_text(ti == 0u ? "T0" : "T1");
+            (void)w_cross.write_uint(2); (void)w_cross.write_uint(4);
+            (void)w_cross.write_uint(3); (void)w_cross.write_uint(2);
+            (void)w_cross.write_uint(4); (void)w_cross.write_array_header(1);
+            (void)w_cross.write_map_header(10);
+            (void)w_cross.write_uint(0); (void)w_cross.write_text(ti == 0u ? "c0" : "c1");
+            (void)w_cross.write_uint(1); (void)w_cross.write_uint(5);
+            (void)w_cross.write_uint(2); (void)w_cross.write_uint(0);
+            (void)w_cross.write_uint(3); (void)w_cross.write_uint(0);
+            (void)w_cross.write_uint(4); (void)w_cross.write_uint(1);
+            (void)w_cross.write_uint(5); (void)w_cross.write_uint(1);
+            (void)w_cross.write_uint(6); (void)w_cross.write_text("C");
+            (void)w_cross.write_uint(8); (void)w_cross.write_uint(0x0F172Au);
+            (void)w_cross.write_uint(9); (void)w_cross.write_uint(0xF8FAFCu);
+            (void)w_cross.write_uint(14); (void)w_cross.write_array_header(2);
+            (void)w_cross.write_map_header(1); (void)w_cross.write_uint(0); (void)w_cross.write_uint(1);
+            (void)w_cross.write_map_header(3);
+            (void)w_cross.write_uint(0); (void)w_cross.write_uint(2);
+            (void)w_cross.write_uint(1); (void)w_cross.write_int(0);
+            (void)w_cross.write_uint(2); (void)w_cross.write_text("shared_sub_id");
+        }
+        CHECK(cyd::decode_wire_scene_document(w_cross.written(), doc_dec) ==
+              cyd::CborError::DuplicateKey);
+    }
+
+    // (13) Composite Image & Button sub-node asset pin / swap / clear / unpin lifecycle!
+    {
+        static std::array<uint8_t, 2048> comp_asset_pool{};
+        cyd::RefCountedAssetCache comp_cache{comp_asset_pool};
+        cyd::AssetReceiver comp_asset_rx{comp_cache};
+
+        auto upload_comp_img = [&](uint8_t seed, std::array<uint8_t, 16>& out_h16) noexcept -> bool {
+            constexpr uint16_t w = 8u;
+            constexpr uint16_t h = 8u;
+            constexpr uint16_t stride = 16u;
+            constexpr size_t total = cyd::kLvglImageHeaderSize + h * stride;
+            std::array<uint8_t, total> img{};
+            img[0] = cyd::kLvglImageMagic;
+            img[1] = cyd::kLvglCfRgb565;
+            img[4] = static_cast<uint8_t>(w & 0xFFu);
+            img[6] = static_cast<uint8_t>(h & 0xFFu);
+            img[8] = static_cast<uint8_t>(stride & 0xFFu);
+            for (size_t i = cyd::kLvglImageHeaderSize; i < total; ++i) {
+                img[i] = static_cast<uint8_t>(seed + (i & 0x0Fu));
+            }
+            const auto sha = cyd::sha256(img);
+            std::memcpy(out_h16.data(), sha.data(), 16u);
+            uint32_t next_off = 0;
+            cyd::AssetPutStart st{out_h16, cyd::AssetFormat::Rgb565, w, h,
+                                  static_cast<uint32_t>(total), cyd::AssetTarget::Psram, sha};
+            if (comp_asset_rx.on_put_start(st, next_off) != cyd::AssetError::Ok) return false;
+            static cyd::AssetPutChunk ch{};
+            ch.reset();
+            ch.hash16 = out_h16;
+            ch.offset = 0u;
+            if (!ch.data.assign(img)) return false;
+            if (comp_asset_rx.on_put_chunk(ch, next_off) != cyd::AssetError::Ok) return false;
+            uint32_t committed = 0;
+            return comp_asset_rx.on_put_commit(cyd::AssetPutCommit{out_h16}, committed) ==
+                   cyd::AssetError::Ok;
+        };
+
+        std::array<uint8_t, 16> h_a{}, h_b{}, h_c{};
+        CHECK(upload_comp_img(0x11u, h_a));
+        CHECK(upload_comp_img(0x22u, h_b));
+        CHECK(upload_comp_img(0x33u, h_c));
+
+        // Build scene with composite Image (h_a) + Button (h_a shared!) + Button (h_b)
+        doc_src.reset();
+        doc_src.revision = 20u;
+        doc_src.screen_w = 1024u;
+        doc_src.screen_h = 600u;
+        {
+            cyd::WireTab& tab = doc_src.tabs.items[0];
+            tab.reset();
+            CHECK(tab.id.assign("comp_assets"));
+            CHECK(tab.title.assign("Assets"));
+            tab.cols = 4u;
+            tab.rows = 2u;
+
+            cyd::WireWidget w{};
+            w.reset();
+            CHECK(w.id.assign("comp_card"));
+            w.kind        = cyd::WireWidgetKind::Composite;
+            w.col         = 0u;
+            w.row         = 0u;
+            w.col_span    = 4u;
+            w.row_span    = 2u;
+            CHECK(w.label.assign("Media"));
+            w.bg_rgb      = 0x0F172Au;
+            w.fg_rgb      = 0xF8FAFCu;
+            w.node_offset = 0u;
+            w.node_count  = 4u;
+
+            cyd::WireNode r0{};
+            r0.kind = cyd::WireNodeKind::Row;
+            tab.composite_nodes[tab.composite_node_count++] = r0;
+
+            cyd::WireNode img1{};
+            img1.kind       = cyd::WireNodeKind::Image;
+            img1.parent_idx = 0;
+            CHECK(img1.id.assign("sub_img"));
+            img1.img_hash16 = h_a;
+            tab.composite_nodes[tab.composite_node_count++] = img1;
+
+            cyd::WireNode btn1{};
+            btn1.kind       = cyd::WireNodeKind::Button;
+            btn1.parent_idx = 0;
+            CHECK(btn1.id.assign("sub_btn_1"));
+            btn1.img_hash16 = h_a;  // Shares h_a with sub_img!
+            tab.composite_nodes[tab.composite_node_count++] = btn1;
+
+            cyd::WireNode btn2{};
+            btn2.kind       = cyd::WireNodeKind::Button;
+            btn2.parent_idx = 0;
+            CHECK(btn2.id.assign("sub_btn_2"));
+            btn2.img_hash16 = h_b;
+            tab.composite_nodes[tab.composite_node_count++] = btn2;
+
+            CHECK(tab.widgets.push_back(w));
+            doc_src.tabs.len = 1u;
+        }
+
+        size_t comp_len = 0;
+        CHECK(cyd::encode_wire_scene_document(doc_src, enc, comp_len) == cyd::CborError::Ok);
+        const auto comp_sha = cyd::sha256({enc.data(), comp_len});
+        CHECK(scene_rx.on_scene_begin(cyd::SceneBegin{20u, static_cast<uint32_t>(comp_len), comp_sha}) ==
+              cyd::SceneResult::Ok);
+        sc.reset();
+        sc.rev    = 20u;
+        sc.offset = 0u;
+        CHECK(sc.data.assign({enc.data(), comp_len}));
+        CHECK(scene_rx.on_scene_chunk(sc) == cyd::SceneResult::Ok);
+        CHECK(scene_rx.on_scene_commit(cyd::SceneCommit{20u}) == cyd::SceneResult::Ok);
+
+        {
+            SimulatedSceneAssetBinder binder{comp_cache};
+            binder.render_scene(*scene_rx.active_scene(), 0u);
+            const auto sa = comp_cache.find(h_a);
+            const auto sb = comp_cache.find(h_b);
+            const auto sc_slot = comp_cache.find(h_c);
+            CHECK(sa.has_value() && sb.has_value() && sc_slot.has_value());
+            CHECK(comp_cache.slot_info(*sa)->ref_count == 2u);
+            CHECK(comp_cache.slot_info(*sb)->ref_count == 1u);
+            CHECK(comp_cache.slot_info(*sc_slot)->ref_count == 0u);
+            CHECK(comp_cache.pinned_count() == 2u);
+            CHECK(binder.bound_count() == 3u);
+
+            // Swap sub_img: h_a -> h_c, clear sub_btn_2: h_b -> [0; 16]
+            patch.reset();
+            patch.base_rev  = 20u;
+            patch.patch_seq = 1u;
+            {
+                cyd::WidgetDelta d1{};
+                CHECK(d1.widget_id.assign("sub_img"));
+                d1.img_hash16 = h_c;
+                CHECK(patch.deltas.push_back(d1));
+
+                cyd::WidgetDelta d2{};
+                CHECK(d2.widget_id.assign("sub_btn_2"));
+                d2.img_hash16 = std::array<uint8_t, 16>{};
+                CHECK(patch.deltas.push_back(d2));
+            }
+            CHECK(scene_rx.apply_widget_patch(patch, &applied) == cyd::SceneResult::Ok);
+            CHECK(applied == 2u);
+            binder.apply_dirty_scene(*scene_rx.active_scene());
+
+            CHECK(comp_cache.slot_info(*sa)->ref_count == 1u);  // Still pinned by sub_btn_1
+            CHECK(comp_cache.slot_info(*sb)->ref_count == 0u);  // Cleared cleanly
+            CHECK(comp_cache.slot_info(*sc_slot)->ref_count == 1u);
+            CHECK(comp_cache.pinned_count() == 2u);
+            CHECK(binder.bound_count() == 2u);
+        }
+
+        // After teardown, ALL composite sub-node asset pins must be 0!
+        CHECK(comp_cache.pinned_count() == 0u);
+    }
+
+    std::printf("[INFO] sizeof(WireNode)=%zu B, sizeof(WireTab)=%zu B, sizeof(WireSceneDocument)=%zu B\n",
+                sizeof(cyd::WireNode), sizeof(cyd::WireTab), sizeof(cyd::WireSceneDocument));
+}
+
 }  // namespace
 
 int main() {
@@ -1046,9 +2186,10 @@ int main() {
     test_asset_pin_unpin_scene_and_patch();
     test_ws_binary_reassembler();
     test_active_tab_and_switch_tab();
+    test_composite_widgets();
 
     if (g_failures == 0) {
-        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler + Tab Switch checks passed!\n",
+        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler + Tab Switch + Composite checks passed!\n",
                     g_checks);
         return 0;
     }

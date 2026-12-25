@@ -5,6 +5,10 @@ import type {
   DevicesResponse,
   HealthResponse,
   HubPairingInfo,
+  MetaWidgetDeleteResponse,
+  MetaWidgetsListResponse,
+  MetaWidgetTemplate,
+  MetaWidgetUpsertResponse,
   ReclaimSerialResponse,
   ReleaseSerialRequest,
   ReleaseSerialResponse,
@@ -272,7 +276,7 @@ export class HubApiClient {
   }
 
   private async requestJson<TResponse>(
-    method: "GET" | "POST" | "PUT",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: unknown
   ): Promise<TResponse> {
@@ -295,8 +299,10 @@ export class HubApiClient {
       cache: "no-store",
     };
 
-    if (method === "POST" || method === "PUT") {
+    if (method === "POST" || method === "PUT" || method === "DELETE") {
       headers["Content-Type"] = "application/json";
+    }
+    if (method === "POST" || method === "PUT") {
       init.body = JSON.stringify(body ?? {});
     }
 
@@ -435,5 +441,28 @@ export class HubApiClient {
 
   getHubPairing(): Promise<HubPairingInfo> {
     return this.requestJson<HubPairingInfo>("GET", "/api/v1/hub/pairing");
+  }
+
+  async listMetaWidgets(): Promise<MetaWidgetTemplate[]> {
+    const resp = await this.requestJson<MetaWidgetsListResponse>("GET", "/api/v1/meta-widgets");
+    return [...resp.templates];
+  }
+
+  async putMetaWidget(id: string, template: MetaWidgetTemplate): Promise<MetaWidgetTemplate> {
+    const encodedId = encodeURIComponent(id);
+    const resp = await this.requestJson<MetaWidgetUpsertResponse>(
+      "PUT",
+      `/api/v1/meta-widgets/${encodedId}`,
+      template
+    );
+    return resp.template;
+  }
+
+  deleteMetaWidget(id: string): Promise<MetaWidgetDeleteResponse> {
+    const encodedId = encodeURIComponent(id);
+    return this.requestJson<MetaWidgetDeleteResponse>(
+      "DELETE",
+      `/api/v1/meta-widgets/${encodedId}`
+    );
   }
 }

@@ -15,9 +15,19 @@ use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, SharedString, Task, Window, div, px, rgb, rgba};
 
 use crate::hub_client::{
-    ActiveTransport, DeviceSnapshot, HealthResponse, HubClient, HubClientError, HubPairingInfo,
-    LatencyStats, MAX_RGB_COLOR, SceneDocument, TabDef, TargetInfo, WidgetDef, WidgetKind,
-    summarize_action,
+    ActiveTransport, CompositeNodeKind, DeviceSnapshot, HealthResponse, HubClient, HubClientError,
+    HubPairingInfo, LatencyStats, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MetaWidgetSource,
+    MetaWidgetTemplate, SceneDocument, TabDef, TargetInfo, WidgetDef, WidgetKind,
+    generate_lua_preview, summarize_action,
+};
+use crate::studio::{
+    ActionPreset, FONT_SIZE_PRESETS, GROW_PRESETS, SIZE_PX_PRESETS, SPACING_PRESETS, SPAN_PRESETS,
+    STUDIO_BG_SWATCHES, STUDIO_FG_SWATCHES, StudioState, TEMPLATE_NAME_PRESETS,
+    allocate_unique_template_id, compute_node_depths, delete_node_subtree, ensure_node_id,
+    insert_node, instantiate_meta_widget_into_scene, is_builtin_id, label_id_presets_for_kind,
+    move_node_sibling, render_composite_tree_interactive, render_composite_tree_readonly,
+    render_scrollbar_rail, set_node_gap, set_node_grow, set_node_h_px, set_node_pad, set_node_w_px,
+    step_node_value,
 };
 
 /// Background polling cadence (2 seconds, non-blocking via GPUI background executor).
@@ -103,6 +113,13 @@ impl ConnectionStatus {
     }
 }
 
+/// Top-level page selected in the navigation bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    DeckConsole,
+    MetaWidgetStudio,
+}
+
 /// Visual severity for the bottom activity / status banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BannerTone {
@@ -119,6 +136,7 @@ struct PollSnapshot {
     targets: Option<(Option<String>, Vec<TargetInfo>)>,
     scene: Option<SceneDocument>,
     pairing: Option<HubPairingInfo>,
+    meta_widgets: Option<Vec<MetaWidgetTemplate>>,
 }
 
 /// Tracks concurrent background request flags cleanly without overlapping duplicate calls.
@@ -132,6 +150,7 @@ struct RequestState {
 /// Root GPUI view entity for the `cyd-deck` native Control Console.
 pub struct ControlConsole {
     client: HubClient,
+    active_page: ActivePage,
     status: ConnectionStatus,
     health: Option<HealthResponse>,
     devices: Vec<DeviceSnapshot>,
@@ -145,6 +164,8 @@ pub struct ControlConsole {
     pairing: Option<HubPairingInfo>,
     active_tab_id: Option<String>,
     selected_widget_id: Option<String>,
+    studio: StudioState,
+    studio_edit_gen: u64,
     banner: Option<(BannerTone, String)>,
     in_flight: RequestState,
     _poll_task: Task<()>,
@@ -197,6 +218,7 @@ impl ControlConsole {
 
         Self {
             client,
+            active_page: ActivePage::DeckConsole,
             status: ConnectionStatus::Connecting,
             health: None,
             devices: Vec::new(),
@@ -210,6 +232,8 @@ impl ControlConsole {
             pairing: None,
             active_tab_id: None,
             selected_widget_id: None,
+            studio: StudioState::new(),
+            studio_edit_gen: 0,
             banner: Some((BannerTone::Info, initial_banner)),
             in_flight: RequestState::default(),
             _poll_task: poll_task,
@@ -246,6 +270,9 @@ impl ControlConsole {
                             self.scene = Some(scene);
                             self.reconcile_selection();
                         }
+                    }
+                    if let Some(templates) = snapshot.meta_widgets {
+                        self.studio.sync_library(templates);
                     }
                 }
                 if let Some(pairing) = snapshot.pairing {
@@ -698,6 +725,543 @@ impl ControlConsole {
         .detach();
     }
 
+    // --- Page Navigation & Meta-Widget Studio Actions ---
+
+    fn bump_studio_edit_gen(&mut self) {
+        self.studio_edit_gen = self.studio_edit_gen.wrapping_add(1);
+    }
+
+    fn mark_studio_dirty(&mut self) {
+        self.studio.dirty = true;
+        self.bump_studio_edit_gen();
+    }
+
+    fn set_active_page(&mut self, page: ActivePage, cx: &mut Context<Self>) {
+        self.active_page = page;
+        cx.notify();
+    }
+
+    fn studio_select_template(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.studio.select_library_template(id) {
+            self.bump_studio_edit_gen();
+            self.set_banner(
+                BannerTone::Info,
+                format!("Loaded template `{id}` in Meta-Widget Studio"),
+            );
+            cx.notify();
+        }
+    }
+
+    fn studio_select_node(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.studio.draft.nodes.len() {
+            self.studio.selected_node_idx = idx;
+            self.studio.node_tree_scroll.scroll_to_item(idx);
+            cx.notify();
+        }
+    }
+
+    fn studio_ensure_mutable(&mut self) {
+        if let Some(new_id) = self.studio.ensure_editable_user_draft() {
+            self.bump_studio_edit_gen();
+            self.set_banner(
+                BannerTone::Info,
+                format!("Cloned read-only template into editable user copy `{new_id}`"),
+            );
+        }
+    }
+
+    fn studio_new_custom(&mut self, cx: &mut Context<Self>) {
+        self.studio.create_new_custom();
+        self.bump_studio_edit_gen();
+        self.set_banner(
+            BannerTone::Info,
+            format!("Created new custom meta-widget `{}`", self.studio.draft.id),
+        );
+        cx.notify();
+    }
+
+    fn studio_clone_selected(&mut self, cx: &mut Context<Self>) {
+        let orig_id = self.studio.draft.id.clone();
+        let new_id = self.studio.clone_current_as_user();
+        self.bump_studio_edit_gen();
+        self.set_banner(
+            BannerTone::Info,
+            format!("Cloned `{orig_id}` -> editable user template `{new_id}`"),
+        );
+        cx.notify();
+    }
+
+    fn studio_add_primitive(&mut self, kind: CompositeNodeKind, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        match insert_node(
+            &mut self.studio.draft.nodes,
+            self.studio.selected_node_idx,
+            kind,
+        ) {
+            Ok(new_idx) => {
+                self.studio.selected_node_idx = new_idx;
+                self.mark_studio_dirty();
+                self.studio.node_tree_scroll.scroll_to_item(new_idx);
+                self.set_banner(
+                    BannerTone::Info,
+                    format!(
+                        "Added {} node (#{new_idx}) — {}/{} nodes",
+                        kind.display_name(),
+                        self.studio.draft.nodes.len(),
+                        MAX_NODES_PER_COMPOSITE
+                    ),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn studio_move_node(&mut self, idx: usize, move_down: bool, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        if let Some(new_idx) = move_node_sibling(&mut self.studio.draft.nodes, idx, move_down) {
+            self.studio.selected_node_idx = new_idx;
+            self.mark_studio_dirty();
+            self.studio.node_tree_scroll.scroll_to_item(new_idx);
+            cx.notify();
+        }
+    }
+
+    fn studio_delete_node(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        match delete_node_subtree(
+            &mut self.studio.draft.nodes,
+            &mut self.studio.draft.default_actions,
+            idx,
+        ) {
+            Ok(next_sel) => {
+                self.studio.selected_node_idx = next_sel;
+                self.mark_studio_dirty();
+                self.set_banner(
+                    BannerTone::Info,
+                    format!(
+                        "Removed subtree #{idx} — {} nodes remaining",
+                        self.studio.draft.nodes.len()
+                    ),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn studio_set_span(&mut self, col_span: u8, row_span: u8, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        self.studio.draft.default_col_span = col_span;
+        self.studio.draft.default_row_span = row_span;
+        self.mark_studio_dirty();
+        cx.notify();
+    }
+
+    fn studio_apply_name_preset(
+        &mut self,
+        name: &'static str,
+        slug: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio_ensure_mutable();
+        name.clone_into(&mut self.studio.draft.name);
+        if self.studio.selected_template_id.is_none() || is_builtin_id(&self.studio.draft.id) {
+            let existing: Vec<String> = self.studio.library.iter().map(|t| t.id.clone()).collect();
+            self.studio.draft.id =
+                allocate_unique_template_id(slug, &existing, &mut self.studio.next_custom_seq);
+        }
+        self.mark_studio_dirty();
+        cx.notify();
+    }
+
+    fn studio_apply_node_label_id(
+        &mut self,
+        text: Option<String>,
+        new_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if idx >= self.studio.draft.nodes.len() {
+            return;
+        }
+        if let Some(t) = text {
+            self.studio.draft.nodes[idx].text = if t.is_empty() { None } else { Some(t) };
+        }
+        if let Some(candidate_id) = new_id {
+            let old_id = self.studio.draft.nodes[idx].id.clone();
+            if candidate_id.is_empty() {
+                if let Some(prev) = old_id {
+                    self.studio.draft.default_actions.remove(&prev);
+                }
+                self.studio.draft.nodes[idx].id = None;
+            } else {
+                // Ensure unique across sibling nodes in the template.
+                let collision = self
+                    .studio
+                    .draft
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, n)| i != idx && n.id.as_deref() == Some(candidate_id.as_str()));
+                let final_id = if collision {
+                    crate::studio::next_unique_node_id(&self.studio.draft.nodes, &candidate_id)
+                } else {
+                    candidate_id
+                };
+                if let Some(prev) = old_id
+                    && prev != final_id
+                    && let Some(action) = self.studio.draft.default_actions.remove(&prev)
+                {
+                    self.studio
+                        .draft
+                        .default_actions
+                        .insert(final_id.clone(), action);
+                }
+                self.studio.draft.nodes[idx].id = Some(final_id);
+            }
+        }
+        self.mark_studio_dirty();
+        cx.notify();
+    }
+
+    fn studio_set_node_grow(&mut self, grow: Option<u8>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            set_node_grow(node, grow);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_node_grow(&mut self, delta: i8, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            let cur = i16::from(node.grow.unwrap_or(0));
+            let next = (cur + i16::from(delta)).clamp(0, 4) as u8;
+            set_node_grow(node, Some(next));
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_font_size(&mut self, fs: u8, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            node.font_size = Some(fs);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_toggle_node_vertical(&mut self, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            let next = !node.vertical.unwrap_or(false);
+            node.vertical = Some(next);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_node_value(&mut self, delta_pct: i32, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx)
+            && step_node_value(node, delta_pct)
+        {
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_gap(&mut self, gap: Option<u16>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            set_node_gap(node, gap);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_pad(&mut self, pad: Option<u16>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            set_node_pad(node, pad);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_w_px(&mut self, w: Option<u16>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            set_node_w_px(node, w);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_h_px(&mut self, h: Option<u16>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            set_node_h_px(node, h);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_bg(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            node.bg_rgb = color.map(|c| c & MAX_RGB_COLOR);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_set_node_fg(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            node.fg_rgb = color.map(|c| c & MAX_RGB_COLOR);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_bind_action_preset(&mut self, preset: ActionPreset, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if idx >= self.studio.draft.nodes.len() {
+            return;
+        }
+        match preset.to_action_json() {
+            Some(action_json) => {
+                if let Some(node_id) = ensure_node_id(&mut self.studio.draft.nodes, idx) {
+                    self.studio
+                        .draft
+                        .default_actions
+                        .insert(node_id.clone(), action_json);
+                    self.mark_studio_dirty();
+                    self.set_banner(
+                        BannerTone::Info,
+                        format!("Bound `{}` to node `{node_id}`", preset.label()),
+                    );
+                }
+            }
+            None => {
+                if let Some(node_id) = self.studio.draft.nodes[idx].id.clone() {
+                    self.studio.draft.default_actions.remove(&node_id);
+                    self.mark_studio_dirty();
+                    self.set_banner(
+                        BannerTone::Info,
+                        format!("Cleared action binding for `{node_id}`"),
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn studio_save_meta_widget(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.mutation {
+            return;
+        }
+        self.studio_ensure_mutable();
+        let pushed_gen = self.studio_edit_gen;
+        let mut tpl = self.studio.draft.clone();
+        tpl.source = MetaWidgetSource::User;
+        tpl.lua_code = Some(generate_lua_preview(&tpl));
+        let save_id = tpl.id.clone();
+
+        self.in_flight.mutation = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved = client.put_meta_widget(&save_id, &tpl)?;
+                    let refreshed = client.list_meta_widgets().ok().map(|r| r.templates);
+                    Ok::<_, HubClientError>((saved.template, refreshed))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight.mutation = false;
+                match res {
+                    Ok((saved, maybe_list)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = maybe_list {
+                            view.studio.library = list;
+                        } else if let Some(slot) =
+                            view.studio.library.iter_mut().find(|t| t.id == saved.id)
+                        {
+                            *slot = saved.clone();
+                        } else {
+                            view.studio.library.push(saved.clone());
+                        }
+                        if view.studio_edit_gen == pushed_gen {
+                            view.studio.selected_template_id = Some(saved.id.clone());
+                            view.studio.draft = saved.clone();
+                            view.studio.dirty = false;
+                            view.studio.clamp_selected_node();
+                            view.set_banner(
+                                BannerTone::Success,
+                                format!("Saved user meta-widget `{}` to cyd-hub", saved.id),
+                            );
+                        } else {
+                            view.set_banner(
+                                BannerTone::Info,
+                                format!(
+                                    "Saved `{}` to cyd-hub; newer local Studio edits remain unsaved",
+                                    saved.id
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn studio_delete_meta_widget(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.mutation || !self.studio.can_delete_selected() {
+            return;
+        }
+        let Some(del_id) = self.studio.selected_template_id.clone() else {
+            return;
+        };
+        self.in_flight.mutation = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let resp = client.delete_meta_widget(&del_id)?;
+                    let refreshed = client.list_meta_widgets().ok().map(|r| r.templates);
+                    Ok::<_, HubClientError>((resp, refreshed))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight.mutation = false;
+                match res {
+                    Ok((resp, maybe_list)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = maybe_list {
+                            view.studio.library = list;
+                        } else {
+                            view.studio.library.retain(|t| t.id != resp.id);
+                        }
+                        if let Some(first) = view.studio.library.first().cloned() {
+                            view.studio.selected_template_id = Some(first.id.clone());
+                            view.studio.draft = first;
+                            view.studio.selected_node_idx = 0;
+                            view.studio.dirty = false;
+                            view.bump_studio_edit_gen();
+                        } else {
+                            view.studio.create_new_custom();
+                            view.bump_studio_edit_gen();
+                        }
+                        view.set_banner(
+                            BannerTone::Success,
+                            format!("Deleted user meta-widget `{}`", resp.id),
+                        );
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn studio_add_to_active_deck(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            self.set_banner(
+                BannerTone::Error,
+                "No active scene loaded from cyd-hub yet — wait for connection",
+            );
+            cx.notify();
+            return;
+        };
+        let tpl = self.studio.draft.clone();
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match instantiate_meta_widget_into_scene(scene, &tab_id, &tpl) {
+            Ok(widget_id) => {
+                self.scene_dirty = true;
+                self.bump_scene_edit_gen();
+                self.selected_widget_id = Some(widget_id.clone());
+                self.active_page = ActivePage::DeckConsole;
+                self.set_banner(
+                    BannerTone::Success,
+                    format!(
+                        "Added `{}` ({widget_id}) to tab `{tab_id}` — click Push Scene to deploy!",
+                        tpl.name
+                    ),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn edit_selected_composite_in_studio(&mut self, cx: &mut Context<Self>) {
+        let Some(widget) = self.selected_widget().cloned() else {
+            return;
+        };
+        if widget.kind != WidgetKind::Composite {
+            return;
+        }
+        if let Some(ref tid) = widget.template_id
+            && self.studio.select_library_template(tid)
+        {
+            self.bump_studio_edit_gen();
+            self.active_page = ActivePage::MetaWidgetStudio;
+            self.set_banner(
+                BannerTone::Info,
+                format!("Opened template `{tid}` in Meta-Widget Studio"),
+            );
+            cx.notify();
+            return;
+        }
+        let existing: Vec<String> = self.studio.library.iter().map(|t| t.id.clone()).collect();
+        let id =
+            allocate_unique_template_id(&widget.id, &existing, &mut self.studio.next_custom_seq);
+        self.studio.selected_template_id = None;
+        self.studio.draft = MetaWidgetTemplate {
+            id,
+            name: widget.label,
+            description: "Imported from active deck scene".to_owned(),
+            default_col_span: widget.col_span,
+            default_row_span: widget.row_span,
+            bg_rgb: widget.bg_rgb,
+            fg_rgb: widget.fg_rgb,
+            nodes: widget.nodes,
+            default_actions: std::collections::BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            lua_code: None,
+        };
+        self.studio.selected_node_idx = 0;
+        self.mark_studio_dirty();
+        self.active_page = ActivePage::MetaWidgetStudio;
+        cx.notify();
+    }
+
     // --- UI Rendering Helpers ---
 
     #[allow(clippy::too_many_lines)]
@@ -713,6 +1277,14 @@ impl ControlConsole {
                 )
             },
         );
+
+        let is_console = self.active_page == ActivePage::DeckConsole;
+        let is_studio = self.active_page == ActivePage::MetaWidgetStudio;
+        let studio_badge = if self.studio.dirty {
+            format!("{}*", self.studio.library.len())
+        } else {
+            self.studio.library.len().to_string()
+        };
 
         let target_chips: Vec<_> = self
             .targets
@@ -763,10 +1335,11 @@ impl ControlConsole {
             .collect();
 
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_2p5()
-            .p_3p5()
+            .gap_2()
+            .p_3()
             .rounded_xl()
             .bg(rgb(BG_SURFACE))
             .border_1()
@@ -774,17 +1347,19 @@ impl ControlConsole {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .size(px(34.0))
+                                    .size(px(32.0))
                                     .rounded_lg()
                                     .bg(rgb(ACCENT_STRONG))
                                     .border_1()
@@ -803,13 +1378,107 @@ impl ControlConsole {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .child("cyd-deck Native Control Console"),
                                     )
                                     .child(
                                         div().text_xs().text_color(rgb(TEXT_MUTED)).child(hub_meta),
+                                    ),
+                            )
+                            // Top Navigation Bar switching between Deck Console and Meta-Widget Studio
+                            .child(
+                                div()
+                                    .ml_2()
+                                    .p_0p5()
+                                    .rounded_lg()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("nav-deck-console")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if is_console {
+                                                rgb(ACCENT_STRONG)
+                                            } else {
+                                                rgb(BG_SUBTLE)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_console {
+                                                rgb(ACCENT)
+                                            } else {
+                                                rgb(BG_SUBTLE)
+                                            })
+                                            .text_color(if is_console {
+                                                rgb(TEXT_PRIMARY)
+                                            } else {
+                                                rgb(TEXT_MUTED)
+                                            })
+                                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.set_active_page(ActivePage::DeckConsole, cx);
+                                            }))
+                                            .child("Deck Console"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("nav-meta-studio")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if is_studio {
+                                                rgb(ACCENT_STRONG)
+                                            } else {
+                                                rgb(BG_SUBTLE)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_studio {
+                                                rgb(ACCENT)
+                                            } else {
+                                                rgb(BG_SUBTLE)
+                                            })
+                                            .text_color(if is_studio {
+                                                rgb(TEXT_PRIMARY)
+                                            } else {
+                                                rgb(TEXT_MUTED)
+                                            })
+                                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.set_active_page(
+                                                    ActivePage::MetaWidgetStudio,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Meta-Widget Studio")
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    .bg(rgba(0x070b_1166))
+                                                    .text_size(px(10.0))
+                                                    .text_color(if self.studio.dirty {
+                                                        rgb(WARN)
+                                                    } else {
+                                                        rgb(ACCENT)
+                                                    })
+                                                    .child(studio_badge),
+                                            ),
                                     ),
                             ),
                     )
@@ -854,35 +1523,37 @@ impl ControlConsole {
                             )),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_DIM))
-                            .child("ACTIVE TARGET:"),
-                    )
-                    .children(if target_chips.is_empty() {
-                        vec![
+            .when(is_console, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
                             div()
-                                .id("no-targets-placeholder")
                                 .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(TEXT_DIM))
-                                .child("No registered target agents")
-                                .into_any_element(),
-                        ]
-                    } else {
-                        target_chips
-                            .into_iter()
-                            .map(IntoElement::into_any_element)
-                            .collect()
-                    }),
-            )
+                                .child("ACTIVE TARGET:"),
+                        )
+                        .children(if target_chips.is_empty() {
+                            vec![
+                                div()
+                                    .id("no-targets-placeholder")
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("No registered target agents")
+                                    .into_any_element(),
+                            ]
+                        } else {
+                            target_chips
+                                .into_iter()
+                                .map(IntoElement::into_any_element)
+                                .collect()
+                        }),
+                )
+            })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1257,6 +1928,16 @@ impl ControlConsole {
                         .when_some(widget.img_hash16.as_ref(), |el, hash| {
                             el.child(kv_row("Asset", truncate_asset_hash(hash)))
                         })
+                        .when(widget.kind == WidgetKind::Composite, |el| {
+                            let tpl_label = widget
+                                .template_id
+                                .clone()
+                                .unwrap_or_else(|| "custom".to_owned());
+                            el.child(kv_row(
+                                "Composite",
+                                format!("{tpl_label} · {} nodes", widget.nodes.len()),
+                            ))
+                        })
                         .child(kv_row("Bound Action", action_summary)),
                 )
                 .child(
@@ -1323,7 +2004,15 @@ impl ControlConsole {
                                     view.resync_all_connected(cx);
                                 }),
                             ),
-                        ),
+                        )
+                        .when(widget.kind == WidgetKind::Composite, |el| {
+                            el.child(
+                                action_button("btn-edit-in-studio", "Edit in Studio", false)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.edit_selected_composite_in_studio(cx);
+                                    })),
+                            )
+                        }),
                 );
         } else {
             card = card.child(
@@ -1666,6 +2355,7 @@ impl ControlConsole {
         };
         Some(
             div()
+                .flex_shrink_0()
                 .px_3()
                 .py_1p5()
                 .rounded_lg()
@@ -1677,31 +2367,1950 @@ impl ControlConsole {
                 .child(msg.clone()),
         )
     }
+
+    // --- Dedicated Meta-Widget Studio Page ---
+
+    fn render_studio_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap_2p5()
+            .overflow_hidden()
+            .child(self.render_studio_left_column(cx))
+            .child(self.render_studio_center_column(cx))
+            .child(self.render_studio_right_column(cx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_studio_left_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let target_hint = self
+            .studio
+            .draft
+            .nodes
+            .get(self.studio.selected_node_idx)
+            .map_or_else(
+                || "-> #0 Root".to_owned(),
+                |n| {
+                    if n.kind.is_container() {
+                        format!(
+                            "-> #{} {}",
+                            self.studio.selected_node_idx,
+                            n.kind.display_name()
+                        )
+                    } else if let Some(p) = n.parent_idx
+                        && p >= 0
+                    {
+                        format!("-> #{p} parent")
+                    } else {
+                        "-> #0 Root".to_owned()
+                    }
+                },
+            );
+
+        let palette_rows: Vec<_> = CompositeNodeKind::ALL
+            .chunks(2)
+            .enumerate()
+            .map(|(row_idx, pair)| {
+                let mut row = div().flex().flex_row().gap_1p5().w_full();
+                for (col_idx, &kind) in pair.iter().enumerate() {
+                    let accent_c = studio_node_kind_color(kind);
+                    row = row.child(
+                        div()
+                            .id(("studio-palette-btn", row_idx * 2 + col_idx))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(BG_CARD))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x18_25_3d)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.studio_add_primitive(kind, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!("+ {}", kind.display_name())),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(accent_c))
+                                    .child(kind.short_tag()),
+                            ),
+                    );
+                }
+                row
+            })
+            .collect();
+
+        let can_delete = self.studio.can_delete_selected();
+        let library_rows: Vec<_> = self
+            .studio
+            .library
+            .iter()
+            .enumerate()
+            .map(|(idx, tpl)| {
+                let tpl_id = tpl.id.clone();
+                let is_selected = self.studio.selected_template_id.as_deref()
+                    == Some(tpl.id.as_str())
+                    || (self.studio.selected_template_id.is_none()
+                        && self.studio.draft.id == tpl.id);
+                let src_color = match tpl.source {
+                    MetaWidgetSource::Builtin => ACCENT,
+                    MetaWidgetSource::Lua => PURPLE,
+                    MetaWidgetSource::User => SUCCESS,
+                };
+
+                div()
+                    .id(("studio-lib-item", idx))
+                    .w_full()
+                    .p_2()
+                    .rounded_lg()
+                    .bg(if is_selected {
+                        rgba(0x38bd_f81e)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.studio_select_template(&tpl_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(tpl.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(src_color))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(src_color))
+                                    .child(tpl.source.badge_label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_DIM))
+                            .child(tpl.id.clone())
+                            .child(format!(
+                                "{}×{} · {}n",
+                                tpl.default_col_span,
+                                tpl.default_row_span,
+                                tpl.nodes.len()
+                            )),
+                    )
+            })
+            .collect();
+
+        div()
+            .w(px(220.0))
+            .min_w(px(0.0))
+            .flex_shrink_1()
+            .h_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .overflow_hidden()
+            // Primitive Palette Card (with scrollable container + rail)
+            .child(
+                div()
+                    .h(px(196.0))
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Primitive Palette"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(ACCENT))
+                                    .child(target_hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("studio-palette-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.studio.palette_scroll)
+                                    .pr_0p5()
+                                    .pb_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(palette_rows),
+                            )
+                            .child(render_scrollbar_rail(
+                                "rail-palette",
+                                self.studio.palette_scroll.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+            // Meta-Widget Library Card (with scrollable container + rail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(160.0))
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Meta-Widget Library ({})",
+                                        self.studio.library.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                action_button("studio-btn-new", "+ New Custom", true).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.studio_new_custom(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                action_button("studio-btn-clone", "Clone Built-in", false)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.studio_clone_selected(cx);
+                                    })),
+                            )
+                            .when(can_delete, |el| {
+                                el.child(
+                                    div()
+                                        .id("studio-btn-delete-tpl")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(DANGER))
+                                        .bg(rgba(0xef44_4424))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(DANGER))
+                                        .hover(|s| s.bg(rgba(0xef44_4440)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.studio_delete_meta_widget(cx);
+                                        }))
+                                        .child("Delete"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("studio-library-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.studio.library_scroll)
+                                    .pr_0p5()
+                                    .pb_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(if library_rows.is_empty() {
+                                        vec![
+                                            div()
+                                                .id("studio-lib-empty")
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(rgb(BG_CARD))
+                                                .text_xs()
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Waiting for GET /api/v1/meta-widgets...")
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        library_rows
+                                            .into_iter()
+                                            .map(IntoElement::into_any_element)
+                                            .collect()
+                                    }),
+                            )
+                            .child(render_scrollbar_rail(
+                                "rail-library",
+                                self.studio.library_scroll.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_studio_center_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let draft = &self.studio.draft;
+        let node_count = draft.nodes.len();
+        let near_limit = node_count >= 20;
+
+        let span_pills: Vec<_> = SPAN_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(idx, &(cs, rs))| {
+                let active = draft.default_col_span == cs && draft.default_row_span == rs;
+                div()
+                    .id(("studio-span-pill", idx))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if active {
+                        rgb(ACCENT_STRONG)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.studio_set_span(cs, rs, cx);
+                    }))
+                    .child(format!("{cs}×{rs}"))
+            })
+            .collect();
+
+        let name_pills: Vec<_> = TEMPLATE_NAME_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(idx, &(label, slug))| {
+                let active = draft.name == label;
+                div()
+                    .id(("studio-name-preset", idx))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .bg(if active {
+                        rgba(0x38bd_f824)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.studio_apply_name_preset(label, slug, cx);
+                    }))
+                    .child(label)
+            })
+            .collect();
+
+        // Compute scaled Live Flexbox Preview box proportional to (col_span, row_span)
+        // Logical cell on 1024×600 (5×4 grid) ≈ 194×132 px.
+        let logical_w = f32::from(draft.default_col_span.max(1)) * 194.0;
+        let logical_h = f32::from(draft.default_row_span.max(1)) * 132.0;
+        let max_preview_w = 340.0f32;
+        let max_preview_h = 162.0f32;
+        let preview_scale = (max_preview_w / logical_w)
+            .min(max_preview_h / logical_h)
+            .clamp(0.35, 1.0);
+        let preview_w = (logical_w * preview_scale).max(88.0);
+        let preview_h = (logical_h * preview_scale).max(64.0);
+        let surface_background = draft.bg_rgb.unwrap_or(0x000F_172A) & MAX_RGB_COLOR;
+        let default_foreground = draft.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
+
+        let preview_tree = render_composite_tree_interactive(
+            &draft.nodes,
+            preview_scale,
+            default_foreground,
+            self.studio.selected_node_idx,
+            |idx, view: &mut Self, cx| view.studio_select_node(idx, cx),
+            cx,
+        );
+
+        // Build indented scrollable Node Tree rows (all up to 24 nodes cleanly scrollable)
+        let depths = compute_node_depths(&draft.nodes);
+        let tree_rows: Vec<_> = draft
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, node)| {
+                let is_selected = idx == self.studio.selected_node_idx;
+                let depth = depths[idx];
+                let kind_color = studio_node_kind_color(node.kind);
+                let has_action = node
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| draft.default_actions.contains_key(id));
+                let summary = format_node_tree_summary(node);
+
+                div()
+                    .id(("studio-tree-row", idx))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if is_selected {
+                        rgba(0x38bd_f822)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.studio_select_node(idx, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .pl(px(depth as f32 * 14.0))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child(format!("#{idx}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(kind_color))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(kind_color))
+                                    .child(node.kind.short_tag()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_selected {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_MUTED)
+                                    })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(summary),
+                            )
+                            .when(has_action, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgba(0x22c5_5e24))
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(SUCCESS))
+                                        .child("ACT"),
+                                )
+                            }),
+                    )
+                    .child(if idx == 0 {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(rgb(TEXT_DIM))
+                            .child("ROOT")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("studio-node-up", idx))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .hover(|s| {
+                                        s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.studio_move_node(idx, false, cx);
+                                    }))
+                                    .child("↑"),
+                            )
+                            .child(
+                                div()
+                                    .id(("studio-node-down", idx))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .hover(|s| {
+                                        s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.studio_move_node(idx, true, cx);
+                                    }))
+                                    .child("↓"),
+                            )
+                            .child(
+                                div()
+                                    .id(("studio-node-del", idx))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0xef44_441c))
+                                    .border_1()
+                                    .border_color(rgb(DANGER))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(DANGER))
+                                    .hover(|s| s.bg(rgba(0xef44_443a)))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.studio_delete_node(idx, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                            .into_any_element()
+                    })
+            })
+            .collect();
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .overflow_hidden()
+            // Top Studio Toolbar Card
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(draft.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_SUBTLE))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child(draft.id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(if near_limit {
+                                                rgba(0xf59e_0b24)
+                                            } else {
+                                                rgba(0x38bd_f820)
+                                            })
+                                            .border_1()
+                                            .border_color(if near_limit {
+                                                rgb(WARN)
+                                            } else {
+                                                rgb(ACCENT)
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if near_limit {
+                                                rgb(WARN)
+                                            } else {
+                                                rgb(ACCENT)
+                                            })
+                                            .child(format!(
+                                                "{node_count} / {MAX_NODES_PER_COMPOSITE}"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        action_button("studio-btn-save", "Save Meta-Widget", true)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.studio_save_meta_widget(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        action_button(
+                                            "studio-btn-add-deck",
+                                            "Add to Active Deck",
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.studio_add_to_active_deck(cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Span:"),
+                                    )
+                                    .children(span_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(name_pills),
+                            ),
+                    ),
+            )
+            // Live Scaled Flexbox Preview Card
+            .child(
+                div()
+                    .h(px(214.0))
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Live Scaled Flexbox Preview"),
+                            )
+                            .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
+                                format!(
+                                    "{}×{} cells · click any sub-node to select",
+                                    draft.default_col_span, draft.default_row_span
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .rounded_lg()
+                            .bg(rgb(BG_SUBTLE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(preview_w))
+                                    .h(px(preview_h))
+                                    .rounded_lg()
+                                    .bg(rgb(surface_background))
+                                    .border_2()
+                                    .border_color(rgb(BORDER_STRONG))
+                                    .overflow_hidden()
+                                    .child(preview_tree),
+                            ),
+                    ),
+            )
+            // Scrollable Node Tree Card (ZERO clipped rows!)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(160.0))
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Node Tree ({node_count} / {MAX_NODES_PER_COMPOSITE})"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("Click to select · ↑/↓ move · × delete subtree"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("studio-node-tree")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.studio.node_tree_scroll)
+                                    .pr_0p5()
+                                    .pb_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .children(tree_rows),
+                            )
+                            .child(render_scrollbar_rail(
+                                "rail-node-tree",
+                                self.studio.node_tree_scroll.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_studio_right_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let draft = &self.studio.draft;
+        let sel_idx = self.studio.selected_node_idx;
+        let sel_node = draft.nodes.get(sel_idx);
+        let depths = compute_node_depths(&draft.nodes);
+        let sel_depth = depths.get(sel_idx).copied().unwrap_or(0);
+
+        let inspector_content = if let Some(node) = sel_node {
+            let bound_action = node
+                .id
+                .as_deref()
+                .and_then(|id| draft.default_actions.get(id));
+            let action_summary = summarize_action(bound_action);
+            let label_presets = label_id_presets_for_kind(node.kind);
+            let is_container = node.kind.is_container();
+            let supports_font = matches!(
+                node.kind,
+                CompositeNodeKind::Button | CompositeNodeKind::Label
+            );
+            let supports_value = matches!(
+                node.kind,
+                CompositeNodeKind::Slider | CompositeNodeKind::Bar
+            );
+            let is_slider = node.kind == CompositeNodeKind::Slider;
+
+            // Grow pills (`Auto` + `0..=4`)
+            let grow_pills: Vec<_> = GROW_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| {
+                    let active = node.grow == Some(g);
+                    div()
+                        .id(("studio-grow", i))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_grow(Some(g), cx);
+                        }))
+                        .child(g.to_string())
+                })
+                .collect();
+
+            // Font size pills (`14`, `16`, `20`, `24`, `32`)
+            let font_pills: Vec<_> = FONT_SIZE_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &fs)| {
+                    let active = node.font_size == Some(fs);
+                    div()
+                        .id(("studio-fs", i))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_font_size(fs, cx);
+                        }))
+                        .child(format!("{fs}px"))
+                })
+                .collect();
+
+            // Container spacing pills (gap_px & pad_px)
+            let gap_pills: Vec<_> = SPACING_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let active = node.gap_px == Some(v);
+                    div()
+                        .id(("studio-gap", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_gap(Some(v), cx);
+                        }))
+                        .child(v.to_string())
+                })
+                .collect();
+
+            let pad_pills: Vec<_> = SPACING_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let active = node.pad_px == Some(v);
+                    div()
+                        .id(("studio-pad", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_pad(Some(v), cx);
+                        }))
+                        .child(v.to_string())
+                })
+                .collect();
+
+            // Fixed w_px / h_px quick pills
+            let w_pills: Vec<_> = SIZE_PX_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &opt)| {
+                    let active = node.w_px == opt;
+                    let lbl = opt.map_or_else(|| "Auto".to_owned(), |v| format!("{v}"));
+                    div()
+                        .id(("studio-wpx", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_w_px(opt, cx);
+                        }))
+                        .child(lbl)
+                })
+                .collect();
+
+            let h_pills: Vec<_> = SIZE_PX_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &opt)| {
+                    let active = node.h_px == opt;
+                    let lbl = opt.map_or_else(|| "Auto".to_owned(), |v| format!("{v}"));
+                    div()
+                        .id(("studio-hpx", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .bg(if active {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_h_px(opt, cx);
+                        }))
+                        .child(lbl)
+                })
+                .collect();
+
+            // Dark-studio BG swatches
+            let bg_swatches: Vec<_> = STUDIO_BG_SWATCHES
+                .iter()
+                .enumerate()
+                .map(|(i, &(name, color))| {
+                    let active = node.bg_rgb == Some(color);
+                    div()
+                        .id(("studio-bg-sw", i))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .bg(rgb(BG_CARD))
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_bg(Some(color), cx);
+                        }))
+                        .child(div().size(px(10.0)).rounded_sm().bg(rgb(color)))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(name),
+                        )
+                })
+                .collect();
+
+            // Dark-studio FG swatches
+            let fg_swatches: Vec<_> = STUDIO_FG_SWATCHES
+                .iter()
+                .enumerate()
+                .map(|(i, &(name, color))| {
+                    let active = node.fg_rgb == Some(color);
+                    div()
+                        .id(("studio-fg-sw", i))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .bg(rgb(BG_CARD))
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_set_node_fg(Some(color), cx);
+                        }))
+                        .child(div().size(px(10.0)).rounded_sm().bg(rgb(color)))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(name),
+                        )
+                })
+                .collect();
+
+            // Label / ID preset chips
+            let label_id_chips: Vec<_> = label_presets
+                .iter()
+                .enumerate()
+                .map(|(i, &(text_lbl, id_slug))| {
+                    let active = node.id.as_deref() == Some(id_slug)
+                        || node.text.as_deref() == Some(text_lbl);
+                    let set_text = matches!(
+                        node.kind,
+                        CompositeNodeKind::Button | CompositeNodeKind::Label
+                    );
+                    div()
+                        .id(("studio-lbl-preset", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .bg(if active {
+                            rgba(0x38bd_f824)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_apply_node_label_id(
+                                if set_text {
+                                    Some(text_lbl.to_owned())
+                                } else {
+                                    None
+                                },
+                                Some(id_slug.to_owned()),
+                                cx,
+                            );
+                        }))
+                        .child(text_lbl)
+                })
+                .collect();
+
+            // Quick Action Binding Presets
+            let action_pills: Vec<_> = ActionPreset::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, &preset)| {
+                    let is_clear = preset == ActionPreset::Clear;
+                    let is_active = preset
+                        .to_action_json()
+                        .is_some_and(|expected| bound_action == Some(&expected));
+                    div()
+                        .id(("studio-act-preset", i))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(if is_active {
+                            rgba(0x22c5_5e28)
+                        } else if is_clear {
+                            rgba(0xef44_4418)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if is_active {
+                            rgb(SUCCESS)
+                        } else if is_clear {
+                            rgb(DANGER)
+                        } else {
+                            rgb(BORDER)
+                        })
+                        .text_color(if is_active {
+                            rgb(SUCCESS)
+                        } else if is_clear {
+                            rgb(DANGER)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.studio_bind_action_preset(preset, cx);
+                        }))
+                        .child(preset.label())
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                // Node Metadata Box
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(rgb(BG_CARD))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(kv_row(
+                            "Node",
+                            format!(
+                                "#{sel_idx} {} (depth {sel_depth})",
+                                node.kind.display_name()
+                            ),
+                        ))
+                        .child(kv_row(
+                            "Sub-ID",
+                            node.id.clone().unwrap_or_else(|| "—".to_owned()),
+                        ))
+                        .when(supports_font, |el| {
+                            el.child(kv_row(
+                                "Text",
+                                node.text.clone().unwrap_or_else(|| "—".to_owned()),
+                            ))
+                        })
+                        .when_some(node.value, |el, val| {
+                            el.child(kv_row(
+                                "Value",
+                                format!(
+                                    "{val} ({}..{})",
+                                    node.min_value.unwrap_or(0),
+                                    node.max_value.unwrap_or(1000)
+                                ),
+                            ))
+                        }),
+                )
+                // Label / ID Preset Templates
+                .when(!label_id_chips.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Preset Label / ID:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("studio-clear-id")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_SUBTLE))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .cursor_pointer()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .hover(|s| s.border_color(rgb(ACCENT)))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.studio_apply_node_label_id(
+                                                    None,
+                                                    Some(String::new()),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Clear ID"),
+                                    ),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(label_id_chips)),
+                    )
+                })
+                // Flex Grow Control (`0..=4` + step buttons)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_DIM))
+                                .child("Flex Grow (0..4):"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(action_button("studio-grow-dec", "-", false).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.studio_step_node_grow(-1, cx);
+                                    }),
+                                ))
+                                .children(grow_pills)
+                                .child(action_button("studio-grow-inc", "+", false).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.studio_step_node_grow(1, cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .id("studio-grow-none")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if node.grow.is_none() {
+                                            rgba(0x38bd_f824)
+                                        } else {
+                                            rgb(BG_CARD)
+                                        })
+                                        .border_color(if node.grow.is_none() {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(BORDER)
+                                        })
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.studio_set_node_grow(None, cx);
+                                        }))
+                                        .child("None"),
+                                ),
+                        ),
+                )
+                // Font Size (`14/16/20/24/32`)
+                .when(supports_font, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("Font Size:"),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(font_pills)),
+                    )
+                })
+                // Vertical Toggle + Value Stepper for Sliders / Bars
+                .when(is_slider || supports_value, |el| {
+                    let is_vert = node.vertical.unwrap_or(false);
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .when(is_slider, |row| {
+                                row.child(
+                                    div()
+                                        .id("studio-toggle-vertical")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(if is_vert {
+                                            rgb(ACCENT_STRONG)
+                                        } else {
+                                            rgb(BG_CARD)
+                                        })
+                                        .border_color(if is_vert {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(BORDER)
+                                        })
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.studio_toggle_node_vertical(cx);
+                                        }))
+                                        .child(if is_vert {
+                                            "Vertical: ON"
+                                        } else {
+                                            "Vertical: OFF"
+                                        }),
+                                )
+                            })
+                            .when(supports_value, |row| {
+                                row.child(action_button("studio-val-dec", "-10%", false).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.studio_step_node_value(-10, cx);
+                                    }),
+                                ))
+                                .child(
+                                    action_button("studio-val-inc", "+10%", false).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.studio_step_node_value(10, cx);
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                })
+                // Container gap_px / pad_px controls
+                .when(is_container, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Gap:"),
+                                    )
+                                    .children(gap_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Pad:"),
+                                    )
+                                    .children(pad_pills),
+                            ),
+                    )
+                })
+                // Explicit Width / Height quick pills
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("w_px:"),
+                                )
+                                .children(w_pills),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("h_px:"),
+                                )
+                                .children(h_pills),
+                        ),
+                )
+                // Dark-Studio bg_rgb Swatches
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
+                                    format!(
+                                            "bg_rgb: {}",
+                                            node.bg_rgb.map_or_else(
+                                                || "None".to_owned(),
+                                                format_rgb_hex
+                                            )
+                                        ),
+                                ))
+                                .child(
+                                    div()
+                                        .id("studio-bg-clear")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_SUBTLE))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .hover(|s| s.border_color(rgb(ACCENT)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.studio_set_node_bg(None, cx);
+                                        }))
+                                        .child("Clear"),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(bg_swatches)),
+                )
+                // Dark-Studio fg_rgb Swatches
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
+                                    format!(
+                                            "fg_rgb: {}",
+                                            node.fg_rgb.map_or_else(
+                                                || "None".to_owned(),
+                                                format_rgb_hex
+                                            )
+                                        ),
+                                ))
+                                .child(
+                                    div()
+                                        .id("studio-fg-clear")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_SUBTLE))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .hover(|s| s.border_color(rgb(ACCENT)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.studio_set_node_fg(None, cx);
+                                        }))
+                                        .child("Clear"),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(fg_swatches)),
+                )
+                // Quick Action Binding Presets
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(rgb(BG_SUBTLE))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child("Action Binding"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(if bound_action.is_some() {
+                                            rgb(SUCCESS)
+                                        } else {
+                                            rgb(TEXT_DIM)
+                                        })
+                                        .child(action_summary),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(action_pills)),
+                )
+        } else {
+            div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                "Select any primitive in the Live Preview or Node Tree to inspect and edit it.",
+            )
+        };
+
+        // Live Generated Lua 5.4 Preview (updates on every single click!)
+        let lua_source = generate_lua_preview(draft);
+        let lua_lines: Vec<_> = lua_source
+            .lines()
+            .enumerate()
+            .map(|(line_idx, line)| {
+                let is_comment = line.trim_start().starts_with("--");
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .text_size(px(10.5))
+                    .font_family("Consolas")
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(TEXT_DIM))
+                            .child(format!("{:>2}", line_idx + 1)),
+                    )
+                    .child(
+                        div()
+                            .text_color(if is_comment {
+                                rgb(TEXT_DIM)
+                            } else {
+                                rgb(ACCENT)
+                            })
+                            .whitespace_nowrap()
+                            .child(line.to_owned()),
+                    )
+            })
+            .collect();
+        let lua_line_count = lua_lines.len();
+
+        div()
+            .w(px(300.0))
+            .min_w(px(0.0))
+            .flex_shrink_1()
+            .h_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .overflow_hidden()
+            // Scrollable Primitive Inspector Card (ZERO clipped rows!)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(220.0))
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Primitive Inspector"),
+                            )
+                            .when_some(sel_node, |el, n| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(0x38bd_f820))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(format!("#{sel_idx} {}", n.kind.short_tag())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("studio-inspector-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.studio.inspector_scroll)
+                                    .pr_1()
+                                    .pb_3()
+                                    .child(inspector_content),
+                            )
+                            .child(render_scrollbar_rail(
+                                "rail-inspector",
+                                self.studio.inspector_scroll.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+            // Scrollable Generated Lua 5.4 Code Card (ZERO clipped rows!)
+            .child(
+                div()
+                    .h(px(220.0))
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Generated Lua 5.4"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0xa855_f722))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(PURPLE))
+                                    .child(format!("{lua_line_count} lines · live")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .rounded_lg()
+                            .bg(rgb(BG_SUBTLE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .p_2()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("studio-lua-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_scroll()
+                                    .track_scroll(&self.studio.lua_scroll)
+                                    .pr_1()
+                                    .pb_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .children(lua_lines),
+                            )
+                            .child(render_scrollbar_rail(
+                                "rail-lua",
+                                self.studio.lua_scroll.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+    }
 }
 
 impl Render for ControlConsole {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("cyd-gpui-root")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(BG_APP))
-            .text_color(rgb(TEXT_PRIMARY))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3p5()
-            .child(self.render_header(cx))
-            .children(self.render_banner())
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3p5()
-                    .child(self.render_deck_preview(cx))
-                    .child(self.render_inspector_and_pairing(cx)),
-            )
-            .child(self.render_devices_strip(cx))
+        match self.active_page {
+            ActivePage::DeckConsole => div()
+                .id("cyd-gpui-root")
+                .size_full()
+                .overflow_y_scroll()
+                .bg(rgb(BG_APP))
+                .text_color(rgb(TEXT_PRIMARY))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .child(self.render_header(cx))
+                .children(self.render_banner())
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3p5()
+                        .child(self.render_deck_preview(cx))
+                        .child(self.render_inspector_and_pairing(cx)),
+                )
+                .child(self.render_devices_strip(cx))
+                .into_any_element(),
+            ActivePage::MetaWidgetStudio => div()
+                .id("cyd-gpui-studio-root")
+                .size_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .bg(rgb(BG_APP))
+                .text_color(rgb(TEXT_PRIMARY))
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(self.render_header(cx))
+                .children(self.render_banner())
+                .child(self.render_studio_page(cx))
+                .into_any_element(),
+        }
     }
 }
 
@@ -1716,6 +4325,7 @@ fn fetch_poll_snapshot(client: &HubClient) -> PollSnapshot {
             targets: None,
             scene: None,
             pairing: None,
+            meta_widgets: None,
         };
     }
 
@@ -1723,6 +4333,7 @@ fn fetch_poll_snapshot(client: &HubClient) -> PollSnapshot {
     let targets = client.targets().ok().map(|r| (r.active_target, r.targets));
     let scene = client.get_scene().ok();
     let pairing = client.hub_pairing().ok();
+    let meta_widgets = client.list_meta_widgets().ok().map(|r| r.templates);
 
     PollSnapshot {
         health,
@@ -1730,6 +4341,41 @@ fn fetch_poll_snapshot(client: &HubClient) -> PollSnapshot {
         targets,
         scene,
         pairing,
+        meta_widgets,
+    }
+}
+
+const fn studio_node_kind_color(kind: CompositeNodeKind) -> u32 {
+    match kind {
+        CompositeNodeKind::Row | CompositeNodeKind::Col => PURPLE,
+        CompositeNodeKind::Button => ACCENT,
+        CompositeNodeKind::Slider | CompositeNodeKind::Bar => SUCCESS,
+        CompositeNodeKind::Label => TEXT_PRIMARY,
+        CompositeNodeKind::Image => WARN,
+        CompositeNodeKind::Spacer => TEXT_DIM,
+    }
+}
+
+fn format_node_tree_summary(node: &crate::hub_client::CompositeNode) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ref id) = node.id {
+        parts.push(id.clone());
+    }
+    if let Some(ref text) = node.text {
+        parts.push(format!("\"{text}\""));
+    }
+    if let Some(grow) = node.grow
+        && grow > 0
+    {
+        parts.push(format!("grow:{grow}"));
+    }
+    if node.vertical == Some(true) {
+        parts.push("vert".to_owned());
+    }
+    if parts.is_empty() {
+        node.kind.display_name().to_owned()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -1817,6 +4463,7 @@ fn render_widget_tile(
     let fg_color = widget.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
     let fill_ratio = compute_value_ratio(widget);
 
+    let is_composite = widget.kind == WidgetKind::Composite;
     let mut tile = div()
         .id(("deck-widget", idx))
         .absolute()
@@ -1824,7 +4471,7 @@ fn render_widget_tile(
         .top(px(y))
         .w(px(w))
         .h(px(h))
-        .p_2()
+        .when(!is_composite, gpui::Styled::p_2)
         .rounded_lg()
         .bg(rgb(bg_color))
         .border_2()
@@ -2000,6 +4647,14 @@ fn render_widget_tile(
                     )
                 });
         }
+        WidgetKind::Composite => {
+            let scale = DECK_CANVAS_W / 1024.0;
+            tile = tile.child(render_composite_tree_readonly(
+                &widget.nodes,
+                scale,
+                fg_color,
+            ));
+        }
     }
 
     tile
@@ -2068,7 +4723,7 @@ pub fn apply_color_preset(widget: &mut WidgetDef, preset_rgb: u32) {
     let masked = preset_rgb & MAX_RGB_COLOR;
     match widget.kind {
         WidgetKind::Slider | WidgetKind::Gauge => widget.fg_rgb = Some(masked),
-        WidgetKind::Button | WidgetKind::Clock | WidgetKind::MediaCard => {
+        WidgetKind::Button | WidgetKind::Clock | WidgetKind::MediaCard | WidgetKind::Composite => {
             widget.bg_rgb = Some(masked);
         }
     }
@@ -2199,6 +4854,8 @@ mod tests {
             value: Some(950),
             long_press_ms: None,
             img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
         };
 
         assert!(step_widget_value(&mut slider, 10));
@@ -2250,6 +4907,8 @@ mod tests {
             value: None,
             long_press_ms: None,
             img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
         };
         apply_color_preset(&mut button, 0xFF7C_3AED);
         assert_eq!(button.bg_rgb, Some(0x007C_3AED));
@@ -2279,6 +4938,8 @@ mod tests {
             value: Some(0),
             long_press_ms: None,
             img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
         };
 
         let ratio = compute_value_ratio(&extreme);

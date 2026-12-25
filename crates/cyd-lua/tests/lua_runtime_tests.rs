@@ -1938,3 +1938,293 @@ async fn adversarial_empty_rep_backtracking_hook_reset_and_table_oom_regressions
 
     sup.shutdown().await;
 }
+
+#[tokio::test]
+async fn define_widget_ui_builders_produce_valid_flat_preorder_templates() {
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        deck:define_widget("custom_mixer", {
+            name = "Custom Mixer",
+            description = "Compact 2-channel strip",
+            col_span = 2,
+            row_span = 1,
+            bg_rgb = 0x0F172A,
+            fg_rgb = 0xF8FAFC,
+        }, function(props)
+            return ui.col({ gap_px = 6, pad_px = 8 }, {
+                ui.row({ gap_px = 4 }, {
+                    ui.label({ id = "mix_lbl", text = "MIX", font_size = 14, fg_rgb = 0x94A3B8, grow = 1 }),
+                    ui.bar({ id = "mix_bar", value = 500, min_value = 0, max_value = 1000, w_px = 80, h_px = 10 }),
+                }),
+                ui.row({ gap_px = 6 }, {
+                    ui.button({ id = "mix_btn", text = "Reset", grow = 1, bg_rgb = 0x2563EB }),
+                    ui.slider({ id = "mix_slider", vertical = false, value = 500, min_value = 0, max_value = 1000, grow = 2 }),
+                    ui.image({ id = "mix_icon", w_px = 32, h_px = 32, img_hash16 = "0123456789abcdef0123456789abcdef" }),
+                    ui.spacer({ grow = 1 }),
+                }),
+            })
+        end)
+
+        -- Also verify 2-arg shorthand without meta_opts
+        deck:define_widget("tiny_badge", function()
+            return ui.label({ id = "badge_txt", text = "OK", font_size = 20 })
+        end)
+    "#;
+
+    let report = sup
+        .load_or_reload_script("mixer_test", script)
+        .await
+        .expect("load valid widget templates");
+
+    assert_eq!(report.widget_templates.len(), 2);
+
+    let mixer = &report.widget_templates[0];
+    assert_eq!(mixer.id, "custom_mixer");
+    assert_eq!(mixer.name, "Custom Mixer");
+    assert_eq!(mixer.description, "Compact 2-channel strip");
+    assert_eq!(mixer.col_span, 2);
+    assert_eq!(mixer.row_span, 1);
+    assert_eq!(mixer.bg_rgb, Some(0x000F_172A));
+    assert_eq!(mixer.fg_rgb, Some(0x00F8_FAFC));
+    // Multi-template scripts leave `lua_code = None` so Hub generates crisp per-template code.
+    assert_eq!(mixer.lua_code, None);
+    assert_eq!(mixer.nodes.len(), 9);
+    assert_eq!(mixer.nodes[0].kind, cyd_lua::LuaNodeKind::Col);
+    assert_eq!(mixer.nodes[0].parent_idx, None);
+    assert_eq!(mixer.nodes[1].kind, cyd_lua::LuaNodeKind::Row);
+    assert_eq!(mixer.nodes[1].parent_idx, Some(0));
+    assert_eq!(mixer.nodes[2].id.as_deref(), Some("mix_lbl"));
+    assert_eq!(mixer.nodes[2].parent_idx, Some(1));
+    assert_eq!(mixer.nodes[3].id.as_deref(), Some("mix_bar"));
+    assert_eq!(mixer.nodes[3].parent_idx, Some(1));
+    assert_eq!(mixer.nodes[4].kind, cyd_lua::LuaNodeKind::Row);
+    assert_eq!(mixer.nodes[4].parent_idx, Some(0));
+    assert_eq!(mixer.nodes[5].id.as_deref(), Some("mix_btn"));
+    assert_eq!(mixer.nodes[5].parent_idx, Some(4));
+    assert_eq!(mixer.nodes[6].id.as_deref(), Some("mix_slider"));
+    assert_eq!(mixer.nodes[6].vertical, Some(false));
+    assert_eq!(mixer.nodes[7].id.as_deref(), Some("mix_icon"));
+    assert_eq!(
+        mixer.nodes[7].img_hash16.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(mixer.nodes[8].kind, cyd_lua::LuaNodeKind::Spacer);
+
+    let badge = &report.widget_templates[1];
+    assert_eq!(badge.id, "tiny_badge");
+    assert_eq!(badge.name, "tiny_badge");
+    assert_eq!(badge.col_span, 1);
+    assert_eq!(badge.row_span, 1);
+    assert_eq!(badge.nodes.len(), 1);
+    assert_eq!(badge.nodes[0].id.as_deref(), Some("badge_txt"));
+    assert_eq!(badge.lua_code, None);
+
+    // Single-template script <= 16 KiB retains its exact Lua source in `lua_code`.
+    let single_script = r#"
+        deck:define_widget("solo_badge", function()
+            return ui.label({ id = "solo_txt", text = "SOLO" })
+        end)
+    "#;
+    let solo_report = sup
+        .load_or_reload_script("solo_test", single_script)
+        .await
+        .expect("load solo widget");
+    assert_eq!(solo_report.widget_templates.len(), 1);
+    assert_eq!(
+        solo_report.widget_templates[0].lua_code.as_deref(),
+        Some(single_script)
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn define_widget_ui_sandbox_rejects_excess_nodes_depth_dag_metatables_and_infinite_loops() {
+    let bridge = MockLuaHostBridge::new();
+    let cfg = LuaRuntimeConfig {
+        sandbox: cyd_lua::SandboxConfig {
+            max_sync_duration: Duration::from_millis(40),
+            max_sync_instructions: 100_000,
+            max_total_instructions: 200_000,
+            ..cyd_lua::SandboxConfig::default()
+        },
+        ..LuaRuntimeConfig::default()
+    };
+    let sup = LuaSupervisor::spawn(cfg, Arc::clone(&bridge) as Arc<dyn LuaHostBridge>)
+        .expect("spawn supervisor");
+
+    // 1. > 24 nodes rejected
+    let too_many_nodes = r#"
+        deck:define_widget("too_many", function()
+            local kids = {}
+            for i = 1, 24 do
+                kids[i] = ui.label({ text = tostring(i) })
+            end
+            return ui.col({}, kids)
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_nodes", too_many_nodes).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 2. Depth > 4 rejected (root=0 -> 1 -> 2 -> 3 -> 4 -> 5)
+    let too_deep = r#"
+        deck:define_widget("too_deep", function()
+            return ui.col({}, {
+                ui.row({}, {
+                    ui.col({}, {
+                        ui.row({}, {
+                            ui.col({}, {
+                                ui.label({ text = "depth5" })
+                            })
+                        })
+                    })
+                })
+            })
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_depth", too_deep).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 3. Exponential DAG blowup via node reuse rejected eagerly at <= 24 nodes
+    let dag_bomb = r#"
+        deck:define_widget("dag", function()
+            local n = ui.label({ text = "x" })
+            n = ui.row({}, { n, n, n })       -- 4 nodes
+            n = ui.col({}, { n, n, n })       -- 13 nodes
+            n = ui.row({}, { n, n })          -- 27 nodes > 24!
+            return n
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_dag", dag_bomb).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 4. Hostile metatable on opts rejected
+    let bad_mt = r#"
+        deck:define_widget("mt", function()
+            local opts = setmetatable({}, { __index = function() return "evil" end })
+            return ui.label(opts)
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_mt", bad_mt).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 5. Read-only `ui` global cannot be mutated
+    let mutate_ui = "ui.row = function() return nil end";
+    assert!(matches!(
+        sup.load_or_reload_script("s_ro", mutate_ui).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 6. Duplicate sub-node IDs within template rejected
+    let dup_ids = r#"
+        deck:define_widget("dup", function()
+            return ui.row({}, {
+                ui.button({ id = "same_id", text = "A" }),
+                ui.button({ id = "same_id", text = "B" }),
+            })
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_dup", dup_ids).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 7. Invalid font_size rejected
+    let bad_font = r#"
+        deck:define_widget("bad_font", function()
+            return ui.label({ text = "hi", font_size = 18 })
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_font", bad_font).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 8. Infinite loop inside builder_fn terminated cleanly by sticky budget
+    let start = Instant::now();
+    let inf_loop = r#"
+        deck:define_widget("loop", function()
+            while true do end
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_loop", inf_loop).await,
+        Err(LuaRuntimeError::BudgetExceeded { .. })
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "infinite loop in define_widget builder took too long"
+    );
+
+    // 9. Calling deck:define_widget OR ui.* at runtime (outside init) fails cleanly
+    let runtime_define = r#"
+        deck:on("btn_define", function(ctx)
+            deck:define_widget("late", function()
+                return ui.label({ text = "nope" })
+            end)
+        end)
+        deck:on("btn_ui", function(ctx)
+            return ui.label({ text = "nope" })
+        end)
+    "#;
+    sup.load_or_reload_script("s_late", runtime_define)
+        .await
+        .expect("load s_late");
+    for handler in ["btn_define", "btn_ui"] {
+        let out = sup
+            .invoke_widget_event(
+                "s_late",
+                handler,
+                InteractionMeta::new("deck-1", "pc", 1),
+                serde_json::Value::Null,
+            )
+            .await
+            .expect("invoke late");
+        assert_eq!(
+            out.error.as_ref().map(|e| e.code),
+            Some(LuaErrorCode::ScriptError),
+            "`{handler}` must fail outside staging"
+        );
+    }
+
+    // 10. Exceeding MAX_UI_NODES_CONSTRUCTED_PER_INIT (1024) during init is rejected cleanly
+    let spam_nodes = r#"
+        local keep = {}
+        for i = 1, 1025 do
+            keep[i] = ui.label({ text = "x" })
+        end
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_spam", spam_nodes).await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    // 11. Control characters (e.g. newline/CR) in define_widget `name` rejected at load time
+    let bad_name_ctrl = r#"
+        deck:define_widget("ctrl_name", { name = "Line1\nLine2" }, function()
+            return ui.label({ text = "ok" })
+        end)
+    "#;
+    assert!(matches!(
+        sup.load_or_reload_script("s_ctrl_name", bad_name_ctrl)
+            .await,
+        Err(LuaRuntimeError::InitError { .. })
+    ));
+
+    sup.shutdown().await;
+}

@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -17,17 +18,60 @@ namespace {
 constexpr const char* kTag = "cyd_ui";
 
 // Polished dark hardware palette (1024x600 DeskOS deck)
-constexpr uint32_t kColBgRoot       = 0x060B14u;
-constexpr uint32_t kColBgChrome     = 0x0B1220u;
-constexpr uint32_t kColBgCard       = 0x0F172Au;
-constexpr uint32_t kColBorderSubtle = 0x1E293Bu;
-constexpr uint32_t kColBorderAccent = 0x38BDF8u;
-constexpr uint32_t kColTextPrimary  = 0xF8FAFCu;
-constexpr uint32_t kColTextMuted    = 0x94A3B8u;
-constexpr uint32_t kColStatusWait   = 0xF59E0Bu;
-constexpr uint32_t kColStatusOk     = 0x10B981u;
-constexpr uint32_t kColTabActive    = 0x1D4ED8u;
-constexpr uint32_t kColTabInactive  = 0x1E293Bu;
+constexpr uint32_t kColBgRoot          = 0x060B14u;
+constexpr uint32_t kColBgChrome        = 0x0B1220u;
+constexpr uint32_t kColBgCard          = 0x0F172Au;
+constexpr uint32_t kColBorderSubtle    = 0x1E293Bu;
+constexpr uint32_t kColCompositeBorder = 0x29416Bu;
+constexpr uint32_t kColSubBtnBg        = 0x1E293Bu;
+constexpr uint32_t kColBorderAccent    = 0x38BDF8u;
+constexpr uint32_t kColTextPrimary     = 0xF8FAFCu;
+constexpr uint32_t kColTextMuted       = 0x94A3B8u;
+constexpr uint32_t kColStatusWait      = 0xF59E0Bu;
+constexpr uint32_t kColStatusOk        = 0x10B981u;
+constexpr uint32_t kColTabActive       = 0x1D4ED8u;
+constexpr uint32_t kColTabInactive     = 0x1E293Bu;
+
+const lv_font_t* font_for_size(uint8_t font_size) noexcept {
+    switch (font_size) {
+        case 14u: return &lv_font_montserrat_14;
+        case 20u: return &lv_font_montserrat_20;
+        case 24u: return &lv_font_montserrat_24;
+        case 32u: return &lv_font_montserrat_32;
+        case 16u:
+        default:  return &lv_font_montserrat_16;
+    }
+}
+
+void safe_widget_range(int32_t min_in, int32_t max_in, int32_t& out_min, int32_t& out_max) noexcept {
+    if (max_in > min_in) {
+        out_min = min_in;
+        out_max = max_in;
+    } else if (min_in < std::numeric_limits<int32_t>::max()) {
+        out_min = min_in;
+        out_max = min_in + 1;
+    } else {
+        out_min = std::numeric_limits<int32_t>::max() - 1;
+        out_max = std::numeric_limits<int32_t>::max();
+    }
+}
+
+bool is_obj_or_ancestor_disabled(const lv_obj_t* obj, const lv_obj_t* stop_at) noexcept {
+    for (const lv_obj_t* cur = obj; cur != nullptr && cur != stop_at; cur = lv_obj_get_parent(cur)) {
+        if (lv_obj_has_state(cur, LV_STATE_DISABLED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void set_label_text_if_changed(lv_obj_t* lbl, const char* txt) noexcept {
+    if (lbl == nullptr || txt == nullptr) return;
+    const char* cur = lv_label_get_text(lbl);
+    if (cur == nullptr || std::strcmp(cur, txt) != 0) {
+        lv_label_set_text(lbl, txt);
+    }
+}
 
 constexpr int32_t kChromeHeightPx   = 48;
 constexpr int32_t kGridPadPx        = 12;
@@ -160,7 +204,8 @@ void LvglSceneUi::deinit() noexcept {
     if (grid_panel_ != nullptr) {
         lv_obj_clean(grid_panel_);
     }
-    rendered_widget_count_ = 0;
+    rendered_widget_count_  = 0;
+    rendered_subnode_count_ = 0;
     if (drain_timer_ != nullptr) {
         lv_timer_delete(drain_timer_);
         drain_timer_ = nullptr;
@@ -725,6 +770,92 @@ void LvglSceneUi::widget_slider_cb(lv_event_t* e) {
     }
 }
 
+void LvglSceneUi::subnode_button_cb(lv_event_t* e) {
+    auto* ctx = static_cast<SubNodeEventCtx*>(lv_event_get_user_data(e));
+    if (ctx == nullptr || ctx->self == nullptr) return;
+    LvglSceneUi* self = ctx->self;
+    if (ctx->subnode_index >= self->rendered_subnode_count_) return;
+
+    RenderedSubNode& sn        = self->rendered_subnodes_[ctx->subnode_index];
+    if (sn.id.empty()) return;
+    const lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t* btn_obj          = lv_event_get_current_target_obj(e);
+    const bool is_disabled     = is_obj_or_ancestor_disabled(btn_obj, self->grid_panel_);
+
+    if (code == LV_EVENT_PRESSED) {
+        if (is_disabled) return;
+        self->record_touch_now();
+        sn.active_press = true;
+        self->enqueue_input(sn.id.view(), InputKind::Press);
+    } else if (code == LV_EVENT_LONG_PRESSED) {
+        if (is_disabled || !sn.active_press) return;
+        self->record_touch_now();
+        self->enqueue_input(sn.id.view(), InputKind::LongPress);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        self->record_touch_now();
+        if (sn.active_press) {
+            sn.active_press = false;
+            self->enqueue_input(sn.id.view(), InputKind::Release);
+        }
+    }
+}
+
+void LvglSceneUi::subnode_slider_cb(lv_event_t* e) {
+    auto* ctx = static_cast<SubNodeEventCtx*>(lv_event_get_user_data(e));
+    if (ctx == nullptr || ctx->self == nullptr) return;
+    LvglSceneUi* self = ctx->self;
+    if (ctx->subnode_index >= self->rendered_subnode_count_) return;
+
+    RenderedSubNode& sn = self->rendered_subnodes_[ctx->subnode_index];
+    if (sn.obj == nullptr || sn.id.empty()) return;
+
+    const lv_event_code_t code = lv_event_get_code(e);
+    const bool is_disabled     = is_obj_or_ancestor_disabled(sn.obj, self->grid_panel_);
+    const int32_t val          = lv_slider_get_value(sn.obj);
+
+    if (code == LV_EVENT_PRESSED) {
+        if (is_disabled) return;
+        self->record_touch_now();
+        sn.dragging          = true;
+        sn.user_moved_slider = false;
+        sn.deferred_slider_val.reset();
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        if (is_disabled) return;
+        self->record_touch_now();
+        sn.user_moved_slider = true;
+        sn.deferred_slider_val.reset();
+        const uint64_t t = now_ms();
+        if (t >= sn.last_emit_ms && (t - sn.last_emit_ms) >= kSliderThrottleMs) {
+            sn.last_emit_ms = t;
+            self->enqueue_input(sn.id.view(), InputKind::SliderMove, true, val);
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        self->record_touch_now();
+        if (sn.dragging) {
+            const bool moved     = sn.user_moved_slider;
+            sn.dragging          = false;
+            sn.user_moved_slider = false;
+            sn.last_emit_ms      = now_ms();
+            if (!moved && sn.deferred_slider_val.has_value()) {
+                const int32_t target_val = *sn.deferred_slider_val;
+                sn.deferred_slider_val.reset();
+                if (lv_slider_get_value(sn.obj) != target_val) {
+                    lv_slider_set_value(sn.obj, target_val, LV_ANIM_OFF);
+                }
+            } else {
+                sn.deferred_slider_val.reset();
+                self->enqueue_input(sn.id.view(), InputKind::SliderEnd, true, val);
+            }
+        } else if (sn.deferred_slider_val.has_value()) {
+            const int32_t target_val = *sn.deferred_slider_val;
+            sn.deferred_slider_val.reset();
+            if (lv_slider_get_value(sn.obj) != target_val) {
+                lv_slider_set_value(sn.obj, target_val, LV_ANIM_OFF);
+            }
+        }
+    }
+}
+
 void LvglSceneUi::emit_synthetic_releases_locked() noexcept {
     for (size_t i = 0; i < rendered_widget_count_; ++i) {
         RenderedWidget& rw = rendered_widgets_[i];
@@ -738,6 +869,20 @@ void LvglSceneUi::emit_synthetic_releases_locked() noexcept {
             rw.deferred_slider_val.reset();
             const int32_t val = (rw.control != nullptr) ? lv_slider_get_value(rw.control) : rw.min_val;
             enqueue_input(rw.id.view(), InputKind::SliderEnd, true, val);
+        }
+    }
+    for (size_t i = 0; i < rendered_subnode_count_; ++i) {
+        RenderedSubNode& sn = rendered_subnodes_[i];
+        if (sn.active_press) {
+            sn.active_press = false;
+            enqueue_input(sn.id.view(), InputKind::Release);
+        }
+        if (sn.dragging) {
+            sn.dragging          = false;
+            sn.user_moved_slider = false;
+            sn.deferred_slider_val.reset();
+            const int32_t val = (sn.obj != nullptr) ? lv_slider_get_value(sn.obj) : sn.min_val;
+            enqueue_input(sn.id.view(), InputKind::SliderEnd, true, val);
         }
     }
 }
@@ -755,19 +900,23 @@ void LvglSceneUi::flush_deferred_unpins_locked(TickType_t lock_wait) noexcept {
     }
 }
 
-void LvglSceneUi::unpin_widget_asset_locked(RenderedWidget& rw) noexcept {
+void LvglSceneUi::unpin_image_binding_locked(lv_obj_t* image_obj,
+                                             lv_image_dsc_t& image_dsc,
+                                             uint8_t& pinned_slot,
+                                             std::array<uint8_t, 16>& pinned_hash16,
+                                             bool& has_pinned_asset) noexcept {
     // Always detach the LVGL image source & drop cached descriptor BEFORE unpinning PSRAM bytes!
-    if (rw.image_obj != nullptr) {
-        lv_image_set_src(rw.image_obj, nullptr);
-        lv_image_cache_drop(&rw.image_dsc);
-        lv_obj_add_flag(rw.image_obj, LV_OBJ_FLAG_HIDDEN);
-    } else if (rw.has_pinned_asset) {
-        lv_image_cache_drop(&rw.image_dsc);
+    if (image_obj != nullptr) {
+        lv_image_set_src(image_obj, nullptr);
+        lv_image_cache_drop(&image_dsc);
+        lv_obj_add_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+    } else if (has_pinned_asset) {
+        lv_image_cache_drop(&image_dsc);
     }
-    rw.image_dsc = lv_image_dsc_t{};
+    image_dsc = lv_image_dsc_t{};
 
-    if (rw.has_pinned_asset &&
-        rw.pinned_slot != kInvalidAssetSlot &&
+    if (has_pinned_asset &&
+        pinned_slot != kInvalidAssetSlot &&
         asset_cache_ != nullptr &&
         asset_mutex_ != nullptr) {
         // Bounded wait prevents ever stalling Core 1; if busy, defer unpin to next 16ms tick.
@@ -776,28 +925,25 @@ void LvglSceneUi::unpin_widget_asset_locked(RenderedWidget& rw) noexcept {
                 (void)asset_cache_->unpin(deferred_unpins_[i]);
             }
             deferred_unpin_count_ = 0u;
-            (void)asset_cache_->unpin(rw.pinned_slot);
+            (void)asset_cache_->unpin(pinned_slot);
             xSemaphoreGive(asset_mutex_);
         } else if (deferred_unpin_count_ < deferred_unpins_.size()) {
-            deferred_unpins_[deferred_unpin_count_++] = rw.pinned_slot;
+            deferred_unpins_[deferred_unpin_count_++] = pinned_slot;
         }
     }
-    rw.pinned_slot      = kInvalidAssetSlot;
-    rw.has_pinned_asset = false;
-    rw.pinned_hash16.fill(0u);
+    pinned_slot      = kInvalidAssetSlot;
+    has_pinned_asset = false;
+    pinned_hash16.fill(0u);
 }
 
-void LvglSceneUi::unpin_all_rendered_assets_locked() noexcept {
-    for (size_t i = 0; i < rendered_widget_count_; ++i) {
-        unpin_widget_asset_locked(rendered_widgets_[i]);
-    }
-    flush_deferred_unpins_locked(pdMS_TO_TICKS(20));
-}
-
-void LvglSceneUi::sync_widget_image_locked(
-    RenderedWidget& rw,
+void LvglSceneUi::sync_image_binding_locked(
+    lv_obj_t* image_obj,
+    lv_image_dsc_t& image_dsc,
+    uint8_t& pinned_slot,
+    std::array<uint8_t, 16>& pinned_hash16,
+    bool& has_pinned_asset,
     const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
-    if (rw.image_obj == nullptr || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
+    if (image_obj == nullptr || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
         return;
     }
 
@@ -810,13 +956,14 @@ void LvglSceneUi::sync_widget_image_locked(
     };
 
     if (!target_hash.has_value() || is_all_zero_hash16(*target_hash)) {
-        unpin_widget_asset_locked(rw);
+        unpin_image_binding_locked(image_obj, image_dsc, pinned_slot, pinned_hash16, has_pinned_asset);
         return;
     }
 
     // Already pinned and bound to this exact hash16: idempotent (never double-pin!).
-    if (rw.has_pinned_asset &&
-        std::memcmp(rw.pinned_hash16.data(), target_hash->data(), 16u) == 0) {
+    if (has_pinned_asset &&
+        std::memcmp(pinned_hash16.data(), target_hash->data(), 16u) == 0) {
+        lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
@@ -847,25 +994,581 @@ void LvglSceneUi::sync_widget_image_locked(
     }
 
     // Detach & unpin the previous asset cleanly before switching to the new descriptor.
-    unpin_widget_asset_locked(rw);
+    unpin_image_binding_locked(image_obj, image_dsc, pinned_slot, pinned_hash16, has_pinned_asset);
 
-    rw.image_dsc                   = lv_image_dsc_t{};
-    rw.image_dsc.header.magic      = LV_IMAGE_HEADER_MAGIC;  // 0x19
-    rw.image_dsc.header.cf         = hdr.cf;                 // 0x12 RGB565 or 0x14 RGB565A8
-    rw.image_dsc.header.flags      = hdr.flags;
-    rw.image_dsc.header.w          = hdr.width;
-    rw.image_dsc.header.h          = hdr.height;
-    rw.image_dsc.header.stride     = hdr.stride;
-    rw.image_dsc.header.reserved_2 = 0u;
-    rw.image_dsc.data_size         = hdr.data_size;
-    rw.image_dsc.data              = pixel_data;
+    image_dsc                   = lv_image_dsc_t{};
+    image_dsc.header.magic      = LV_IMAGE_HEADER_MAGIC;  // 0x19
+    image_dsc.header.cf         = hdr.cf;                 // 0x12 RGB565 or 0x14 RGB565A8
+    image_dsc.header.flags      = hdr.flags;
+    image_dsc.header.w          = hdr.width;
+    image_dsc.header.h          = hdr.height;
+    image_dsc.header.stride     = hdr.stride;
+    image_dsc.header.reserved_2 = 0u;
+    image_dsc.data_size         = hdr.data_size;
+    image_dsc.data              = pixel_data;
 
-    rw.pinned_slot      = *new_slot;
-    rw.pinned_hash16    = *target_hash;
-    rw.has_pinned_asset = true;
+    pinned_slot      = *new_slot;
+    pinned_hash16    = *target_hash;
+    has_pinned_asset = true;
 
-    lv_image_set_src(rw.image_obj, &rw.image_dsc);
-    lv_obj_remove_flag(rw.image_obj, LV_OBJ_FLAG_HIDDEN);
+    lv_image_set_src(image_obj, &image_dsc);
+    lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+void LvglSceneUi::unpin_widget_asset_locked(RenderedWidget& rw) noexcept {
+    unpin_image_binding_locked(
+        rw.image_obj, rw.image_dsc, rw.pinned_slot, rw.pinned_hash16, rw.has_pinned_asset);
+}
+
+void LvglSceneUi::unpin_subnode_asset_locked(RenderedSubNode& sn) noexcept {
+    unpin_image_binding_locked(
+        sn.image_obj, sn.image_dsc, sn.pinned_slot, sn.pinned_hash16, sn.has_pinned_asset);
+}
+
+void LvglSceneUi::unpin_all_rendered_assets_locked() noexcept {
+    for (size_t i = 0; i < rendered_widget_count_; ++i) {
+        unpin_widget_asset_locked(rendered_widgets_[i]);
+    }
+    for (size_t i = 0; i < rendered_subnode_count_; ++i) {
+        unpin_subnode_asset_locked(rendered_subnodes_[i]);
+    }
+    flush_deferred_unpins_locked(pdMS_TO_TICKS(20));
+}
+
+void LvglSceneUi::sync_widget_image_locked(
+    RenderedWidget& rw,
+    const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
+    sync_image_binding_locked(rw.image_obj, rw.image_dsc, rw.pinned_slot, rw.pinned_hash16,
+                              rw.has_pinned_asset, target_hash);
+}
+
+void LvglSceneUi::sync_subnode_image_locked(
+    RenderedSubNode& sn,
+    const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
+    sync_image_binding_locked(sn.image_obj, sn.image_dsc, sn.pinned_slot, sn.pinned_hash16,
+                              sn.has_pinned_asset, target_hash);
+}
+
+void LvglSceneUi::apply_subnode_enabled_locked(RenderedSubNode& sn, bool enabled) noexcept {
+    if (sn.obj == nullptr) return;
+    if (sn.kind == WireNodeKind::Button) {
+        if (enabled) {
+            lv_obj_remove_state(sn.obj, LV_STATE_DISABLED);
+            lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_CLICKABLE);
+        } else {
+            lv_obj_add_state(sn.obj, LV_STATE_DISABLED);
+            lv_obj_remove_flag(sn.obj, LV_OBJ_FLAG_CLICKABLE);
+            if (sn.active_press) {
+                sn.active_press = false;
+                enqueue_input(sn.id.view(), InputKind::Release);
+            }
+        }
+    } else if (sn.kind == WireNodeKind::Slider) {
+        if (enabled) {
+            lv_obj_remove_state(sn.obj, LV_STATE_DISABLED);
+            lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_CLICKABLE);
+        } else {
+            lv_obj_add_state(sn.obj, LV_STATE_DISABLED);
+            lv_obj_remove_flag(sn.obj, LV_OBJ_FLAG_CLICKABLE);
+            if (sn.dragging) {
+                sn.dragging          = false;
+                sn.user_moved_slider = false;
+                sn.deferred_slider_val.reset();
+                enqueue_input(sn.id.view(), InputKind::SliderEnd, true, lv_slider_get_value(sn.obj));
+            }
+        }
+    } else {
+        if (enabled) {
+            lv_obj_remove_state(sn.obj, LV_STATE_DISABLED);
+        } else {
+            lv_obj_add_state(sn.obj, LV_STATE_DISABLED);
+        }
+    }
+}
+
+void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
+                                                const WireWidget& w,
+                                                uint8_t widget_index,
+                                                lv_obj_t* card) noexcept {
+    lv_obj_set_style_border_width(card, w.active ? 2 : 1, 0);
+    lv_obj_set_style_border_color(
+        card,
+        lv_color_hex(w.active ? kColBorderAccent : kColCompositeBorder),
+        0);
+    lv_obj_set_style_clip_corner(card, true, 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    if (w.node_count == 0u || w.node_count > kMaxNodesPerComposite) {
+        return;
+    }
+    const size_t pool_end = static_cast<size_t>(w.node_offset) + static_cast<size_t>(w.node_count);
+    if (pool_end > static_cast<size_t>(tab.composite_node_count) ||
+        pool_end > kMaxCompositeNodesPerTab) {
+        return;
+    }
+
+    lv_obj_t* node_objs[kMaxNodesPerComposite]{};
+    bool node_has_w[kMaxNodesPerComposite]{};
+    bool node_has_h[kMaxNodesPerComposite]{};
+    bool node_eff_enabled[kMaxNodesPerComposite]{};
+    int16_t local_to_subnode[kMaxNodesPerComposite]{};
+    for (size_t k = 0; k < kMaxNodesPerComposite; ++k) {
+        local_to_subnode[k] = -1;
+    }
+
+    for (size_t local_idx = 0; local_idx < static_cast<size_t>(w.node_count); ++local_idx) {
+        const uint16_t pool_idx = static_cast<uint16_t>(w.node_offset + local_idx);
+        const WireNode& n       = tab.composite_nodes[pool_idx];
+        const bool is_root      = (local_idx == 0u);
+
+        lv_obj_t* parent_obj      = card;
+        bool parent_is_row        = false;
+        bool parent_has_w         = true;
+        bool parent_has_h         = true;
+        bool parent_eff_enabled   = w.enabled;
+        int16_t parent_sn_idx     = -1;
+        if (!is_root) {
+            if (n.parent_idx < 0 || static_cast<size_t>(n.parent_idx) >= local_idx) {
+                continue;
+            }
+            const size_t p_local = static_cast<size_t>(n.parent_idx);
+            parent_obj           = node_objs[p_local];
+            if (parent_obj == nullptr) {
+                continue;
+            }
+            parent_is_row      = (tab.composite_nodes[static_cast<size_t>(w.node_offset) + p_local].kind ==
+                                  WireNodeKind::Row);
+            parent_has_w       = node_has_w[p_local];
+            parent_has_h       = node_has_h[p_local];
+            parent_eff_enabled = node_eff_enabled[p_local];
+            parent_sn_idx      = local_to_subnode[p_local];
+        }
+
+        const bool eff_enabled      = parent_eff_enabled && n.enabled;
+        node_eff_enabled[local_idx] = eff_enabled;
+
+        int32_t safe_min = 0;
+        int32_t safe_max = 1000;
+        safe_widget_range(n.min_value, n.max_value, safe_min, safe_max);
+
+        const bool has_subnode_slot = (rendered_subnode_count_ < kMaxCompositeNodesPerTab);
+        const uint16_t sn_idx       = static_cast<uint16_t>(rendered_subnode_count_);
+        RenderedSubNode* sn         = has_subnode_slot ? &rendered_subnodes_[sn_idx] : nullptr;
+        if (sn != nullptr) {
+            *sn                      = RenderedSubNode{};
+            sn->id                   = n.id;
+            sn->kind                 = n.kind;
+            sn->parent_widget_index  = widget_index;
+            sn->parent_subnode_index = parent_sn_idx;
+            sn->tab_node_index       = pool_idx;
+            sn->min_val              = safe_min;
+            sn->max_val              = safe_max;
+            sn->last_doc_value       = n.value;
+            subnode_ctxs_[sn_idx]    = SubNodeEventCtx{this, sn_idx};
+            local_to_subnode[local_idx] = static_cast<int16_t>(sn_idx);
+            ++rendered_subnode_count_;
+        }
+
+        lv_obj_t* obj     = nullptr;
+        lv_obj_t* vis_obj = nullptr;
+
+        switch (n.kind) {
+            case WireNodeKind::Row:
+            case WireNodeKind::Col: {
+                obj = lv_obj_create(parent_obj);
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_style_border_width(obj, 0, 0);
+                if (n.bg_rgb.has_value()) {
+                    lv_obj_set_style_bg_color(obj, lv_color_hex(*n.bg_rgb), 0);
+                    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+                    lv_obj_set_style_radius(obj, is_root ? 0 : 10, 0);
+                } else {
+                    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+                    lv_obj_set_style_radius(obj, 0, 0);
+                }
+                lv_obj_set_style_pad_all(obj, n.pad_px, 0);
+
+                if (n.kind == WireNodeKind::Row) {
+                    lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
+                    lv_obj_set_style_pad_column(obj, n.gap_px, 0);
+                    lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START,
+                                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                } else {
+                    lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+                    lv_obj_set_style_pad_row(obj, n.gap_px, 0);
+                    lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START,
+                                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                }
+
+                if (is_root) {
+                    lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : lv_pct(100));
+                    lv_obj_set_height(obj, n.h_px > 0u ? static_cast<int32_t>(n.h_px) : lv_pct(100));
+                    node_has_w[local_idx] = true;
+                    node_has_h[local_idx] = true;
+                } else if (parent_is_row) {
+                    if (n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                        node_has_w[local_idx] = parent_has_w;
+                    } else if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                        node_has_w[local_idx] = true;
+                    } else {
+                        lv_obj_set_width(obj, LV_SIZE_CONTENT);
+                        node_has_w[local_idx] = false;
+                    }
+                    if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                        node_has_h[local_idx] = true;
+                    } else if (parent_has_h) {
+                        lv_obj_set_height(obj, lv_pct(100));
+                        node_has_h[local_idx] = true;
+                    } else {
+                        lv_obj_set_height(obj, LV_SIZE_CONTENT);
+                        node_has_h[local_idx] = false;
+                    }
+                } else {
+                    if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                        node_has_w[local_idx] = true;
+                    } else if (parent_has_w) {
+                        lv_obj_set_width(obj, lv_pct(100));
+                        node_has_w[local_idx] = true;
+                    } else {
+                        lv_obj_set_width(obj, LV_SIZE_CONTENT);
+                        node_has_w[local_idx] = false;
+                    }
+                    if (n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                        node_has_h[local_idx] = parent_has_h;
+                    } else if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                        node_has_h[local_idx] = true;
+                    } else {
+                        lv_obj_set_height(obj, LV_SIZE_CONTENT);
+                        node_has_h[local_idx] = false;
+                    }
+                }
+                break;
+            }
+            case WireNodeKind::Button: {
+                obj = lv_obj_create(parent_obj);
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+
+                const uint32_t bg = n.bg_rgb.value_or(kColSubBtnBg);
+                const uint32_t fg = n.fg_rgb.value_or(kColTextPrimary);
+                lv_obj_set_style_bg_color(obj, lv_color_hex(bg), 0);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+                lv_obj_set_style_bg_color(obj, lv_color_hex(brighten_rgb24(bg, 28)), LV_STATE_PRESSED);
+                lv_obj_set_style_radius(obj, 10, 0);
+                lv_obj_set_style_border_width(obj, n.active ? 2 : 1, 0);
+                lv_obj_set_style_border_color(
+                    obj,
+                    lv_color_hex(n.active ? kColBorderAccent : brighten_rgb24(bg, 24)),
+                    0);
+                lv_obj_set_style_border_color(obj, lv_color_hex(kColBorderAccent), LV_STATE_PRESSED);
+                lv_obj_set_style_pad_hor(obj, n.pad_px > 0u ? n.pad_px : 10, 0);
+                lv_obj_set_style_pad_ver(obj, n.pad_px > 0u ? n.pad_px : 6, 0);
+                lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_CENTER,
+                                      LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_set_style_pad_column(obj, 6, 0);
+
+                if (is_root) {
+                    lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : lv_pct(100));
+                    lv_obj_set_height(obj, n.h_px > 0u ? static_cast<int32_t>(n.h_px) : lv_pct(100));
+                } else if (parent_is_row) {
+                    if (n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                    } else if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    } else {
+                        lv_obj_set_width(obj, LV_SIZE_CONTENT);
+                    }
+                    if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    } else if (parent_has_h) {
+                        lv_obj_set_height(obj, lv_pct(100));
+                    } else {
+                        lv_obj_set_height(obj, LV_SIZE_CONTENT);
+                    }
+                } else {
+                    if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    } else if (parent_has_w) {
+                        lv_obj_set_width(obj, lv_pct(100));
+                    } else {
+                        lv_obj_set_width(obj, LV_SIZE_CONTENT);
+                    }
+                    if (n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                    } else if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    } else {
+                        lv_obj_set_height(obj, 38);
+                    }
+                }
+
+                lv_obj_t* img = lv_image_create(obj);
+                lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(img, LV_OBJ_FLAG_EVENT_BUBBLE);
+                lv_obj_set_style_radius(img, 6, 0);
+                lv_obj_set_style_clip_corner(img, true, 0);
+                if (sn != nullptr) {
+                    sn->image_obj = img;
+                    sync_subnode_image_locked(*sn, n.img_hash16);
+                }
+
+                lv_obj_t* lbl = lv_label_create(obj);
+                char txt_buf[kMaxLabelLen + 1]{};
+                copy_cstr(txt_buf, sizeof(txt_buf), n.text.view());
+                lv_label_set_text(lbl, txt_buf);
+                lv_obj_set_style_text_font(lbl, font_for_size(n.font_size), 0);
+                lv_obj_set_style_text_color(lbl, lv_color_hex(fg), 0);
+                lv_obj_add_flag(lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+                if (n.text.empty()) {
+                    lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+                }
+                if (sn != nullptr) {
+                    sn->label_obj = lbl;
+                    if (!n.id.empty()) {
+                        auto* sctx = &subnode_ctxs_[sn_idx];
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_PRESSED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_LONG_PRESSED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_RELEASED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_PRESS_LOST, sctx);
+                    }
+                }
+                break;
+            }
+            case WireNodeKind::Slider: {
+                // Wrap slider inside a transparent padded flex item so the slider knob has
+                // guaranteed breathing room at 0%/100% without overflowing 100% + margin.
+                lv_obj_t* wrap = lv_obj_create(parent_obj);
+                lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_style_bg_opa(wrap, LV_OPA_TRANSP, 0);
+                lv_obj_set_style_border_width(wrap, 0, 0);
+                lv_obj_set_style_radius(wrap, 0, 0);
+                lv_obj_set_flex_flow(wrap, n.vertical ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_CENTER,
+                                      LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+                obj = lv_slider_create(wrap);
+                lv_slider_set_range(obj, safe_min, safe_max);
+                lv_slider_set_value(obj, n.value, LV_ANIM_OFF);
+                lv_slider_set_orientation(
+                    obj,
+                    n.vertical ? LV_SLIDER_ORIENTATION_VERTICAL : LV_SLIDER_ORIENTATION_HORIZONTAL);
+
+                if (n.vertical) {
+                    const int32_t track_w = n.w_px > 0u ? static_cast<int32_t>(n.w_px) : 18;
+                    lv_obj_set_style_pad_ver(wrap, 10, 0);
+                    lv_obj_set_style_pad_hor(wrap, 6, 0);
+                    lv_obj_set_width(wrap, track_w + 16);
+                    // Enforce >= 44px wrapper / >= 24px inner track so lv_slider.c never divides by 0!
+                    lv_obj_set_style_min_height(wrap, 44, 0);
+                    if (!is_root && !parent_is_row && n.grow > 0u) {
+                        lv_obj_set_flex_grow(wrap, n.grow);
+                    } else if (n.h_px > 0u) {
+                        const int32_t wrap_h =
+                            static_cast<int32_t>(n.h_px) < 44 ? 44 : static_cast<int32_t>(n.h_px);
+                        lv_obj_set_height(wrap, wrap_h);
+                    } else if (parent_has_h) {
+                        lv_obj_set_height(wrap, lv_pct(100));
+                    } else {
+                        lv_obj_set_height(wrap, 120);
+                    }
+                    lv_obj_set_width(obj, track_w);
+                    lv_obj_set_height(obj, lv_pct(100));
+                    lv_obj_set_style_min_height(obj, 24, 0);
+                } else {
+                    const int32_t track_h = n.h_px > 0u ? static_cast<int32_t>(n.h_px) : 16;
+                    lv_obj_set_style_pad_hor(wrap, 10, 0);
+                    lv_obj_set_style_pad_ver(wrap, 6, 0);
+                    lv_obj_set_height(wrap, track_h + 16);
+                    // Enforce >= 44px wrapper / >= 24px inner track so lv_slider.c never divides by 0!
+                    lv_obj_set_style_min_width(wrap, 44, 0);
+                    if (!is_root && parent_is_row && n.grow > 0u) {
+                        lv_obj_set_flex_grow(wrap, n.grow);
+                    } else if (n.w_px > 0u) {
+                        const int32_t wrap_w =
+                            static_cast<int32_t>(n.w_px) < 44 ? 44 : static_cast<int32_t>(n.w_px);
+                        lv_obj_set_width(wrap, wrap_w);
+                    } else if (parent_has_w) {
+                        lv_obj_set_width(wrap, lv_pct(100));
+                    } else {
+                        lv_obj_set_width(wrap, 140);
+                    }
+                    lv_obj_set_height(obj, track_h);
+                    lv_obj_set_width(obj, lv_pct(100));
+                    lv_obj_set_style_min_width(obj, 24, 0);
+                }
+
+                lv_obj_set_ext_click_area(obj, 16);
+                lv_obj_set_style_bg_color(
+                    obj, lv_color_hex(n.bg_rgb.value_or(kColBorderSubtle)), LV_PART_MAIN);
+                lv_obj_set_style_bg_color(
+                    obj, lv_color_hex(n.fg_rgb.value_or(kColBorderAccent)), LV_PART_INDICATOR);
+                lv_obj_set_style_bg_color(obj, lv_color_hex(kColTextPrimary), LV_PART_KNOB);
+                lv_obj_set_style_pad_all(obj, 6, LV_PART_KNOB);
+
+                vis_obj = wrap;
+                if (sn != nullptr) {
+                    sn->container_obj = wrap;
+                    if (!n.id.empty()) {
+                        auto* sctx = &subnode_ctxs_[sn_idx];
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_slider_cb, LV_EVENT_PRESSED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_slider_cb, LV_EVENT_VALUE_CHANGED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_slider_cb, LV_EVENT_RELEASED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_slider_cb, LV_EVENT_PRESS_LOST, sctx);
+                    }
+                }
+                break;
+            }
+            case WireNodeKind::Label: {
+                obj = lv_label_create(parent_obj);
+                const lv_font_t* font = font_for_size(n.font_size);
+                char txt_buf[kMaxLabelLen + 1]{};
+                copy_cstr(txt_buf, sizeof(txt_buf), n.text.view());
+                lv_label_set_text(obj, txt_buf);
+                lv_obj_set_style_text_font(obj, font, 0);
+                lv_obj_set_style_text_color(obj, lv_color_hex(n.fg_rgb.value_or(w.fg_rgb)), 0);
+                if (n.bg_rgb.has_value()) {
+                    lv_obj_set_style_bg_color(obj, lv_color_hex(*n.bg_rgb), 0);
+                    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+                    lv_obj_set_style_radius(obj, 6, 0);
+                    lv_obj_set_style_pad_hor(obj, 6, 0);
+                    lv_obj_set_style_pad_ver(obj, 2, 0);
+                }
+
+                bool bounded_w = false;
+                if (is_root) {
+                    lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : lv_pct(100));
+                    bounded_w = true;
+                } else if (parent_is_row && n.grow > 0u) {
+                    lv_obj_set_flex_grow(obj, n.grow);
+                    bounded_w = true;
+                } else if (n.w_px > 0u) {
+                    lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    bounded_w = true;
+                } else if (!parent_is_row && parent_has_w) {
+                    lv_obj_set_width(obj, lv_pct(100));
+                    bounded_w = true;
+                } else {
+                    lv_obj_set_width(obj, LV_SIZE_CONTENT);
+                }
+
+                if (bounded_w) {
+                    lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_DOTS);
+                }
+                if (!is_root && !parent_is_row && n.grow > 0u) {
+                    lv_obj_set_flex_grow(obj, n.grow);
+                    if (bounded_w && n.h_px == 0u) {
+                        const int32_t line_h = lv_font_get_line_height(font);
+                        const int32_t pad_v  = n.bg_rgb.has_value() ? 4 : 0;
+                        lv_obj_set_style_max_height(obj, line_h * 2 + pad_v + 4, 0);
+                    }
+                } else if (n.h_px > 0u) {
+                    lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                } else if (bounded_w) {
+                    // Cap single-line height so LV_LABEL_LONG_MODE_DOTS actually ellipsizes
+                    // with "..." instead of wrapping vertically and pushing siblings off-card.
+                    const int32_t line_h = lv_font_get_line_height(font);
+                    const int32_t pad_v  = n.bg_rgb.has_value() ? 4 : 0;
+                    lv_obj_set_style_max_height(obj, line_h + pad_v + 4, 0);
+                }
+                break;
+            }
+            case WireNodeKind::Image: {
+                obj = lv_image_create(parent_obj);
+                lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_radius(obj, 10, 0);
+                lv_obj_set_style_clip_corner(obj, true, 0);
+                if (n.w_px > 0u) {
+                    lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                }
+                if (n.h_px > 0u) {
+                    lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                }
+                if (!is_root && n.grow > 0u) {
+                    lv_obj_set_flex_grow(obj, n.grow);
+                }
+                if (sn != nullptr) {
+                    sn->image_obj = obj;
+                    sync_subnode_image_locked(*sn, n.img_hash16);
+                }
+                break;
+            }
+            case WireNodeKind::Bar: {
+                obj = lv_bar_create(parent_obj);
+                lv_bar_set_range(obj, safe_min, safe_max);
+                lv_bar_set_value(obj, n.value, LV_ANIM_OFF);
+                lv_bar_set_orientation(
+                    obj,
+                    n.vertical ? LV_BAR_ORIENTATION_VERTICAL : LV_BAR_ORIENTATION_HORIZONTAL);
+                if (n.vertical) {
+                    lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : 14);
+                    if (!is_root && !parent_is_row && n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                    } else if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    } else if (parent_has_h) {
+                        lv_obj_set_height(obj, lv_pct(100));
+                    } else {
+                        lv_obj_set_height(obj, 80);
+                    }
+                } else {
+                    lv_obj_set_height(obj, n.h_px > 0u ? static_cast<int32_t>(n.h_px) : 14);
+                    if (!is_root && parent_is_row && n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                    } else if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    } else if (parent_has_w) {
+                        lv_obj_set_width(obj, lv_pct(100));
+                    } else {
+                        lv_obj_set_width(obj, 120);
+                    }
+                }
+                lv_obj_set_style_bg_color(
+                    obj, lv_color_hex(n.bg_rgb.value_or(kColBorderSubtle)), LV_PART_MAIN);
+                lv_obj_set_style_bg_color(
+                    obj, lv_color_hex(n.fg_rgb.value_or(kColBorderAccent)), LV_PART_INDICATOR);
+                lv_obj_set_style_radius(obj, 7, LV_PART_MAIN);
+                lv_obj_set_style_radius(obj, 7, LV_PART_INDICATOR);
+                break;
+            }
+            case WireNodeKind::Spacer: {
+                obj = lv_obj_create(parent_obj);
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+                lv_obj_set_style_border_width(obj, 0, 0);
+                lv_obj_set_style_pad_all(obj, 0, 0);
+                lv_obj_set_size(obj, static_cast<int32_t>(n.w_px), static_cast<int32_t>(n.h_px));
+                if (!is_root && n.grow > 0u) {
+                    lv_obj_set_flex_grow(obj, n.grow);
+                }
+                break;
+            }
+        }
+
+        if (obj != nullptr) {
+            lv_obj_t* layout_target = (vis_obj != nullptr) ? vis_obj : obj;
+            if (!n.visible) {
+                lv_obj_add_flag(layout_target, LV_OBJ_FLAG_HIDDEN);
+            }
+            if (sn != nullptr) {
+                sn->obj = obj;
+                apply_subnode_enabled_locked(*sn, eff_enabled);
+            }
+            node_objs[local_idx] = layout_target;
+        }
+    }
 }
 
 void LvglSceneUi::apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept {
@@ -977,7 +1680,8 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
 
             // Rebuild dynamic grid for active tab
             lv_obj_clean(grid_panel_);
-            rendered_widget_count_ = 0;
+            rendered_widget_count_  = 0;
+            rendered_subnode_count_ = 0;
 
             const WireTab& tab      = doc->tabs[active_tab_index_];
             const int32_t grid_w    = static_cast<int32_t>(b::kLcdHRes);
@@ -1285,6 +1989,11 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESS_LOST, wctx);
                         break;
                     }
+                    case WireWidgetKind::Composite: {
+                        build_composite_widget_locked(
+                            tab, w, static_cast<uint8_t>(rendered_widget_count_), card);
+                        break;
+                    }
                 }
 
                 apply_widget_enabled_locked(rw, w.enabled);
@@ -1339,10 +2048,13 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                 sync_widget_image_locked(rw, w->img_hash16);
             }
             const int32_t active_border_w = (rw.kind == WireWidgetKind::MediaCard) ? 3 : 2;
+            const uint32_t idle_border_col =
+                (rw.kind == WireWidgetKind::Composite) ? kColCompositeBorder
+                                                       : brighten_rgb24(w->bg_rgb, 24);
             lv_obj_set_style_border_width(rw.card, w->active ? active_border_w : 1, 0);
             lv_obj_set_style_border_color(
                 rw.card,
-                lv_color_hex(w->active ? kColBorderAccent : brighten_rgb24(w->bg_rgb, 24)),
+                lv_color_hex(w->active ? kColBorderAccent : idle_border_col),
                 0);
 
             if (rw.primary_label != nullptr && rw.kind != WireWidgetKind::Clock) {
@@ -1398,6 +2110,146 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                             rw.sub_label, "%ld%%",
                             static_cast<long>(calc_percent(*w->initial_value, rw.min_val, rw.max_val)));
                     }
+                }
+            }
+        }
+
+        // Apply in-place patches to composite sub-nodes on the active tab (O(1) pool lookup),
+        // propagating parent Composite card & ancestor Row/Col disabled states down the tree.
+        if (active_tab_index_ < doc->tabs.size()) {
+            const WireTab& tab = doc->tabs[active_tab_index_];
+            const size_t pool_count =
+                tab.composite_node_count <= kMaxCompositeNodesPerTab
+                    ? static_cast<size_t>(tab.composite_node_count)
+                    : kMaxCompositeNodesPerTab;
+
+            std::array<bool, kMaxCompositeNodesPerTab> subnode_eff_enabled{};
+
+            for (size_t i = 0; i < rendered_subnode_count_; ++i) {
+                RenderedSubNode& sn = rendered_subnodes_[i];
+                if (sn.obj == nullptr || static_cast<size_t>(sn.tab_node_index) >= pool_count) {
+                    continue;
+                }
+                const WireNode& n = tab.composite_nodes[sn.tab_node_index];
+
+                bool card_enabled = true;
+                if (sn.parent_widget_index < rendered_widget_count_ &&
+                    rendered_widgets_[sn.parent_widget_index].card != nullptr) {
+                    card_enabled = !lv_obj_has_state(
+                        rendered_widgets_[sn.parent_widget_index].card, LV_STATE_DISABLED);
+                }
+                const bool parent_enabled =
+                    (sn.parent_subnode_index >= 0 &&
+                     static_cast<size_t>(sn.parent_subnode_index) < i)
+                        ? subnode_eff_enabled[static_cast<size_t>(sn.parent_subnode_index)]
+                        : true;
+                const bool eff_enabled = card_enabled && parent_enabled && n.enabled;
+                subnode_eff_enabled[i] = eff_enabled;
+
+                if (sn.kind != WireNodeKind::Image) {
+                    lv_obj_t* vis_target = (sn.container_obj != nullptr) ? sn.container_obj : sn.obj;
+                    if (n.visible) {
+                        lv_obj_remove_flag(vis_target, LV_OBJ_FLAG_HIDDEN);
+                    } else {
+                        lv_obj_add_flag(vis_target, LV_OBJ_FLAG_HIDDEN);
+                    }
+                }
+                apply_subnode_enabled_locked(sn, eff_enabled);
+
+                switch (sn.kind) {
+                    case WireNodeKind::Row:
+                    case WireNodeKind::Col: {
+                        if (n.bg_rgb.has_value()) {
+                            lv_obj_set_style_bg_color(sn.obj, lv_color_hex(*n.bg_rgb), 0);
+                            lv_obj_set_style_bg_opa(sn.obj, LV_OPA_COVER, 0);
+                        }
+                        break;
+                    }
+                    case WireNodeKind::Button: {
+                        const uint32_t bg = n.bg_rgb.value_or(kColSubBtnBg);
+                        const uint32_t fg = n.fg_rgb.value_or(kColTextPrimary);
+                        lv_obj_set_style_bg_color(sn.obj, lv_color_hex(bg), 0);
+                        lv_obj_set_style_bg_color(
+                            sn.obj, lv_color_hex(brighten_rgb24(bg, 28)), LV_STATE_PRESSED);
+                        lv_obj_set_style_border_width(sn.obj, n.active ? 2 : 1, 0);
+                        lv_obj_set_style_border_color(
+                            sn.obj,
+                            lv_color_hex(n.active ? kColBorderAccent : brighten_rgb24(bg, 24)),
+                            0);
+                        sync_subnode_image_locked(sn, n.img_hash16);
+                        if (sn.label_obj != nullptr) {
+                            char txt_buf[kMaxLabelLen + 1]{};
+                            copy_cstr(txt_buf, sizeof(txt_buf), n.text.view());
+                            set_label_text_if_changed(sn.label_obj, txt_buf);
+                            lv_obj_set_style_text_color(sn.label_obj, lv_color_hex(fg), 0);
+                            if (n.text.empty()) {
+                                lv_obj_add_flag(sn.label_obj, LV_OBJ_FLAG_HIDDEN);
+                            } else {
+                                lv_obj_remove_flag(sn.label_obj, LV_OBJ_FLAG_HIDDEN);
+                            }
+                        }
+                        break;
+                    }
+                    case WireNodeKind::Slider: {
+                        if (n.bg_rgb.has_value()) {
+                            lv_obj_set_style_bg_color(
+                                sn.obj, lv_color_hex(*n.bg_rgb), LV_PART_MAIN);
+                        }
+                        if (n.fg_rgb.has_value()) {
+                            lv_obj_set_style_bg_color(
+                                sn.obj, lv_color_hex(*n.fg_rgb), LV_PART_INDICATOR);
+                        }
+                        if (n.value != sn.last_doc_value) {
+                            sn.last_doc_value = n.value;
+                            const bool user_holding =
+                                sn.dragging || lv_obj_has_state(sn.obj, LV_STATE_PRESSED);
+                            if (user_holding) {
+                                sn.deferred_slider_val = n.value;
+                            } else {
+                                sn.deferred_slider_val.reset();
+                                if (lv_slider_get_value(sn.obj) != n.value) {
+                                    lv_slider_set_value(sn.obj, n.value, LV_ANIM_OFF);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case WireNodeKind::Label: {
+                        char txt_buf[kMaxLabelLen + 1]{};
+                        copy_cstr(txt_buf, sizeof(txt_buf), n.text.view());
+                        set_label_text_if_changed(sn.obj, txt_buf);
+                        if (n.fg_rgb.has_value()) {
+                            lv_obj_set_style_text_color(sn.obj, lv_color_hex(*n.fg_rgb), 0);
+                        }
+                        if (n.bg_rgb.has_value()) {
+                            lv_obj_set_style_bg_color(sn.obj, lv_color_hex(*n.bg_rgb), 0);
+                            lv_obj_set_style_bg_opa(sn.obj, LV_OPA_COVER, 0);
+                        }
+                        break;
+                    }
+                    case WireNodeKind::Image: {
+                        sync_subnode_image_locked(sn, n.img_hash16);
+                        if (!n.visible) {
+                            lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_HIDDEN);
+                        }
+                        break;
+                    }
+                    case WireNodeKind::Bar: {
+                        if (lv_bar_get_value(sn.obj) != n.value) {
+                            lv_bar_set_value(sn.obj, n.value, LV_ANIM_OFF);
+                        }
+                        lv_obj_set_style_bg_color(
+                            sn.obj,
+                            lv_color_hex(n.bg_rgb.value_or(kColBorderSubtle)),
+                            LV_PART_MAIN);
+                        lv_obj_set_style_bg_color(
+                            sn.obj,
+                            lv_color_hex(n.fg_rgb.value_or(kColBorderAccent)),
+                            LV_PART_INDICATOR);
+                        break;
+                    }
+                    case WireNodeKind::Spacer:
+                        break;
                 }
             }
         }

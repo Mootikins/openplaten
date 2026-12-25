@@ -4,6 +4,8 @@ import {
   DEFAULT_SCREEN_W,
   MAX_RGB_COLOR,
   type ButtonAction,
+  type CompositeNode,
+  type CompositeNodeKind,
   type DeviceSummary,
   type DisplayProfileId,
   type DisplayProfileSpec,
@@ -276,7 +278,7 @@ function buildChromeTransportLabel(device: DeviceSummary | undefined): string {
   return "LINK";
 }
 
-function computePercent(value: number | null, min: number | null, max: number | null): number {
+function computePercent(value: number | null | undefined, min: number | null | undefined, max: number | null | undefined): number {
   const lo = min ?? 0;
   const hi = max ?? 1000;
   const cur = value ?? lo;
@@ -284,6 +286,308 @@ function computePercent(value: number | null, min: number | null, max: number | 
     return 0;
   }
   return Math.max(0, Math.min(100, Math.round(((cur - lo) / (hi - lo)) * 100)));
+}
+
+export interface CompositeRenderOptions {
+  /** Pixel scale factor applied to explicit px sizes, gaps, padding, and fonts. */
+  readonly scale?: number;
+  /** Currently selected node index (Studio preview highlighting). */
+  readonly selectedNodeIdx?: number | null;
+  /** Enable click-to-select & HTML5 drag-and-drop onto row/col containers (Studio mode). */
+  readonly interactive?: boolean;
+  /** Fallback card foreground color (24-bit RGB). */
+  readonly defaultFgRgb?: number | null;
+  /** Optional map of sub-node ID -> ButtonAction to display bound indicators in Studio. */
+  readonly actions?: Readonly<Record<string, ButtonAction>>;
+  /** Callback when a node is clicked in interactive mode. */
+  readonly onSelectNode?: (nodeIdx: number) => void;
+  /** Callback when a primitive is dropped onto a container node in interactive mode. */
+  readonly onDropPrimitive?: (targetContainerIdx: number, kind: CompositeNodeKind) => void;
+}
+
+const VALID_PRIMITIVE_KINDS: ReadonlySet<string> = new Set<CompositeNodeKind>([
+  "row",
+  "col",
+  "button",
+  "slider",
+  "label",
+  "image",
+  "bar",
+  "spacer",
+]);
+
+export function parseDraggedPrimitiveKind(dt: DataTransfer | null): CompositeNodeKind | null {
+  if (!dt) {
+    return null;
+  }
+  const raw =
+    dt.getData("application/x-cyd-primitive") || dt.getData("text/plain") || "";
+  const trimmed = raw.trim();
+  return VALID_PRIMITIVE_KINDS.has(trimmed) ? (trimmed as CompositeNodeKind) : null;
+}
+
+function scaledPx(value: number, scale: number, minPx = 1): string {
+  return `${Math.max(minPx, Math.round(value * scale))}px`;
+}
+
+/**
+ * Recursively renders a flat pre-order `CompositeNode[]` tree using proportional CSS flexbox.
+ * Shared by both the 1024×600 Deck Editor canvas and the Meta-Widget Studio live stage.
+ */
+export function renderCompositeNodeTree(
+  container: HTMLElement,
+  nodes: readonly CompositeNode[],
+  options: CompositeRenderOptions = {}
+): void {
+  container.replaceChildren();
+  const scale = options.scale ?? 0.72;
+  const interactive = options.interactive === true;
+  const defaultFg = rgbU32ToHex(options.defaultFgRgb, DEFAULT_FG_RGB);
+
+  if (nodes.length === 0) {
+    const empty = el("div", "comp-empty", "Empty Composite");
+    container.appendChild(empty);
+    return;
+  }
+
+  // Build children adjacency table from flat pre-order parent_idx
+  const childrenMap: number[][] = Array.from({ length: nodes.length }, () => []);
+  for (let i = 1; i < nodes.length; i++) {
+    const node = nodes[i];
+    const p = node?.parent_idx;
+    if (typeof p === "number" && Number.isInteger(p) && p >= 0 && p < i) {
+      childrenMap[p]?.push(i);
+    }
+  }
+
+  const buildNodeEl = (idx: number, parentDir: "row" | "col" | null): HTMLElement => {
+    const node = nodes[idx];
+    if (!node) {
+      return el("div", "comp-node");
+    }
+
+    const isRoot = idx === 0;
+    const isSelected = interactive && options.selectedNodeIdx === idx;
+    const isContainer = node.kind === "row" || node.kind === "col";
+    const hasAction =
+      Boolean(node.id) &&
+      options.actions !== undefined &&
+      Object.prototype.hasOwnProperty.call(options.actions, node.id as string);
+
+    const classes = [
+      "comp-node",
+      `comp-kind-${node.kind}`,
+      isRoot ? "comp-root" : "",
+      interactive ? "comp-interactive" : "",
+      isSelected ? "comp-selected" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const nodeEl = el("div", classes);
+    nodeEl.setAttribute("data-node-idx", String(idx));
+
+    // Flex grow & sizing
+    const grow = node.grow ?? (isRoot ? 1 : node.kind === "spacer" ? 1 : 0);
+    if (isRoot) {
+      nodeEl.style.width = "100%";
+      nodeEl.style.height = "100%";
+      nodeEl.style.flex = "1 1 100%";
+    } else if (grow > 0) {
+      nodeEl.style.flexGrow = String(grow);
+      nodeEl.style.flexShrink = "1";
+      nodeEl.style.flexBasis = "0%";
+    } else {
+      nodeEl.style.flexGrow = "0";
+      nodeEl.style.flexShrink = node.w_px != null || node.h_px != null ? "0" : "1";
+    }
+
+    if (node.w_px != null && node.w_px > 0) {
+      nodeEl.style.width = scaledPx(node.w_px, scale, 4);
+      if (parentDir === "row" && grow === 0) {
+        nodeEl.style.flexBasis = scaledPx(node.w_px, scale, 4);
+      }
+    }
+    if (node.h_px != null && node.h_px > 0) {
+      nodeEl.style.height = scaledPx(node.h_px, scale, 4);
+      if (parentDir === "col" && grow === 0) {
+        nodeEl.style.flexBasis = scaledPx(node.h_px, scale, 4);
+      }
+    }
+
+    if (interactive) {
+      nodeEl.addEventListener("click", (evt) => {
+        evt.stopPropagation();
+        options.onSelectNode?.(idx);
+      });
+    }
+
+    if (isContainer) {
+      nodeEl.style.flexDirection = node.kind === "row" ? "row" : "column";
+      if (node.gap_px != null && node.gap_px > 0) {
+        nodeEl.style.gap = scaledPx(node.gap_px, scale, 1);
+      }
+      if (node.pad_px != null && node.pad_px > 0) {
+        nodeEl.style.padding = scaledPx(node.pad_px, scale, 1);
+      }
+      if (node.bg_rgb != null) {
+        nodeEl.style.backgroundColor = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+        nodeEl.style.borderRadius = "6px";
+      }
+
+      if (interactive && options.onDropPrimitive) {
+        nodeEl.addEventListener("dragover", (evt) => {
+          const types = evt.dataTransfer?.types;
+          if (!types) {
+            return;
+          }
+          const hasPrim =
+            Array.from(types).includes("application/x-cyd-primitive") ||
+            Array.from(types).includes("text/plain");
+          if (!hasPrim) {
+            return;
+          }
+          evt.preventDefault();
+          evt.stopPropagation();
+          if (evt.dataTransfer) {
+            evt.dataTransfer.dropEffect = "copy";
+          }
+          nodeEl.classList.add("comp-drop-active");
+        });
+        nodeEl.addEventListener("dragleave", (evt) => {
+          evt.stopPropagation();
+          nodeEl.classList.remove("comp-drop-active");
+        });
+        nodeEl.addEventListener("drop", (evt) => {
+          evt.preventDefault();
+          evt.stopPropagation();
+          nodeEl.classList.remove("comp-drop-active");
+          const droppedKind = parseDraggedPrimitiveKind(evt.dataTransfer);
+          if (droppedKind) {
+            options.onDropPrimitive?.(idx, droppedKind);
+          }
+        });
+      }
+
+      const kids = childrenMap[idx] ?? [];
+      if (kids.length === 0 && interactive) {
+        nodeEl.appendChild(
+          el("div", "comp-drop-hint", `${node.kind.toUpperCase()} · Drop here`)
+        );
+      } else {
+        for (const childIdx of kids) {
+          nodeEl.appendChild(buildNodeEl(childIdx, node.kind === "row" ? "row" : "col"));
+        }
+      }
+    } else if (node.kind === "button") {
+      nodeEl.style.backgroundColor = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+      nodeEl.style.color = rgbU32ToHex(node.fg_rgb, DEFAULT_FG_RGB);
+      const fs = node.font_size && node.font_size > 0 ? node.font_size : 16;
+      nodeEl.style.fontSize = `${Math.max(8, Math.round(fs * scale))}px`;
+
+      const lbl = el("span", "comp-btn-text", node.text ?? node.id ?? "Button");
+      nodeEl.appendChild(lbl);
+
+      if (node.img_hash16) {
+        const badge = el("span", "comp-micro-badge", "IMG");
+        badge.title = `hash16: ${node.img_hash16}`;
+        nodeEl.appendChild(badge);
+      }
+    } else if (node.kind === "slider") {
+      const isVert = node.vertical === true;
+      const pct = computePercent(node.value, node.min_value, node.max_value);
+      const trackBg = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+      const fillFg = rgbU32ToHex(node.fg_rgb, 0x0038_bdf8);
+      nodeEl.classList.add(isVert ? "comp-slider-v" : "comp-slider-h");
+
+      const track = el("div", isVert ? "comp-slider-track-v" : "comp-slider-track-h");
+      track.style.backgroundColor = trackBg;
+
+      const fill = el("div", isVert ? "comp-slider-fill-v" : "comp-slider-fill-h");
+      fill.style.backgroundColor = fillFg;
+      if (isVert) {
+        fill.style.height = `${pct}%`;
+      } else {
+        fill.style.width = `${pct}%`;
+      }
+
+      const thumb = el("div", isVert ? "comp-slider-thumb-v" : "comp-slider-thumb-h");
+      if (isVert) {
+        thumb.style.bottom = `calc(${pct}% - 5px)`;
+      } else {
+        thumb.style.left = `calc(${pct}% - 5px)`;
+      }
+
+      track.append(fill, thumb);
+      nodeEl.appendChild(track);
+    } else if (node.kind === "label") {
+      const fs = node.font_size && node.font_size > 0 ? node.font_size : 16;
+      nodeEl.style.fontSize = `${Math.max(8, Math.round(fs * scale))}px`;
+      nodeEl.style.color = node.fg_rgb != null ? rgbU32ToHex(node.fg_rgb, DEFAULT_FG_RGB) : defaultFg;
+      if (node.bg_rgb != null) {
+        nodeEl.style.backgroundColor = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+        nodeEl.style.padding = "1px 4px";
+        nodeEl.style.borderRadius = "4px";
+      }
+      if (fs >= 24) {
+        nodeEl.classList.add("comp-label-lg");
+      }
+      nodeEl.textContent = node.text ?? node.id ?? "Label";
+    } else if (node.kind === "image") {
+      nodeEl.style.backgroundColor = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+      nodeEl.style.color = rgbU32ToHex(node.fg_rgb, 0x0094_a3b8);
+      if (node.w_px == null && grow === 0) {
+        nodeEl.style.width = scaledPx(48, scale, 22);
+      }
+      if (node.h_px == null && grow === 0) {
+        nodeEl.style.height = scaledPx(48, scale, 22);
+      }
+      const hasHash = typeof node.img_hash16 === "string" && node.img_hash16.length > 0;
+      if (hasHash) {
+        nodeEl.classList.add("has-asset");
+      }
+      const imgBadge = el(
+        "span",
+        "comp-img-badge",
+        hasHash && node.img_hash16 ? `IMG ${node.img_hash16.slice(0, 4).toUpperCase()}` : "IMG"
+      );
+      nodeEl.appendChild(imgBadge);
+    } else if (node.kind === "bar") {
+      const isVert = node.vertical === true;
+      const pct = computePercent(node.value, node.min_value, node.max_value);
+      nodeEl.classList.add(isVert ? "comp-bar-v" : "comp-bar-h");
+      if (!isVert && node.h_px == null && grow === 0) {
+        nodeEl.style.height = scaledPx(8, scale, 5);
+      }
+      if (isVert && node.w_px == null && grow === 0) {
+        nodeEl.style.width = scaledPx(10, scale, 6);
+      }
+      nodeEl.style.backgroundColor = rgbU32ToHex(node.bg_rgb, DEFAULT_BG_RGB);
+      const fill = el("div", isVert ? "comp-bar-fill-v" : "comp-bar-fill-h");
+      fill.style.backgroundColor = rgbU32ToHex(node.fg_rgb, 0x0038_bdf8);
+      if (isVert) {
+        fill.style.height = `${pct}%`;
+      } else {
+        fill.style.width = `${pct}%`;
+      }
+      nodeEl.appendChild(fill);
+    } else {
+      // spacer
+      if (interactive) {
+        nodeEl.appendChild(el("span", "comp-spacer-tag", "SPACER"));
+      }
+    }
+
+    if (interactive && hasAction) {
+      const dot = el("span", "comp-action-dot");
+      dot.title = `Bound action on "${node.id ?? ""}"`;
+      nodeEl.appendChild(dot);
+    }
+
+    return nodeEl;
+  };
+
+  container.appendChild(buildNodeEl(0, null));
 }
 
 /**
@@ -428,9 +732,16 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
 
     // Top-right badge cluster (OOB / OVERLAP / icon hash badge + bound action dot)
     const hasImg = typeof widget.img_hash16 === "string" && widget.img_hash16.length > 0;
-    const hasAction = Object.prototype.hasOwnProperty.call(ctx.scene.actions, widget.id);
+    const hasCompositeAction =
+      widget.kind === "composite" &&
+      Array.isArray(widget.nodes) &&
+      widget.nodes.some(
+        (n) => typeof n.id === "string" && Object.prototype.hasOwnProperty.call(ctx.scene.actions, n.id)
+      );
+    const hasAction =
+      Object.prototype.hasOwnProperty.call(ctx.scene.actions, widget.id) || hasCompositeAction;
 
-    if (hasImg || hasAction || outOfBounds || isOverlapping) {
+    if (hasImg || hasAction || outOfBounds || isOverlapping || widget.kind === "composite") {
       const badges = el("div", "widget-badges");
       if (outOfBounds) {
         badges.appendChild(el("span", "widget-badge badge-err", "OOB"));
@@ -439,6 +750,13 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
         const ovBadge = el("span", "widget-badge badge-warn", "OVERLAP");
         ovBadge.title = "This widget shares grid cells with another widget on this tab";
         badges.appendChild(ovBadge);
+      }
+      if (widget.kind === "composite") {
+        const metaBadge = el("span", "widget-badge badge-meta", "META");
+        metaBadge.title = widget.template_id
+          ? `Composite meta-widget (${widget.template_id})`
+          : "Composite meta-widget";
+        badges.appendChild(metaBadge);
       }
       if (hasImg && widget.img_hash16) {
         const badge = el("span", "widget-badge badge-img", `IMG ${widget.img_hash16.slice(0, 4)}`);
@@ -453,7 +771,18 @@ export function renderDeckCanvas(container: HTMLElement, ctx: DeckCanvasContext)
       tile.appendChild(badges);
     }
 
-    if (widget.kind === "button") {
+    if (widget.kind === "composite") {
+      const compHost = el("div", "deck-composite-host");
+      // Scale explicit LVGL px proportionally to the deck grid density
+      const densityScale = Math.min(0.76, Math.max(0.46, 3.4 / Math.max(cols, rows)));
+      renderCompositeNodeTree(compHost, widget.nodes ?? [], {
+        scale: densityScale,
+        interactive: false,
+        defaultFgRgb: widget.fg_rgb,
+        actions: ctx.scene.actions,
+      });
+      tile.appendChild(compHost);
+    } else if (widget.kind === "button") {
       tile.appendChild(el("span", "widget-label", widget.label || "(untitled)"));
       if (widget.sublabel) {
         tile.appendChild(el("span", "widget-sublabel", widget.sublabel));

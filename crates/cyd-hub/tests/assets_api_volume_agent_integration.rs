@@ -1114,6 +1114,8 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
             value: None,
             long_press_ms: None,
             img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
         })
         .collect();
     let r = api_request(
@@ -1279,6 +1281,8 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
     // 7. WidgetKind::MediaCard (4 / "media_card") roundtrips via PUT/GET /api/v1/scene & wire CBOR!
     let mut media_scene = default_phase1b_scene();
     media_scene.tabs[0].widgets[0].kind = WidgetKind::MediaCard;
+    media_scene.tabs[0].widgets[0].nodes.clear();
+    media_scene.tabs[0].widgets[0].template_id = None;
     let put_media = api_request(
         &router,
         Method::PUT,
@@ -1323,9 +1327,10 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
         cancel.clone(),
     );
 
-    // 1. Initial tick emits CPU/RAM patch + initial master volume (500 = "50%") & mute (false)
-    //    strictly for widgets actually present in the active scene (`slider_master`, NOT absent `vol_master`).
+    // 1. Initial tick emits CPU/RAM/clock patch + initial master volume (500 = "50%") & mute (false)
+    //    strictly for widgets actually present in the active scene (`slider_master` & `vol_pct`, NOT absent `vol_master`).
     let mut saw_initial_vol = false;
+    let mut saw_initial_vol_pct = false;
     let mut saw_initial_mute = false;
     for _ in 0..8 {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
@@ -1339,29 +1344,33 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
                     assert_eq!(d.sublabel.as_deref(), Some("50%"));
                     saw_initial_vol = true;
                 }
+                if d.widget_id == "vol_pct" {
+                    assert_eq!(d.label.as_deref(), Some("50%"));
+                    saw_initial_vol_pct = true;
+                }
                 if d.widget_id == "btn_mute" {
                     assert_eq!(d.active, Some(false));
                     saw_initial_mute = true;
                 }
             }
-            if saw_initial_vol && saw_initial_mute {
+            if saw_initial_vol && saw_initial_vol_pct && saw_initial_mute {
                 break;
             }
         }
     }
-    assert!(saw_initial_vol && saw_initial_mute);
+    assert!(saw_initial_vol && saw_initial_vol_pct && saw_initial_mute);
 
-    // 2. Next tick with NO volume/mute change must NOT emit slider_master or btn_mute again!
+    // 2. Next tick with NO volume/mute change must NOT emit slider_master, vol_pct, or btn_mute again!
     let next_patch = loop {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
             break p;
         }
     };
     assert!(
-        next_patch
-            .deltas
-            .iter()
-            .all(|d| d.widget_id == "gauge_cpu" || d.widget_id == "gauge_ram"),
+        next_patch.deltas.iter().all(|d| matches!(
+            d.widget_id.as_str(),
+            "bar_cpu" | "lbl_cpu" | "bar_ram" | "lbl_ram" | "clock_time" | "clock_date"
+        )),
         "unchanged volume/mute must not emit redundant deltas: {:?}",
         next_patch.deltas
     );
@@ -1369,6 +1378,7 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
     // 3. OS volume changes to 750 (75%) and muted = true -> change-only patch emitted!
     local.executor().backend().set_master_volume(750, true);
     let mut saw_vol_750 = false;
+    let mut saw_vol_pct_75 = false;
     let mut saw_mute_true = false;
     for _ in 0..10 {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
@@ -1377,16 +1387,19 @@ async fn test_4_bidirectional_master_volume_sync_change_only_and_drag_suppressio
                     assert_eq!(d.sublabel.as_deref(), Some("75%"));
                     saw_vol_750 = true;
                 }
+                if d.widget_id == "vol_pct" && d.label.as_deref() == Some("75%") {
+                    saw_vol_pct_75 = true;
+                }
                 if d.widget_id == "btn_mute" && d.active == Some(true) {
                     saw_mute_true = true;
                 }
             }
-            if saw_vol_750 && saw_mute_true {
+            if saw_vol_750 && saw_vol_pct_75 && saw_mute_true {
                 break;
             }
         }
     }
-    assert!(saw_vol_750 && saw_mute_true);
+    assert!(saw_vol_750 && saw_vol_pct_75 && saw_mute_true);
 
     // 4. User drags slider -> within drag suppression window, even if OS reverts back to the
     //    PRE-drag level (750), telemetry skips patching during the window while still syncing
@@ -1730,9 +1743,12 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
         cancel.clone(),
     );
 
-    // 1. Verify MediaCard receives title, artist, active=true, and a 96x96 Rgb565 img_hash16,
-    //    btn_play_pause receives active=true, AND AssetPutStart uploads the transcoded art!
-    let mut card_hash16: Option<[u8; 16]> = None;
+    // 1. Verify composite media_player sub-nodes receive title, artist, progress, active=true,
+    //    and a 96x96 Rgb565 img_hash16, btn_play_pause receives active=true, AND AssetPutStart uploads the transcoded art!
+    let mut art_hash16: Option<[u8; 16]> = None;
+    let mut saw_title = false;
+    let mut saw_artist = false;
+    let mut saw_prog = false;
     let mut saw_play_active = false;
     let mut saw_asset_put_start = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1744,12 +1760,22 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             match env.payload {
                 Payload::WidgetPatch(p) => {
                     for d in &p.deltas {
-                        if d.widget_id == "media_now_playing"
+                        if d.widget_id == "media_title"
                             && d.label.as_deref() == Some("Midnight City")
                         {
-                            assert_eq!(d.sublabel.as_deref(), Some("M83"));
-                            assert_eq!(d.active, Some(true));
-                            card_hash16 = d.img_hash16;
+                            saw_title = true;
+                        }
+                        if d.widget_id == "media_artist" && d.label.as_deref() == Some("M83") {
+                            saw_artist = true;
+                        }
+                        if d.widget_id == "media_art" && d.img_hash16.is_some() {
+                            art_hash16 = d.img_hash16;
+                        }
+                        if d.widget_id == "media_prog"
+                            && d.value == Some(1000)
+                            && d.active == Some(true)
+                        {
+                            saw_prog = true;
                         }
                         if d.widget_id == "btn_play_pause" && d.active == Some(true) {
                             saw_play_active = true;
@@ -1773,12 +1799,21 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
                 }
                 _ => {}
             }
-            if card_hash16.is_some() && saw_play_active && saw_asset_put_start {
+            if art_hash16.is_some()
+                && saw_title
+                && saw_artist
+                && saw_prog
+                && saw_play_active
+                && saw_asset_put_start
+            {
                 break;
             }
         }
     }
-    let hash16 = card_hash16.expect("expected media_now_playing WidgetPatch with img_hash16");
+    let hash16 = art_hash16.expect("expected media_art WidgetPatch with img_hash16");
+    assert!(saw_title, "expected media_title patch");
+    assert!(saw_artist, "expected media_artist patch");
+    assert!(saw_prog, "expected media_prog patch");
     assert!(saw_play_active, "expected btn_play_pause active=true");
     assert!(
         saw_asset_put_start,
@@ -1817,10 +1852,11 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             let env = decode_envelope(&raw).expect("cbor");
             if let Payload::WidgetPatch(p) = env.payload
                 && p.deltas.iter().any(|d| {
-                    d.widget_id == "media_now_playing"
-                        && d.label.as_deref() == Some("Podcast Episode 42")
-                        && d.img_hash16 == Some([0u8; 16])
+                    d.widget_id == "media_title" && d.label.as_deref() == Some("Podcast Episode 42")
                 })
+                && p.deltas
+                    .iter()
+                    .any(|d| d.widget_id == "media_art" && d.img_hash16 == Some([0u8; 16]))
             {
                 saw_no_art_clear = true;
                 break;
@@ -1829,11 +1865,11 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
     }
     assert!(
         saw_no_art_clear,
-        "expected media_now_playing to clear stale album art via [0u8; 16] on artless track"
+        "expected media_art to clear stale album art via [0u8; 16] on artless track"
     );
 
-    // 3. When playback stops (NowPlaying -> None), MediaCard resets back to Nothing Playing
-    //    and emits [0u8; 16] clear sentinel!
+    // 3. When playback stops (NowPlaying -> None), composite media_player resets back to
+    //    Nothing Playing and emits [0u8; 16] clear sentinel!
     deck.send_payload(Payload::CreditGrant(CreditGrant {
         lane: Lane::Control,
         credits: 32,
@@ -1850,10 +1886,13 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             let env = decode_envelope(&raw).expect("cbor");
             if let Payload::WidgetPatch(p) = env.payload
                 && p.deltas.iter().any(|d| {
-                    d.widget_id == "media_now_playing"
-                        && d.label.as_deref() == Some("Nothing Playing")
-                        && d.img_hash16 == Some([0u8; 16])
-                        && d.active == Some(false)
+                    d.widget_id == "media_title" && d.label.as_deref() == Some("Nothing Playing")
+                })
+                && p.deltas
+                    .iter()
+                    .any(|d| d.widget_id == "media_art" && d.img_hash16 == Some([0u8; 16]))
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_prog" && d.value == Some(0) && d.active == Some(false)
                 })
             {
                 saw_reset = true;
@@ -1863,7 +1902,7 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
     }
     assert!(
         saw_reset,
-        "expected media_now_playing reset + [0u8; 16] clear when SMTC reports None"
+        "expected composite media_player reset + [0u8; 16] clear when SMTC reports None"
     );
 
     cancel.cancel();
@@ -1952,4 +1991,265 @@ async fn test_7_remote_wss_agent_transfers_large_base64_now_playing_thumbnail_wi
     hub_cancel.cancel();
     let _ = agent_task.await;
     let _ = hub_task.await;
+}
+
+#[tokio::test]
+async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
+    let dir = std::env::temp_dir().join(format!("cyd-hub-meta-widgets-{}", Uuid::new_v4()));
+    let store = Arc::new(HubStore::new(dir.clone()).expect("init store"));
+    let targets = Arc::new(TargetRegistry::new());
+    let state = make_hub_state(Arc::clone(&targets), Some(Arc::clone(&store)));
+    let router = build_router_with_port(Arc::clone(&state), Some(4170));
+
+    // 1. GET /api/v1/meta-widgets returns the 3 built-in templates with generated Lua code.
+    let list_resp = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/meta-widgets",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let initial: serde_json::Value = response_json(list_resp).await;
+    let tpls = initial["templates"].as_array().expect("templates array");
+    assert_eq!(tpls.len(), 3);
+    assert_eq!(tpls[0]["id"], "media_player");
+    assert_eq!(tpls[0]["source"], "builtin");
+    assert!(
+        tpls[0]["lua_code"]
+            .as_str()
+            .is_some_and(|s| s.contains("deck:define_widget(\"media_player\""))
+    );
+    assert_eq!(tpls[1]["id"], "sys_monitor");
+    assert_eq!(tpls[2]["id"], "volume_strip");
+
+    // 2. Auth & Content-Type security middleware applies to /api/v1/meta-widgets too.
+    let unauth = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/meta-widgets",
+        None,
+        None,
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Reject overwriting or deleting a built-in template with 400 Bad Request.
+    let custom_body = serde_json::json!({
+        "name": "My Macro Strip",
+        "description": "Two side-by-side quick buttons",
+        "default_col_span": 2,
+        "default_row_span": 1,
+        "bg_rgb": 0x000F_172A,
+        "fg_rgb": 0x00F8_FAFC,
+        "nodes": [
+            { "kind": "row", "gap_px": 8, "pad_px": 8 },
+            { "kind": "button", "parent_idx": 0, "id": "custom_a", "text": "Alpha", "grow": 1 },
+            { "kind": "button", "parent_idx": 0, "id": "custom_b", "text": "Beta", "grow": 1 }
+        ]
+    });
+
+    let overwrite_builtin = api_request(
+        &router,
+        Method::PUT,
+        "/api/v1/meta-widgets/media_player",
+        Some(custom_body.to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(overwrite_builtin.status(), StatusCode::BAD_REQUEST);
+
+    let delete_builtin = api_request(
+        &router,
+        Method::DELETE,
+        "/api/v1/meta-widgets/sys_monitor",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(delete_builtin.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Reject invalid composite templates: bad font_size, newline comment injection in name,
+    //    unknown default_actions key, and binary Lua bytecode in lua_code (all 400).
+    let invalid_bodies = [
+        serde_json::json!({
+            "name": "Bad Widget",
+            "default_col_span": 1,
+            "default_row_span": 1,
+            "nodes": [{ "kind": "label", "text": "Oops", "font_size": 99 }]
+        }),
+        serde_json::json!({
+            "name": "Injected\nos.execute('evil')",
+            "default_col_span": 1,
+            "default_row_span": 1,
+            "nodes": [{ "kind": "label", "text": "Hi" }]
+        }),
+        serde_json::json!({
+            "name": "Dangling Action",
+            "default_col_span": 1,
+            "default_row_span": 1,
+            "nodes": [{ "kind": "button", "id": "real_btn", "text": "Go" }],
+            "default_actions": {
+                "ghost_btn": { "action": "cycle_target" }
+            }
+        }),
+        serde_json::json!({
+            "name": "Bytecode Payload",
+            "default_col_span": 1,
+            "default_row_span": 1,
+            "nodes": [{ "kind": "label", "text": "Hi" }],
+            "lua_code": "\u{001b}Lua"
+        }),
+    ];
+    for (idx, bad_body) in invalid_bodies.iter().enumerate() {
+        let bad_put = api_request(
+            &router,
+            Method::PUT,
+            &format!("/api/v1/meta-widgets/bad_widget_{idx}"),
+            Some(bad_body.to_string()),
+            Some(TEST_API_TOKEN),
+            "127.0.0.1:4170",
+            Some("application/json"),
+        )
+        .await;
+        assert_eq!(
+            bad_put.status(),
+            StatusCode::BAD_REQUEST,
+            "invalid template case #{idx} must return 400"
+        );
+    }
+
+    // Invalid path {id} on DELETE returns 400 Bad Request (not 404).
+    let bad_del_id = api_request(
+        &router,
+        Method::DELETE,
+        "/api/v1/meta-widgets/bad!id",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(bad_del_id.status(), StatusCode::BAD_REQUEST);
+
+    // 5. PUT /api/v1/meta-widgets/custom_strip ALWAYS regenerates canonical Lua code from
+    //    validated nodes (ignoring arbitrary caller-supplied lua_code) and persists atomically.
+    let mut custom_with_untrusted_lua = custom_body.clone();
+    custom_with_untrusted_lua["lua_code"] =
+        serde_json::Value::String("untrusted_caller_injection()".to_owned());
+    let put_ok = api_request(
+        &router,
+        Method::PUT,
+        "/api/v1/meta-widgets/custom_strip",
+        Some(custom_with_untrusted_lua.to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(put_ok.status(), StatusCode::OK);
+    let saved_json: serde_json::Value = response_json(put_ok).await;
+    assert_eq!(saved_json["template"]["id"], "custom_strip");
+    assert_eq!(saved_json["template"]["source"], "user");
+    let saved_lua = saved_json["template"]["lua_code"]
+        .as_str()
+        .expect("regenerated lua_code");
+    assert!(saved_lua.contains("deck:define_widget(\"custom_strip\""));
+    assert!(
+        !saved_lua.contains("untrusted_caller_injection"),
+        "caller-supplied lua_code must never be stored verbatim"
+    );
+
+    // 6. Simulate Hub restart: fresh HubState against same `store` loads `custom_strip` from disk!
+    let restarted_state = make_hub_state(Arc::clone(&targets), Some(Arc::clone(&store)));
+    let restarted_router = build_router_with_port(Arc::clone(&restarted_state), Some(4170));
+
+    // Also load `scripts/` (including `scripts/quick_mixer.lua`) and wire Lua templates!
+    let scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let mut lua_cfg = cyd_lua::LuaRuntimeConfig::default();
+    lua_cfg.sandbox.scripts_dir = Some(scripts_dir.clone());
+    let bridge = Arc::new(cyd_hub::HubLuaBridge::new(Arc::clone(&restarted_state)));
+    let supervisor = Arc::new(cyd_lua::LuaSupervisor::spawn(lua_cfg, bridge).expect("spawn lua"));
+    let reports = cyd_hub::load_scripts_from_dir(&supervisor, &scripts_dir)
+        .await
+        .expect("load scripts");
+    restarted_state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
+
+    let after_restart = api_request(
+        &restarted_router,
+        Method::GET,
+        "/api/v1/meta-widgets",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(after_restart.status(), StatusCode::OK);
+    let merged: serde_json::Value = response_json(after_restart).await;
+    let merged_list = merged["templates"].as_array().expect("templates array");
+    assert!(
+        merged_list
+            .iter()
+            .any(|t| t["id"] == "custom_strip" && t["source"] == "user"),
+        "expected persisted user template after restart: {merged_list:?}"
+    );
+    assert!(
+        merged_list.iter().any(|t| t["id"] == "quick_mixer"
+            && t["source"] == "lua"
+            && t["lua_code"]
+                .as_str()
+                .is_some_and(|c| c.contains("deck:define_widget(\"quick_mixer\""))),
+        "expected Lua-defined quick_mixer template from scripts/quick_mixer.lua: {merged_list:?}"
+    );
+
+    // 7. DELETE /api/v1/meta-widgets/custom_strip deletes & persists removal; second DELETE -> 404.
+    let del_ok = api_request(
+        &restarted_router,
+        Method::DELETE,
+        "/api/v1/meta-widgets/custom_strip",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(del_ok.status(), StatusCode::OK);
+    let del_body: serde_json::Value = response_json(del_ok).await;
+    assert_eq!(del_body["deleted"], true);
+    assert_eq!(del_body["id"], "custom_strip");
+
+    let del_missing = api_request(
+        &restarted_router,
+        Method::DELETE,
+        "/api/v1/meta-widgets/custom_strip",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+    // Verify deletion persisted across another restart
+    let reloaded_user = store
+        .load_meta_widgets()
+        .expect("reload meta_widgets.json")
+        .unwrap_or_default();
+    assert_eq!(reloaded_user.len(), 0);
+
+    restarted_state.detach_lua_supervisor();
+    if let Ok(owned) = Arc::try_unwrap(supervisor) {
+        owned.shutdown().await;
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

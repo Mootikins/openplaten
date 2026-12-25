@@ -96,7 +96,6 @@ cyd::SerialModeMux g_serial_mux{};
 cyd::CreditWindow g_credits{16u, 8u};
 cyd::transport::NetConfig g_net_config{};
 cyd::transport::WifiWssManager g_wifi_wss{};
-cyd::ui::LvglSceneUi g_ui{};
 
 // Mutexes synchronizing Core 0 (transport) and Core 1 (LVGL).
 // STRICT LOCK ORDER: always acquire g_scene_mutex BEFORE g_asset_mutex if both are needed.
@@ -106,6 +105,7 @@ StaticSemaphore_t g_asset_mutex_buf{};
 SemaphoreHandle_t g_asset_mutex = nullptr;
 
 // PSRAM-allocated arenas initialized via heap_caps_aligned_alloc + placement new in app_main().
+cyd::ui::LvglSceneUi* g_ui                 = nullptr;
 cyd::WireSceneDocument* g_scene_slot_a     = nullptr;
 cyd::WireSceneDocument* g_scene_slot_b     = nullptr;
 uint8_t* g_scene_staging_buf               = nullptr;
@@ -150,6 +150,7 @@ bool init_psram_arenas() noexcept {
         return false;
     }
 
+    g_ui                = alloc_psram_object<cyd::ui::LvglSceneUi>();
     g_scene_slot_a      = alloc_psram_object<cyd::WireSceneDocument>();
     g_scene_slot_b      = alloc_psram_object<cyd::WireSceneDocument>();
     g_scene_chunk_rx    = alloc_psram_object<cyd::SceneChunk>();
@@ -160,7 +161,7 @@ bool init_psram_arenas() noexcept {
     g_psram_asset_pool  = static_cast<uint8_t*>(
         heap_caps_aligned_alloc(4u, kPsramAssetPoolBytes, MALLOC_CAP_SPIRAM));
 
-    if (g_scene_slot_a == nullptr || g_scene_slot_b == nullptr ||
+    if (g_ui == nullptr || g_scene_slot_a == nullptr || g_scene_slot_b == nullptr ||
         g_scene_chunk_rx == nullptr || g_widget_patch_rx == nullptr ||
         g_asset_chunk_rx == nullptr || g_scene_staging_buf == nullptr ||
         g_psram_asset_pool == nullptr) {
@@ -175,7 +176,9 @@ bool init_psram_arenas() noexcept {
         std::span<uint8_t>(g_psram_asset_pool, kPsramAssetPoolBytes));
     g_asset_rx = ::new (g_asset_rx_storage) cyd::AssetReceiver(*g_asset_cache);
 
-    ESP_LOGI(kTag, "PSRAM arenas initialized (2x WireSceneDocument=%u B, staging=%u B, assets=%u B)",
+    ESP_LOGI(kTag,
+             "PSRAM arenas initialized (ui=%u B, 2x WireSceneDocument=%u B, staging=%u B, assets=%u B)",
+             static_cast<unsigned>(sizeof(cyd::ui::LvglSceneUi)),
              static_cast<unsigned>(2u * sizeof(cyd::WireSceneDocument)),
              static_cast<unsigned>(cyd::kMaxSceneBytes),
              static_cast<unsigned>(kPsramAssetPoolBytes));
@@ -549,12 +552,14 @@ void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
             ? cyd::ActiveTransportCode::Usb
             : ((g_proto.active_link == LinkKind::Wifi) ? cyd::ActiveTransportCode::Wifi
                                                        : cyd::ActiveTransportCode::None);
-    g_ui.notify_status(connected,
-                       xport,
-                       usb_serial_jtag_is_connected(),
-                       g_wifi_wss.has_ip(),
-                       g_device_id.view(),
-                       utc_epoch_secs);
+    if (g_ui != nullptr) {
+        g_ui->notify_status(connected,
+                            xport,
+                            usb_serial_jtag_is_connected(),
+                            g_wifi_wss.has_ip(),
+                            g_device_id.view(),
+                            utc_epoch_secs);
+    }
 }
 
 void initiate_hello_on_link(LinkKind link, uint64_t now) noexcept {
@@ -667,7 +672,9 @@ void maybe_replenish_peer_credits(LinkKind link, cyd::MsgType received_type) noe
 
 void sync_hardware_backlight() noexcept {
     const bool want_on = g_power_ctrl.is_backlight_on();
-    g_ui.set_display_blanked(!want_on);
+    if (g_ui != nullptr) {
+        g_ui->set_display_blanked(!want_on);
+    }
     if (!g_ioexp_ready.load(std::memory_order_relaxed)) {
         return;
     }
@@ -1137,8 +1144,8 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 xSemaphoreGive(g_scene_mutex);
             }
             if (res == cyd::SceneResult::Ok) {
-                if (g_ui.is_initialized()) {
-                    g_ui.notify_render_scene(active_rev);
+                if (g_ui != nullptr && g_ui->is_initialized()) {
+                    g_ui->notify_render_scene(active_rev);
                 } else {
                     g_proto.applied_rev = active_rev;
                     g_scene_applied_once.store(true, std::memory_order_relaxed);
@@ -1174,11 +1181,13 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 xSemaphoreGive(g_scene_mutex);
             }
             if (res == cyd::SceneResult::Ok) {
-                if (switched_tab.has_value()) {
-                    g_ui.notify_switch_tab(*switched_tab);
-                }
-                if (!g_widget_patch_rx->deltas.empty()) {
-                    g_ui.notify_dirty_widgets(active_rev);
+                if (g_ui != nullptr) {
+                    if (switched_tab.has_value()) {
+                        g_ui->notify_switch_tab(*switched_tab);
+                    }
+                    if (!g_widget_patch_rx->deltas.empty()) {
+                        g_ui->notify_dirty_widgets(active_rev);
+                    }
                 }
             } else if (res == cyd::SceneResult::StaleRevision) {
                 cyd::ResyncRequired req{active_rev};
@@ -1190,7 +1199,9 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             cyd::Toast toast{};
             if (cyd::decode_payload(env.payload_cbor, toast, 1u) == cyd::CborError::Ok) {
-                g_ui.notify_toast(toast.message.view(), toast.duration_ms);
+                if (g_ui != nullptr) {
+                    g_ui->notify_toast(toast.message.view(), toast.duration_ms);
+                }
             }
             break;
         }
@@ -1269,8 +1280,8 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     active_rev = g_scene_rx->active_revision();
                     xSemaphoreGive(g_scene_mutex);
                 }
-                if (active_rev > 0u) {
-                    g_ui.notify_dirty_widgets(active_rev);
+                if (active_rev > 0u && g_ui != nullptr) {
+                    g_ui->notify_dirty_widgets(active_rev);
                 }
             }
             break;
@@ -1402,8 +1413,10 @@ void transport_protocol_task(void* /*arg*/) {
             g_proto.usb_hs.clear_pending();
         }
 
-        if (const uint64_t touch_ts = g_ui.take_last_touch_ms(); touch_ts > 0u) {
-            (void)g_power_ctrl.on_touch_activity(touch_ts);
+        if (g_ui != nullptr) {
+            if (const uint64_t touch_ts = g_ui->take_last_touch_ms(); touch_ts > 0u) {
+                (void)g_power_ctrl.on_touch_activity(touch_ts);
+            }
         }
 
         g_power_ctrl.tick(now);
@@ -1479,7 +1492,7 @@ void transport_protocol_task(void* /*arg*/) {
 
         // 5. Drain Core 1 LVGL scene render completions -> send SceneApplied + satisfy OTA gate!
         cyd::ui::SceneRenderResult render_res{};
-        while (g_ui.poll_render_done(render_res)) {
+        while (g_ui != nullptr && g_ui->poll_render_done(render_res)) {
             if (render_res.ok) {
                 g_proto.applied_rev = render_res.rev;
                 g_scene_applied_once.store(true, std::memory_order_relaxed);
@@ -1513,7 +1526,7 @@ void transport_protocol_task(void* /*arg*/) {
 
         if (!g_proto.pending_discrete_input.has_value()) {
             cyd::ui::UiInputItem ui_ev{};
-            while (g_ui.poll_input_event(ui_ev)) {
+            while (g_ui != nullptr && g_ui->poll_input_event(ui_ev)) {
                 if (g_proto.active_link == LinkKind::None) {
                     continue;
                 }
@@ -1688,13 +1701,14 @@ extern "C" void app_main(void) {
     bool lvgl_ok = false;
     if (display_ok) {
 #if !CYD_PHASE0B_STRESS_ENABLE
-        lvgl_ok = (g_ui.init(&g_display,
-                             touch_ok ? g_touch.handle() : nullptr,
-                             g_scene_rx,
-                             g_scene_mutex,
-                             g_asset_cache,
-                             g_asset_mutex,
-                             g_device_id.view()) == ESP_OK);
+        lvgl_ok = (g_ui != nullptr &&
+                   g_ui->init(&g_display,
+                              touch_ok ? g_touch.handle() : nullptr,
+                              g_scene_rx,
+                              g_scene_mutex,
+                              g_asset_cache,
+                              g_asset_mutex,
+                              g_device_id.view()) == ESP_OK);
 #else
         (void)g_display.render_test_pattern(0u, 0u);
         lvgl_ok = true;

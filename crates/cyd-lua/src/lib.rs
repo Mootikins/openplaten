@@ -24,6 +24,7 @@ pub mod bridge;
 pub mod error;
 pub mod runtime;
 pub mod sandbox;
+pub mod ui_builder;
 
 pub use bridge::{
     BoxFuture, DEFAULT_HTTP_DEFAULT_TIMEOUT_MS, DEFAULT_HTTP_MAX_HEADER_KEY_BYTES,
@@ -49,4 +50,10 @@ pub use sandbox::{
     LUA_BYTECODE_PREFIX, LogSink, MAX_PATTERN_OPTIONAL_QUANTIFIERS, MAX_PATTERN_SUBJECT_LEN,
     MAX_PATTERN_UNBOUNDED_QUANTIFIERS, MAX_TABLE_OP_SPAN, SandboxConfig, reject_binary_chunk,
     resolve_sandboxed_module_path,
+};
+pub use ui_builder::{
+    LuaCompositeNode, LuaNodeKind, LuaWidgetTemplateDef, MAX_TEMPLATE_COL_SPAN,
+    MAX_TEMPLATE_DESC_LEN, MAX_TEMPLATE_ROW_SPAN, MAX_UI_DEPTH, MAX_UI_GAP_PX, MAX_UI_GROW,
+    MAX_UI_H_PX, MAX_UI_NODES, MAX_UI_NODES_CONSTRUCTED_PER_INIT, MAX_UI_PAD_PX, MAX_UI_RGB,
+    MAX_UI_W_PX, MAX_WIDGET_TEMPLATES_PER_SCRIPT,
 };

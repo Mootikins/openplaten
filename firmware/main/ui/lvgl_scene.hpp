@@ -133,6 +133,30 @@ private:
         std::optional<int32_t> deferred_slider_val;
     };
 
+    struct RenderedSubNode {
+        FixedString<kMaxWidgetIdLen> id{};
+        WireNodeKind kind            = WireNodeKind::Row;
+        uint8_t parent_widget_index  = 0;        // Owning Composite widget index in rendered_widgets_
+        int16_t parent_subnode_index = -1;       // Parent container index in rendered_subnodes_ (-1 = root)
+        uint16_t tab_node_index      = 0;        // O(1) index into active tab's composite_nodes
+        lv_obj_t* container_obj      = nullptr;  // Non-null wrapper for Slider (visibility applies here)
+        lv_obj_t* obj                = nullptr;
+        lv_obj_t* label_obj          = nullptr;  // Child lv_label for Button sub-nodes
+        lv_obj_t* image_obj          = nullptr;  // Image obj or Button child lv_image
+        lv_image_dsc_t image_dsc{};              // Persistent descriptor (never stack temporary!)
+        uint8_t pinned_slot          = kInvalidAssetSlot;
+        std::array<uint8_t, 16> pinned_hash16{};
+        bool has_pinned_asset        = false;
+        int32_t min_val              = 0;
+        int32_t max_val              = 1000;
+        int32_t last_doc_value       = 0;        // Prevents unrelated patches from snapping back sliders
+        uint64_t last_emit_ms        = 0;
+        bool dragging                = false;
+        bool user_moved_slider       = false;
+        bool active_press            = false;
+        std::optional<int32_t> deferred_slider_val;
+    };
+
     struct TabButtonCtx {
         LvglSceneUi* self = nullptr;
         uint8_t tab_index = 0;
@@ -141,6 +165,11 @@ private:
     struct WidgetEventCtx {
         LvglSceneUi* self    = nullptr;
         uint8_t widget_index = 0;
+    };
+
+    struct SubNodeEventCtx {
+        LvglSceneUi* self      = nullptr;
+        uint16_t subnode_index = 0;
     };
 
     // Core 1 LVGL callbacks (invoked strictly on Core 1 LVGL task)
@@ -154,17 +183,39 @@ private:
     static void tab_button_cb(lv_event_t* e);
     static void widget_button_cb(lv_event_t* e);
     static void widget_slider_cb(lv_event_t* e);
+    static void subnode_button_cb(lv_event_t* e);
+    static void subnode_slider_cb(lv_event_t* e);
 
     void build_base_chrome_locked() noexcept;
     void build_standby_locked() noexcept;
     void drain_notifications_locked() noexcept;
     void emit_synthetic_releases_locked() noexcept;
+    void unpin_image_binding_locked(lv_obj_t* image_obj,
+                                    lv_image_dsc_t& image_dsc,
+                                    uint8_t& pinned_slot,
+                                    std::array<uint8_t, 16>& pinned_hash16,
+                                    bool& has_pinned_asset) noexcept;
+    void sync_image_binding_locked(
+        lv_obj_t* image_obj,
+        lv_image_dsc_t& image_dsc,
+        uint8_t& pinned_slot,
+        std::array<uint8_t, 16>& pinned_hash16,
+        bool& has_pinned_asset,
+        const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
     void unpin_widget_asset_locked(RenderedWidget& rw) noexcept;
+    void unpin_subnode_asset_locked(RenderedSubNode& sn) noexcept;
     void unpin_all_rendered_assets_locked() noexcept;
     void flush_deferred_unpins_locked(TickType_t lock_wait = pdMS_TO_TICKS(10)) noexcept;
     void sync_widget_image_locked(RenderedWidget& rw,
                                   const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
+    void sync_subnode_image_locked(RenderedSubNode& sn,
+                                   const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
     void apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept;
+    void apply_subnode_enabled_locked(RenderedSubNode& sn, bool enabled) noexcept;
+    void build_composite_widget_locked(const WireTab& tab,
+                                       const WireWidget& w,
+                                       uint8_t widget_index,
+                                       lv_obj_t* card) noexcept;
     void render_committed_scene_locked(uint64_t expected_rev,
                                        bool emit_render_done,
                                        bool preserve_active_tab = false) noexcept;
@@ -224,15 +275,18 @@ private:
     uint8_t active_tab_index_     = 0;
     int8_t pending_tab_switch_    = -1;
     std::optional<uint8_t> last_scene_startup_tab_;
-    size_t rendered_widget_count_ = 0;
+    size_t rendered_widget_count_  = 0;
+    size_t rendered_subnode_count_ = 0;
     std::array<RenderedWidget, kMaxWidgetsPerTab> rendered_widgets_{};
     std::array<WidgetEventCtx, kMaxWidgetsPerTab> widget_ctxs_{};
+    std::array<RenderedSubNode, kMaxCompositeNodesPerTab> rendered_subnodes_{};
+    std::array<SubNodeEventCtx, kMaxCompositeNodesPerTab> subnode_ctxs_{};
     std::array<TabButtonCtx, kMaxTabsPerScene> tab_ctxs_{};
     std::array<lv_obj_t*, kMaxTabsPerScene> tab_btns_{};
     size_t tab_btn_count_         = 0;
 
     // Deferred unpin queue (prevents ever blocking Core 1 with portMAX_DELAY if asset_mutex_ is busy)
-    std::array<uint8_t, kMaxCachedAssets> deferred_unpins_{};
+    std::array<uint8_t, kMaxWidgetsPerTab + kMaxCompositeNodesPerTab> deferred_unpins_{};
     size_t deferred_unpin_count_  = 0;
 
     // Clock & standby status (Core 1 only)

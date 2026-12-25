@@ -12,6 +12,12 @@ import {
 import { cloneScene, DeckEditorView, scenesEqual } from "./editor.ts";
 import { createDefaultSceneDocument, tickPreviewClocks } from "./scenePreview.ts";
 import {
+  createBuiltinMetaWidgetTemplates,
+  instantiateMetaWidgetForScene,
+  MetaWidgetStudioView,
+  templateFromCompositeWidget,
+} from "./studio.ts";
+import {
   MAX_MESSAGE_LEN,
   type AssetMetadata,
   type Capability,
@@ -20,13 +26,16 @@ import {
   type HealthResponse,
   type HubPairingInfo,
   type MeasurementSource,
+  type MetaWidgetTemplate,
   type PowerTelemetry,
   type SceneDocument,
   type TargetSummary,
   type UploadAssetRequest,
+  type WidgetDef,
 } from "./types.ts";
 
 type ConnectionState = "idle" | "connecting" | "connected" | "error";
+type AppPage = "deck_editor" | "meta_studio";
 
 interface NoticeBanner {
   readonly variant: "info" | "ok" | "error";
@@ -35,6 +44,7 @@ interface NoticeBanner {
 }
 
 interface AppState {
+  activePage: AppPage;
   baseUrl: string;
   token: string;
   autoPoll: boolean;
@@ -48,6 +58,11 @@ interface AppState {
   pairing: HubPairingInfo | null;
   pairingFetched: boolean;
   assets: AssetMetadata[];
+  metaWidgets: MetaWidgetTemplate[];
+  metaWidgetsFetched: boolean;
+  studioSaveBusy: boolean;
+  studioDeleteBusyId: string | null;
+  studioDirty: boolean;
   savedScene: SceneDocument;
   draftScene: SceneDocument;
   sceneLoadedFromHub: boolean;
@@ -215,6 +230,13 @@ class HubConsoleApp {
   private readonly lastSyncEl: HTMLSpanElement;
   private readonly urlInput: HTMLInputElement;
   private readonly tokenInput: HTMLInputElement;
+  private readonly navDeckBtn: HTMLButtonElement;
+  private readonly navStudioBtn: HTMLButtonElement;
+  private readonly navDeckDirtyDot: HTMLSpanElement;
+  private readonly navStudioDirtyDot: HTMLSpanElement;
+  private readonly deckPageEl: HTMLDivElement;
+  private readonly studioPageEl: HTMLDivElement;
+  private readonly studioMount: HTMLDivElement;
   private readonly noticeMount: HTMLDivElement;
   private readonly metricsMount: HTMLElement;
   private readonly sceneMount: HTMLDivElement;
@@ -229,14 +251,17 @@ class HubConsoleApp {
   private readonly toastSendBtn: HTMLButtonElement;
   private readonly toastStatusEl: HTMLDivElement;
 
-  // Interactive Scene Editor view
+  // Interactive Scene Editor & Meta-Widget Studio views
   private readonly editorView: DeckEditorView;
+  private readonly studioView: MetaWidgetStudioView;
 
   constructor(root: HTMLElement) {
     const initialCreds = bootstrapCredentialsFromSession();
     const fallbackScene = createDefaultSceneDocument();
+    const fallbackMetaWidgets = createBuiltinMetaWidgetTemplates();
 
     this.state = {
+      activePage: "deck_editor",
       baseUrl: initialCreds.baseUrl,
       token: initialCreds.token,
       autoPoll: true,
@@ -250,6 +275,11 @@ class HubConsoleApp {
       pairing: null,
       pairingFetched: false,
       assets: [],
+      metaWidgets: fallbackMetaWidgets,
+      metaWidgetsFetched: false,
+      studioSaveBusy: false,
+      studioDeleteBusyId: null,
+      studioDirty: false,
       savedScene: cloneScene(fallbackScene),
       draftScene: cloneScene(fallbackScene),
       sceneLoadedFromHub: false,
@@ -356,6 +386,8 @@ class HubConsoleApp {
       this.state.pairing = null;
       this.state.pairingFetched = false;
       this.state.assets = [];
+      this.state.metaWidgets = createBuiltinMetaWidgetTemplates();
+      this.state.metaWidgetsFetched = false;
       this.state.sceneLoadedFromHub = false;
       this.state.notice = {
         variant: "info",
@@ -363,6 +395,7 @@ class HubConsoleApp {
       };
       this.renderTelemetryAndStatus();
       this.renderEditorFull();
+      this.renderStudioProps();
     });
 
     tokenRow.append(this.tokenInput, toggleVisBtn, clearTokenBtn);
@@ -387,10 +420,46 @@ class HubConsoleApp {
     authForm.append(urlField, tokenField, authActions);
     authBar.append(authTop, authForm);
 
+    // --- 1b. Top Navigation Bar (Deck Editor <-> Meta-Widget Studio) ---
+    const topNav = el("nav", "app-top-nav");
+    topNav.setAttribute("aria-label", "Primary Workspace Views");
+
+    const navTabs = el("div", "app-nav-tabs");
+    this.navDeckBtn = el("button", "app-nav-tab active");
+    this.navDeckBtn.type = "button";
+    this.navDeckDirtyDot = el("span", "nav-dirty-dot hidden");
+    this.navDeckDirtyDot.title = "Unsaved Deck Editor changes";
+    this.navDeckBtn.append(
+      el("span", undefined, "Deck Editor"),
+      this.navDeckDirtyDot
+    );
+    this.navDeckBtn.addEventListener("click", () => this.switchPage("deck_editor"));
+
+    this.navStudioBtn = el("button", "app-nav-tab");
+    this.navStudioBtn.type = "button";
+    this.navStudioDirtyDot = el("span", "nav-dirty-dot hidden");
+    this.navStudioDirtyDot.title = "Unsaved Meta-Widget Studio changes";
+    this.navStudioBtn.append(
+      el("span", undefined, "Meta-Widget Studio"),
+      this.navStudioDirtyDot
+    );
+    this.navStudioBtn.addEventListener("click", () => this.switchPage("meta_studio"));
+
+    navTabs.append(this.navDeckBtn, this.navStudioBtn);
+    const navMeta = el(
+      "span",
+      "mono-label app-nav-meta",
+      "Composite Flexbox Builder · Lua 5.4 Codegen · Unsaved edits preserved across views"
+    );
+    topNav.append(navTabs, navMeta);
+
     // --- 2. Notice Banner Mount ---
     this.noticeMount = el("div");
 
-    // --- 3. Overview Metrics Strip ---
+    // --- 3. Deck Editor Page Container ---
+    this.deckPageEl = el("div", "page-view");
+
+    // --- 3a. Overview Metrics Strip ---
     this.metricsMount = el("section", "metrics-strip");
     this.metricsMount.setAttribute("aria-label", "Hub Overview Metrics");
 
@@ -534,7 +603,27 @@ class HubConsoleApp {
 
     dashGrid.append(leftCol, rightCol);
 
-    shell.append(authBar, this.noticeMount, this.metricsMount, scenePanel, dashGrid);
+    this.deckPageEl.append(this.metricsMount, scenePanel, dashGrid);
+
+    // --- 6. Dedicated Meta-Widget Studio Page Container ---
+    this.studioPageEl = el("div", "page-view view-hidden");
+    const studioPanel = el("section", "panel studio-page-panel");
+    const studioHead = el("div", "panel-head");
+    const studioHeadText = el("div");
+    studioHeadText.append(
+      el("h2", undefined, "Meta-Widget Studio"),
+      el(
+        "p",
+        "panel-sub",
+        "Design reusable composite flexbox cards with drag-and-drop primitives, live LVGL-scaled preview, action bindings, and live Lua 5.4 codegen."
+      )
+    );
+    studioHead.appendChild(studioHeadText);
+    this.studioMount = el("div");
+    studioPanel.append(studioHead, this.studioMount);
+    this.studioPageEl.appendChild(studioPanel);
+
+    shell.append(authBar, topNav, this.noticeMount, this.deckPageEl, this.studioPageEl);
     root.replaceChildren(shell);
 
     // Mount Interactive Editor View
@@ -548,9 +637,26 @@ class HubConsoleApp {
         onResyncDevice: (deviceId) => {
           void this.handleResyncScene(deviceId);
         },
+        onEditCompositeInStudio: (widget) => this.handleEditCompositeInStudio(widget),
       }
     );
 
+    // Mount Dedicated Meta-Widget Studio View
+    this.studioView = new MetaWidgetStudioView(
+      this.studioMount,
+      this.buildStudioProps(),
+      {
+        onSaveMetaWidget: (id, tpl) => this.handleSaveMetaWidget(id, tpl),
+        onDeleteMetaWidget: (id) => this.handleDeleteMetaWidget(id),
+        onAddToActiveDeckTab: (tpl) => this.handleAddStudioTemplateToDeck(tpl),
+        onDirtyStateChanged: (dirty) => {
+          this.state.studioDirty = dirty;
+          this.syncNavTabs();
+        },
+      }
+    );
+
+    this.syncNavTabs();
     this.renderTelemetryAndStatus();
     this.startClockTimer();
     this.syncPollTimer();
@@ -558,6 +664,135 @@ class HubConsoleApp {
     if (this.state.token) {
       void this.refreshAll(false, true);
     }
+  }
+
+  private switchPage(page: AppPage): void {
+    this.state.activePage = page;
+    this.syncNavTabs();
+  }
+
+  private syncNavTabs(): void {
+    const isDeck = this.state.activePage === "deck_editor";
+    this.navDeckBtn.classList.toggle("active", isDeck);
+    this.navStudioBtn.classList.toggle("active", !isDeck);
+    this.navDeckBtn.setAttribute("aria-current", isDeck ? "page" : "false");
+    this.navStudioBtn.setAttribute("aria-current", !isDeck ? "page" : "false");
+    this.deckPageEl.classList.toggle("view-hidden", !isDeck);
+    this.studioPageEl.classList.toggle("view-hidden", isDeck);
+
+    const deckDirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+    this.navDeckDirtyDot.classList.toggle("hidden", !deckDirty);
+    this.navStudioDirtyDot.classList.toggle("hidden", !this.state.studioDirty);
+  }
+
+  private buildStudioProps() {
+    return {
+      templates: this.state.metaWidgets,
+      assets: this.state.assets,
+      sceneTabs: this.state.draftScene.tabs,
+      connected: this.state.connectionState === "connected",
+      saveBusy: this.state.studioSaveBusy,
+      deleteBusyId: this.state.studioDeleteBusyId,
+    };
+  }
+
+  private renderStudioProps(): void {
+    this.studioView.updateProps(this.buildStudioProps());
+  }
+
+  private handleEditCompositeInStudio(widget: WidgetDef): void {
+    const existingIds = new Set(this.state.metaWidgets.map((t) => t.id));
+    const tpl = templateFromCompositeWidget(widget, this.state.draftScene.actions, existingIds);
+    this.studioView.loadTemplateIntoDraft(tpl, false);
+    this.switchPage("meta_studio");
+  }
+
+  private async handleSaveMetaWidget(
+    id: string,
+    template: MetaWidgetTemplate
+  ): Promise<MetaWidgetTemplate> {
+    this.state.studioSaveBusy = true;
+    this.renderStudioProps();
+    try {
+      const saved = await this.api.putMetaWidget(id, template);
+      const refreshed = await this.api.listMetaWidgets().catch(() => {
+        const filtered = this.state.metaWidgets.filter((t) => t.id !== saved.id);
+        return [...filtered, saved];
+      });
+      this.state.metaWidgets = refreshed;
+      this.state.metaWidgetsFetched = true;
+      this.state.notice = {
+        variant: "ok",
+        text: `Saved meta-widget "${saved.name}" (${saved.id}) to cyd-hub.`,
+      };
+      return saved;
+    } catch (err) {
+      const msg = formatErrorMessage(err);
+      this.state.notice = {
+        variant: "error",
+        text: `Save meta-widget failed: ${msg}`,
+      };
+      throw err;
+    } finally {
+      this.state.studioSaveBusy = false;
+      this.renderTelemetryAndStatus();
+      this.renderEditorFull();
+      this.renderStudioProps();
+    }
+  }
+
+  private async handleDeleteMetaWidget(id: string): Promise<void> {
+    this.state.studioDeleteBusyId = id;
+    this.renderStudioProps();
+    try {
+      await this.api.deleteMetaWidget(id);
+      const refreshed = await this.api.listMetaWidgets().catch(() =>
+        this.state.metaWidgets.filter((t) => t.id !== id)
+      );
+      this.state.metaWidgets = refreshed;
+      this.state.notice = {
+        variant: "ok",
+        text: `Deleted user meta-widget "${id}" from cyd-hub.`,
+      };
+    } catch (err) {
+      const msg = formatErrorMessage(err);
+      this.state.notice = {
+        variant: "error",
+        text: `Delete meta-widget failed: ${msg}`,
+      };
+    } finally {
+      this.state.studioDeleteBusyId = null;
+      this.renderTelemetryAndStatus();
+      this.renderEditorFull();
+      this.renderStudioProps();
+    }
+  }
+
+  private handleAddStudioTemplateToDeck(tpl: MetaWidgetTemplate): void {
+    const activeTab =
+      this.state.draftScene.tabs.find((t) => t.id === this.state.activeTabId) ??
+      this.state.draftScene.tabs[0];
+    if (!activeTab) {
+      return;
+    }
+    const result = instantiateMetaWidgetForScene(this.state.draftScene, activeTab, tpl);
+    if (!result.ok) {
+      this.state.notice = {
+        variant: "error",
+        text: result.error,
+      };
+      this.renderNotice();
+      return;
+    }
+    this.state.selectedWidgetId = result.widget.id;
+    this.state.notice = {
+      variant: "ok",
+      text: `Placed "${tpl.name}" (${result.widget.col_span}×${result.widget.row_span}) onto tab "${activeTab.title}" as "${result.widget.id}". Click "Push to Deck" to sync.`,
+    };
+    this.renderTelemetryAndStatus();
+    this.renderEditorFull();
+    this.syncNavTabs();
+    this.switchPage("deck_editor");
   }
 
   private buildEditorProps() {
@@ -569,6 +804,7 @@ class HubConsoleApp {
       activeTabId: this.state.activeTabId,
       selectedWidgetId: this.state.selectedWidgetId,
       assets: this.state.assets,
+      metaWidgets: this.state.metaWidgets,
       devices: this.state.devices,
       targets: this.state.targets,
       activeTarget: this.state.activeTarget,
@@ -580,6 +816,7 @@ class HubConsoleApp {
       resyncBusy,
       onDraftMutated: () => {
         this.renderMetrics();
+        this.syncNavTabs();
       },
       onSelectTab: (tabId: string) => {
         this.state.activeTabId = tabId;
@@ -735,12 +972,16 @@ class HubConsoleApp {
 
       const shouldFetchAssets = !this.state.sceneLoadedFromHub || forceFetchSceneAndMeta;
       const shouldFetchPairing = !this.state.pairingFetched || forceFetchSceneAndMeta;
+      const shouldFetchMetaWidgets = !this.state.metaWidgetsFetched || forceFetchSceneAndMeta;
 
-      if (shouldFetchScene || shouldFetchAssets || shouldFetchPairing) {
-        const [sceneRes, assetsRes, pairingRes] = await Promise.all([
+      if (shouldFetchScene || shouldFetchAssets || shouldFetchPairing || shouldFetchMetaWidgets) {
+        const [sceneRes, assetsRes, pairingRes, metaWidgetsRes] = await Promise.all([
           shouldFetchScene ? this.api.getScene() : Promise.resolve(null),
           shouldFetchAssets ? this.api.listAssets().catch(() => null) : Promise.resolve(null),
           shouldFetchPairing ? this.api.getHubPairing().catch(() => null) : Promise.resolve(null),
+          shouldFetchMetaWidgets
+            ? this.api.listMetaWidgets().catch(() => null)
+            : Promise.resolve(null),
         ]);
 
         if (sceneRes) {
@@ -757,6 +998,14 @@ class HubConsoleApp {
         if (assetsRes !== null && !assetsEqual(this.state.assets, assetsRes)) {
           this.state.assets = assetsRes;
           needsEditorFullRender = true;
+        }
+
+        if (metaWidgetsRes !== null) {
+          this.state.metaWidgetsFetched = true;
+          if (JSON.stringify(this.state.metaWidgets) !== JSON.stringify(metaWidgetsRes)) {
+            this.state.metaWidgets = metaWidgetsRes;
+            needsEditorFullRender = true;
+          }
         }
 
         if (shouldFetchPairing) {
@@ -785,8 +1034,10 @@ class HubConsoleApp {
     } finally {
       this.refreshInFlight = false;
       this.renderTelemetryAndStatus();
+      this.syncNavTabs();
       if (needsEditorFullRender) {
         this.renderEditorFull();
+        this.renderStudioProps();
       } else {
         this.syncEditorTelemetryOnly();
       }
@@ -850,8 +1101,10 @@ class HubConsoleApp {
     } finally {
       this.state.pushBusy = false;
       this.renderTelemetryAndStatus();
+      this.syncNavTabs();
       if (shouldRebuildEditor) {
         this.renderEditorFull();
+        this.renderStudioProps();
       } else {
         this.editorView.syncPushState(
           this.state.savedScene,
@@ -871,7 +1124,9 @@ class HubConsoleApp {
       text: `Reverted local edits to Hub scene revision ${this.state.savedScene.revision}.`,
     };
     this.renderTelemetryAndStatus();
+    this.syncNavTabs();
     this.renderEditorFull();
+    this.renderStudioProps();
   }
 
   private async handleUploadAsset(req: UploadAssetRequest): Promise<AssetMetadata> {
@@ -902,6 +1157,7 @@ class HubConsoleApp {
       this.state.uploadBusy = false;
       this.renderTelemetryAndStatus();
       this.renderEditorFull();
+      this.renderStudioProps();
     }
   }
 

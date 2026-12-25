@@ -11,6 +11,16 @@ export const MAX_TABS_PER_SCENE = 8;
 export const MAX_WIDGETS_PER_TAB = 24;
 export const MAX_COLS_PER_TAB = 16;
 export const MAX_ROWS_PER_TAB = 12;
+export const MAX_NODES_PER_COMPOSITE = 24;
+export const MAX_COMPOSITE_NODES_PER_TAB = 96;
+export const MAX_COMPOSITE_DEPTH = 4;
+export const MAX_NODE_GROW = 16;
+export const MAX_NODE_W_PX = 1024;
+export const MAX_NODE_H_PX = 600;
+export const MAX_NODE_GAP_PX = 64;
+export const MAX_NODE_PAD_PX = 64;
+export const MAX_USER_META_WIDGETS = 64;
+export const MAX_TEMPLATE_DESCRIPTION_LEN = 512;
 export const MAX_WIDGET_ID_LEN = 64;
 export const MAX_LABEL_LEN = 128;
 export const MAX_MESSAGE_LEN = 128;
@@ -18,6 +28,12 @@ export const MAX_RGB_COLOR = 0x00ff_ffff;
 export const DEFAULT_SCREEN_W = 1024;
 export const DEFAULT_SCREEN_H = 600;
 export const DEFAULT_LONG_PRESS_MS = 500;
+
+export const BUILTIN_META_WIDGET_IDS: readonly string[] = [
+  "media_player",
+  "sys_monitor",
+  "volume_strip",
+];
 
 /** Client-side asset upload cap (1.4 MiB raw -> ~1.87 MiB base64 JSON, safely under Hub's 2 MiB limit). */
 export const MAX_CLIENT_ASSET_BYTES = Math.floor(1.4 * 1024 * 1024);
@@ -215,7 +231,66 @@ export interface HubPairingInfo {
 
 // --- Live Scene Document & Hub-Side Action Bindings (matching scene.rs & actions.rs 1:1) ---
 
-export type WidgetKind = "button" | "slider" | "gauge" | "clock" | "media_card";
+export type WidgetKind = "button" | "slider" | "gauge" | "clock" | "media_card" | "composite";
+
+export type CompositeNodeKind =
+  | "row"
+  | "col"
+  | "button"
+  | "slider"
+  | "label"
+  | "image"
+  | "bar"
+  | "spacer";
+
+export interface CompositeNode {
+  kind: CompositeNodeKind;
+  parent_idx?: number | null;
+  id?: string | null;
+  text?: string | null;
+  bg_rgb?: number | null;
+  fg_rgb?: number | null;
+  grow?: number | null;
+  w_px?: number | null;
+  h_px?: number | null;
+  gap_px?: number | null;
+  pad_px?: number | null;
+  font_size?: number | null;
+  vertical?: boolean | null;
+  value?: number | null;
+  min_value?: number | null;
+  max_value?: number | null;
+  img_hash16?: string | null;
+}
+
+export type MetaWidgetSource = "builtin" | "user" | "lua";
+
+export interface MetaWidgetTemplate {
+  id: string;
+  name: string;
+  description: string;
+  default_col_span: number;
+  default_row_span: number;
+  bg_rgb?: number | null;
+  fg_rgb?: number | null;
+  nodes: CompositeNode[];
+  default_actions?: Record<string, ButtonAction>;
+  source: MetaWidgetSource;
+  lua_code?: string | null;
+}
+
+export interface MetaWidgetsListResponse {
+  readonly templates: readonly MetaWidgetTemplate[];
+}
+
+export interface MetaWidgetUpsertResponse {
+  readonly template: MetaWidgetTemplate;
+}
+
+export interface MetaWidgetDeleteResponse {
+  readonly deleted: boolean;
+  readonly id: string;
+}
 
 export type TabScope = "global" | "target_bound";
 
@@ -235,6 +310,8 @@ export interface WidgetDef {
   value: number | null;
   long_press_ms: number | null;
   img_hash16?: string | null;
+  nodes?: CompositeNode[];
+  template_id?: string | null;
 }
 
 export interface TabDef {

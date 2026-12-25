@@ -12,13 +12,23 @@
 namespace cyd {
 
 /// Canonical wire scene bounds matching protocol/schema.cddl & crates/cyd-hub/src/scene.rs
-inline constexpr uint32_t kWireSceneSchemaVersion = 1u;
-inline constexpr size_t   kMaxSceneBytes          = 16384u;
-inline constexpr size_t   kMaxTabsPerScene        = 8u;
-inline constexpr size_t   kMaxWidgetsPerTab       = 24u;
-inline constexpr uint8_t  kMaxColsPerTab          = 16u;
-inline constexpr uint8_t  kMaxRowsPerTab          = 12u;
-inline constexpr uint32_t kMaxSceneRgb24          = 0x00FFFFFFu;
+inline constexpr uint32_t kWireSceneSchemaVersion  = 1u;
+inline constexpr size_t   kMaxSceneBytes           = 16384u;
+inline constexpr size_t   kMaxTabsPerScene         = 8u;
+inline constexpr size_t   kMaxWidgetsPerTab        = 24u;
+inline constexpr uint8_t  kMaxColsPerTab           = 16u;
+inline constexpr uint8_t  kMaxRowsPerTab           = 12u;
+inline constexpr uint32_t kMaxSceneRgb24           = 0x00FFFFFFu;
+
+/// Composable Flexbox Composite widget bounds matching protocol/schema.cddl (`wire_node`).
+inline constexpr size_t   kMaxNodesPerComposite    = 24u;
+inline constexpr size_t   kMaxCompositeNodesPerTab = 96u;
+inline constexpr uint8_t  kMaxCompositeDepth       = 4u;
+inline constexpr uint8_t  kMaxNodeGrow             = 16u;
+inline constexpr uint16_t kMaxNodeWidthPx          = 1024u;
+inline constexpr uint16_t kMaxNodeHeightPx         = 600u;
+inline constexpr uint8_t  kMaxNodeGapPx            = 64u;
+inline constexpr uint8_t  kMaxNodePadPx            = 64u;
 
 enum class WireWidgetKind : uint8_t {
     Button    = 0,
@@ -26,12 +36,81 @@ enum class WireWidgetKind : uint8_t {
     Gauge     = 2,
     Clock     = 3,
     MediaCard = 4,
+    Composite = 5,
+};
+
+enum class WireNodeKind : uint8_t {
+    Row    = 0,
+    Col    = 1,
+    Button = 2,
+    Slider = 3,
+    Label  = 4,
+    Image  = 5,
+    Bar    = 6,
+    Spacer = 7,
+};
+
+[[nodiscard]] constexpr bool is_composite_container(WireNodeKind kind) noexcept {
+    return kind == WireNodeKind::Row || kind == WireNodeKind::Col;
+}
+
+[[nodiscard]] constexpr bool is_valid_node_font_size(uint8_t font_size) noexcept {
+    return font_size == 0u || font_size == 14u || font_size == 16u ||
+           font_size == 20u || font_size == 24u || font_size == 32u;
+}
+
+/// Compact POD node in a flat pre-order Flexbox tree (`wire_node` keys 0..16 in schema.cddl),
+/// plus live patchable runtime state updated by `WidgetPatch`.
+struct WireNode {
+    FixedString<kMaxWidgetIdLen> id{};     // Empty if non-interactive / unpatchable
+    FixedString<kMaxLabelLen> text{};
+    std::optional<uint32_t> bg_rgb;
+    std::optional<uint32_t> fg_rgb;
+    int32_t value      = 0;
+    int32_t min_value  = 0;
+    int32_t max_value  = 1000;
+    int16_t parent_idx = -1;               // -1 for root (0); 0 <= parent_idx < local_idx
+    uint16_t w_px      = 0;                // 0..=1024
+    uint16_t h_px      = 0;                // 0..=600
+    WireNodeKind kind  = WireNodeKind::Row;
+    uint8_t grow       = 0;                // 0..=16
+    uint8_t gap_px     = 0;                // 0..=64
+    uint8_t pad_px     = 0;                // 0..=64
+    uint8_t font_size  = 0;                // 0, 14, 16, 20, 24, 32
+    bool vertical      = false;
+    bool active        = false;            // Mutable runtime state updated by WidgetPatch
+    bool visible       = true;             // Mutable runtime state updated by WidgetPatch
+    bool enabled       = true;             // Mutable runtime state updated by WidgetPatch
+    std::optional<std::array<uint8_t, 16>> img_hash16;
+
+    void reset() noexcept {
+        id.len     = 0;
+        text.len   = 0;
+        bg_rgb.reset();
+        fg_rgb.reset();
+        value      = 0;
+        min_value  = 0;
+        max_value  = 1000;
+        parent_idx = -1;
+        w_px       = 0;
+        h_px       = 0;
+        kind       = WireNodeKind::Row;
+        grow       = 0;
+        gap_px     = 0;
+        pad_px     = 0;
+        font_size  = 0;
+        vertical   = false;
+        active     = false;
+        visible    = true;
+        enabled    = true;
+        img_hash16.reset();
+    }
 };
 
 /// Visual widget descriptor matching `wire_widget` in protocol/schema.cddl,
 /// plus live patchable state updated by `WidgetPatch`.
 struct WireWidget {
-    // Wire fields (keys 0..12)
+    // Wire fields (keys 0..14)
     FixedString<kMaxWidgetIdLen> id{};
     WireWidgetKind kind = WireWidgetKind::Button;
     uint8_t col         = 0;
@@ -45,6 +124,10 @@ struct WireWidget {
     std::optional<int32_t> initial_value;
     std::optional<int32_t> min_value;
     std::optional<int32_t> max_value;
+
+    // Composite flex tree slice into owning WireTab::composite_nodes (kind == Composite only)
+    uint16_t node_offset = 0u;
+    uint16_t node_count  = 0u;
 
     // Live patchable state (mutated by WidgetPatch; defaults on scene decode)
     std::optional<int32_t> sparkline_last;
@@ -67,6 +150,8 @@ struct WireWidget {
         initial_value.reset();
         min_value.reset();
         max_value.reset();
+        node_offset   = 0u;
+        node_count    = 0u;
         sparkline_last.reset();
         img_hash16.reset();
         active        = false;
@@ -82,19 +167,22 @@ struct WireTab {
     uint8_t cols = 0;
     uint8_t rows = 0;
     FixedVec<WireWidget, kMaxWidgetsPerTab> widgets{};
+    std::array<WireNode, kMaxCompositeNodesPerTab> composite_nodes{};
+    uint16_t composite_node_count = 0u;
 
     void reset() noexcept {
-        id.len      = 0;
-        title.len   = 0;
-        cols        = 0;
-        rows        = 0;
-        widgets.len = 0;
+        id.len               = 0;
+        title.len            = 0;
+        cols                 = 0;
+        rows                 = 0;
+        widgets.len          = 0;
+        composite_node_count = 0u;
     }
 };
 
 /// Wire scene document matching `wire_scene_document` in protocol/schema.cddl.
 ///
-/// WARNING: sizeof(WireSceneDocument) is ~75 KiB (8 tabs x 24 widgets).
+/// WARNING: sizeof(WireSceneDocument) is ~280 KiB (8 tabs x [24 widgets + 96 composite nodes]).
 /// NEVER stack-allocate WireSceneDocument on FreeRTOS tasks! Allocate in static/BSS
 /// or PSRAM (heap_caps_aligned_alloc + placement new) storage only.
 struct WireSceneDocument {
@@ -112,12 +200,17 @@ struct WireSceneDocument {
         screen_w       = 0;
         screen_h       = 0;
         long_press_ms  = 500u;
+        for (size_t i = 0; i < tabs.items.size(); ++i) {
+            tabs.items[i].reset();
+        }
         tabs.len       = 0;
         active_tab_index.reset();
     }
 
     [[nodiscard]] WireWidget* find_widget(std::string_view widget_id) noexcept;
     [[nodiscard]] const WireWidget* find_widget(std::string_view widget_id) const noexcept;
+    [[nodiscard]] WireNode* find_composite_node(std::string_view node_id) noexcept;
+    [[nodiscard]] const WireNode* find_composite_node(std::string_view node_id) const noexcept;
     [[nodiscard]] std::optional<uint8_t> find_tab_index(std::string_view tab_id) const noexcept;
 };
 

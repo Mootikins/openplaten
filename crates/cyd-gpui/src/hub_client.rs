@@ -13,7 +13,7 @@
 //!   `Content-Type: application/json`.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -39,6 +39,33 @@ pub const DEFAULT_LONG_PRESS_MS: u32 = 500;
 /// Maximum 24-bit RGB value (`0x00RRGGBB`).
 pub const MAX_RGB_COLOR: u32 = 0x00FF_FFFF;
 
+/// Maximum child nodes inside a single `WidgetKind::Composite` widget (`protocol/schema.cddl`).
+pub const MAX_NODES_PER_COMPOSITE: usize = 24;
+
+/// Maximum cumulative composite child nodes across all composite widgets on a single tab.
+pub const MAX_COMPOSITE_NODES_PER_TAB: usize = 96;
+
+/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 4).
+pub const MAX_COMPOSITE_DEPTH: usize = 4;
+
+/// Maximum widget / template identifier byte length (`cyd_protocol::MAX_WIDGET_ID_LEN`).
+pub const MAX_WIDGET_ID_LEN: usize = 64;
+
+/// Maximum flex-grow weight (`wire_node` key 6).
+pub const MAX_NODE_GROW: u8 = 16;
+
+/// Maximum explicit node width in pixels (`wire_node` key 7).
+pub const MAX_NODE_W_PX: u16 = 1024;
+
+/// Maximum explicit node height in pixels (`wire_node` key 8).
+pub const MAX_NODE_H_PX: u16 = 600;
+
+/// Maximum flex gap in pixels (`wire_node` key 9).
+pub const MAX_NODE_GAP_PX: u16 = 64;
+
+/// Maximum container padding in pixels (`wire_node` key 10).
+pub const MAX_NODE_PAD_PX: u16 = 64;
+
 /// Maximum API response body size read from loopback Hub (4 MiB).
 const MAX_RESPONSE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -60,6 +87,10 @@ pub enum HubClientError {
     /// Invalid device identifier path segment.
     #[error("invalid device id: {0}")]
     InvalidDeviceId(&'static str),
+
+    /// Invalid meta-widget template identifier path segment.
+    #[error("invalid meta-widget template id: {0}")]
+    InvalidTemplateId(&'static str),
 
     /// Hub rejected the Bearer token (HTTP 401/403).
     #[error("authentication failed (HTTP {status}): {message}")]
@@ -419,6 +450,7 @@ pub enum WidgetKind {
     Gauge,
     Clock,
     MediaCard,
+    Composite,
 }
 
 impl WidgetKind {
@@ -431,8 +463,207 @@ impl WidgetKind {
             Self::Gauge => "Gauge",
             Self::Clock => "Clock",
             Self::MediaCard => "Media Card",
+            Self::Composite => "Composite",
         }
     }
+}
+
+/// Composite child node kinds matching `crates/cyd-hub/src/scene.rs` (`wire_node` key `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositeNodeKind {
+    Row,
+    Col,
+    Button,
+    Slider,
+    Label,
+    Image,
+    Bar,
+    Spacer,
+}
+
+impl CompositeNodeKind {
+    /// All primitive node kinds in palette display order.
+    pub const ALL: [Self; 8] = [
+        Self::Row,
+        Self::Col,
+        Self::Button,
+        Self::Slider,
+        Self::Label,
+        Self::Image,
+        Self::Bar,
+        Self::Spacer,
+    ];
+
+    /// Returns `true` for container nodes (`Row` or `Col`) that can own child nodes.
+    #[must_use]
+    pub const fn is_container(self) -> bool {
+        matches!(self, Self::Row | Self::Col)
+    }
+
+    /// Human-readable label for palette and inspector UI.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Row => "Row",
+            Self::Col => "Col",
+            Self::Button => "Button",
+            Self::Slider => "Slider",
+            Self::Label => "Label",
+            Self::Image => "Image",
+            Self::Bar => "Bar",
+            Self::Spacer => "Spacer",
+        }
+    }
+
+    /// Compact uppercase tag for tree row badges.
+    #[must_use]
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Row => "ROW",
+            Self::Col => "COL",
+            Self::Button => "BTN",
+            Self::Slider => "SLD",
+            Self::Label => "LBL",
+            Self::Image => "IMG",
+            Self::Bar => "BAR",
+            Self::Spacer => "SPC",
+        }
+    }
+}
+
+/// Flat pre-order composite node matching `crates/cyd-hub/src/scene.rs` verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeNode {
+    pub kind: CompositeNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grow: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_value: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_hash16: Option<String>,
+}
+
+impl CompositeNode {
+    /// Construct a minimal [`CompositeNode`] with all optional fields cleared.
+    #[must_use]
+    pub const fn new(kind: CompositeNodeKind, parent_idx: Option<i16>) -> Self {
+        Self {
+            kind,
+            parent_idx,
+            id: None,
+            text: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            grow: None,
+            w_px: None,
+            h_px: None,
+            gap_px: None,
+            pad_px: None,
+            font_size: None,
+            vertical: None,
+            value: None,
+            min_value: None,
+            max_value: None,
+            img_hash16: None,
+        }
+    }
+}
+
+/// Origin of a [`MetaWidgetTemplate`] matching `crates/cyd-hub/src/meta_widgets.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetaWidgetSource {
+    Builtin,
+    User,
+    Lua,
+}
+
+impl MetaWidgetSource {
+    /// Short badge text for library rows.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Builtin => "BUILT-IN",
+            Self::User => "USER",
+            Self::Lua => "LUA",
+        }
+    }
+}
+
+const fn default_user_source() -> MetaWidgetSource {
+    MetaWidgetSource::User
+}
+
+/// Reusable composable meta-widget template matching `crates/cyd-hub/src/meta_widgets.rs` verbatim.
+///
+/// Retains `default_actions` as lossless [`serde_json::Value`] entries so every Hub `ButtonAction`
+/// variant round-trips cleanly on `PUT /api/v1/meta-widgets/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaWidgetTemplate {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub default_col_span: u8,
+    pub default_row_span: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_rgb: Option<u32>,
+    pub nodes: Vec<CompositeNode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_actions: BTreeMap<String, serde_json::Value>,
+    #[serde(default = "default_user_source")]
+    pub source: MetaWidgetSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lua_code: Option<String>,
+}
+
+/// Response from `GET /api/v1/meta-widgets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaWidgetsListResponse {
+    pub templates: Vec<MetaWidgetTemplate>,
+}
+
+/// Response from `PUT /api/v1/meta-widgets/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaWidgetUpsertResponse {
+    pub template: MetaWidgetTemplate,
+}
+
+/// Response from `DELETE /api/v1/meta-widgets/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaWidgetDeleteResponse {
+    pub deleted: bool,
+    pub id: String,
 }
 
 /// Scope of a scene tab (`global` or `target_bound`).
@@ -480,6 +711,10 @@ pub struct WidgetDef {
     pub long_press_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<CompositeNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
 }
 
 /// Declarative grid tab within a [`SceneDocument`].
@@ -701,6 +936,186 @@ fn summarize_volume_target(val: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// Validated meta-widget template ID matching `crates/cyd-hub/src/meta_widgets.rs`
+/// (`1..=64` ASCII alphanumeric, `_`, or `-` characters).
+pub fn validate_meta_widget_id(id: &str) -> Result<&str, HubClientError> {
+    if id.is_empty() || id.len() > MAX_WIDGET_ID_LEN {
+        return Err(HubClientError::InvalidTemplateId(
+            "template id length must be 1..=64 bytes",
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(HubClientError::InvalidTemplateId(
+            "template id must contain only ASCII letters, digits, `_`, or `-`",
+        ));
+    }
+    Ok(id)
+}
+
+/// Generates clean, readable Lua 5.4 `deck:define_widget(...)` source code matching
+/// `crates/cyd-hub/src/meta_widgets.rs::generate_lua_code` verbatim.
+#[must_use]
+pub fn generate_lua_preview(tpl: &MetaWidgetTemplate) -> String {
+    let mut out = String::new();
+    let safe_comment_name: String = tpl.name.chars().filter(|c| !c.is_control()).collect();
+    let _ = writeln!(out, "-- cyd-deck meta-widget: {safe_comment_name}");
+    let _ = writeln!(out, "deck:define_widget({}, {{", lua_quote(&tpl.id));
+    let _ = writeln!(out, "  name = {},", lua_quote(&tpl.name));
+    if !tpl.description.is_empty() {
+        let _ = writeln!(out, "  description = {},", lua_quote(&tpl.description));
+    }
+    let _ = writeln!(out, "  col_span = {},", tpl.default_col_span);
+    let _ = writeln!(out, "  row_span = {},", tpl.default_row_span);
+    if let Some(bg) = tpl.bg_rgb {
+        let _ = writeln!(out, "  bg_rgb = 0x{bg:06X},");
+    }
+    if let Some(fg) = tpl.fg_rgb {
+        let _ = writeln!(out, "  fg_rgb = 0x{fg:06X},");
+    }
+    let _ = writeln!(out, "}}, function(props)");
+
+    if tpl.nodes.is_empty() {
+        let _ = writeln!(out, "  return ui.col({{}})");
+    } else {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); tpl.nodes.len()];
+        for (idx, node) in tpl.nodes.iter().enumerate().skip(1) {
+            if let Some(p) = node.parent_idx
+                && p >= 0
+                && let Ok(pu) = usize::try_from(p)
+                && pu < idx
+            {
+                children[pu].push(idx);
+            }
+        }
+        out.push_str("  return ");
+        write_lua_node(&mut out, &tpl.nodes, &children, 0, 1);
+        out.push('\n');
+    }
+
+    out.push_str("end)\n");
+    out
+}
+
+fn write_lua_node(
+    out: &mut String,
+    nodes: &[CompositeNode],
+    children: &[Vec<usize>],
+    idx: usize,
+    indent: usize,
+) {
+    let node = &nodes[idx];
+    let ctor = match node.kind {
+        CompositeNodeKind::Row => "ui.row",
+        CompositeNodeKind::Col => "ui.col",
+        CompositeNodeKind::Button => "ui.button",
+        CompositeNodeKind::Slider => "ui.slider",
+        CompositeNodeKind::Label => "ui.label",
+        CompositeNodeKind::Image => "ui.image",
+        CompositeNodeKind::Bar => "ui.bar",
+        CompositeNodeKind::Spacer => "ui.spacer",
+    };
+
+    let opts = format_node_opts_lua(node);
+    let kids = &children[idx];
+
+    if matches!(node.kind, CompositeNodeKind::Row | CompositeNodeKind::Col) && !kids.is_empty() {
+        let _ = writeln!(out, "{ctor}({opts}, {{");
+        for &child_idx in kids {
+            push_indent(out, indent + 1);
+            write_lua_node(out, nodes, children, child_idx, indent + 1);
+            out.push_str(",\n");
+        }
+        push_indent(out, indent);
+        out.push_str("})");
+    } else {
+        let _ = write!(out, "{ctor}({opts})");
+    }
+}
+
+fn format_node_opts_lua(node: &CompositeNode) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    if let Some(ref id) = node.id {
+        fields.push(format!("id = {}", lua_quote(id)));
+    }
+    if let Some(ref text) = node.text {
+        fields.push(format!("text = {}", lua_quote(text)));
+    }
+    if let Some(grow) = node.grow {
+        fields.push(format!("grow = {grow}"));
+    }
+    if let Some(w) = node.w_px {
+        fields.push(format!("w_px = {w}"));
+    }
+    if let Some(h) = node.h_px {
+        fields.push(format!("h_px = {h}"));
+    }
+    if let Some(gap) = node.gap_px {
+        fields.push(format!("gap_px = {gap}"));
+    }
+    if let Some(pad) = node.pad_px {
+        fields.push(format!("pad_px = {pad}"));
+    }
+    if let Some(fs) = node.font_size {
+        fields.push(format!("font_size = {fs}"));
+    }
+    if let Some(vert) = node.vertical {
+        fields.push(format!("vertical = {vert}"));
+    }
+    if let Some(bg) = node.bg_rgb {
+        fields.push(format!("bg_rgb = 0x{bg:06X}"));
+    }
+    if let Some(fg) = node.fg_rgb {
+        fields.push(format!("fg_rgb = 0x{fg:06X}"));
+    }
+    if let Some(val) = node.value {
+        fields.push(format!("value = {val}"));
+    }
+    if let Some(min_v) = node.min_value {
+        fields.push(format!("min_value = {min_v}"));
+    }
+    if let Some(max_v) = node.max_value {
+        fields.push(format!("max_value = {max_v}"));
+    }
+    if let Some(ref hash) = node.img_hash16 {
+        fields.push(format!("img_hash16 = {}", lua_quote(hash)));
+    }
+
+    if fields.is_empty() {
+        "{}".to_owned()
+    } else {
+        format!("{{ {} }}", fields.join(", "))
+    }
+}
+
+fn push_indent(out: &mut String, level: usize) {
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
+fn lua_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\{:03}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Validated device ID path segment check preventing path traversal or malformed URIs.
 fn validate_device_id(device_id: &str) -> Result<&str, HubClientError> {
     if device_id.is_empty() {
@@ -854,6 +1269,29 @@ impl HubClient {
         self.get_json("/api/v1/hub/pairing")
     }
 
+    /// `GET /api/v1/meta-widgets`
+    pub fn list_meta_widgets(&self) -> Result<MetaWidgetsListResponse, HubClientError> {
+        self.get_json("/api/v1/meta-widgets")
+    }
+
+    /// `PUT /api/v1/meta-widgets/{id}`
+    pub fn put_meta_widget(
+        &self,
+        id: &str,
+        template: &MetaWidgetTemplate,
+    ) -> Result<MetaWidgetUpsertResponse, HubClientError> {
+        let valid_id = validate_meta_widget_id(id)?;
+        let path = format!("/api/v1/meta-widgets/{valid_id}");
+        self.put_json(&path, template)
+    }
+
+    /// `DELETE /api/v1/meta-widgets/{id}`
+    pub fn delete_meta_widget(&self, id: &str) -> Result<MetaWidgetDeleteResponse, HubClientError> {
+        let valid_id = validate_meta_widget_id(id)?;
+        let path = format!("/api/v1/meta-widgets/{valid_id}");
+        self.delete_json(&path)
+    }
+
     fn endpoint(&self, path: &str) -> String {
         format!("{}{}", self.base_url.as_str(), path)
     }
@@ -902,6 +1340,19 @@ impl HubClient {
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .send(payload.as_slice())
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+        parse_json_response(response)
+    }
+
+    fn delete_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, HubClientError> {
+        let auth = self.token.authorization_header();
+        let response = self
+            .agent
+            .delete(&self.endpoint(path))
+            .header("Authorization", auth.as_str())
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .call()
             .map_err(|err| HubClientError::Transport(err.to_string()))?;
         parse_json_response(response)
     }
@@ -1561,5 +2012,264 @@ mod tests {
         assert!(sanitized.starts_with("[31mError:"));
 
         assert_eq!(sanitize_fallback_error_body(b"\r\n\t\x00", 500), "HTTP 500");
+    }
+
+    #[test]
+    fn composite_node_and_meta_widget_template_serde_roundtrips_verbatim() {
+        let raw_json = r#"{
+            "id": "media_player",
+            "name": "Media Player",
+            "description": "Now Playing card",
+            "default_col_span": 2,
+            "default_row_span": 2,
+            "bg_rgb": 988970,
+            "fg_rgb": 16317180,
+            "nodes": [
+                { "kind": "col", "gap_px": 8, "pad_px": 10 },
+                { "kind": "row", "parent_idx": 0, "gap_px": 10, "grow": 1 },
+                { "kind": "image", "parent_idx": 1, "id": "media_art", "w_px": 96, "h_px": 96, "bg_rgb": 1976635 },
+                { "kind": "label", "parent_idx": 1, "id": "media_title", "text": "Nothing Playing", "font_size": 20, "fg_rgb": 16317180 },
+                { "kind": "bar", "parent_idx": 0, "id": "media_prog", "h_px": 8, "value": 300, "min_value": 0, "max_value": 1000 },
+                { "kind": "slider", "parent_idx": 0, "id": "slider_master", "vertical": true, "grow": 1, "value": 500, "min_value": 0, "max_value": 1000 },
+                { "kind": "button", "parent_idx": 0, "id": "btn_play", "text": "Play", "grow": 2 },
+                { "kind": "spacer", "parent_idx": 0, "grow": 1 }
+            ],
+            "default_actions": {
+                "btn_play": { "action": "agent", "type": "media", "data": "play_pause" }
+            },
+            "source": "builtin",
+            "lua_code": "-- sample"
+        }"#;
+
+        let tpl: MetaWidgetTemplate =
+            serde_json::from_str(raw_json).expect("deserialize MetaWidgetTemplate");
+        assert_eq!(tpl.id, "media_player");
+        assert_eq!(tpl.source, MetaWidgetSource::Builtin);
+        assert_eq!(tpl.nodes.len(), 8);
+        assert_eq!(tpl.nodes[0].kind, CompositeNodeKind::Col);
+        assert_eq!(tpl.nodes[0].parent_idx, None);
+        assert_eq!(tpl.nodes[5].vertical, Some(true));
+        assert_eq!(
+            summarize_action(tpl.default_actions.get("btn_play")),
+            "Agent Media: play_pause"
+        );
+
+        let reserialized = serde_json::to_string(&tpl).expect("serialize template");
+        let reparsed: MetaWidgetTemplate =
+            serde_json::from_str(&reserialized).expect("reparse template");
+        assert_eq!(tpl, reparsed);
+
+        // Composite WidgetDef with optional nodes and template_id
+        let widget_json = r#"{
+            "id": "mw_media",
+            "kind": "composite",
+            "label": "Media Player",
+            "row": 0,
+            "col": 0,
+            "row_span": 2,
+            "col_span": 2,
+            "nodes": [
+                { "kind": "col", "pad_px": 8 },
+                { "kind": "label", "parent_idx": 0, "text": "Hi" }
+            ],
+            "template_id": "media_player"
+        }"#;
+        let widget: WidgetDef =
+            serde_json::from_str(widget_json).expect("deserialize composite widget");
+        assert_eq!(widget.kind, WidgetKind::Composite);
+        assert_eq!(widget.nodes.len(), 2);
+        assert_eq!(widget.template_id.as_deref(), Some("media_player"));
+    }
+
+    #[test]
+    fn validate_meta_widget_id_enforces_strict_ascii_bounds() {
+        assert!(validate_meta_widget_id("media_player").is_ok());
+        assert!(validate_meta_widget_id("custom-card_01").is_ok());
+        assert!(validate_meta_widget_id(&"a".repeat(MAX_WIDGET_ID_LEN)).is_ok());
+
+        assert!(validate_meta_widget_id("").is_err());
+        assert!(validate_meta_widget_id(&"a".repeat(MAX_WIDGET_ID_LEN + 1)).is_err());
+        assert!(validate_meta_widget_id("../escape").is_err());
+        assert!(validate_meta_widget_id("a/b").is_err());
+        assert!(validate_meta_widget_id("bad id").is_err());
+        assert!(validate_meta_widget_id("bad?x=1").is_err());
+        assert!(validate_meta_widget_id("bad\0id").is_err());
+    }
+
+    #[test]
+    fn meta_widgets_list_put_delete_send_auth_and_json_content_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let sample_tpl = MetaWidgetTemplate {
+            id: "custom_deck_1".to_owned(),
+            name: "Custom Deck".to_owned(),
+            description: "My strip".to_owned(),
+            default_col_span: 2,
+            default_row_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00F8_FAFC),
+            nodes: vec![
+                CompositeNode {
+                    gap_px: Some(6),
+                    pad_px: Some(8),
+                    ..CompositeNode::new(CompositeNodeKind::Row, None)
+                },
+                CompositeNode {
+                    id: Some("btn_go".to_owned()),
+                    text: Some("Go".to_owned()),
+                    grow: Some(1),
+                    ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+                },
+            ],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            lua_code: None,
+        };
+        let list_body = serde_json::to_string(&MetaWidgetsListResponse {
+            templates: vec![sample_tpl.clone()],
+        })
+        .expect("serialize list");
+        let put_body = serde_json::to_string(&MetaWidgetUpsertResponse {
+            template: sample_tpl.clone(),
+        })
+        .expect("serialize put");
+        let del_body = serde_json::to_string(&MetaWidgetDeleteResponse {
+            deleted: true,
+            id: "custom_deck_1".to_owned(),
+        })
+        .expect("serialize delete");
+
+        let server = thread::spawn(move || {
+            let cases = [
+                ("GET /api/v1/meta-widgets ", false, list_body),
+                ("PUT /api/v1/meta-widgets/custom_deck_1 ", true, put_body),
+                ("DELETE /api/v1/meta-widgets/custom_deck_1 ", true, del_body),
+            ];
+            for (prefix, require_json_ct, body) in cases {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let req = read_full_http_request(&mut stream);
+                let lower = req.to_ascii_lowercase();
+                assert!(req.starts_with(prefix), "expected `{prefix}`, got `{req}`");
+                assert!(
+                    lower.contains("authorization: bearer mw-tok"),
+                    "missing auth header: {req}"
+                );
+                if require_json_ct {
+                    assert!(
+                        lower.contains("content-type: application/json"),
+                        "missing Content-Type: application/json on mutation: {req}"
+                    );
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+                let _ = stream.flush();
+            }
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("mw-tok".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let list = client.list_meta_widgets().expect("list meta widgets");
+        assert_eq!(list.templates.len(), 1);
+        assert_eq!(list.templates[0].id, "custom_deck_1");
+
+        let upserted = client
+            .put_meta_widget("custom_deck_1", &sample_tpl)
+            .expect("put meta widget");
+        assert_eq!(upserted.template.name, "Custom Deck");
+
+        let deleted = client
+            .delete_meta_widget("custom_deck_1")
+            .expect("delete meta widget");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.id, "custom_deck_1");
+
+        // Invalid template id rejected client-side before sending HTTP
+        assert!(client.put_meta_widget("../bad", &sample_tpl).is_err());
+        assert!(client.delete_meta_widget("bad/id").is_err());
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn generate_lua_preview_matches_hub_define_widget_format() {
+        let tpl = MetaWidgetTemplate {
+            id: "quick_card".to_owned(),
+            name: "Quick \"Card\"".to_owned(),
+            description: "Compact control".to_owned(),
+            default_col_span: 2,
+            default_row_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00F8_FAFC),
+            nodes: vec![
+                CompositeNode {
+                    gap_px: Some(8),
+                    pad_px: Some(10),
+                    ..CompositeNode::new(CompositeNodeKind::Col, None)
+                },
+                CompositeNode {
+                    id: Some("lbl_title".to_owned()),
+                    text: Some("Hello\nWorld".to_owned()),
+                    font_size: Some(20),
+                    fg_rgb: Some(0x0038_BDF8),
+                    ..CompositeNode::new(CompositeNodeKind::Label, Some(0))
+                },
+                CompositeNode {
+                    gap_px: Some(6),
+                    ..CompositeNode::new(CompositeNodeKind::Row, Some(0))
+                },
+                CompositeNode {
+                    id: Some("btn_a".to_owned()),
+                    text: Some("Go".to_owned()),
+                    grow: Some(1),
+                    bg_rgb: Some(0x0025_63EB),
+                    ..CompositeNode::new(CompositeNodeKind::Button, Some(2))
+                },
+            ],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            lua_code: None,
+        };
+
+        let lua = generate_lua_preview(&tpl);
+        let expected = concat!(
+            "-- cyd-deck meta-widget: Quick \"Card\"\n",
+            "deck:define_widget(\"quick_card\", {\n",
+            "  name = \"Quick \\\"Card\\\"\",\n",
+            "  description = \"Compact control\",\n",
+            "  col_span = 2,\n",
+            "  row_span = 1,\n",
+            "  bg_rgb = 0x0F172A,\n",
+            "  fg_rgb = 0xF8FAFC,\n",
+            "}, function(props)\n",
+            "  return ui.col({ gap_px = 8, pad_px = 10 }, {\n",
+            "    ui.label({ id = \"lbl_title\", text = \"Hello\\nWorld\", font_size = 20, fg_rgb = 0x38BDF8 }),\n",
+            "    ui.row({ gap_px = 6 }, {\n",
+            "      ui.button({ id = \"btn_a\", text = \"Go\", grow = 1, bg_rgb = 0x2563EB }),\n",
+            "    }),\n",
+            "  })\n",
+            "end)\n",
+        );
+        assert_eq!(lua, expected);
+
+        // Empty nodes fallback produces valid Lua return
+        let mut empty_tpl = tpl;
+        empty_tpl.nodes.clear();
+        let empty_lua = generate_lua_preview(&empty_tpl);
+        assert!(empty_lua.contains("  return ui.col({})\n"));
+
+        // Control chars / newlines in tpl.name cannot break out of Lua header comment
+        empty_tpl.name = "Evil\nos.execute('pwn')\r\n\t\x00".to_owned();
+        let safe_lua = generate_lua_preview(&empty_tpl);
+        let first_line = safe_lua.lines().next().expect("header comment line");
+        assert_eq!(first_line, "-- cyd-deck meta-widget: Evilos.execute('pwn')");
+        let second_line = safe_lua.lines().nth(1).expect("define_widget line");
+        assert!(second_line.starts_with("deck:define_widget("));
     }
 }

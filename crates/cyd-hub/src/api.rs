@@ -21,7 +21,7 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ use crate::assets::{
     AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, IngestAssetOptions, parse_asset_format,
     parse_asset_target,
 };
+use crate::meta_widgets::{MetaWidgetError, MetaWidgetTemplate};
 use crate::router::TargetInfo;
 use crate::scene::SceneDocument;
 use crate::serial::{
@@ -121,6 +122,11 @@ pub fn build_router_with_options(
         .route("/api/v1/targets", get(handle_list_targets))
         .route("/api/v1/targets/active", post(handle_set_active_target))
         .route("/api/v1/scene", get(handle_get_scene).put(handle_put_scene))
+        .route("/api/v1/meta-widgets", get(handle_list_meta_widgets))
+        .route(
+            "/api/v1/meta-widgets/{id}",
+            put(handle_put_meta_widget).delete(handle_delete_meta_widget),
+        )
         .route("/api/v1/toast", post(handle_toast))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
@@ -971,6 +977,95 @@ async fn handle_toast(
 
 async fn handle_hub_pairing(State(state): State<Arc<HubState>>) -> Json<HubPairingInfo> {
     Json(state.pairing_info())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MetaWidgetsListResponse {
+    pub templates: Vec<MetaWidgetTemplate>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MetaWidgetUpsertResponse {
+    pub template: MetaWidgetTemplate,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MetaWidgetDeleteResponse {
+    pub deleted: bool,
+    pub id: String,
+}
+
+async fn handle_list_meta_widgets(
+    State(state): State<Arc<HubState>>,
+) -> Json<MetaWidgetsListResponse> {
+    Json(MetaWidgetsListResponse {
+        templates: state.list_meta_widgets(),
+    })
+}
+
+fn meta_widget_error_response(err: MetaWidgetError) -> Response {
+    match err {
+        MetaWidgetError::CannotModifyBuiltin(tpl_id) => json_error(
+            StatusCode::BAD_REQUEST,
+            "builtin_immutable",
+            format!("cannot modify or delete built-in meta-widget template `{tpl_id}`"),
+        ),
+        MetaWidgetError::Validation(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_meta_widget", msg)
+        }
+        MetaWidgetError::TooManyTemplates => json_error(
+            StatusCode::BAD_REQUEST,
+            "too_many_meta_widgets",
+            "user meta-widget library capacity exceeded",
+        ),
+        MetaWidgetError::Persist(crate::store::StoreError::FileTooLarge { max, .. }) => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "meta_widgets_too_large",
+            format!("meta-widget library exceeds maximum persisted size of {max} bytes"),
+        ),
+        MetaWidgetError::Persist(err) => {
+            tracing::error!(error = %err, "failed persisting meta-widget library");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persist_failed",
+                "failed to persist meta-widget templates",
+            )
+        }
+    }
+}
+
+async fn handle_put_meta_widget(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(template): Json<MetaWidgetTemplate>,
+) -> Response {
+    match state.upsert_user_meta_widget(&id, template).await {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(MetaWidgetUpsertResponse { template: saved }),
+        )
+            .into_response(),
+        Err(err) => meta_widget_error_response(err),
+    }
+}
+
+async fn handle_delete_meta_widget(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.delete_user_meta_widget(&id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(MetaWidgetDeleteResponse { deleted: true, id }),
+        )
+            .into_response(),
+        Ok(false) => json_error(
+            StatusCode::NOT_FOUND,
+            "meta_widget_not_found",
+            format!("user meta-widget template `{id}` not found"),
+        ),
+        Err(err) => meta_widget_error_response(err),
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! or holds raw OS serial handles.
 
 mod hub_client;
+mod studio;
 mod ui;
 
 use std::path::PathBuf;
@@ -18,9 +19,9 @@ use gpui::{
 use crate::hub_client::{BearerToken, DEFAULT_HUB_URL, HubClient, LoopbackHubUrl};
 use crate::ui::ControlConsole;
 
-/// Default native window dimensions (`1120x720`).
-const DEFAULT_WINDOW_WIDTH: f32 = 1120.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
+/// Default native window dimensions (`1260x780`).
+const DEFAULT_WINDOW_WIDTH: f32 = 1260.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 780.0;
 
 #[derive(Parser)]
 #[command(

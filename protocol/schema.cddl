@@ -312,7 +312,7 @@ wire_tab = {
 
 wire_widget = {
   0: tstr .size (1..64),    ; id
-  1: uint,                  ; kind: 0=button, 1=slider, 2=gauge, 3=clock, 4=media_card
+  1: uint,                  ; kind: 0=button, 1=slider, 2=gauge, 3=clock, 4=media_card, 5=composite
   2: uint,                  ; col
   3: uint,                  ; row
   4: uint,                  ; col_span
@@ -325,6 +325,27 @@ wire_widget = {
   ? 11: int,                ; min_value
   ? 12: int,                ; max_value
   ? 13: bstr .size 16,      ; img_hash16 (optional LVGL v9.3 cached asset key)
+  ? 14: [* wire_node],      ; composite flex child tree (1..24 nodes, flat pre-order, kind=5 only)
+}
+
+wire_node = {
+  0: uint,                  ; kind: 0=row, 1=col, 2=button, 3=slider, 4=label, 5=image, 6=bar, 7=spacer
+  ? 1: int,                 ; parent_idx (-1 or omitted for root 0; 0 <= parent_idx < self_idx)
+  ? 2: tstr .size (1..64),  ; id (optional sub-element ID for InputEvent & WidgetPatch)
+  ? 3: tstr .size (0..128), ; text
+  ? 4: uint,                ; bg_rgb (<= 0x00FFFFFF)
+  ? 5: uint,                ; fg_rgb (<= 0x00FFFFFF)
+  ? 6: uint,                ; grow (0..16, flex-grow weight)
+  ? 7: uint,                ; w_px (0..1024)
+  ? 8: uint,                ; h_px (0..600)
+  ? 9: uint,                ; gap_px (0..64)
+  ? 10: uint,               ; pad_px (0..64)
+  ? 11: uint,               ; font_size (0=default 16, or 14/16/20/24/32)
+  ? 12: bool,               ; vertical (for slider)
+  ? 13: int,                ; value (for slider/bar)
+  ? 14: int,                ; min_value (for slider/bar)
+  ? 15: int,                ; max_value (for slider/bar)
+  ? 16: bstr .size 16,      ; img_hash16 (for image/button)
 }
 
 payload = any

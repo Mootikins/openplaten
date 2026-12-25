@@ -369,25 +369,272 @@ async fn test_3_telemetry_patch_loop_pushes_live_cpu_and_ram_gauges() {
         cancel.clone(),
     );
 
+    let mut saw_bar_cpu = false;
+    let mut saw_lbl_cpu = false;
+    let mut saw_bar_ram = false;
+    let mut saw_lbl_ram = false;
+    let mut saw_clock_time = false;
+    let mut saw_clock_date = false;
+
+    for _ in 0..10 {
+        if let Payload::WidgetPatch(patch) = deck.recv_envelope().await.payload {
+            assert_eq!(patch.base_rev, 1);
+            // Absent legacy gauge IDs must NOT be emitted on the new composite default scene.
+            assert!(
+                !patch
+                    .deltas
+                    .iter()
+                    .any(|d| d.widget_id == "gauge_cpu" || d.widget_id == "gauge_ram"),
+                "absent legacy gauge IDs must not be emitted: {:?}",
+                patch.deltas
+            );
+            for d in &patch.deltas {
+                match d.widget_id.as_str() {
+                    "bar_cpu" => {
+                        assert_eq!(d.value, Some(125));
+                        saw_bar_cpu = true;
+                    }
+                    "lbl_cpu" => {
+                        assert_eq!(d.label.as_deref(), Some("12%"));
+                        saw_lbl_cpu = true;
+                    }
+                    "bar_ram" => {
+                        assert_eq!(d.value, Some(250));
+                        saw_bar_ram = true;
+                    }
+                    "lbl_ram" => {
+                        assert_eq!(d.label.as_deref(), Some("25%"));
+                        saw_lbl_ram = true;
+                    }
+                    "clock_time" => {
+                        let time_str = d.label.as_deref().expect("clock_time label");
+                        assert_eq!(time_str.len(), 5, "expected HH:MM, got `{time_str}`");
+                        assert_eq!(&time_str[2..3], ":");
+                        saw_clock_time = true;
+                    }
+                    "clock_date" => {
+                        let date_str = d.label.as_deref().expect("clock_date label");
+                        assert!(
+                            date_str.contains(", ") && date_str.is_ascii(),
+                            "expected ASCII `Day, Mon D` format, got `{date_str}`"
+                        );
+                        saw_clock_date = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_bar_cpu
+                && saw_lbl_cpu
+                && saw_bar_ram
+                && saw_lbl_ram
+                && saw_clock_time
+                && saw_clock_date
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_bar_cpu
+            && saw_lbl_cpu
+            && saw_bar_ram
+            && saw_lbl_ram
+            && saw_clock_time
+            && saw_clock_date
+    );
+
+    cancel.cancel();
+    let _ = telemetry_task.await;
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+async fn test_3c_local_clock_ticks_in_hub_mode_with_zero_os_agents() {
+    // Empty TargetRegistry simulates `--mode hub` before any remote OS Agent connects.
+    let targets = Arc::new(TargetRegistry::new());
+    let state = make_hub_state(targets);
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(16 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x49u8; 32]).await;
+
+    let telemetry_task = spawn_telemetry_patch_loop(
+        Arc::clone(&state),
+        Duration::from_millis(60),
+        cancel.clone(),
+    );
+
     let patch = loop {
         if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
             break p;
         }
     };
+    let time_delta = patch
+        .deltas
+        .iter()
+        .find(|d| d.widget_id == "clock_time")
+        .expect("clock_time delta in hub mode");
+    let date_delta = patch
+        .deltas
+        .iter()
+        .find(|d| d.widget_id == "clock_date")
+        .expect("clock_date delta in hub mode");
+    assert_eq!(time_delta.label.as_deref().map(str::len), Some(5));
+    assert!(
+        date_delta
+            .label
+            .as_deref()
+            .is_some_and(|s| s.contains(", ") && s.is_ascii())
+    );
 
-    assert_eq!(patch.base_rev, 1);
-    assert_eq!(patch.deltas.len(), 2);
+    cancel.cancel();
+    let _ = telemetry_task.await;
+    let _ = session_task.await;
+}
 
-    // MockOsBackend reports 12.5% CPU and 8 GiB / 32 GiB RAM (25.0%).
-    let cpu = &patch.deltas[0];
-    assert_eq!(cpu.widget_id, "gauge_cpu");
-    assert_eq!(cpu.value, Some(125));
-    assert_eq!(cpu.sublabel.as_deref(), Some("12%"));
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_scenes() {
+    let targets = Arc::new(TargetRegistry::new());
+    let local = make_mock_target("local");
+    local
+        .executor()
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Legacy Track".to_owned(),
+            artist: "Legacy Artist".to_owned(),
+            album: String::new(),
+            is_playing: true,
+            thumbnail_bytes: None,
+        }));
+    targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
 
-    let ram = &patch.deltas[1];
-    assert_eq!(ram.widget_id, "gauge_ram");
-    assert_eq!(ram.value, Some(250));
-    assert_eq!(ram.sublabel.as_deref(), Some("25%"));
+    // Construct a legacy scene containing gauge_cpu, gauge_ram, and media_now_playing ONLY.
+    let mut legacy_scene = default_phase1b_scene();
+    legacy_scene.tabs[0].widgets = vec![
+        cyd_hub::WidgetDef {
+            id: "gauge_cpu".to_owned(),
+            kind: cyd_hub::WidgetKind::Gauge,
+            label: "CPU".to_owned(),
+            sublabel: Some("0%".to_owned()),
+            row: 0,
+            col: 0,
+            row_span: 1,
+            col_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x0022_C55E),
+            min_value: Some(0),
+            max_value: Some(1000),
+            value: Some(0),
+            long_press_ms: None,
+            img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
+        },
+        cyd_hub::WidgetDef {
+            id: "gauge_ram".to_owned(),
+            kind: cyd_hub::WidgetKind::Gauge,
+            label: "RAM".to_owned(),
+            sublabel: Some("0%".to_owned()),
+            row: 0,
+            col: 1,
+            row_span: 1,
+            col_span: 1,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00A8_55F7),
+            min_value: Some(0),
+            max_value: Some(1000),
+            value: Some(0),
+            long_press_ms: None,
+            img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
+        },
+        cyd_hub::WidgetDef {
+            id: "media_now_playing".to_owned(),
+            kind: cyd_hub::WidgetKind::MediaCard,
+            label: "Nothing Playing".to_owned(),
+            sublabel: Some("Windows Media".to_owned()),
+            row: 1,
+            col: 0,
+            row_span: 2,
+            col_span: 2,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00F8_FAFC),
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+            img_hash16: None,
+            nodes: Vec::new(),
+            template_id: None,
+        },
+    ];
+    let state = make_hub_state(targets);
+    state.set_scene(legacy_scene).expect("valid legacy scene");
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x43u8; 32]).await;
+
+    let telemetry_task = spawn_telemetry_patch_loop(
+        Arc::clone(&state),
+        Duration::from_millis(60),
+        cancel.clone(),
+    );
+
+    let mut saw_legacy_cpu = false;
+    let mut saw_legacy_ram = false;
+    let mut saw_legacy_media = false;
+    for _ in 0..15 {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+            for d in &p.deltas {
+                assert!(
+                    !matches!(
+                        d.widget_id.as_str(),
+                        "bar_cpu"
+                            | "lbl_cpu"
+                            | "bar_ram"
+                            | "lbl_ram"
+                            | "media_title"
+                            | "clock_time"
+                    ),
+                    "absent composite sub-node `{}` must not be emitted on legacy scene",
+                    d.widget_id
+                );
+                if d.widget_id == "gauge_cpu" && d.value == Some(125) {
+                    saw_legacy_cpu = true;
+                }
+                if d.widget_id == "gauge_ram" && d.value == Some(250) {
+                    saw_legacy_ram = true;
+                }
+                if d.widget_id == "media_now_playing"
+                    && d.label.as_deref() == Some("Legacy Track")
+                    && d.sublabel.as_deref() == Some("Legacy Artist")
+                {
+                    saw_legacy_media = true;
+                }
+            }
+            if saw_legacy_cpu && saw_legacy_ram && saw_legacy_media {
+                break;
+            }
+        }
+    }
+    assert!(saw_legacy_cpu && saw_legacy_ram && saw_legacy_media);
 
     cancel.cancel();
     let _ = telemetry_task.await;
@@ -493,6 +740,151 @@ async fn test_4_pomodoro_starter_lua_script_loads_and_toggles_on_deck_press() {
         }
     }
     assert!(saw_pause_patch && saw_pause_toast);
+
+    state.detach_lua_supervisor();
+    if let Ok(owned) = Arc::try_unwrap(supervisor) {
+        owned.shutdown().await;
+    }
+    cancel.cancel();
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_5_slider_move_and_slider_end_dispatch_to_quick_mixer_lua_handler() {
+    let targets = Arc::new(TargetRegistry::new());
+    let local = make_mock_target("local");
+    targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets);
+
+    let scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(scripts_dir.clone());
+    let bridge = Arc::new(HubLuaBridge::new(Arc::clone(&state)));
+    let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge).expect("spawn lua"));
+    let reports = cyd_hub::load_scripts_from_dir(&supervisor, &scripts_dir)
+        .await
+        .expect("load scripts dir");
+    assert!(
+        reports.iter().any(|r| r.script_id == "quick_mixer"),
+        "expected scripts/quick_mixer.lua to load cleanly"
+    );
+    state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(32 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x55u8; 32]).await;
+
+    // 1. SliderMove on `qm_slider` (no Hub VolumeSlider action!) dispatches to Lua `qm_slider`,
+    //    sets OS volume to 720, patches `qm_level` to "72%", and does NOT self-patch `qm_slider`.
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 1,
+        scene_revision: 1,
+        widget_id: "qm_slider".to_owned(),
+        kind: cyd_protocol::InputKind::SliderMove,
+        value: Some(720),
+    }))
+    .await;
+
+    let mut saw_level_72 = false;
+    let mut saw_slider_self_patch = false;
+    for _ in 0..5 {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), async {
+            Ok::<_, ()>(deck.recv_envelope().await)
+        })
+        .await
+            && let Payload::WidgetPatch(p) = env.payload
+        {
+            for d in &p.deltas {
+                if d.widget_id == "qm_level" && d.label.as_deref() == Some("72%") {
+                    saw_level_72 = true;
+                }
+                if d.widget_id == "qm_slider" {
+                    saw_slider_self_patch = true;
+                }
+            }
+            if saw_level_72 {
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_level_72,
+        "expected qm_slider SliderMove to patch qm_level to 72%"
+    );
+    assert!(
+        !saw_slider_self_patch,
+        "qm_slider must not self-patch during drag"
+    );
+    assert!(
+        local.executor().backend().events().iter().any(|e| matches!(
+            e,
+            MockEvent::VolumeSet {
+                target: cyd_agent::VolumeTarget::Master,
+                level_0_to_1000: 720
+            }
+        )),
+        "expected Lua qm_slider handler to set master volume to 720"
+    );
+
+    // 2. SliderEnd on `qm_slider` also dispatches cleanly to Lua (value 880 -> "88%").
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 2,
+        scene_revision: 1,
+        widget_id: "qm_slider".to_owned(),
+        kind: cyd_protocol::InputKind::SliderEnd,
+        value: Some(880),
+    }))
+    .await;
+
+    let mut saw_level_88 = false;
+    for _ in 0..5 {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload
+            && p.deltas
+                .iter()
+                .any(|d| d.widget_id == "qm_level" && d.label.as_deref() == Some("88%"))
+        {
+            saw_level_88 = true;
+            break;
+        }
+    }
+    assert!(saw_level_88, "expected SliderEnd to patch qm_level to 88%");
+
+    // 3. Pressing `qm_25` preset button patches BOTH `qm_slider` (250) and `qm_level` ("25%").
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 3,
+        scene_revision: 1,
+        widget_id: "qm_25".to_owned(),
+        kind: cyd_protocol::InputKind::Press,
+        value: None,
+    }))
+    .await;
+
+    let mut saw_slider_250 = false;
+    let mut saw_level_25 = false;
+    for _ in 0..6 {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+            for d in &p.deltas {
+                if d.widget_id == "qm_slider" && d.value == Some(250) {
+                    saw_slider_250 = true;
+                }
+                if d.widget_id == "qm_level" && d.label.as_deref() == Some("25%") {
+                    saw_level_25 = true;
+                }
+            }
+            if saw_slider_250 && saw_level_25 {
+                break;
+            }
+        }
+    }
+    assert!(saw_slider_250 && saw_level_25);
 
     state.detach_lua_supervisor();
     if let Ok(owned) = Arc::try_unwrap(supervisor) {

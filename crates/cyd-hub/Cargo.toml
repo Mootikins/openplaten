@@ -37,6 +37,7 @@ uuid.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
 tokio-serial = "5"
 
 [dev-dependencies]

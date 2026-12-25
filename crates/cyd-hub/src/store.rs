@@ -9,7 +9,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cyd_assets::{EncodedAsset, parse_lvgl_header};
 use cyd_protocol::{AssetFormat, AssetTarget};
@@ -20,6 +20,10 @@ use uuid::Uuid;
 
 use crate::assets::MAX_ENCODED_ASSET_BYTES;
 use crate::config::PairedDevice;
+use crate::meta_widgets::{
+    MAX_USER_META_WIDGETS, MetaWidgetSource, MetaWidgetTemplate, is_builtin_meta_widget_id,
+    validate_meta_widget_template,
+};
 use crate::scene::{SceneDocument, SceneError};
 
 /// Filename for the persisted active scene document inside `--data-dir`.
@@ -28,11 +32,17 @@ pub const SCENE_FILE_NAME: &str = "scene.json";
 /// Filename for the persisted non-secret paired device metadata inside `--data-dir`.
 pub const DEVICES_FILE_NAME: &str = "devices.json";
 
+/// Filename for persisted user-created composable meta-widget templates inside `--data-dir`.
+pub const META_WIDGETS_FILE_NAME: &str = "meta_widgets.json";
+
 /// Subdirectory under `--data-dir` storing persisted transcoded LVGL v9.3 `.lvgl` asset blobs.
 pub const ASSETS_DIR_NAME: &str = "assets";
 
 /// Current on-disk schema version for `devices.json`.
 pub const DEVICES_SCHEMA_VERSION: u32 = 1;
+
+/// Current on-disk schema version for `meta_widgets.json`.
+pub const META_WIDGETS_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum JSON store file size read from disk (256 KiB).
 pub const MAX_STORE_FILE_BYTES: u64 = 256 * 1024;
@@ -69,6 +79,10 @@ pub enum StoreError {
     /// Persisted or candidate LVGL asset blob failed integrity validation.
     #[error("invalid LVGL asset blob: {0}")]
     InvalidAsset(String),
+
+    /// Persisted or candidate meta-widget template failed validation.
+    #[error("invalid meta-widget template: {0}")]
+    InvalidMetaWidget(String),
 }
 
 /// Non-secret paired device metadata persisted in `devices.json`.
@@ -95,6 +109,18 @@ impl From<&PairedDevice> for PairedDeviceMeta {
 struct PersistedDevicesFile {
     schema_version: u32,
     devices: Vec<PairedDeviceMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMetaWidgetsFile {
+    schema_version: u32,
+    templates: Vec<MetaWidgetTemplate>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPersistedMetaWidgetsFile {
+    schema_version: u32,
+    templates: Vec<serde_json::Value>,
 }
 
 /// Crash-safe atomic JSON file store rooted at a single data directory.
@@ -169,6 +195,12 @@ impl HubStore {
     #[must_use]
     pub fn devices_path(&self) -> PathBuf {
         self.data_dir.join(DEVICES_FILE_NAME)
+    }
+
+    /// Path to `meta_widgets.json`.
+    #[must_use]
+    pub fn meta_widgets_path(&self) -> PathBuf {
+        self.data_dir.join(META_WIDGETS_FILE_NAME)
     }
 
     /// Path to `<data_dir>/assets/`.
@@ -341,6 +373,166 @@ impl HubStore {
             devices: devices.to_vec(),
         };
         atomic_write_json(&self.devices_path(), &payload)
+    }
+
+    /// Load and validate persisted user meta-widget templates from `meta_widgets.json` if present.
+    ///
+    /// - Individual corrupt/invalid template entries are skipped with a warning so remaining valid
+    ///   user templates survive intact.
+    /// - If the file itself is unreadable, oversized, unparseable JSON, or carries an unsupported
+    ///   `schema_version`, it is quarantined aside to `meta_widgets.json.bad-<unix_secs>` so a
+    ///   subsequent `PUT`/`DELETE` never silently overwrites the user's original file.
+    pub fn load_meta_widgets(&self) -> Result<Option<Vec<MetaWidgetTemplate>>, StoreError> {
+        let path = self.meta_widgets_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = match read_bounded_utf8(&path, MAX_STORE_FILE_BYTES) {
+            Ok(s) => s,
+            Err(err) => {
+                quarantine_corrupt_file(&path);
+                return Err(err);
+            }
+        };
+        let parsed: RawPersistedMetaWidgetsFile = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                quarantine_corrupt_file(&path);
+                return Err(StoreError::Json(err));
+            }
+        };
+        if parsed.schema_version != META_WIDGETS_SCHEMA_VERSION {
+            quarantine_corrupt_file(&path);
+            return Err(StoreError::UnsupportedSchemaVersion(parsed.schema_version));
+        }
+
+        let mut validated = Vec::with_capacity(parsed.templates.len().min(MAX_USER_META_WIDGETS));
+        let mut seen = std::collections::HashSet::with_capacity(
+            parsed.templates.len().min(MAX_USER_META_WIDGETS),
+        );
+
+        for (idx, raw_tpl) in parsed.templates.into_iter().enumerate() {
+            if validated.len() >= MAX_USER_META_WIDGETS {
+                tracing::warn!(
+                    limit = MAX_USER_META_WIDGETS,
+                    "ignoring persisted meta-widget templates beyond maximum limit"
+                );
+                break;
+            }
+            let mut tpl: MetaWidgetTemplate = match serde_json::from_value(raw_tpl) {
+                Ok(t) => t,
+                Err(err) => {
+                    tracing::warn!(
+                        index = idx,
+                        error = %err,
+                        "skipping corrupt persisted meta-widget template entry"
+                    );
+                    continue;
+                }
+            };
+            if is_builtin_meta_widget_id(&tpl.id) {
+                tracing::warn!(
+                    id = %tpl.id,
+                    "skipping persisted meta-widget template conflicting with built-in id"
+                );
+                continue;
+            }
+            tpl.source = MetaWidgetSource::User;
+            if let Err(err) = validate_meta_widget_template(&tpl) {
+                tracing::warn!(
+                    id = %tpl.id,
+                    error = %err,
+                    "skipping invalid persisted meta-widget template entry"
+                );
+                continue;
+            }
+            if !seen.insert(tpl.id.clone()) {
+                tracing::warn!(
+                    id = %tpl.id,
+                    "skipping duplicate persisted meta-widget template entry"
+                );
+                continue;
+            }
+            validated.push(tpl);
+        }
+        Ok(Some(validated))
+    }
+
+    /// Validate and atomically persist user meta-widget templates to `meta_widgets.json`,
+    /// enforcing the [`MAX_STORE_FILE_BYTES`] (256 KiB) cap before replacing the file.
+    pub fn save_meta_widgets(&self, templates: &[MetaWidgetTemplate]) -> Result<(), StoreError> {
+        if templates.len() > MAX_USER_META_WIDGETS {
+            return Err(StoreError::InvalidMetaWidget(format!(
+                "meta-widget template count ({}) exceeds limit ({MAX_USER_META_WIDGETS})",
+                templates.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(templates.len());
+        let mut normalized = Vec::with_capacity(templates.len());
+        for tpl in templates {
+            if is_builtin_meta_widget_id(&tpl.id) {
+                return Err(StoreError::InvalidMetaWidget(format!(
+                    "cannot persist built-in template `{}`",
+                    tpl.id
+                )));
+            }
+            let mut copy = tpl.clone();
+            copy.source = MetaWidgetSource::User;
+            validate_meta_widget_template(&copy)
+                .map_err(|err| StoreError::InvalidMetaWidget(err.to_string()))?;
+            if !seen.insert(copy.id.clone()) {
+                return Err(StoreError::InvalidMetaWidget(format!(
+                    "duplicate meta-widget id `{}`",
+                    copy.id
+                )));
+            }
+            normalized.push(copy);
+        }
+        let payload = PersistedMetaWidgetsFile {
+            schema_version: META_WIDGETS_SCHEMA_VERSION,
+            templates: normalized,
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        if (bytes.len() as u64) > MAX_STORE_FILE_BYTES {
+            return Err(StoreError::FileTooLarge {
+                path: self.meta_widgets_path(),
+                max: MAX_STORE_FILE_BYTES,
+            });
+        }
+        atomic_write_bytes(&self.meta_widgets_path(), &bytes)
+    }
+}
+
+fn quarantine_corrupt_file(path: &Path) {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(META_WIDGETS_FILE_NAME);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut dest = parent.join(format!("{file_name}.bad-{unix_secs}"));
+    if dest.exists() {
+        dest = parent.join(format!("{file_name}.bad-{unix_secs}-{}", Uuid::new_v4()));
+    }
+    match fs::rename(path, &dest) {
+        Ok(()) => {
+            tracing::warn!(
+                src = %path.display(),
+                quarantined = %dest.display(),
+                "quarantined corrupt store file to preserve backup"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                src = %path.display(),
+                dest = %dest.display(),
+                error = %err,
+                "failed to quarantine corrupt store file"
+            );
+        }
     }
 }
 
@@ -665,6 +857,106 @@ mod tests {
         assert_eq!(reloaded[0].hash16, encoded.hash16);
         assert_eq!(reloaded[0].sha256_full, encoded.sha256_full);
         assert_eq!(reloaded[0].data, encoded.data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_meta_widgets_persistence_roundtrips_and_enforces_bounds() {
+        let dir =
+            std::env::temp_dir().join(format!("cyd-hub-store-metawidgets-{}", Uuid::new_v4()));
+        let store = HubStore::new(dir.clone()).expect("init store");
+
+        assert_eq!(store.load_meta_widgets().expect("empty"), None);
+
+        let mut custom = crate::meta_widgets::builtin_sys_monitor_template();
+        custom.id = "my_custom_dash".to_owned();
+        custom.name = "My Custom Dash".to_owned();
+        custom.source = MetaWidgetSource::User;
+
+        store
+            .save_meta_widgets(std::slice::from_ref(&custom))
+            .expect("save meta_widgets.json");
+        let loaded = store
+            .load_meta_widgets()
+            .expect("load meta_widgets.json")
+            .expect("present");
+        assert_eq!(loaded, vec![custom]);
+
+        // Rejects persisting a built-in template ID
+        let builtin = crate::meta_widgets::builtin_media_player_template();
+        assert!(matches!(
+            store.save_meta_widgets(&[builtin]),
+            Err(StoreError::InvalidMetaWidget(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_meta_widgets_skips_individual_invalid_entries_and_quarantines_corrupt_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "cyd-hub-store-metawidgets-quarantine-{}",
+            Uuid::new_v4()
+        ));
+        let store = HubStore::new(dir.clone()).expect("init store");
+
+        // 1. Valid envelope with 1 valid template + 2 corrupt/invalid entries -> keeps valid template!
+        let mut valid_tpl = crate::meta_widgets::builtin_sys_monitor_template();
+        valid_tpl.id = "good_one".to_owned();
+        valid_tpl.name = "Good One".to_owned();
+        valid_tpl.source = MetaWidgetSource::User;
+        let mixed_json = serde_json::json!({
+            "schema_version": 1,
+            "templates": [
+                valid_tpl,
+                { "id": "corrupt_entry", "nodes": "not-an-array" },
+                {
+                    "id": "bad_font_tpl",
+                    "name": "Bad Font",
+                    "default_col_span": 1,
+                    "default_row_span": 1,
+                    "nodes": [{ "kind": "label", "font_size": 99 }]
+                }
+            ]
+        });
+        fs::write(
+            store.meta_widgets_path(),
+            serde_json::to_vec_pretty(&mixed_json).expect("json"),
+        )
+        .expect("write mixed");
+
+        let loaded = store
+            .load_meta_widgets()
+            .expect("mixed file loads valid entries")
+            .expect("present");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "good_one");
+
+        // 2. Truncated/unparseable JSON file is quarantined to `meta_widgets.json.bad-<unix_secs>`
+        fs::write(store.meta_widgets_path(), b"{ truncated corrupt json").expect("write corrupt");
+        assert!(matches!(
+            store.load_meta_widgets(),
+            Err(StoreError::Json(_))
+        ));
+        assert!(
+            !store.meta_widgets_path().exists(),
+            "corrupt meta_widgets.json must be moved aside"
+        );
+        let quarantined_files: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("meta_widgets.json.bad-")
+            })
+            .collect();
+        assert_eq!(
+            quarantined_files.len(),
+            1,
+            "expected quarantined backup file meta_widgets.json.bad-<unix_secs>"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

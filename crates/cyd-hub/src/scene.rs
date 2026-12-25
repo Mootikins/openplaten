@@ -42,6 +42,30 @@ pub const MAX_COLS_PER_TAB: u8 = 16;
 /// Maximum grid rows permitted in a wire tab (`protocol/schema.cddl`).
 pub const MAX_ROWS_PER_TAB: u8 = 12;
 
+/// Maximum child nodes inside a single `WidgetKind::Composite` widget (`protocol/schema.cddl`).
+pub const MAX_NODES_PER_COMPOSITE: usize = 24;
+
+/// Maximum cumulative composite child nodes across all composite widgets on a single tab.
+pub const MAX_COMPOSITE_NODES_PER_TAB: usize = 96;
+
+/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 4).
+pub const MAX_COMPOSITE_DEPTH: usize = 4;
+
+/// Maximum flex-grow weight (`wire_node` key 6).
+pub const MAX_NODE_GROW: u8 = 16;
+
+/// Maximum explicit node width in pixels (`wire_node` key 7).
+pub const MAX_NODE_W_PX: u16 = 1024;
+
+/// Maximum explicit node height in pixels (`wire_node` key 8).
+pub const MAX_NODE_H_PX: u16 = 600;
+
+/// Maximum flex gap in pixels (`wire_node` key 9).
+pub const MAX_NODE_GAP_PX: u16 = 64;
+
+/// Maximum container padding in pixels (`wire_node` key 10).
+pub const MAX_NODE_PAD_PX: u16 = 64;
+
 /// Default display width in pixels (Waveshare `ESP32-S3-Touch-LCD-5B`).
 pub const DEFAULT_SCREEN_W: u16 = 1024;
 
@@ -99,6 +123,88 @@ pub enum WidgetKind {
     /// Compound Now-Playing media card widget.
     #[n(4)]
     MediaCard = 4,
+    /// Composable flex-layout meta-widget (`wire_widget` key 14: `nodes`).
+    #[n(5)]
+    Composite = 5,
+}
+
+/// Composite child node kinds matching `protocol/schema.cddl` `wire_node` key `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize, Deserialize)]
+#[cbor(index_only)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositeNodeKind {
+    #[n(0)]
+    Row = 0,
+    #[n(1)]
+    Col = 1,
+    #[n(2)]
+    Button = 2,
+    #[n(3)]
+    Slider = 3,
+    #[n(4)]
+    Label = 4,
+    #[n(5)]
+    Image = 5,
+    #[n(6)]
+    Bar = 6,
+    #[n(7)]
+    Spacer = 7,
+}
+
+/// Flat pre-order composite node stored in [`WidgetDef::nodes`] and [`crate::meta_widgets::MetaWidgetTemplate::nodes`]
+/// (matching `protocol/schema.cddl` `wire_node` keys `0..16`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeNode {
+    /// Node kind (`row`, `col`, `button`, `slider`, `label`, `image`, `bar`, `spacer`).
+    pub kind: CompositeNodeKind,
+    /// Parent node index in flat pre-order (`None` or `Some(-1)` for root `0`; `0 <= p < i` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_idx: Option<i16>,
+    /// Optional sub-element identifier for `InputEvent` and `WidgetPatch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional display text (`Label` / `Button`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Optional 24-bit RGB background color (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_rgb: Option<u32>,
+    /// Optional 24-bit RGB foreground color (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_rgb: Option<u32>,
+    /// Optional flex-grow weight (`0..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grow: Option<u8>,
+    /// Optional explicit width in pixels (`0..=1024`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w_px: Option<u16>,
+    /// Optional explicit height in pixels (`0..=600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h_px: Option<u16>,
+    /// Optional flex gap in pixels (`0..=64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_px: Option<u16>,
+    /// Optional container padding in pixels (`0..=64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_px: Option<u16>,
+    /// Optional font size (`0` = default 16, or `14`/`16`/`20`/`24`/`32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u8>,
+    /// Optional vertical orientation flag (for `Slider`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<bool>,
+    /// Optional current value (for `Slider` / `Bar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<i32>,
+    /// Optional minimum value (for `Slider` / `Bar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_value: Option<i32>,
+    /// Optional maximum value (for `Slider` / `Bar`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<i32>,
+    /// Optional 16-byte LVGL asset cache key as 32 lowercase hex characters (`Image` / `Button`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_hash16: Option<String>,
 }
 
 /// Declarative widget definition stored in [`SceneDocument`].
@@ -142,6 +248,12 @@ pub struct WidgetDef {
     /// Optional 16-byte LVGL asset cache key as 32 lowercase hex characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    /// Flat pre-order composite flex child nodes (`WidgetKind::Composite` only; `1..=24` nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<CompositeNode>,
+    /// Optional meta-widget template identifier from which this widget was instantiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
 }
 
 /// Scope of a scene tab (`docs/ARCHITECTURE.md` §5.1).
@@ -236,6 +348,47 @@ const fn default_long_press_ms() -> u32 {
     DEFAULT_LONG_PRESS_MS
 }
 
+/// Canonical wire composite node matching `wire_node` in `protocol/schema.cddl` (keys `0..16`).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WireNode {
+    #[n(0)]
+    pub kind: CompositeNodeKind,
+    #[n(1)]
+    pub parent_idx: Option<i16>,
+    #[n(2)]
+    pub id: Option<String>,
+    #[n(3)]
+    pub text: Option<String>,
+    #[n(4)]
+    pub bg_rgb: Option<u32>,
+    #[n(5)]
+    pub fg_rgb: Option<u32>,
+    #[n(6)]
+    pub grow: Option<u8>,
+    #[n(7)]
+    pub w_px: Option<u16>,
+    #[n(8)]
+    pub h_px: Option<u16>,
+    #[n(9)]
+    pub gap_px: Option<u16>,
+    #[n(10)]
+    pub pad_px: Option<u16>,
+    #[n(11)]
+    pub font_size: Option<u8>,
+    #[n(12)]
+    pub vertical: Option<bool>,
+    #[n(13)]
+    pub value: Option<i32>,
+    #[n(14)]
+    pub min_value: Option<i32>,
+    #[n(15)]
+    pub max_value: Option<i32>,
+    #[n(16)]
+    #[cbor(with = "minicbor::bytes")]
+    pub img_hash16: Option<[u8; 16]>,
+}
+
 /// Canonical wire widget descriptor matching `wire_widget` in `protocol/schema.cddl`.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
@@ -269,6 +422,8 @@ pub struct WireWidget {
     #[n(13)]
     #[cbor(with = "minicbor::bytes")]
     pub img_hash16: Option<[u8; 16]>,
+    #[n(14)]
+    pub nodes: Option<Vec<WireNode>>,
 }
 
 /// Canonical wire tab descriptor matching `wire_tab` in `protocol/schema.cddl`.
@@ -321,12 +476,15 @@ impl SceneDocument {
         self.tabs.iter().any(|t| t.id == tab_id)
     }
 
-    /// Returns `true` if any tab in this scene contains a widget with identifier `widget_id`.
+    /// Returns `true` if any tab in this scene contains a top-level widget or composite sub-node
+    /// with identifier `widget_id`.
     #[must_use]
     pub fn has_widget(&self, widget_id: &str) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| t.widgets.iter().any(|w| w.id == widget_id))
+        self.tabs.iter().any(|t| {
+            t.widgets.iter().any(|w| {
+                w.id == widget_id || w.nodes.iter().any(|n| n.id.as_deref() == Some(widget_id))
+            })
+        })
     }
 
     /// Collect widget IDs in this scene representing live Now-Playing media cards
@@ -346,8 +504,8 @@ impl SceneDocument {
         out
     }
 
-    /// Collect all unique, valid 16-byte asset hashes referenced by widgets in this scene
-    /// in deterministic tab/widget traversal order.
+    /// Collect all unique, valid 16-byte asset hashes referenced by top-level widgets and
+    /// composite sub-nodes in this scene in deterministic traversal order.
     #[must_use]
     pub fn referenced_asset_hashes(&self) -> Vec<[u8; 16]> {
         let mut seen = HashSet::new();
@@ -360,28 +518,44 @@ impl SceneDocument {
                 {
                     out.push(hash16);
                 }
+                for node in &widget.nodes {
+                    if let Some(ref hex_str) = node.img_hash16
+                        && let Ok(hash16) = crate::assets::parse_hash16_hex(hex_str)
+                        && seen.insert(hash16)
+                    {
+                        out.push(hash16);
+                    }
+                }
             }
         }
         out
     }
 
-    /// Collect widget IDs in this scene representing master volume sliders (widgets named
-    /// `"vol_master"` or `"slider_master"`, or bound to `VolumeSlider { target: Master }`).
+    /// Collect widget & composite sub-node IDs in this scene representing master volume sliders
+    /// (named `"vol_master"` or `"slider_master"`, or bound to `VolumeSlider { target: Master }`).
     #[must_use]
     pub fn master_volume_widget_ids(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let mut push_if_master = |id: &str| {
+            let is_master = id == "vol_master"
+                || id == "slider_master"
+                || matches!(
+                    self.actions.get(id),
+                    Some(ButtonAction::VolumeSlider {
+                        target: VolumeTarget::Master
+                    })
+                );
+            if is_master && !out.iter().any(|existing: &String| existing == id) {
+                out.push(id.to_owned());
+            }
+        };
         for tab in &self.tabs {
             for widget in &tab.widgets {
-                let is_master = widget.id == "vol_master"
-                    || widget.id == "slider_master"
-                    || matches!(
-                        self.actions.get(&widget.id),
-                        Some(ButtonAction::VolumeSlider {
-                            target: VolumeTarget::Master
-                        })
-                    );
-                if is_master && !out.contains(&widget.id) {
-                    out.push(widget.id.clone());
+                push_if_master(&widget.id);
+                for node in &widget.nodes {
+                    if let Some(ref nid) = node.id {
+                        push_if_master(nid);
+                    }
                 }
             }
         }
@@ -438,39 +612,69 @@ impl SceneDocument {
     /// Project this scene document to its wire-only visual representation (`protocol/schema.cddl`).
     #[must_use]
     pub fn to_wire(&self) -> WireSceneDocument {
-        let tabs = self
-            .tabs
-            .iter()
-            .map(|tab| WireTab {
-                id: tab.id.clone(),
-                title: tab.title.clone(),
-                cols: tab.cols,
-                rows: tab.rows,
-                widgets: tab
-                    .widgets
-                    .iter()
-                    .map(|w| WireWidget {
-                        id: w.id.clone(),
-                        kind: w.kind,
-                        col: w.col,
-                        row: w.row,
-                        col_span: w.col_span,
-                        row_span: w.row_span,
-                        label: w.label.clone(),
-                        sublabel: w.sublabel.clone(),
-                        bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
-                        fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
-                        initial_value: w.value,
-                        min_value: w.min_value,
-                        max_value: w.max_value,
-                        img_hash16: w
-                            .img_hash16
-                            .as_deref()
-                            .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
-                    })
-                    .collect(),
-            })
-            .collect();
+        let tabs =
+            self.tabs
+                .iter()
+                .map(|tab| WireTab {
+                    id: tab.id.clone(),
+                    title: tab.title.clone(),
+                    cols: tab.cols,
+                    rows: tab.rows,
+                    widgets: tab
+                        .widgets
+                        .iter()
+                        .map(|w| WireWidget {
+                            id: w.id.clone(),
+                            kind: w.kind,
+                            col: w.col,
+                            row: w.row,
+                            col_span: w.col_span,
+                            row_span: w.row_span,
+                            label: w.label.clone(),
+                            sublabel: w.sublabel.clone(),
+                            bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
+                            fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
+                            initial_value: w.value,
+                            min_value: w.min_value,
+                            max_value: w.max_value,
+                            img_hash16: w
+                                .img_hash16
+                                .as_deref()
+                                .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
+                            nodes: if w.kind == WidgetKind::Composite {
+                                Some(
+                                    w.nodes
+                                        .iter()
+                                        .map(|n| WireNode {
+                                            kind: n.kind,
+                                            parent_idx: n.parent_idx,
+                                            id: n.id.clone(),
+                                            text: n.text.clone(),
+                                            bg_rgb: n.bg_rgb,
+                                            fg_rgb: n.fg_rgb,
+                                            grow: n.grow,
+                                            w_px: n.w_px,
+                                            h_px: n.h_px,
+                                            gap_px: n.gap_px,
+                                            pad_px: n.pad_px,
+                                            font_size: n.font_size,
+                                            vertical: n.vertical,
+                                            value: n.value,
+                                            min_value: n.min_value,
+                                            max_value: n.max_value,
+                                            img_hash16: n.img_hash16.as_deref().and_then(|s| {
+                                                crate::assets::parse_hash16_hex(s).ok()
+                                            }),
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            },
+                        })
+                        .collect(),
+                })
+                .collect();
 
         let active_tab_index = self
             .tabs
@@ -490,7 +694,7 @@ impl SceneDocument {
     }
 }
 
-fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneError> {
+pub(crate) fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneError> {
     let check_volume_target = |target: &VolumeTarget| -> Result<(), SceneError> {
         if let VolumeTarget::App(app) = target
             && app.contains('\0')
@@ -565,9 +769,145 @@ fn validate_tab<'a>(
         ));
     }
 
+    let mut total_composite_nodes: usize = 0;
     for w in &tab.widgets {
-        validate_widget(w, tab.cols, tab.rows, widget_ids)?;
+        validate_widget(
+            w,
+            tab.cols,
+            tab.rows,
+            widget_ids,
+            &mut total_composite_nodes,
+        )?;
     }
+    Ok(())
+}
+
+/// Validates a flat pre-order composite node slice (`1..=24` nodes, max depth `4`, valid
+/// parent indices pointing to `Row`/`Col`, valid field bounds, and unique non-empty IDs).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn validate_composite_nodes<'a>(
+    nodes: &'a [CompositeNode],
+    seen_ids: &mut HashSet<&'a str>,
+) -> Result<(), SceneError> {
+    if nodes.is_empty() || nodes.len() > MAX_NODES_PER_COMPOSITE {
+        return Err(SceneError::Validation(
+            "composite widget must contain between 1 and 24 nodes",
+        ));
+    }
+
+    let mut depths: Vec<usize> = Vec::with_capacity(nodes.len());
+
+    for (idx, n) in nodes.iter().enumerate() {
+        let depth = if idx == 0 {
+            if !matches!(n.parent_idx, None | Some(-1)) {
+                return Err(SceneError::Validation(
+                    "composite root node parent_idx must be None or -1",
+                ));
+            }
+            0usize
+        } else {
+            let Some(p) = n.parent_idx else {
+                return Err(SceneError::Validation(
+                    "non-root composite node must specify parent_idx",
+                ));
+            };
+            if p < 0 {
+                return Err(SceneError::Validation(
+                    "non-root composite node parent_idx must be >= 0",
+                ));
+            }
+            let pu = usize::try_from(p)
+                .map_err(|_| SceneError::Validation("composite node parent_idx out of bounds"))?;
+            if pu >= idx {
+                return Err(SceneError::Validation(
+                    "composite node parent_idx must precede node index (pre-order)",
+                ));
+            }
+            if !matches!(
+                nodes[pu].kind,
+                CompositeNodeKind::Row | CompositeNodeKind::Col
+            ) {
+                return Err(SceneError::Validation(
+                    "composite node parent must be a row or col container",
+                ));
+            }
+            let d = depths[pu] + 1;
+            if d > MAX_COMPOSITE_DEPTH {
+                return Err(SceneError::Validation(
+                    "composite node tree exceeds maximum depth (4)",
+                ));
+            }
+            d
+        };
+        depths.push(depth);
+
+        if let Some(ref id) = n.id {
+            if id.is_empty() || id.len() > MAX_WIDGET_ID_LEN || id.contains('\0') {
+                return Err(SceneError::Validation(
+                    "composite node id invalid or out of bounds",
+                ));
+            }
+            if !seen_ids.insert(id.as_str()) {
+                return Err(SceneError::Validation(
+                    "duplicate widget or composite sub-node id in scene",
+                ));
+            }
+        }
+        if let Some(ref text) = n.text
+            && (text.len() > MAX_LABEL_LEN || text.contains('\0'))
+        {
+            return Err(SceneError::Validation(
+                "composite node text invalid or exceeds MAX_LABEL_LEN",
+            ));
+        }
+        if n.bg_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+            return Err(SceneError::Validation(
+                "composite node bg_rgb exceeds 0x00FFFFFF",
+            ));
+        }
+        if n.fg_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+            return Err(SceneError::Validation(
+                "composite node fg_rgb exceeds 0x00FFFFFF",
+            ));
+        }
+        if n.grow.is_some_and(|g| g > MAX_NODE_GROW) {
+            return Err(SceneError::Validation("composite node grow exceeds 16"));
+        }
+        if n.w_px.is_some_and(|w| w > MAX_NODE_W_PX) {
+            return Err(SceneError::Validation("composite node w_px exceeds 1024"));
+        }
+        if n.h_px.is_some_and(|h| h > MAX_NODE_H_PX) {
+            return Err(SceneError::Validation("composite node h_px exceeds 600"));
+        }
+        if n.gap_px.is_some_and(|g| g > MAX_NODE_GAP_PX) {
+            return Err(SceneError::Validation("composite node gap_px exceeds 64"));
+        }
+        if n.pad_px.is_some_and(|p| p > MAX_NODE_PAD_PX) {
+            return Err(SceneError::Validation("composite node pad_px exceeds 64"));
+        }
+        if n.font_size
+            .is_some_and(|fs| !matches!(fs, 0 | 14 | 16 | 20 | 24 | 32))
+        {
+            return Err(SceneError::Validation(
+                "composite node font_size must be one of 0, 14, 16, 20, 24, 32",
+            ));
+        }
+        if let (Some(min_v), Some(max_v)) = (n.min_value, n.max_value)
+            && min_v > max_v
+        {
+            return Err(SceneError::Validation(
+                "composite node min_value cannot exceed max_value",
+            ));
+        }
+        if let Some(ref hex_str) = n.img_hash16
+            && crate::assets::parse_hash16_hex(hex_str).is_err()
+        {
+            return Err(SceneError::Validation(
+                "composite node img_hash16 must be 32 valid hex characters",
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -576,6 +916,7 @@ fn validate_widget<'a>(
     cols: u8,
     rows: u8,
     widget_ids: &mut HashSet<&'a str>,
+    total_composite_nodes: &mut usize,
 ) -> Result<(), SceneError> {
     if w.id.is_empty() || w.id.len() > MAX_WIDGET_ID_LEN || w.id.contains('\0') {
         return Err(SceneError::Validation("widget id invalid or out of bounds"));
@@ -622,8 +963,29 @@ fn validate_widget<'a>(
             "widget img_hash16 must be 32 valid hex characters",
         ));
     }
+    if let Some(ref tid) = w.template_id
+        && (tid.is_empty() || tid.len() > MAX_WIDGET_ID_LEN || tid.contains('\0'))
+    {
+        return Err(SceneError::Validation(
+            "widget template_id invalid or out of bounds",
+        ));
+    }
     if !widget_ids.insert(w.id.as_str()) {
         return Err(SceneError::Validation("duplicate widget id in scene"));
+    }
+
+    if w.kind == WidgetKind::Composite {
+        validate_composite_nodes(&w.nodes, widget_ids)?;
+        *total_composite_nodes = total_composite_nodes.saturating_add(w.nodes.len());
+        if *total_composite_nodes > MAX_COMPOSITE_NODES_PER_TAB {
+            return Err(SceneError::Validation(
+                "tab total composite node count exceeds 96",
+            ));
+        }
+    } else if !w.nodes.is_empty() {
+        return Err(SceneError::Validation(
+            "only composite widgets may contain child nodes",
+        ));
     }
     Ok(())
 }
@@ -735,6 +1097,8 @@ fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDe
         value: None,
         long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
         img_hash16: None,
+        nodes: Vec::new(),
+        template_id: None,
     }
 }
 
@@ -762,14 +1126,21 @@ fn make_button_span(
         value: None,
         long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
         img_hash16: None,
+        nodes: Vec::new(),
+        template_id: None,
     }
 }
 
-/// Build the high-density, zero-waste `6×4` default `1024×600` deck layout with two tabs:
-/// - **Main (`main`)**: 2×2 Now Playing `MediaCard` + tight 2×2 media transport pad directly below,
-///   center `Clock` + live `CPU`/`RAM` gauges + allowlisted `Copy`/`Paste` + `Utilities ->` switch,
-///   quick action column (`Focus 25m`, `Switch PC`, `Vol 50%`, `Panic Rel`), and a compact right-edge
-///   audio strip (`Vol +`, 2-cell `Master` slider, `Vol -`).
+/// Build the compact `6×4` default `1024×600` deck layout using the 3 built-in composable
+/// meta-widgets (`media_player`, `sys_monitor`, `volume_strip`) plus quick-action keys:
+/// - **Main (`main`)**:
+///   - `(0,0)` `2×2` `media_player` (album art, title, artist, progress bar, prev/play/next)
+///   - `(2,0)` `2×1` `sys_monitor` (local clock + live CPU/RAM bars)
+///   - `(4,0)` `1×1` `Focus 25m` (Pomodoro Lua script)
+///   - `(5,0)` `1×2` `volume_strip` (vertical master slider + `+/-` + `MUTE`)
+///   - `(2,1)` `1×1` `Copy`, `(3,1)` `1×1` `Paste`, `(4,1)` `1×1` `Switch PC`
+///   - `(5,2)` `1×1` `Utilities ->`, `(5,3)` `1×1` `Panic Rel`
+///   - Leaves 10 clean macro slots (`cols 0..5, rows 2..4`) open for user customization.
 /// - **Utilities (`utilities`)**: `<- Main Deck`, quick audio presets (`Mute`, `Vol 25%`, `Vol 75%`,
 ///   `Vol 100%`), `Switch PC`, `Hold PTT`, `Release All`, `Stop Media`, and `Host Stats`.
 ///
@@ -778,93 +1149,16 @@ fn make_button_span(
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn default_phase1b_scene() -> SceneDocument {
+    let media_tpl = crate::meta_widgets::builtin_media_player_template();
+    let sys_tpl = crate::meta_widgets::builtin_sys_monitor_template();
+    let vol_tpl = crate::meta_widgets::builtin_volume_strip_template();
+
     let main_widgets = vec![
-        // Cols 0..=1, Rows 0..=1: Live SMTC Now Playing + Album Art MediaCard (2x2)
-        WidgetDef {
-            id: "media_now_playing".to_owned(),
-            kind: WidgetKind::MediaCard,
-            label: "Nothing Playing".to_owned(),
-            sublabel: Some("Windows Media".to_owned()),
-            row: 0,
-            col: 0,
-            row_span: 2,
-            col_span: 2,
-            bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x00F8_FAFC),
-            min_value: None,
-            max_value: None,
-            value: None,
-            long_press_ms: None,
-            img_hash16: None,
-        },
-        // Cols 0..=1, Rows 2..=3: Compact 2-column Media Controls directly beneath Now Playing
-        make_button("btn_prev", "<< Prev", 2, 0, 0x001E_293B),
-        make_button("btn_play_pause", "Play / Pause", 2, 1, 0x0025_63EB),
-        make_button("btn_next", "Next >>", 3, 0, 0x001E_293B),
-        make_button("btn_mute", "Mute", 3, 1, 0x00B4_5309),
-        // Cols 2..=3: Live Dashboard Center (Clock, CPU/RAM Gauges, Copy/Paste, Tab Switch)
-        WidgetDef {
-            id: "clock_main".to_owned(),
-            kind: WidgetKind::Clock,
-            label: "Clock".to_owned(),
-            sublabel: None,
-            row: 0,
-            col: 2,
-            row_span: 1,
-            col_span: 2,
-            bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x00E2_E8F0),
-            min_value: None,
-            max_value: None,
-            value: None,
-            long_press_ms: None,
-            img_hash16: None,
-        },
-        WidgetDef {
-            id: "gauge_cpu".to_owned(),
-            kind: WidgetKind::Gauge,
-            label: "CPU".to_owned(),
-            sublabel: Some("0%".to_owned()),
-            row: 1,
-            col: 2,
-            row_span: 1,
-            col_span: 1,
-            bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x0022_C55E),
-            min_value: Some(0),
-            max_value: Some(1000),
-            value: Some(0),
-            long_press_ms: None,
-            img_hash16: None,
-        },
-        WidgetDef {
-            id: "gauge_ram".to_owned(),
-            kind: WidgetKind::Gauge,
-            label: "RAM".to_owned(),
-            sublabel: Some("0%".to_owned()),
-            row: 1,
-            col: 3,
-            row_span: 1,
-            col_span: 1,
-            bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x00A8_55F7),
-            min_value: Some(0),
-            max_value: Some(1000),
-            value: Some(0),
-            long_press_ms: None,
-            img_hash16: None,
-        },
-        make_button("btn_copy", "Copy", 2, 2, 0x0033_4155),
-        make_button("btn_paste", "Paste", 2, 3, 0x0033_4155),
-        make_button_span(
-            "btn_tab_utils",
-            "Utilities ->",
-            None,
-            (3, 2),
-            (1, 2),
-            0x004F_46E5,
-        ),
-        // Col 4: Quick Actions
+        // (col=0, row=0) 2x2 Media Player composite meta-widget
+        crate::meta_widgets::instantiate_template(&media_tpl, "widget_media_player", 0, 0),
+        // (col=2, row=0) 2x1 System Monitor + Local Clock composite meta-widget
+        crate::meta_widgets::instantiate_template(&sys_tpl, "widget_sys_monitor", 0, 2),
+        // (col=4, row=0) 1x1 Pomodoro Focus button
         make_button_span(
             "btn_focus_pomo",
             "Focus 25m",
@@ -873,29 +1167,15 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (1, 1),
             0x0005_9669,
         ),
+        // (col=5, row=0) 1x2 Master Volume Strip composite meta-widget
+        crate::meta_widgets::instantiate_template(&vol_tpl, "widget_volume_strip", 0, 5),
+        // (col=2..=4, row=1) Quick Actions Row
+        make_button("btn_copy", "Copy", 1, 2, 0x0033_4155),
+        make_button("btn_paste", "Paste", 1, 3, 0x0033_4155),
         make_button("btn_cycle_pc", "Switch PC", 1, 4, 0x007C_3AED),
-        make_button("btn_resync_audio", "Vol 50%", 2, 4, 0x000F_766E),
-        make_button("btn_release_keys", "Panic Rel", 3, 4, 0x0099_1B1B),
-        // Col 5: Compact Audio Strip (Vol +, 2-cell Master Slider, Vol -)
-        make_button("btn_vol_up", "Vol +", 0, 5, 0x001E_293B),
-        WidgetDef {
-            id: "slider_master".to_owned(),
-            kind: WidgetKind::Slider,
-            label: "Master".to_owned(),
-            sublabel: Some("50%".to_owned()),
-            row: 1,
-            col: 5,
-            row_span: 2,
-            col_span: 1,
-            bg_rgb: Some(0x000F_172A),
-            fg_rgb: Some(0x0038_BDF8),
-            min_value: Some(0),
-            max_value: Some(1000),
-            value: Some(500),
-            long_press_ms: None,
-            img_hash16: None,
-        },
-        make_button("btn_vol_down", "Vol -", 3, 5, 0x001E_293B),
+        // (col=5, row=2..=3) Right-edge navigation & safety keys
+        make_button("btn_tab_utils", "Utilities ->", 2, 5, 0x004F_46E5),
+        make_button("btn_release_keys", "Panic Rel", 3, 5, 0x0099_1B1B),
     ];
 
     let utilities_widgets = vec![
@@ -954,23 +1234,12 @@ pub fn default_phase1b_scene() -> SceneDocument {
     ];
 
     let mut actions = BTreeMap::new();
-    // Main tab actions
-    actions.insert(
-        "btn_play_pause".to_owned(),
-        ButtonAction::Agent(AgentCommand::Media(MediaCmd::PlayPause)),
-    );
-    actions.insert(
-        "btn_prev".to_owned(),
-        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Previous)),
-    );
-    actions.insert(
-        "btn_next".to_owned(),
-        ButtonAction::Agent(AgentCommand::Media(MediaCmd::Next)),
-    );
-    actions.insert(
-        "btn_mute".to_owned(),
-        ButtonAction::Agent(AgentCommand::Media(MediaCmd::MuteToggle)),
-    );
+    // Template default actions (btn_prev, btn_play_pause, btn_next, slider_master, btn_vol_up, btn_vol_down, btn_mute)
+    actions.extend(media_tpl.default_actions);
+    actions.extend(sys_tpl.default_actions);
+    actions.extend(vol_tpl.default_actions);
+
+    // Main tab top-level button actions
     actions.insert(
         "btn_copy".to_owned(),
         ButtonAction::Agent(AgentCommand::NamedHotkey {
@@ -993,35 +1262,8 @@ pub fn default_phase1b_scene() -> SceneDocument {
     );
     actions.insert("btn_cycle_pc".to_owned(), ButtonAction::CycleTarget);
     actions.insert(
-        "btn_resync_audio".to_owned(),
-        ButtonAction::Agent(AgentCommand::VolumeSet {
-            target: VolumeTarget::Master,
-            level_0_to_1000: 500,
-        }),
-    );
-    actions.insert(
         "btn_release_keys".to_owned(),
         ButtonAction::Agent(AgentCommand::ReleaseAll),
-    );
-    actions.insert(
-        "btn_vol_up".to_owned(),
-        ButtonAction::Agent(AgentCommand::VolumeStep {
-            target: VolumeTarget::Master,
-            delta: 50,
-        }),
-    );
-    actions.insert(
-        "slider_master".to_owned(),
-        ButtonAction::VolumeSlider {
-            target: VolumeTarget::Master,
-        },
-    );
-    actions.insert(
-        "btn_vol_down".to_owned(),
-        ButtonAction::Agent(AgentCommand::VolumeStep {
-            target: VolumeTarget::Master,
-            delta: -50,
-        }),
     );
 
     // Utilities tab actions
@@ -1112,6 +1354,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn default_phase1b_scene_matches_wire_schema_and_uses_named_hotkeys() {
         let mut scene = default_phase1b_scene();
         scene.validate().expect("default scene must be valid");
@@ -1122,7 +1365,7 @@ mod tests {
         assert_eq!(main.cols, 6);
         assert_eq!(main.rows, 4);
 
-        // Verify zero overlaps and 100% grid density (all 24 cells filled) on the main 6x4 tab.
+        // Verify zero overlaps and 14 occupied cells (freeing 10 clean macro slots!) on the main 6x4 tab.
         let mut occupied = [[false; 6]; 4];
         for w in &main.widgets {
             for r in w.row..(w.row + w.row_span) {
@@ -1136,9 +1379,28 @@ mod tests {
                 }
             }
         }
-        assert!(
-            occupied.iter().flatten().all(|&cell| cell),
-            "main 6x4 tab must have zero wasted cells"
+        let occupied_count = occupied.iter().flatten().filter(|&&cell| cell).count();
+        assert_eq!(
+            occupied_count, 14,
+            "main 6x4 tab must occupy 14 cells and leave 10 free macro slots"
+        );
+
+        // Verify composite sub-nodes are discoverable via has_widget() & master_volume_widget_ids().
+        assert!(scene.has_widget("media_art"));
+        assert!(scene.has_widget("media_title"));
+        assert!(scene.has_widget("media_artist"));
+        assert!(scene.has_widget("media_prog"));
+        assert!(scene.has_widget("clock_time"));
+        assert!(scene.has_widget("clock_date"));
+        assert!(scene.has_widget("bar_cpu"));
+        assert!(scene.has_widget("lbl_cpu"));
+        assert!(scene.has_widget("bar_ram"));
+        assert!(scene.has_widget("lbl_ram"));
+        assert!(scene.has_widget("vol_pct"));
+        assert!(scene.has_widget("slider_master"));
+        assert_eq!(
+            scene.master_volume_widget_ids(),
+            vec!["slider_master".to_owned()]
         );
 
         // Verify zero overlaps on the utilities 6x4 tab as well.
@@ -1187,8 +1449,16 @@ mod tests {
             })
         );
         assert_eq!(
-            scene.media_card_widget_ids(),
-            vec!["media_now_playing".to_owned()]
+            scene.action_for("btn_play_pause"),
+            Some(&ButtonAction::Agent(AgentCommand::Media(
+                MediaCmd::PlayPause
+            )))
+        );
+        assert_eq!(
+            scene.action_for("slider_master"),
+            Some(&ButtonAction::VolumeSlider {
+                target: VolumeTarget::Master,
+            })
         );
 
         let (cbor, sha256) = encode_scene_cbor(&scene).expect("encode");
@@ -1200,6 +1470,11 @@ mod tests {
         assert_eq!(decoded.active_tab_index, Some(0));
         assert_eq!(decoded.tabs.len(), 2);
         assert_eq!(decoded.tabs[0].widgets.len(), main.widgets.len());
+        assert_eq!(decoded.tabs[0].widgets[0].kind, WidgetKind::Composite);
+        assert_eq!(
+            decoded.tabs[0].widgets[0].nodes.as_ref().map(Vec::len),
+            Some(12)
+        );
 
         // Switching active_tab to "utilities" projects active_tab_index = Some(1) on CBOR key 6.
         scene.active_tab = "utilities".to_owned();
@@ -1393,5 +1668,189 @@ mod tests {
             bad_action_id.validate(),
             Err(SceneError::Validation(_))
         ));
+    }
+
+    fn blank_node(kind: CompositeNodeKind, parent_idx: Option<i16>) -> CompositeNode {
+        CompositeNode {
+            kind,
+            parent_idx,
+            id: None,
+            text: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            grow: None,
+            w_px: None,
+            h_px: None,
+            gap_px: None,
+            pad_px: None,
+            font_size: None,
+            vertical: None,
+            value: None,
+            min_value: None,
+            max_value: None,
+            img_hash16: None,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn composite_nodes_wire_cbor_and_validation_edge_cases() {
+        // 1. Valid composite widget with image asset hash projects wire_node keys 0..16 and
+        //    appears in referenced_asset_hashes().
+        let mut scene = default_phase1b_scene();
+        let test_hash = "0123456789abcdef0123456789abcdef";
+        scene.tabs[0].widgets[0].nodes[2].img_hash16 = Some(test_hash.to_owned());
+        scene.validate().expect("valid composite with img_hash16");
+        assert_eq!(
+            scene.referenced_asset_hashes(),
+            vec![crate::assets::parse_hash16_hex(test_hash).expect("hash")]
+        );
+        let (cbor, _) = encode_scene_cbor(&scene).expect("encode composite cbor");
+        let wire = decode_wire_scene_cbor(&cbor).expect("decode composite cbor");
+        let wire_nodes = wire.tabs[0].widgets[0]
+            .nodes
+            .as_ref()
+            .expect("composite nodes present on key 14");
+        assert_eq!(
+            wire_nodes[2].img_hash16,
+            Some(crate::assets::parse_hash16_hex(test_hash).expect("hash"))
+        );
+
+        // 2. Empty nodes on Composite rejected
+        let mut empty_comp = default_phase1b_scene();
+        empty_comp.tabs[0].widgets[0].nodes.clear();
+        assert!(matches!(
+            empty_comp.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        // 3. Non-Composite widget carrying nodes rejected
+        let mut non_comp_nodes = default_phase1b_scene();
+        non_comp_nodes.tabs[0].widgets[2]
+            .nodes
+            .push(blank_node(CompositeNodeKind::Label, None));
+        assert!(matches!(
+            non_comp_nodes.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        // 4. > 24 nodes in a single Composite rejected
+        let mut too_many = default_phase1b_scene();
+        let mut nodes25 = vec![blank_node(CompositeNodeKind::Col, None)];
+        for _ in 0..24 {
+            nodes25.push(blank_node(CompositeNodeKind::Label, Some(0)));
+        }
+        too_many.tabs[0].widgets[0].nodes = nodes25;
+        assert!(matches!(
+            too_many.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        // 5. > 96 total composite nodes on a single tab rejected (5 composites * 20 nodes = 100)
+        let mut over_tab_cap = default_phase1b_scene();
+        over_tab_cap.tabs[0].widgets.clear();
+        for idx in 0..5u8 {
+            let mut n20 = vec![blank_node(CompositeNodeKind::Col, None)];
+            for _ in 0..19 {
+                n20.push(blank_node(CompositeNodeKind::Label, Some(0)));
+            }
+            over_tab_cap.tabs[0].widgets.push(WidgetDef {
+                id: format!("comp_{idx}"),
+                kind: WidgetKind::Composite,
+                label: "C".to_owned(),
+                sublabel: None,
+                row: 0,
+                col: idx,
+                row_span: 1,
+                col_span: 1,
+                bg_rgb: None,
+                fg_rgb: None,
+                min_value: None,
+                max_value: None,
+                value: None,
+                long_press_ms: None,
+                img_hash16: None,
+                nodes: n20,
+                template_id: None,
+            });
+        }
+        assert!(matches!(
+            over_tab_cap.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        // 6. Invalid root parent_idx, non-container parent, pre-order violation, depth > 4
+        let mut bad_root = default_phase1b_scene();
+        bad_root.tabs[0].widgets[0].nodes = vec![blank_node(CompositeNodeKind::Col, Some(0))];
+        assert!(matches!(
+            bad_root.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut leaf_parent = default_phase1b_scene();
+        leaf_parent.tabs[0].widgets[0].nodes = vec![
+            blank_node(CompositeNodeKind::Label, None),
+            blank_node(CompositeNodeKind::Button, Some(0)),
+        ];
+        assert!(matches!(
+            leaf_parent.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut bad_preorder = default_phase1b_scene();
+        bad_preorder.tabs[0].widgets[0].nodes = vec![
+            blank_node(CompositeNodeKind::Col, None),
+            blank_node(CompositeNodeKind::Row, Some(2)),
+            blank_node(CompositeNodeKind::Row, Some(0)),
+        ];
+        assert!(matches!(
+            bad_preorder.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        let mut too_deep = default_phase1b_scene();
+        too_deep.tabs[0].widgets[0].nodes = vec![
+            blank_node(CompositeNodeKind::Col, None),      // depth 0
+            blank_node(CompositeNodeKind::Row, Some(0)),   // depth 1
+            blank_node(CompositeNodeKind::Col, Some(1)),   // depth 2
+            blank_node(CompositeNodeKind::Row, Some(2)),   // depth 3
+            blank_node(CompositeNodeKind::Col, Some(3)),   // depth 4
+            blank_node(CompositeNodeKind::Label, Some(4)), // depth 5 > 4!
+        ];
+        assert!(matches!(
+            too_deep.validate(),
+            Err(SceneError::Validation(_))
+        ));
+
+        // 7. Bounds violations: grow > 16, w_px > 1024, h_px > 600, gap_px > 64, pad_px > 64,
+        //    font_size invalid, rgb > 0xFFFFFF, min > max, NUL byte, bad img_hash16, duplicate ID
+        let cases: &[fn(&mut CompositeNode)] = &[
+            |n| n.grow = Some(17),
+            |n| n.w_px = Some(1025),
+            |n| n.h_px = Some(601),
+            |n| n.gap_px = Some(65),
+            |n| n.pad_px = Some(65),
+            |n| n.font_size = Some(18),
+            |n| n.bg_rgb = Some(0x0100_0000),
+            |n| n.fg_rgb = Some(0x0100_0000),
+            |n| {
+                n.min_value = Some(10);
+                n.max_value = Some(5);
+            },
+            |n| n.text = Some("bad\0txt".to_owned()),
+            |n| n.id = Some(String::new()),
+            |n| n.img_hash16 = Some("not_hex".to_owned()),
+            |n| n.id = Some("btn_copy".to_owned()), // duplicates top-level widget ID!
+        ];
+        for mutate in cases {
+            let mut s = default_phase1b_scene();
+            let mut leaf = blank_node(CompositeNodeKind::Label, None);
+            mutate(&mut leaf);
+            s.tabs[0].widgets[0].nodes = vec![leaf];
+            assert!(
+                matches!(s.validate(), Err(SceneError::Validation(_))),
+                "expected invalid composite node to be rejected"
+            );
+        }
     }
 }

@@ -7,6 +7,7 @@ pub mod api;
 pub mod assets;
 pub mod config;
 pub mod lua_bridge;
+pub mod meta_widgets;
 pub mod remote_agent;
 pub mod router;
 pub mod scene;
@@ -44,6 +45,13 @@ pub use config::{
     PairedDevice, PairedDeviceFileEntry, validate_flasher_origin,
 };
 pub use lua_bridge::{HubLuaBridge, load_scripts_from_dir};
+pub use meta_widgets::{
+    BUILTIN_META_WIDGET_IDS, MAX_TEMPLATE_DESCRIPTION_LEN, MAX_TEMPLATE_LUA_CODE_BYTES,
+    MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
+    builtin_media_player_template, builtin_meta_widgets, builtin_sys_monitor_template,
+    builtin_volume_strip_template, from_lua_template, generate_lua_code, instantiate_template,
+    is_builtin_meta_widget_id, validate_meta_widget_id, validate_meta_widget_template,
+};
 pub use remote_agent::{
     AgentWireMsg, DEFAULT_REMOTE_AGENT_RPC_TIMEOUT, DOMAIN_AGENT_CLIENT_AUTH,
     DOMAIN_AGENT_HUB_AUTH, MAX_AGENT_WS_MESSAGE, MAX_INFLIGHT_RPCS, REMOTE_AGENT_HANDSHAKE_TIMEOUT,
@@ -55,11 +63,14 @@ pub use router::{
     TargetRegistry,
 };
 pub use scene::{
-    ButtonAction, DEFAULT_LONG_PRESS_MS, DEFAULT_SCREEN_H, DEFAULT_SCREEN_W, MAX_RGB_COLOR,
-    MAX_SCENE_BYTES, MAX_SCENE_DOCUMENT_BYTES, MAX_TABS_PER_SCENE, MAX_WIDGETS_PER_TAB,
-    SceneDocument, SceneError, TabDef, TabScope, WIRE_SCENE_SCHEMA_VERSION, WidgetDef, WidgetKind,
-    WireSceneDocument, WireTab, WireWidget, build_scene_transfer, build_scene_transfer_messages,
-    decode_wire_scene_cbor, default_phase1b_scene, encode_scene_cbor,
+    ButtonAction, CompositeNode, CompositeNodeKind, DEFAULT_LONG_PRESS_MS, DEFAULT_SCREEN_H,
+    DEFAULT_SCREEN_W, MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB, MAX_NODE_GAP_PX,
+    MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE,
+    MAX_RGB_COLOR, MAX_SCENE_BYTES, MAX_SCENE_DOCUMENT_BYTES, MAX_TABS_PER_SCENE,
+    MAX_WIDGETS_PER_TAB, SceneDocument, SceneError, TabDef, TabScope, WIRE_SCENE_SCHEMA_VERSION,
+    WidgetDef, WidgetKind, WireNode, WireSceneDocument, WireTab, WireWidget, build_scene_transfer,
+    build_scene_transfer_messages, decode_wire_scene_cbor, default_phase1b_scene,
+    encode_scene_cbor,
 };
 pub use serial::{
     DEFAULT_RELEASE_TTL_SECS, DEFAULT_USB_BAUD_RATE, ESP32_S3_USB_PID, ESP32_S3_USB_VID,
@@ -77,8 +88,9 @@ pub use session::{
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
-    MAX_PERSISTED_ASSETS_TOTAL_BYTES, MAX_STORE_FILE_BYTES, PairedDeviceMeta, SCENE_FILE_NAME,
-    StoreError, atomic_write_bytes, atomic_write_json,
+    MAX_PERSISTED_ASSETS_TOTAL_BYTES, MAX_STORE_FILE_BYTES, META_WIDGETS_FILE_NAME,
+    META_WIDGETS_SCHEMA_VERSION, PairedDeviceMeta, SCENE_FILE_NAME, StoreError, atomic_write_bytes,
+    atomic_write_json,
 };
 pub use tls::{
     HubTlsIdentity, TlsError, build_pinned_client_config, detect_lan_san_hosts,
@@ -168,6 +180,29 @@ impl TelemetrySyncCache {
             self.vol_permille = None;
             self.muted = None;
             self.target_id = Some(target_id.to_owned());
+            self.scene_rev = Some(scene_rev);
+            self.applied_sessions = current_applied_sessions;
+        }
+    }
+}
+
+/// Independent sync cache for Hub-local wall-clock time so `clock_time` / `clock_date` still
+/// tick in `--mode hub` even when zero OS Agents are registered.
+#[derive(Debug, Default)]
+struct LocalClockSyncCache {
+    last_clock: Option<(String, String)>,
+    scene_rev: Option<u64>,
+    applied_sessions: Vec<(u64, Option<u64>)>,
+}
+
+impl LocalClockSyncCache {
+    fn sync_session_context(
+        &mut self,
+        current_applied_sessions: Vec<(u64, Option<u64>)>,
+        scene_rev: u64,
+    ) {
+        if current_applied_sessions != self.applied_sessions || self.scene_rev != Some(scene_rev) {
+            self.last_clock = None;
             self.scene_rev = Some(scene_rev);
             self.applied_sessions = current_applied_sessions;
         }
@@ -266,7 +301,129 @@ fn empty_widget_delta(widget_id: String) -> WidgetDelta {
     }
 }
 
-async fn poll_and_push_stats(state: &HubState, ctx: &ActionContext) {
+fn format_clock_strings(
+    hour: u16,
+    minute: u16,
+    wday_0_sun: u16,
+    month_1_jan: u16,
+    day: u16,
+) -> (String, String) {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let day_name = DAYS[usize::from(wday_0_sun % 7)];
+    let month_idx = usize::from(month_1_jan.saturating_sub(1).min(11));
+    let month_name = MONTHS[month_idx];
+    let time_str = format!("{:02}:{:02}", hour.min(23), minute.min(59));
+    let date_str = format!("{day_name}, {month_name} {}", day.clamp(1, 31));
+    (time_str, date_str)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn local_wall_clock_strings() -> (String, String) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 1,
+        day_of_week: 0,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    // SAFETY: `st` is a valid, aligned `SYSTEMTIME` struct passed to `GetLocalTime`.
+    unsafe { GetLocalTime(&raw mut st) };
+    format_clock_strings(st.hour, st.minute, st.day_of_week, st.month, st.day)
+}
+
+#[cfg(not(windows))]
+#[allow(unsafe_code)]
+fn local_wall_clock_strings() -> (String, String) {
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` and `tm` are valid stack-allocated pointers passed to thread-safe POSIX `localtime_r`.
+    unsafe {
+        libc::time(&raw mut now);
+        libc::localtime_r(&raw const now, &raw mut tm);
+    }
+    let hour = u16::try_from(tm.tm_hour).unwrap_or(0);
+    let minute = u16::try_from(tm.tm_min).unwrap_or(0);
+    let wday = u16::try_from(tm.tm_wday).unwrap_or(0);
+    let month = u16::try_from(tm.tm_mon + 1).unwrap_or(1);
+    let day = u16::try_from(tm.tm_mday).unwrap_or(1);
+    format_clock_strings(hour, minute, wday, month, day)
+}
+
+fn push_local_clock_if_needed(state: &HubState, clock_cache: &mut LocalClockSyncCache) {
+    let current_applied_sessions = state.active_applied_sessions();
+    if current_applied_sessions.is_empty() {
+        clock_cache.applied_sessions.clear();
+        return;
+    }
+    let scene_doc = state.scene_snapshot();
+    let has_clock_time = scene_doc.has_widget("clock_time");
+    let has_clock_date = scene_doc.has_widget("clock_date");
+    if !has_clock_time && !has_clock_date {
+        return;
+    }
+    clock_cache.sync_session_context(current_applied_sessions, scene_doc.revision);
+
+    let now_clock = local_wall_clock_strings();
+    if clock_cache.last_clock.as_ref() == Some(&now_clock) {
+        return;
+    }
+
+    let mut deltas: Vec<WidgetDelta> = Vec::with_capacity(2);
+    if has_clock_time {
+        let mut d = empty_widget_delta("clock_time".to_owned());
+        d.label = Some(now_clock.0.clone());
+        deltas.push(d);
+    }
+    if has_clock_date {
+        let mut d = empty_widget_delta("clock_date".to_owned());
+        d.label = Some(now_clock.1.clone());
+        deltas.push(d);
+    }
+    clock_cache.last_clock = Some(now_clock);
+    if !deltas.is_empty() {
+        let _ = state.broadcast_widget_patch(&deltas);
+    }
+}
+
+async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &ActionContext) {
+    let has_gauge_cpu = scene_doc.has_widget("gauge_cpu");
+    let has_gauge_ram = scene_doc.has_widget("gauge_ram");
+    let has_bar_cpu = scene_doc.has_widget("bar_cpu");
+    let has_lbl_cpu = scene_doc.has_widget("lbl_cpu");
+    let has_bar_ram = scene_doc.has_widget("bar_ram");
+    let has_lbl_ram = scene_doc.has_widget("lbl_ram");
+
+    let needs_stats =
+        has_gauge_cpu || has_gauge_ram || has_bar_cpu || has_lbl_cpu || has_bar_ram || has_lbl_ram;
+
+    if !needs_stats {
+        return;
+    }
+
     let Ok(AgentResponse::Stats(host_stats)) =
         state.targets().dispatch(ctx, AgentCommand::GetStats).await
     else {
@@ -278,31 +435,61 @@ async fn poll_and_push_stats(state: &HubState, ctx: &ActionContext) {
     } else {
         0.0
     };
-    let cpu_val = (cpu_pct * 10.0).round() as i32;
+    let cpu_val = ((cpu_pct * 10.0).round() as i32).clamp(0, 1000);
+    let cpu_str = format!("{cpu_pct:.0}%");
 
-    let (ram_val, ram_sub) = if host_stats.memory_total_bytes > 0 {
+    let (ram_val, ram_str) = if host_stats.memory_total_bytes > 0 {
         let used_u128 = u128::from(host_stats.memory_used_bytes);
         let total_u128 = u128::from(host_stats.memory_total_bytes);
         let permille = (used_u128.saturating_mul(1000) + (total_u128 / 2))
             .checked_div(total_u128)
             .unwrap_or(0)
             .min(1000);
-        let ram_val = i32::try_from(permille).unwrap_or(1000);
+        let ram_val = i32::try_from(permille).unwrap_or(1000).clamp(0, 1000);
         let ram_pct = (ram_val + 5) / 10;
         (ram_val, format!("{ram_pct}%"))
     } else {
         (0, "0%".to_owned())
     };
 
-    let mut cpu_delta = empty_widget_delta("gauge_cpu".to_owned());
-    cpu_delta.sublabel = Some(format!("{cpu_pct:.0}%"));
-    cpu_delta.value = Some(cpu_val.clamp(0, 1000));
+    let mut deltas: Vec<WidgetDelta> = Vec::new();
 
-    let mut ram_delta = empty_widget_delta("gauge_ram".to_owned());
-    ram_delta.sublabel = Some(ram_sub);
-    ram_delta.value = Some(ram_val.clamp(0, 1000));
+    if has_gauge_cpu {
+        let mut d = empty_widget_delta("gauge_cpu".to_owned());
+        d.sublabel = Some(cpu_str.clone());
+        d.value = Some(cpu_val);
+        deltas.push(d);
+    }
+    if has_gauge_ram {
+        let mut d = empty_widget_delta("gauge_ram".to_owned());
+        d.sublabel = Some(ram_str.clone());
+        d.value = Some(ram_val);
+        deltas.push(d);
+    }
+    if has_bar_cpu {
+        let mut d = empty_widget_delta("bar_cpu".to_owned());
+        d.value = Some(cpu_val);
+        deltas.push(d);
+    }
+    if has_lbl_cpu {
+        let mut d = empty_widget_delta("lbl_cpu".to_owned());
+        d.label = Some(cpu_str);
+        deltas.push(d);
+    }
+    if has_bar_ram {
+        let mut d = empty_widget_delta("bar_ram".to_owned());
+        d.value = Some(ram_val);
+        deltas.push(d);
+    }
+    if has_lbl_ram {
+        let mut d = empty_widget_delta("lbl_ram".to_owned());
+        d.label = Some(ram_str);
+        deltas.push(d);
+    }
 
-    let _ = state.broadcast_widget_patch(&[cpu_delta, ram_delta]);
+    if !deltas.is_empty() {
+        let _ = state.broadcast_widget_patch(&deltas);
+    }
 }
 
 async fn poll_and_push_volume(
@@ -329,11 +516,16 @@ async fn poll_and_push_volume(
             cache.vol_permille = None;
         } else if cache.vol_permille != Some(val) {
             let pct = (val + 5) / 10;
-            let sublabel = format!("{pct}%");
+            let pct_label = format!("{pct}%");
             for widget_id in scene_doc.master_volume_widget_ids() {
                 let mut delta = empty_widget_delta(widget_id);
-                delta.sublabel = Some(sublabel.clone());
+                delta.sublabel = Some(pct_label.clone());
                 delta.value = Some(val);
+                vol_deltas.push(delta);
+            }
+            if scene_doc.has_widget("vol_pct") {
+                let mut delta = empty_widget_delta("vol_pct".to_owned());
+                delta.label = Some(pct_label);
                 vol_deltas.push(delta);
             }
             cache.vol_permille = Some(val);
@@ -343,9 +535,11 @@ async fn poll_and_push_volume(
     if let Some(muted) = vol.muted
         && cache.muted != Some(muted)
     {
-        let mut mute_delta = empty_widget_delta("btn_mute".to_owned());
-        mute_delta.active = Some(muted);
-        vol_deltas.push(mute_delta);
+        if scene_doc.has_widget("btn_mute") {
+            let mut mute_delta = empty_widget_delta("btn_mute".to_owned());
+            mute_delta.active = Some(muted);
+            vol_deltas.push(mute_delta);
+        }
         if scene_doc.has_widget("btn_util_mute") {
             let mut util_mute = empty_widget_delta("btn_util_mute".to_owned());
             util_mute.active = Some(muted);
@@ -419,7 +613,7 @@ fn build_now_playing_deltas(
     img_hash16: Option<[u8; 16]>,
     is_playing: bool,
 ) -> Vec<WidgetDelta> {
-    let mut deltas = Vec::with_capacity(media_ids.len() + 1);
+    let mut deltas = Vec::with_capacity(media_ids.len() + 5);
     for widget_id in media_ids {
         let mut card = empty_widget_delta(widget_id);
         card.label = Some(title.to_owned());
@@ -427,6 +621,27 @@ fn build_now_playing_deltas(
         card.img_hash16 = img_hash16;
         card.active = Some(is_playing);
         deltas.push(card);
+    }
+    if scene_doc.has_widget("media_title") {
+        let mut d = empty_widget_delta("media_title".to_owned());
+        d.label = Some(title.to_owned());
+        deltas.push(d);
+    }
+    if scene_doc.has_widget("media_artist") {
+        let mut d = empty_widget_delta("media_artist".to_owned());
+        d.label = Some(artist.to_owned());
+        deltas.push(d);
+    }
+    if scene_doc.has_widget("media_art") {
+        let mut d = empty_widget_delta("media_art".to_owned());
+        d.img_hash16 = Some(img_hash16.unwrap_or(CLEAR_IMG_HASH16));
+        deltas.push(d);
+    }
+    if scene_doc.has_widget("media_prog") {
+        let mut d = empty_widget_delta("media_prog".to_owned());
+        d.value = Some(if is_playing { 1000 } else { 0 });
+        d.active = Some(is_playing);
+        deltas.push(d);
     }
     if scene_doc.has_widget("btn_play_pause") {
         let mut play_btn = empty_widget_delta("btn_play_pause".to_owned());
@@ -436,6 +651,7 @@ fn build_now_playing_deltas(
     deltas
 }
 
+#[allow(clippy::too_many_lines)]
 async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlayingSyncCache) {
     let current_applied_sessions = state.active_applied_sessions();
     if current_applied_sessions.is_empty() {
@@ -444,7 +660,11 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     }
     let scene_doc = state.scene_snapshot();
     let media_ids = scene_doc.media_card_widget_ids();
-    if media_ids.is_empty() {
+    let has_composite_media = scene_doc.has_widget("media_art")
+        || scene_doc.has_widget("media_title")
+        || scene_doc.has_widget("media_artist")
+        || scene_doc.has_widget("media_prog");
+    if media_ids.is_empty() && !has_composite_media {
         return;
     }
     let scene_rev = scene_doc.revision;
@@ -580,6 +800,7 @@ pub fn spawn_telemetry_patch_loop(
         media_ticker.tick().await; // skip immediate tick at t=0
 
         let mut cache = TelemetrySyncCache::default();
+        let mut clock_cache = LocalClockSyncCache::default();
         let smtc_cache = Arc::new(tokio::sync::Mutex::new(NowPlayingSyncCache::default()));
         let smtc_in_flight = Arc::new(AtomicBool::new(false));
 
@@ -588,8 +809,9 @@ pub fn spawn_telemetry_patch_loop(
                 biased;
                 () = cancel.cancelled() => break,
                 _ = stats_ticker.tick() => {
-                    if let Some((_scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
-                        poll_and_push_stats(&state, &ctx).await;
+                    push_local_clock_if_needed(&state, &mut clock_cache);
+                    if let Some((scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
+                        poll_and_push_stats(&state, &scene_doc, &ctx).await;
                     }
                 }
                 _ = vol_ticker.tick() => {
@@ -753,5 +975,55 @@ pub async fn run_usb_supervisor(
         tracing::warn!("timed out draining supervised USB sessions; aborting remaining tasks");
         sessions.abort_all();
         while sessions.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_now_playing_deltas_clears_composite_media_art_on_artless_track_and_stop() {
+        let scene = default_phase1b_scene();
+        let art_hash = [0xABu8; 16];
+
+        // 1. Track with artwork sets media_art to Some(art_hash)
+        let with_art = build_now_playing_deltas(
+            &scene,
+            Vec::new(),
+            "Song A",
+            "Artist A",
+            Some(art_hash),
+            true,
+        );
+        let art_delta = with_art
+            .iter()
+            .find(|d| d.widget_id == "media_art")
+            .expect("media_art delta");
+        assert_eq!(art_delta.img_hash16, Some(art_hash));
+
+        // 2. Artless track (img_hash16 = None) still clears stale media_art via CLEAR_IMG_HASH16
+        let artless =
+            build_now_playing_deltas(&scene, Vec::new(), "Song B", "Artist B", None, true);
+        let clear_artless = artless
+            .iter()
+            .find(|d| d.widget_id == "media_art")
+            .expect("media_art clear delta on artless track");
+        assert_eq!(clear_artless.img_hash16, Some(CLEAR_IMG_HASH16));
+
+        // 3. Playback stop (Some(CLEAR_IMG_HASH16)) emits CLEAR_IMG_HASH16 on media_art
+        let stopped = build_now_playing_deltas(
+            &scene,
+            Vec::new(),
+            "Nothing Playing",
+            "Windows Media",
+            Some(CLEAR_IMG_HASH16),
+            false,
+        );
+        let clear_stop = stopped
+            .iter()
+            .find(|d| d.widget_id == "media_art")
+            .expect("media_art clear delta on stop");
+        assert_eq!(clear_stop.img_hash16, Some(CLEAR_IMG_HASH16));
     }
 }
