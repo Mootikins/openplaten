@@ -27,13 +27,15 @@ pub mod sandbox;
 pub mod ui_builder;
 
 pub use bridge::{
-    BoxFuture, DEFAULT_HTTP_DEFAULT_TIMEOUT_MS, DEFAULT_HTTP_MAX_HEADER_KEY_BYTES,
+    BoxFuture, DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_HTTP_DEFAULT_TIMEOUT_MS, DEFAULT_HTTP_MAX_HEADER_KEY_BYTES,
     DEFAULT_HTTP_MAX_HEADER_VALUE_BYTES, DEFAULT_HTTP_MAX_HEADERS,
     DEFAULT_HTTP_MAX_HEADERS_TOTAL_BYTES, DEFAULT_HTTP_MAX_REQUEST_BYTES,
     DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_MAX_TIMEOUT_MS, DEFAULT_STATE_MAX_ENTRIES,
     DEFAULT_STATE_MAX_KEY_BYTES, DEFAULT_STATE_MAX_SCOPES, DEFAULT_STATE_MAX_VALUE_BYTES,
-    HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse, InteractionMeta, LuaHostBridge,
-    StateStore, StateStoreConfig,
+    ExecRequest, ExecResponse, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse,
+    InteractionMeta, LuaHostBridge, MAX_EXEC_ARG_BYTES, MAX_EXEC_ARGS, MAX_EXEC_MAX_OUTPUT_BYTES,
+    MAX_EXEC_PROGRAM_BYTES, MAX_EXEC_TIMEOUT_MS, StateStore, StateStoreConfig,
 };
 pub use cyd_assets::IconSpec;
 pub use error::{LuaErrorCode, LuaErrorObj, LuaHostErr, LuaRuntimeError, extract_lua_line};

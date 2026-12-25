@@ -2765,38 +2765,84 @@ fn eval_meta_widget_lua_rejects_malformed_inputs_bytecode_and_sandbox_escapes() 
 }
 
 #[test]
-fn eval_meta_widget_lua_supports_rex_agent_monitor_bindings() {
+fn eval_meta_widget_lua_supports_userspace_lua_bindings() {
     use cyd_lua::DataBinding;
 
     let src = r#"
-deck:define_widget("rex_monitor", {
-  name = "Rex Agents",
+deck:define_widget("custom_plugin", {
+  name = "Userspace Plugin",
   col_span = 2,
   row_span = 1,
 }, function()
   return ui.col({ gap_px = 4, pad_px = 8 }, {
-    ui.label({ id = "cnt", text = "0", bind = "rex.waiting_count" }),
-    ui.label({ id = "lbl", text = "All clear", bind = "rex.waiting_label" }),
-    ui.label({ id = "sum", text = "0 wait, 0 run, 0 done", bind = "rex.summary" }),
+    ui.label({ id = "cnt", text = "0", bind = "lua:plugin.count" }),
+    ui.label({ id = "lbl", text = "All clear", bind = "lua:plugin.label" }),
     ui.button({
       id = "btn_focus",
       text = "Focus",
-      bind = "rex.waiting_active",
-      action = { action = "focus_rex_waiting" },
+      bind = "lua:plugin.active",
     }),
   })
 end)
 "#;
 
-    let def = cyd_lua::eval_meta_widget_lua(src).expect("rex monitor widget must evaluate");
-    assert_eq!(def.nodes[1].bind, Some(DataBinding::RexWaitingCount));
-    assert_eq!(def.nodes[2].bind, Some(DataBinding::RexWaitingLabel));
-    assert_eq!(def.nodes[3].bind, Some(DataBinding::RexSummary));
-    assert_eq!(def.nodes[4].bind, Some(DataBinding::RexWaitingActive));
+    let def = cyd_lua::eval_meta_widget_lua(src).expect("userspace lua widget must evaluate");
     assert_eq!(
-        def.default_actions["btn_focus"]["action"],
-        "focus_rex_waiting"
+        def.nodes[1].bind,
+        Some(DataBinding::LuaState("plugin.count".to_owned()))
     );
+    assert_eq!(
+        def.nodes[2].bind,
+        Some(DataBinding::LuaState("plugin.label".to_owned()))
+    );
+    assert_eq!(
+        def.nodes[3].bind,
+        Some(DataBinding::LuaState("plugin.active".to_owned()))
+    );
+    // Built-in DataBinding no longer hardcodes app-specific integrations like rex.*
+    assert!(DataBinding::parse_str("rex.waiting_label").is_err());
+}
+
+#[tokio::test]
+async fn json_helpers_and_exec_bridge_work_and_default_deny() {
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(LuaRuntimeConfig::default(), bridge.clone())
+        .expect("spawn supervisor");
+
+    let script = r#"
+deck:on("btn_json_exec", function(ctx)
+  local parsed, dec_err = json.decode('{"sessions":[{"id":"s1","n":3}]}')
+  assert(dec_err == nil, "decode failed")
+  local encoded, enc_err = json.encode({ ok = true, id = parsed.sessions[1].id, n = parsed.sessions[1].n })
+  assert(enc_err == nil, "encode failed")
+  local bad, bad_err = json.decode("{not-json")
+  assert(bad == nil and type(bad_err) == "string", "invalid json must return nil, err")
+  local exec_res, exec_err = ctx:exec("rex", { "ls", "--json" })
+  assert(exec_res == nil and exec_err ~= nil and exec_err.code == "permission_denied", "default exec must deny")
+  return { encoded = encoded, denied = exec_err.code }
+end)
+"#;
+    sup.load_or_reload_script("json_exec_test", script)
+        .await
+        .expect("load script");
+
+    let outcome = sup
+        .invoke_widget_event(
+            "json_exec_test",
+            "btn_json_exec",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("dispatch ok");
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.error);
+    let val = outcome.value.expect("return value");
+    assert_eq!(val["denied"], "permission_denied");
+    let roundtrip: serde_json::Value =
+        serde_json::from_str(val["encoded"].as_str().expect("encoded string")).expect("valid json");
+    assert_eq!(roundtrip["id"], "s1");
+    assert_eq!(roundtrip["n"], 3);
+    sup.shutdown().await;
 }
 
 #[tokio::test]

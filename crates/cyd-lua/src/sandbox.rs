@@ -353,6 +353,7 @@ const ALLOWED_GLOBALS: &[&str] = &[
     "error",
     "getmetatable",
     "ipairs",
+    "json",
     "load",
     "math",
     "next",
@@ -423,6 +424,9 @@ pub(crate) fn create_sandboxed_vm(
 
     // 8. Wrap `setmetatable` to block `__gc` finalizers (preventing unbudgeted GC-time execution).
     install_safe_setmetatable(&lua)?;
+
+    // 8b. Install bounded `json.decode` / `json.encode` helpers for userspace scripts.
+    install_safe_json(&lua, config.max_string_len)?;
 
     // 9. Strict allowlist sweep over `_G` to guarantee no extra globals survive.
     enforce_global_allowlist(&lua)?;
@@ -1571,5 +1575,71 @@ fn enforce_global_allowlist(lua: &Lua) -> mlua::Result<()> {
     for k in keys_to_remove {
         globals.set(k, Value::Nil)?;
     }
+    Ok(())
+}
+
+fn install_safe_json(lua: &Lua, max_string_len: usize) -> mlua::Result<()> {
+    let json_tbl = lua.create_table()?;
+    let decode_cap = max_string_len.max(1024);
+    let encode_cap = max_string_len.max(1024);
+
+    let decode_fn = lua.create_function(move |lua, raw: mlua::String| {
+        let bytes = raw.as_bytes();
+        if bytes.len() > decode_cap {
+            return Ok((
+                Value::Nil,
+                Value::String(lua.create_string(format!(
+                    "json.decode input exceeds max size ({decode_cap} bytes)"
+                ))?),
+            ));
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok((
+                Value::Nil,
+                Value::String(lua.create_string("json.decode input is not valid UTF-8")?),
+            ));
+        };
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(val) => match crate::runtime::json_to_lua(lua, &val, 0) {
+                Ok(lua_val) => Ok((lua_val, Value::Nil)),
+                Err(err) => Ok((
+                    Value::Nil,
+                    Value::String(lua.create_string(err.to_string())?),
+                )),
+            },
+            Err(err) => Ok((
+                Value::Nil,
+                Value::String(lua.create_string(err.to_string())?),
+            )),
+        }
+    })?;
+
+    let encode_fn = lua.create_function(move |lua, val: Value| {
+        let json_val = match crate::runtime::lua_to_json(&val) {
+            Ok(v) => v,
+            Err(err) => return Ok((Value::Nil, Value::String(lua.create_string(err)?))),
+        };
+        match serde_json::to_string(&json_val) {
+            Ok(encoded) => {
+                if encoded.len() > encode_cap {
+                    return Ok((
+                        Value::Nil,
+                        Value::String(lua.create_string(format!(
+                            "json.encode output exceeds max size ({encode_cap} bytes)"
+                        ))?),
+                    ));
+                }
+                Ok((Value::String(lua.create_string(encoded)?), Value::Nil))
+            }
+            Err(err) => Ok((
+                Value::Nil,
+                Value::String(lua.create_string(err.to_string())?),
+            )),
+        }
+    })?;
+
+    json_tbl.set("decode", decode_fn)?;
+    json_tbl.set("encode", encode_fn)?;
+    lua.globals().set("json", json_tbl)?;
     Ok(())
 }

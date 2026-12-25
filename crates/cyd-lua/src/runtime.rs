@@ -23,7 +23,9 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    HostActionCmd, HttpPolicy, HttpRequestOpts, InteractionMeta, LuaHostBridge, StateStore,
+    DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, HostActionCmd, HttpPolicy,
+    HttpRequestOpts, InteractionMeta, LuaHostBridge, MAX_EXEC_ARG_BYTES, MAX_EXEC_ARGS,
+    MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_PROGRAM_BYTES, MAX_EXEC_TIMEOUT_MS, StateStore,
     StateStoreConfig,
 };
 use crate::error::{
@@ -1919,6 +1921,7 @@ struct ScriptContext {
 }
 
 impl UserData for ScriptContext {
+    #[allow(clippy::too_many_lines)]
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("host", |_, this, target_opt: Option<String>| {
             if this.guard.staging.get() {
@@ -1984,7 +1987,124 @@ impl UserData for ScriptContext {
             }
             Ok(tbl)
         });
+
+        methods.add_async_method(
+            "exec",
+            |lua,
+             this,
+             (program, args_opt, opts_opt): (mlua::String, Option<Table>, Option<Table>)| {
+                let guard = this.guard.clone();
+                let bridge = Arc::clone(&this.bridge);
+                let parsed = parse_exec_request(&program, args_opt.as_ref(), opts_opt.as_ref());
+                async move {
+                    if let Err(err) = guard.check_side_effect_allowed("ctx:exec()") {
+                        return lua_err_pair(&lua, err.into_error_obj());
+                    }
+                    let req = match parsed {
+                        Ok(r) => r,
+                        Err(e) => return lua_err_pair(&lua, e.into_error_obj()),
+                    };
+                    let timeout_ms = req
+                        .timeout_ms
+                        .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+                        .clamp(100, MAX_EXEC_TIMEOUT_MS);
+                    let fut = bridge.exec_process(req);
+                    let Ok(res) = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms + 250),
+                        fut,
+                    )
+                    .await
+                    else {
+                        return lua_err_pair(
+                            &lua,
+                            LuaHostErr::timeout("ctx:exec() timed out").into_error_obj(),
+                        );
+                    };
+                    if let Err(err) = guard.check_side_effect_allowed("ctx:exec()") {
+                        return lua_err_pair(&lua, err.into_error_obj());
+                    }
+                    match res {
+                        Ok(resp) => {
+                            let tbl = lua.create_table()?;
+                            tbl.set("ok", resp.ok)?;
+                            if let Some(code) = resp.exit_code {
+                                tbl.set("exit_code", code)?;
+                            }
+                            tbl.set("stdout", resp.stdout)?;
+                            tbl.set("stderr", resp.stderr)?;
+                            Ok((Value::Table(tbl), Value::Nil))
+                        }
+                        Err(err) => lua_err_pair(&lua, err.into_error_obj()),
+                    }
+                }
+            },
+        );
     }
+}
+
+fn parse_exec_request(
+    program: &mlua::String,
+    args_tbl: Option<&Table>,
+    opts_tbl: Option<&Table>,
+) -> Result<ExecRequest, LuaHostErr> {
+    let prog_str = bounded_lua_string(program, MAX_EXEC_PROGRAM_BYTES, "exec program")?;
+    let prog_trimmed = prog_str.trim();
+    if prog_trimmed.is_empty() || prog_trimmed.contains('\0') {
+        return Err(LuaHostErr::script_error(
+            "ctx:exec() program must be a non-empty string without NUL bytes",
+        ));
+    }
+
+    let mut args = Vec::new();
+    if let Some(tbl) = args_tbl {
+        let len = tbl.raw_len();
+        if len > MAX_EXEC_ARGS {
+            return Err(LuaHostErr::script_error(format!(
+                "ctx:exec() accepts at most {MAX_EXEC_ARGS} arguments"
+            )));
+        }
+        for i in 1..=len {
+            let val: Value = tbl
+                .raw_get(i)
+                .map_err(|e| LuaHostErr::script_error(e.to_string()))?;
+            let Value::String(s) = val else {
+                return Err(LuaHostErr::script_error(format!(
+                    "ctx:exec() argument #{i} must be a string"
+                )));
+            };
+            let arg_str = bounded_lua_string(&s, MAX_EXEC_ARG_BYTES, "exec arg")?;
+            if arg_str.contains('\0') {
+                return Err(LuaHostErr::script_error(
+                    "ctx:exec() arguments cannot contain NUL bytes",
+                ));
+            }
+            args.push(arg_str);
+        }
+    }
+
+    let mut timeout_ms = Some(DEFAULT_EXEC_TIMEOUT_MS);
+    let mut max_output_bytes = Some(DEFAULT_EXEC_MAX_OUTPUT_BYTES);
+    if let Some(opts) = opts_tbl {
+        if let Ok(Some(ms)) = opts.get::<Option<i64>>("timeout_ms") {
+            let clamped = u64::try_from(ms.max(100))
+                .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+                .min(MAX_EXEC_TIMEOUT_MS);
+            timeout_ms = Some(clamped);
+        }
+        if let Ok(Some(cap)) = opts.get::<Option<i64>>("max_output_bytes") {
+            let clamped = usize::try_from(cap.max(1024))
+                .unwrap_or(DEFAULT_EXEC_MAX_OUTPUT_BYTES)
+                .min(MAX_EXEC_MAX_OUTPUT_BYTES);
+            max_output_bytes = Some(clamped);
+        }
+    }
+
+    Ok(ExecRequest {
+        program: prog_trimmed.to_owned(),
+        args,
+        timeout_ms,
+        max_output_bytes,
+    })
 }
 
 struct HostHandle {

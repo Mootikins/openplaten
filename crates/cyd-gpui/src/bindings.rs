@@ -10,7 +10,6 @@ pub enum BindingCategory {
     System,
     Clock,
     HostDeck,
-    Rex,
 }
 
 impl BindingCategory {
@@ -23,7 +22,6 @@ impl BindingCategory {
             Self::System => "System",
             Self::Clock => "Clock",
             Self::HostDeck => "Host & Deck",
-            Self::Rex => "Rex Agents",
         }
     }
 }
@@ -187,30 +185,6 @@ pub const DATA_BINDINGS: &[DataBindingSpec] = &[
         category: BindingCategory::HostDeck,
         sample_value: "-54 dBm",
     },
-    DataBindingSpec {
-        key: "rex.waiting_count",
-        label: "Rex · Waiting Count",
-        category: BindingCategory::Rex,
-        sample_value: "0",
-    },
-    DataBindingSpec {
-        key: "rex.waiting_label",
-        label: "Rex · Waiting Status",
-        category: BindingCategory::Rex,
-        sample_value: "All clear",
-    },
-    DataBindingSpec {
-        key: "rex.waiting_active",
-        label: "Rex · Waiting Alert (Active)",
-        category: BindingCategory::Rex,
-        sample_value: "Idle",
-    },
-    DataBindingSpec {
-        key: "rex.summary",
-        label: "Rex · Agent Summary",
-        category: BindingCategory::Rex,
-        sample_value: "0 waiting · 0 working",
-    },
 ];
 
 /// Format milliseconds as `M:SS` (e.g. `98_000` -> `"1:38"`).
@@ -329,29 +303,18 @@ pub fn resolve_live_binding_text(
             .and_then(|d| d.latest_telemetry.as_ref())
             .and_then(|t| t.wifi_rssi_dbm)
             .map(|dbm| format!("{dbm} dBm")),
-        "rex.waiting_count" => Some(
-            live.rex
-                .as_ref()
-                .map_or_else(|| "0".to_owned(), |r| r.blocked_count.to_string()),
-        ),
-        "rex.waiting_label" => Some(
-            live.rex
-                .as_ref()
-                .filter(|r| !r.waiting_label.is_empty())
-                .map_or_else(|| "All clear".to_owned(), |r| r.waiting_label.clone()),
-        ),
-        "rex.waiting_active" => Some(if live.rex.as_ref().is_some_and(|r| r.blocked_count > 0) {
-            "Waiting".to_owned()
-        } else {
-            "Idle".to_owned()
-        }),
-        "rex.summary" => Some(
-            live.rex
-                .as_ref()
-                .filter(|r| !r.summary.is_empty())
-                .map_or_else(|| "No Rex agents".to_owned(), |r| r.summary.clone()),
-        ),
-        other if other.starts_with("lua:") => Some(other.to_owned()),
+        other if other.starts_with("lua:") => {
+            if let Some(entry) = live.lua_bindings.get(other) {
+                entry
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| entry.value.map(|v| v.to_string()))
+            } else {
+                Some(other.to_owned())
+            }
+        }
         _ => None,
     }
 }
@@ -368,26 +331,29 @@ pub fn resolve_live_binding_permille(bind: &str, live: &LiveStateSnapshot) -> Op
             .cpu_pct
             .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() as i32),
         "sys.ram_bar" | "sys.ram_pct" => live.ram_pct.map(|v| i32::from(v.min(100)) * 10),
+        other if other.starts_with("lua:") => live.lua_bindings.get(other).and_then(|e| e.value),
         _ => None,
     }
 }
 
-/// Resolve a boolean state binding key (`media.is_playing`, `audio.muted`, `rex.waiting_active`)
-/// for Active-state preview.
+/// Resolve a boolean state binding key (`media.is_playing`, `audio.muted`, or any `lua:*`
+/// binding carrying `active`) for Active-state preview.
 #[must_use]
 pub fn resolve_live_binding_active(bind: &str, live: &LiveStateSnapshot) -> Option<bool> {
     match bind.trim() {
         "media.is_playing" => Some(live.media.is_playing),
         "audio.muted" => live.muted,
-        "rex.waiting_active" => Some(live.rex.as_ref().is_some_and(|r| r.blocked_count > 0)),
+        other if other.starts_with("lua:") => live.lua_bindings.get(other).and_then(|e| e.active),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::hub_client::{LiveMediaSnapshot, LiveRexSnapshot};
+    use crate::hub_client::{LiveLuaBindingValue, LiveMediaSnapshot};
 
     #[test]
     fn resolves_live_text_permille_and_boolean_bindings() {
@@ -410,7 +376,7 @@ mod tests {
                 duration_ms: Some(240_000),
                 art_hash16_hex: None,
             },
-            rex: None,
+            lua_bindings: BTreeMap::new(),
         };
 
         assert_eq!(
@@ -491,47 +457,80 @@ mod tests {
     }
 
     #[test]
-    fn resolves_rex_agent_bindings_and_active_flag() {
+    fn resolves_live_lua_bindings_text_active_and_numeric() {
+        let mut lua_bindings = BTreeMap::new();
+        lua_bindings.insert(
+            "lua:rex.waiting_label".to_owned(),
+            LiveLuaBindingValue {
+                label: Some("2 waiting".to_owned()),
+                sublabel: Some("3 working".to_owned()),
+                active: Some(true),
+                value: Some(2),
+            },
+        );
+        lua_bindings.insert(
+            "lua:rex.waiting_active".to_owned(),
+            LiveLuaBindingValue {
+                label: None,
+                sublabel: None,
+                active: Some(true),
+                value: None,
+            },
+        );
+        lua_bindings.insert(
+            "lua:obs.audio_meter".to_owned(),
+            LiveLuaBindingValue {
+                label: None,
+                sublabel: None,
+                active: None,
+                value: Some(650),
+            },
+        );
+
         let live = LiveStateSnapshot {
-            rex: Some(LiveRexSnapshot {
-                blocked_count: 2,
-                working_count: 3,
-                done_count: 1,
-                error_count: 0,
-                waiting_label: "2 waiting".to_owned(),
-                summary: "2 waiting · 3 working".to_owned(),
-            }),
+            lua_bindings,
             ..LiveStateSnapshot::default()
         };
         let empty = LiveStateSnapshot::default();
 
         assert_eq!(
-            resolve_live_binding_text("rex.waiting_count", &live, None).as_deref(),
-            Some("2")
-        );
-        assert_eq!(
-            resolve_live_binding_text("rex.waiting_label", &live, None).as_deref(),
+            resolve_live_binding_text("lua:rex.waiting_label", &live, None).as_deref(),
             Some("2 waiting")
         );
         assert_eq!(
-            resolve_live_binding_text("rex.waiting_active", &live, None).as_deref(),
-            Some("Waiting")
-        );
-        assert_eq!(
-            resolve_live_binding_text("rex.summary", &live, None).as_deref(),
-            Some("2 waiting · 3 working")
-        );
-        assert_eq!(
-            resolve_live_binding_active("rex.waiting_active", &live),
+            resolve_live_binding_active("lua:rex.waiting_label", &live),
             Some(true)
         );
         assert_eq!(
-            resolve_live_binding_active("rex.waiting_active", &empty),
-            Some(false)
+            resolve_live_binding_permille("lua:rex.waiting_label", &live),
+            Some(2)
+        );
+
+        assert_eq!(
+            resolve_live_binding_text("lua:rex.waiting_active", &live, None),
+            None
         );
         assert_eq!(
-            friendly_binding_label("rex.waiting_label"),
-            "Rex · Waiting Status"
+            resolve_live_binding_active("lua:rex.waiting_active", &live),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_live_binding_active("lua:rex.waiting_active", &empty),
+            None
+        );
+
+        assert_eq!(
+            resolve_live_binding_text("lua:obs.audio_meter", &live, None).as_deref(),
+            Some("650")
+        );
+        assert_eq!(
+            resolve_live_binding_permille("lua:obs.audio_meter", &live),
+            Some(650)
+        );
+
+        assert_eq!(
+            friendly_binding_label("lua:rex.waiting_label"),
+            "lua:rex.waiting_label"
         );
     }
 }

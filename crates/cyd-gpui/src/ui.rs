@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -24,6 +26,10 @@ use crate::deck_ops::{
     find_grid_shrink_blockers, is_valid_identifier, move_or_swap_widget_to_cell,
     move_widget_to_tab, paste_widget_style, rename_tab, reset_widget_colors, set_default_tab,
     set_tab_target_id, toggle_tab_scope,
+};
+use crate::flasher::{
+    DEFAULT_FLASH_BAUD, DetectedSerialPort, FirmwareImagePlan, FlashProgressEvent,
+    auto_detect_firmware_paths, flash_firmware_blocking, list_serial_ports, load_firmware_plan,
 };
 use crate::history::UndoHistory;
 use crate::hub_client::{
@@ -518,6 +524,137 @@ impl ProvisionFormState {
     }
 }
 
+/// Active lifecycle phase for the native ESP32-S3 firmware flasher modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlashPhase {
+    Idle,
+    ReleasingSerial,
+    Connecting,
+    Flashing,
+    Resetting,
+    ReclaimingSerial,
+    Succeeded,
+    Failed,
+}
+
+/// Interactive state for the native pure-Rust ESP32-S3 firmware flasher modal.
+pub(crate) struct FlashModalState {
+    pub(crate) open: bool,
+    pub(crate) ports: Vec<DetectedSerialPort>,
+    pub(crate) selected_port: Option<String>,
+    pub(crate) detected_builds: Vec<PathBuf>,
+    pub(crate) firmware_path: String,
+    pub(crate) parsed_plan: Option<Result<FirmwareImagePlan, String>>,
+    pub(crate) baud: u32,
+    pub(crate) phase: FlashPhase,
+    pub(crate) chip_badge: Option<String>,
+    pub(crate) current_segment_label: Option<String>,
+    pub(crate) current_segment_idx: usize,
+    pub(crate) total_segments: usize,
+    pub(crate) bytes_written_before_segment: usize,
+    pub(crate) current_segment_written: usize,
+    pub(crate) total_bytes: usize,
+    pub(crate) last_progress_fraction: f32,
+    pub(crate) logs: Vec<String>,
+    pub(crate) error_message: Option<String>,
+    pub(crate) last_elapsed_ms: Option<u64>,
+    pub(crate) poll_task: Option<Task<()>>,
+}
+
+impl FlashModalState {
+    fn new() -> Self {
+        Self {
+            open: false,
+            ports: Vec::new(),
+            selected_port: None,
+            detected_builds: Vec::new(),
+            firmware_path: String::new(),
+            parsed_plan: None,
+            baud: DEFAULT_FLASH_BAUD,
+            phase: FlashPhase::Idle,
+            chip_badge: None,
+            current_segment_label: None,
+            current_segment_idx: 0,
+            total_segments: 0,
+            bytes_written_before_segment: 0,
+            current_segment_written: 0,
+            total_bytes: 0,
+            last_progress_fraction: 0.0,
+            logs: Vec::new(),
+            error_message: None,
+            last_elapsed_ms: None,
+            poll_task: None,
+        }
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            FlashPhase::ReleasingSerial
+                | FlashPhase::Connecting
+                | FlashPhase::Flashing
+                | FlashPhase::Resetting
+                | FlashPhase::ReclaimingSerial
+        )
+    }
+
+    pub(crate) fn progress_fraction(&self) -> f32 {
+        match self.phase {
+            FlashPhase::Idle => 0.0,
+            FlashPhase::ReleasingSerial => 0.04,
+            FlashPhase::Connecting => 0.10,
+            FlashPhase::Flashing => {
+                let total = self.total_bytes.max(1);
+                let done =
+                    (self.bytes_written_before_segment + self.current_segment_written).min(total);
+                let ratio = (done as f32) / (total as f32);
+                (0.12 + ratio * 0.82).clamp(0.12, 0.94)
+            }
+            FlashPhase::Resetting => 0.96,
+            FlashPhase::ReclaimingSerial => 0.98,
+            FlashPhase::Succeeded => 1.0,
+            FlashPhase::Failed => self.last_progress_fraction.clamp(0.0, 1.0),
+        }
+    }
+
+    pub(crate) fn phase_label(&self) -> String {
+        match self.phase {
+            FlashPhase::Idle => "Ready to flash".to_owned(),
+            FlashPhase::ReleasingSerial => "Releasing COM port from cyd-hub...".to_owned(),
+            FlashPhase::Connecting => "Connecting to ESP32-S3 bootloader...".to_owned(),
+            FlashPhase::Flashing => {
+                if let Some(ref seg) = self.current_segment_label {
+                    format!(
+                        "Flashing segment {}/{}: {seg}",
+                        self.current_segment_idx + 1,
+                        self.total_segments.max(1)
+                    )
+                } else {
+                    "Flashing firmware segments...".to_owned()
+                }
+            }
+            FlashPhase::Resetting => "Hard-resetting ESP32-S3...".to_owned(),
+            FlashPhase::ReclaimingSerial => "Reclaiming COM port in cyd-hub...".to_owned(),
+            FlashPhase::Succeeded => {
+                if let Some(ms) = self.last_elapsed_ms {
+                    format!("Flash complete in {:.1}s", (ms as f64) / 1000.0)
+                } else {
+                    "Flash complete".to_owned()
+                }
+            }
+            FlashPhase::Failed => "Flash failed".to_owned(),
+        }
+    }
+
+    fn push_log(&mut self, line: impl Into<String>) {
+        self.logs.push(line.into());
+        if self.logs.len() > 5 {
+            let excess = self.logs.len() - 5;
+            self.logs.drain(0..excess);
+        }
+    }
+}
+
 /// Root GPUI view entity for the `cyd-deck` native Control Console.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ControlConsole {
@@ -545,6 +682,7 @@ pub struct ControlConsole {
     pub(crate) pairing: Option<HubPairingInfo>,
     pub(crate) pairing_expanded: bool,
     pub(crate) provision: ProvisionFormState,
+    pub(crate) flash_modal: FlashModalState,
     pub(crate) active_tab_id: Option<String>,
     pub(crate) selected_widget_id: Option<String>,
     pub(crate) preview_active: bool,
@@ -663,6 +801,7 @@ impl ControlConsole {
             pairing: None,
             pairing_expanded: false,
             provision: ProvisionFormState::new(),
+            flash_modal: FlashModalState::new(),
             active_tab_id: None,
             selected_widget_id: None,
             preview_active: false,
@@ -1829,6 +1968,23 @@ impl ControlConsole {
             },
         ));
 
+        // --- Native ESP32-S3 Firmware Flasher Path Input ---
+        subs.push(cx.subscribe_in(
+            &inputs.flash_path,
+            window,
+            |view, state, ev: &InputEvent, window, cx| {
+                if view.syncing_inputs || view.flash_modal.is_active() {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change)
+                    && state.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let val = state.read(cx).value().to_string();
+                    view.flash_set_firmware_path_text(val, cx);
+                }
+            },
+        ));
+
         // --- Studio Lua 5.4 Interactive Code Editor ---
         subs.push(cx.subscribe_in(
             &inputs.lua_editor,
@@ -2173,12 +2329,20 @@ impl ControlConsole {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_global_key_down(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.flash_modal.open {
+            if ev.keystroke.key == "escape" && !self.flash_modal.is_active() {
+                cx.stop_propagation();
+                self.close_flash_modal(window, cx);
+            }
+            return;
+        }
         // NEVER hijack keystrokes while any gpui-component Input holds focus!
         if self.inputs.any_focused(window, cx) {
             return;
@@ -2627,6 +2791,398 @@ impl ControlConsole {
     pub(crate) fn toggle_pairing_expanded(&mut self, cx: &mut Context<Self>) {
         self.pairing_expanded = !self.pairing_expanded;
         cx.notify();
+    }
+
+    // --- Native Pure-Rust ESP32-S3 Firmware Flasher Modal Controller ---
+
+    pub(crate) fn open_flash_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flash_modal.open = true;
+        if !self.flash_modal.is_active() {
+            self.flash_scan_ports(cx);
+            self.flash_modal.detected_builds = auto_detect_firmware_paths();
+            if self.flash_modal.firmware_path.trim().is_empty() {
+                if let Some(first) = self.flash_modal.detected_builds.first().cloned() {
+                    self.flash_select_firmware_path(&first, window, cx);
+                }
+            } else if self.flash_modal.parsed_plan.is_none() {
+                let raw = self.flash_modal.firmware_path.clone();
+                self.flash_set_firmware_path_text(raw, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_flash_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        self.flash_modal.open = false;
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn flash_scan_ports(&mut self, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        let ports = list_serial_ports();
+        let connected_hub_port = self
+            .first_connected_device()
+            .and_then(|d| d.port_name.as_deref())
+            .map(str::to_owned);
+
+        let preferred = connected_hub_port
+            .as_deref()
+            .and_then(|hub_p| {
+                ports
+                    .iter()
+                    .find(|p| p.port_name.eq_ignore_ascii_case(hub_p))
+                    .map(|p| p.port_name.clone())
+            })
+            .or_else(|| {
+                ports
+                    .iter()
+                    .find(|p| p.is_espressif)
+                    .map(|p| p.port_name.clone())
+            })
+            .or_else(|| {
+                self.flash_modal.selected_port.as_deref().and_then(|cur| {
+                    ports
+                        .iter()
+                        .find(|p| p.port_name.eq_ignore_ascii_case(cur))
+                        .map(|p| p.port_name.clone())
+                })
+            })
+            .or_else(|| ports.first().map(|p| p.port_name.clone()));
+
+        self.flash_modal.ports = ports;
+        self.flash_modal.selected_port = preferred;
+        cx.notify();
+    }
+
+    pub(crate) fn flash_select_port(&mut self, port_name: String, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        self.flash_modal.selected_port = Some(port_name);
+        cx.notify();
+    }
+
+    pub(crate) fn flash_select_baud(&mut self, baud: u32, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        self.flash_modal.baud = baud;
+        cx.notify();
+    }
+
+    pub(crate) fn flash_select_firmware_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        let text = path.display().to_string();
+        self.flash_modal.firmware_path.clone_from(&text);
+        self.syncing_inputs = true;
+        self.inputs.flash_path.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+        });
+        self.syncing_inputs = false;
+        self.flash_modal.parsed_plan = Some(load_firmware_plan(path));
+        cx.notify();
+    }
+
+    pub(crate) fn flash_set_firmware_path_text(&mut self, raw: String, cx: &mut Context<Self>) {
+        self.flash_modal.firmware_path = raw;
+        let trimmed = self.flash_modal.firmware_path.trim();
+        if trimmed.is_empty() {
+            self.flash_modal.parsed_plan = None;
+        } else {
+            let candidate = Path::new(trimmed);
+            if candidate.exists() {
+                self.flash_modal.parsed_plan = Some(load_firmware_plan(candidate));
+            } else {
+                self.flash_modal.parsed_plan = Some(Err("Path does not exist.".to_owned()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn flash_matched_hub_device_id(&self) -> Option<String> {
+        let port = self.flash_modal.selected_port.as_deref()?;
+        self.devices.iter().find_map(|d| {
+            let dev_port = d.port_name.as_deref()?;
+            if dev_port.eq_ignore_ascii_case(port) {
+                Some(d.device_id.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn start_firmware_flash(&mut self, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        let Some(port_name) = self.flash_modal.selected_port.clone() else {
+            return;
+        };
+        let Some(Ok(plan)) = self.flash_modal.parsed_plan.clone() else {
+            return;
+        };
+
+        let baud = self.flash_modal.baud;
+        let matched_device_id = self.flash_matched_hub_device_id();
+        let client = self.client.clone();
+
+        self.flash_modal.phase = if matched_device_id.is_some() {
+            FlashPhase::ReleasingSerial
+        } else {
+            FlashPhase::Connecting
+        };
+        self.flash_modal.chip_badge = None;
+        self.flash_modal.current_segment_label = None;
+        self.flash_modal.current_segment_idx = 0;
+        self.flash_modal.total_segments = plan.segments.len();
+        self.flash_modal.bytes_written_before_segment = 0;
+        self.flash_modal.current_segment_written = 0;
+        self.flash_modal.total_bytes = plan.total_bytes;
+        self.flash_modal.last_progress_fraction = 0.0;
+        self.flash_modal.error_message = None;
+        self.flash_modal.last_elapsed_ms = None;
+        self.flash_modal.logs.clear();
+        self.flash_modal.push_log(format!(
+            "Starting flash on {port_name} @ {baud} baud ({} segments, {})",
+            plan.segments.len(),
+            format_bytes_human(u32::try_from(plan.total_bytes).unwrap_or(u32::MAX))
+        ));
+
+        let (tx, rx) = mpsc::channel::<FlashProgressEvent>();
+        let thread_port = port_name.clone();
+        let thread_plan = plan.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("cyd-espflash".to_owned())
+            .spawn(move || {
+                if let Some(ref dev_id) = matched_device_id {
+                    let _ = tx.send(FlashProgressEvent::ReleasingHubSerial {
+                        device_id: dev_id.clone(),
+                    });
+                    if client.release_serial(dev_id, 180).is_ok() {
+                        // Brief settle delay so cyd-hub finishes closing the OS COM handle.
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+
+                let flash_res = flash_firmware_blocking(&thread_port, baud, &thread_plan, &tx);
+
+                if let Some(ref dev_id) = matched_device_id {
+                    let _ = tx.send(FlashProgressEvent::ReclaimingHubSerial {
+                        device_id: dev_id.clone(),
+                    });
+                    let _ = client.reclaim_serial(dev_id);
+                }
+
+                match flash_res {
+                    Ok(elapsed_ms) => {
+                        let _ = tx.send(FlashProgressEvent::Finished {
+                            total_bytes: thread_plan.total_bytes,
+                            elapsed_ms,
+                        });
+                    }
+                    Err(message) => {
+                        let _ = tx.send(FlashProgressEvent::Failed { message });
+                    }
+                }
+            });
+
+        if let Err(err) = spawn_res {
+            self.flash_modal.phase = FlashPhase::Failed;
+            let msg = format!("Failed to spawn flasher thread: {err}");
+            self.flash_modal.error_message = Some(msg.clone());
+            self.flash_modal.push_log(msg);
+            cx.notify();
+            return;
+        }
+
+        let poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                let outcome = this.update(cx, |view, cx| {
+                    let mut done = false;
+                    let had_events = !batch.is_empty();
+                    for ev in batch {
+                        if view.apply_flash_event(ev, cx) {
+                            done = true;
+                        }
+                    }
+                    if !done && disconnected && view.flash_modal.is_active() {
+                        view.apply_flash_event(
+                            FlashProgressEvent::Failed {
+                                message: "Flasher thread terminated unexpectedly.".to_owned(),
+                            },
+                            cx,
+                        );
+                        done = true;
+                    }
+                    if had_events || done {
+                        cx.notify();
+                    }
+                    done
+                });
+
+                match outcome {
+                    Ok(true) | Err(_) => break,
+                    Ok(false) => {}
+                }
+            }
+        });
+
+        self.flash_modal.poll_task = Some(poll_task);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_flash_event(&mut self, ev: FlashProgressEvent, cx: &mut Context<Self>) -> bool {
+        match ev {
+            FlashProgressEvent::ReleasingHubSerial { device_id } => {
+                self.flash_modal.phase = FlashPhase::ReleasingSerial;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal.push_log(format!(
+                    "Releasing COM port from Hub device '{device_id}'..."
+                ));
+                false
+            }
+            FlashProgressEvent::Connecting { port_name, baud } => {
+                self.flash_modal.phase = FlashPhase::Connecting;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal.push_log(format!(
+                    "Opening {port_name} at 115200 -> switching to {baud} baud..."
+                ));
+                false
+            }
+            FlashProgressEvent::ChipDetected {
+                chip,
+                mac,
+                flash_size,
+            } => {
+                let badge = match mac {
+                    Some(ref m) if !m.is_empty() => format!("{chip} · {flash_size} · {m}"),
+                    _ => format!("{chip} · {flash_size}"),
+                };
+                self.flash_modal.push_log(format!("Connected: {badge}"));
+                self.flash_modal.chip_badge = Some(badge);
+                false
+            }
+            FlashProgressEvent::SegmentStart {
+                idx,
+                total,
+                label,
+                offset,
+                size_bytes,
+            } => {
+                if idx > 0 && idx > self.flash_modal.current_segment_idx {
+                    self.flash_modal.bytes_written_before_segment = self
+                        .flash_modal
+                        .bytes_written_before_segment
+                        .saturating_add(self.flash_modal.current_segment_written);
+                }
+                self.flash_modal.phase = FlashPhase::Flashing;
+                self.flash_modal.current_segment_idx = idx;
+                self.flash_modal.total_segments = total;
+                self.flash_modal.current_segment_label = Some(label.clone());
+                self.flash_modal.current_segment_written = 0;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal.push_log(format!(
+                    "[{}/{}] Writing {label} @ 0x{offset:x} ({})",
+                    idx + 1,
+                    total,
+                    format_bytes_human(u32::try_from(size_bytes).unwrap_or(u32::MAX))
+                ));
+                false
+            }
+            FlashProgressEvent::SegmentProgress {
+                idx,
+                total,
+                written,
+                total_bytes,
+            } => {
+                self.flash_modal.phase = FlashPhase::Flashing;
+                self.flash_modal.current_segment_idx = idx;
+                self.flash_modal.total_segments = total;
+                self.flash_modal.current_segment_written = written.min(total_bytes);
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                false
+            }
+            FlashProgressEvent::Resetting => {
+                self.flash_modal.phase = FlashPhase::Resetting;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal
+                    .push_log("Write verified — hard-resetting ESP32-S3...");
+                false
+            }
+            FlashProgressEvent::ReclaimingHubSerial { device_id } => {
+                self.flash_modal.phase = FlashPhase::ReclaimingSerial;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal
+                    .push_log(format!("Reclaiming COM port in cyd-hub ('{device_id}')..."));
+                false
+            }
+            FlashProgressEvent::Finished {
+                total_bytes,
+                elapsed_ms,
+            } => {
+                self.flash_modal.phase = FlashPhase::Succeeded;
+                self.flash_modal.last_progress_fraction = 1.0;
+                self.flash_modal.last_elapsed_ms = Some(elapsed_ms);
+                self.flash_modal.poll_task = None;
+                let summary = format!(
+                    "Flashed {} in {:.1}s",
+                    format_bytes_human(u32::try_from(total_bytes).unwrap_or(u32::MAX)),
+                    (elapsed_ms as f64) / 1000.0
+                );
+                self.flash_modal.push_log(summary.clone());
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("ESP32-S3 firmware: {summary}."),
+                );
+                self.trigger_refresh(cx);
+                true
+            }
+            FlashProgressEvent::Failed { message } => {
+                self.flash_modal.phase = FlashPhase::Failed;
+                self.flash_modal.error_message = Some(message.clone());
+                self.flash_modal.poll_task = None;
+                self.flash_modal.push_log(format!("ERROR: {message}"));
+                self.set_banner(
+                    BannerTone::Error,
+                    format!("Firmware flash failed: {message}"),
+                );
+                self.trigger_refresh(cx);
+                true
+            }
+        }
     }
 
     // --- Deck Console Full CRUD, Tab CRUD, Grid 16x12, Move/Swap & Theme Presets ---
@@ -5551,6 +6107,7 @@ impl Render for ControlConsole {
             .children(self.render_banner())
             .child(body)
             .children(self.render_context_menu_overlay(vp, cx))
+            .children(self.render_flash_modal(cx))
     }
 }
 

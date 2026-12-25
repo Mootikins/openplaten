@@ -9,7 +9,6 @@ pub mod config;
 pub mod lua_bridge;
 pub mod meta_widgets;
 pub mod remote_agent;
-pub mod rex_monitor;
 pub mod router;
 pub mod scene;
 pub mod serial;
@@ -19,7 +18,6 @@ pub mod tls;
 pub mod ws_deck;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -32,10 +30,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub use api::{
-    MAX_API_BODY_BYTES, MAX_ASSET_API_BODY_BYTES, SPA_CONTENT_SECURITY_POLICY, build_router,
-    build_router_with_options, build_router_with_port,
-};
+pub use api::{MAX_API_BODY_BYTES, MAX_ASSET_API_BODY_BYTES, build_router, build_router_with_port};
 pub use assets::{
     AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, HubAssetStore, IngestAssetOptions,
     MAX_ENCODED_ASSET_BYTES, MAX_HUB_ASSET_UPLOAD_BYTES, parse_asset_format, parse_asset_target,
@@ -61,11 +56,6 @@ pub use remote_agent::{
     REMOTE_AGENT_PING_INTERVAL, REMOTE_AGENT_READ_TIMEOUT, RemoteAgentError, RemoteAgentTarget,
     WireActionContext, agent_websocket_config, connect_remote_agent, run_remote_agent_ws_session,
 };
-pub use rex_monitor::{
-    LiveRexState, REX_CLI_TIMEOUT, REX_POLL_INTERVAL, REX_POLL_OVERALL_TIMEOUT, RexAgentPane,
-    aggregate_rex_state, focus_next_rex_agent, is_valid_rex_block_id, is_valid_rex_session_id,
-    parse_program_status_records, poll_rex_state,
-};
 pub use router::{
     LocalAgentTarget, PER_TARGET_RELEASE_TIMEOUT, RouterError, TargetAgent, TargetInfo,
     TargetRegistry,
@@ -90,12 +80,12 @@ pub use serial::{
 };
 pub use session::{
     DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeleteMetaWidgetOutcome, DeviceSnapshot,
-    HUB_SUPPORTED_CAPS, HubPairingInfo, HubState, LatencyStats, LiveMediaState, LiveStateSnapshot,
-    MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS,
-    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, SLIDER_IDLE_TIMEOUT,
-    SceneUpdateError, SessionControlError, SessionError, SessionOutcome, SyncInstancesError,
-    SyncInstancesRequest, SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons,
-    run_deck_session, run_deck_session_with_port,
+    HUB_SUPPORTED_CAPS, HubPairingInfo, HubState, LatencyStats, LiveLuaBindingValue,
+    LiveMediaState, LiveStateSnapshot, MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES,
+    MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT,
+    SLIDER_IDLE_TIMEOUT, SceneUpdateError, SessionControlError, SessionError, SessionOutcome,
+    SyncInstancesError, SyncInstancesRequest, SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON,
+    resolve_scene_icons, run_deck_session, run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
@@ -339,18 +329,8 @@ pub async fn serve_control_api(
     state: Arc<HubState>,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
-    serve_control_api_with_web_dir(listener, state, None, cancel).await
-}
-
-/// Serve the hardened loopback Control API plus optional static Config SPA files from `web_dir`.
-pub async fn serve_control_api_with_web_dir(
-    listener: TcpListener,
-    state: Arc<HubState>,
-    web_dir: Option<PathBuf>,
-    cancel: CancellationToken,
-) -> std::io::Result<()> {
     let bound_port = listener.local_addr()?.port();
-    let app = build_router_with_options(state, Some(bound_port), web_dir);
+    let app = build_router_with_port(state, Some(bound_port));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             cancel.cancelled().await;
@@ -1362,116 +1342,6 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     }
 }
 
-#[derive(Debug, Default)]
-struct RexSyncCache {
-    last_count: Option<String>,
-    last_label: Option<String>,
-    last_active: Option<bool>,
-    last_summary: Option<String>,
-    scene_rev: Option<u64>,
-    applied_sessions: Vec<(u64, Option<u64>)>,
-}
-
-impl RexSyncCache {
-    fn sync_session_context(
-        &mut self,
-        current_applied_sessions: Vec<(u64, Option<u64>)>,
-        scene_rev: u64,
-    ) {
-        if current_applied_sessions != self.applied_sessions || self.scene_rev != Some(scene_rev) {
-            self.last_count = None;
-            self.last_label = None;
-            self.last_active = None;
-            self.last_summary = None;
-            self.scene_rev = Some(scene_rev);
-            self.applied_sessions = current_applied_sessions;
-        }
-    }
-}
-
-fn scene_needs_rex_monitor(scene_doc: &SceneDocument) -> bool {
-    !scene_doc
-        .targets_for_binding(&DataBinding::RexWaitingCount)
-        .is_empty()
-        || !scene_doc
-            .targets_for_binding(&DataBinding::RexWaitingLabel)
-            .is_empty()
-        || !scene_doc
-            .targets_for_binding(&DataBinding::RexWaitingActive)
-            .is_empty()
-        || !scene_doc
-            .targets_for_binding(&DataBinding::RexSummary)
-            .is_empty()
-        || scene_doc
-            .actions
-            .values()
-            .any(|action| matches!(action, ButtonAction::FocusRexWaiting))
-}
-
-async fn poll_and_push_rex_state(state: &HubState, rex_cache: &mut RexSyncCache) {
-    let scene_doc = state.scene_snapshot();
-    if !scene_needs_rex_monitor(&scene_doc) {
-        return;
-    }
-
-    let Some(rex) = poll_rex_state().await else {
-        return;
-    };
-
-    state.update_live_state(|st| {
-        st.rex = Some(rex.clone());
-    });
-
-    let current_applied_sessions = state.active_applied_sessions();
-    if current_applied_sessions.is_empty() {
-        rex_cache.applied_sessions.clear();
-        return;
-    }
-    rex_cache.sync_session_context(current_applied_sessions, scene_doc.revision);
-
-    let count_str = rex.blocked_count.to_string();
-    let is_waiting = rex.blocked_count > 0;
-
-    let mut deltas: Vec<WidgetDelta> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-
-    if rex_cache.last_count.as_deref() != Some(count_str.as_str()) {
-        for t in scene_doc.targets_for_binding(&DataBinding::RexWaitingCount) {
-            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
-            d.label = Some(count_str.clone());
-        }
-        rex_cache.last_count = Some(count_str);
-    }
-
-    if rex_cache.last_label.as_deref() != Some(rex.waiting_label.as_str()) {
-        for t in scene_doc.targets_for_binding(&DataBinding::RexWaitingLabel) {
-            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
-            d.label = Some(rex.waiting_label.clone());
-        }
-        rex_cache.last_label = Some(rex.waiting_label.clone());
-    }
-
-    if rex_cache.last_active != Some(is_waiting) {
-        for t in scene_doc.targets_for_binding(&DataBinding::RexWaitingActive) {
-            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
-            d.active = Some(is_waiting);
-        }
-        rex_cache.last_active = Some(is_waiting);
-    }
-
-    if rex_cache.last_summary.as_deref() != Some(rex.summary.as_str()) {
-        for t in scene_doc.targets_for_binding(&DataBinding::RexSummary) {
-            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
-            d.label = Some(rex.summary.clone());
-        }
-        rex_cache.last_summary = Some(rex.summary.clone());
-    }
-
-    if !deltas.is_empty() {
-        let _ = state.broadcast_widget_patch(&deltas);
-    }
-}
-
 /// Spawn a lightweight background loop that pushes:
 /// - Host CPU/RAM telemetry (`AgentCommand::GetStats`) every `interval` (default `2000 ms`),
 /// - Fast change-only bidirectional master volume & mute sync (`AgentCommand::GetMasterVolume`)
@@ -1499,11 +1369,6 @@ pub fn spawn_telemetry_patch_loop(
     } else {
         MEDIA_PROGRESS_TICK_INTERVAL
     };
-    let rex_every = if stats_every < REX_POLL_INTERVAL {
-        (stats_every.saturating_mul(3)).max(Duration::from_millis(250))
-    } else {
-        REX_POLL_INTERVAL
-    };
 
     tokio::spawn(async move {
         let mut stats_ticker = tokio::time::interval(stats_every);
@@ -1522,16 +1387,10 @@ pub fn spawn_telemetry_patch_loop(
         prog_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         prog_ticker.tick().await; // skip immediate tick at t=0
 
-        let mut rex_ticker = tokio::time::interval(rex_every);
-        rex_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        rex_ticker.tick().await; // skip immediate tick at t=0
-
         let mut cache = TelemetrySyncCache::default();
         let mut clock_cache = LocalClockSyncCache::default();
         let smtc_cache = Arc::new(tokio::sync::Mutex::new(NowPlayingSyncCache::default()));
         let smtc_in_flight = Arc::new(AtomicBool::new(false));
-        let rex_cache = Arc::new(tokio::sync::Mutex::new(RexSyncCache::default()));
-        let rex_in_flight = Arc::new(AtomicBool::new(false));
 
         loop {
             tokio::select! {
@@ -1571,28 +1430,6 @@ pub fn spawn_telemetry_patch_loop(
                                 () = async {
                                     let mut np_cache = smtc_cache_clone.lock().await;
                                     poll_and_push_now_playing(&smtc_state, &mut np_cache).await;
-                                } => {}
-                            }
-                        });
-                    }
-                }
-                _ = rex_ticker.tick() => {
-                    if rex_in_flight
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let guard = SingleFlightGuard(Arc::clone(&rex_in_flight));
-                        let rex_state = Arc::clone(&state);
-                        let rex_cache_clone = Arc::clone(&rex_cache);
-                        let rex_cancel = cancel.clone();
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            tokio::select! {
-                                biased;
-                                () = rex_cancel.cancelled() => {}
-                                () = async {
-                                    let mut rc = rex_cache_clone.lock().await;
-                                    poll_and_push_rex_state(&rex_state, &mut rc).await;
                                 } => {}
                             }
                         });

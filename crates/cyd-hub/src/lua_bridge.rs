@@ -10,8 +10,9 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use cyd_agent::{
     AgentCommand, HotkeyMode, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, Modifier,
@@ -23,8 +24,9 @@ use cyd_assets::{
     normalize_icon_name,
 };
 use cyd_lua::{
-    BoxFuture, HostActionCmd, HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport,
-    LuaHostBridge, LuaHostErr, LuaSupervisor,
+    BoxFuture, DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, ExecResponse,
+    HostActionCmd, HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport, LuaHostBridge,
+    LuaHostErr, LuaSupervisor, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
 };
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, WidgetDelta};
 
@@ -156,6 +158,13 @@ impl LuaHostBridge for HubLuaBridge {
                 let binding =
                     DataBinding::parse_str(widget_id).map_err(LuaHostErr::script_error)?;
                 let (template_delta, icon_spec) = parse_widget_delta_fields(&patch_json)?;
+                self.state.update_lua_binding(
+                    widget_id,
+                    template_delta.label.as_deref(),
+                    template_delta.sublabel.as_deref(),
+                    template_delta.active,
+                    template_delta.value,
+                );
                 let target_ids: Vec<String> = {
                     let scene = self.state.scene_snapshot();
                     scene
@@ -287,6 +296,74 @@ impl LuaHostBridge for HubLuaBridge {
             Err(LuaHostErr::unsupported(
                 "outbound HTTP requests are disabled in this Hub build",
             ))
+        })
+    }
+
+    fn exec_process(&self, req: ExecRequest) -> BoxFuture<'_, Result<ExecResponse, LuaHostErr>> {
+        Box::pin(async move {
+            let allowed = &self.state.config().lua_allowed_exec;
+            let is_allowed = allowed.iter().any(|entry| {
+                let trimmed = entry.trim();
+                if cfg!(windows) {
+                    trimmed.eq_ignore_ascii_case(&req.program)
+                } else {
+                    trimmed == req.program
+                }
+            });
+            if !is_allowed {
+                return Err(LuaHostErr::permission_denied(format!(
+                    "executable `{}` is not in lua_allowed_exec",
+                    req.program
+                )));
+            }
+
+            let timeout_ms = req
+                .timeout_ms
+                .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+                .clamp(100, MAX_EXEC_TIMEOUT_MS);
+            let max_bytes = req
+                .max_output_bytes
+                .unwrap_or(DEFAULT_EXEC_MAX_OUTPUT_BYTES)
+                .clamp(1024, MAX_EXEC_MAX_OUTPUT_BYTES);
+
+            let mut cmd = tokio::process::Command::new(&req.program);
+            cmd.args(&req.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let output =
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(err)) => {
+                        return Err(LuaHostErr::script_error(format!(
+                            "failed to execute `{}`: {err}",
+                            req.program
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(LuaHostErr::timeout(format!(
+                            "command `{}` timed out after {timeout_ms}ms",
+                            req.program
+                        )));
+                    }
+                };
+
+            let stdout_slice = &output.stdout[..output.stdout.len().min(max_bytes)];
+            let stderr_slice = &output.stderr[..output.stderr.len().min(max_bytes)];
+            Ok(ExecResponse {
+                ok: output.status.success(),
+                exit_code: output.status.code(),
+                stdout: String::from_utf8_lossy(stdout_slice).into_owned(),
+                stderr: String::from_utf8_lossy(stderr_slice).into_owned(),
+            })
         })
     }
 }

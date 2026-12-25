@@ -808,7 +808,6 @@ impl ControlConsole {
                 BindingCategory::Audio,
                 BindingCategory::System,
                 BindingCategory::Clock,
-                BindingCategory::Rex,
                 BindingCategory::HostDeck,
             ];
             let mut cat_blocks = div()
@@ -1044,7 +1043,6 @@ impl ControlConsole {
             match kind {
                 ActionKindChoice::None
                 | ActionKindChoice::CycleTarget
-                | ActionKindChoice::FocusRexWaiting
                 | ActionKindChoice::GetStats
                 | ActionKindChoice::ReleaseAll => {}
                 ActionKindChoice::Media => {

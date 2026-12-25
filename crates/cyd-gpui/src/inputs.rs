@@ -64,6 +64,9 @@ pub struct ConsoleInputs {
     pub prov_pass: Entity<InputState>,
     pub prov_wss_url: Entity<InputState>,
 
+    // Native ESP32-S3 Firmware Flasher modal path input
+    pub flash_path: Entity<InputState>,
+
     // Interactive Studio Lua 5.4 code editor (tree-sitter-lua syntax highlighting + line numbers)
     pub lua_editor: Entity<EditorState>,
 }
@@ -129,6 +132,12 @@ impl ConsoleInputs {
             }),
             prov_wss_url: make_input("wss://<hub-lan-ip>:4171/ws/deck", window, cx),
 
+            flash_path: make_input(
+                "Path to flasher_args.json, build directory, or .bin",
+                window,
+                cx,
+            ),
+
             lua_editor: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .language("lua")
@@ -180,6 +189,7 @@ impl ConsoleInputs {
             &self.prov_ssid,
             &self.prov_pass,
             &self.prov_wss_url,
+            &self.flash_path,
         ];
         all.iter()
             .any(|ent| ent.read(cx).focus_handle(cx).is_focused(window))

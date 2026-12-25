@@ -960,21 +960,17 @@ pub struct LiveMediaSnapshot {
     pub art_hash16_hex: Option<String>,
 }
 
-/// Live Rex multi-agent status snapshot embedded inside [`LiveStateSnapshot`].
+/// Live custom Lua binding value embedded inside [`LiveStateSnapshot::lua_bindings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveRexSnapshot {
+pub struct LiveLuaBindingValue {
     #[serde(default)]
-    pub blocked_count: u32,
+    pub label: Option<String>,
     #[serde(default)]
-    pub working_count: u32,
+    pub sublabel: Option<String>,
     #[serde(default)]
-    pub done_count: u32,
+    pub active: Option<bool>,
     #[serde(default)]
-    pub error_count: u32,
-    #[serde(default)]
-    pub waiting_label: String,
-    #[serde(default)]
-    pub summary: String,
+    pub value: Option<i32>,
 }
 
 /// Live host snapshot returned by `GET /api/v1/live-state`.
@@ -999,7 +995,7 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub media: LiveMediaSnapshot,
     #[serde(default)]
-    pub rex: Option<LiveRexSnapshot>,
+    pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
 }
 
 /// Response from `GET /api/v1/meta-widgets`.
@@ -1369,7 +1365,6 @@ pub fn summarize_action(action: Option<&serde_json::Value>) -> String {
                 .unwrap_or("?");
             format!("Switch Tab -> {tab}")
         }
-        "focus_rex_waiting" => "Rex: Focus Waiting Agent".to_owned(),
         other => format!("Action: {other}"),
     }
 }
@@ -3859,7 +3854,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_target_id_live_rex_and_focus_rex_waiting_roundtrip() {
+    fn tab_target_id_and_live_lua_bindings_roundtrip() {
         let tab_json = r#"{
             "id": "impulse_ops",
             "title": "Impulse",
@@ -3878,26 +3873,39 @@ mod tests {
         let live_json = r#"{
             "clock_time": "12:00",
             "clock_date": "Fri",
-            "rex": {
-                "blocked_count": 1,
-                "working_count": 2,
-                "done_count": 3,
-                "error_count": 0,
-                "waiting_label": "1 waiting",
-                "summary": "1 waiting · 2 working"
+            "lua_bindings": {
+                "lua:rex.waiting_label": {
+                    "label": "1 waiting",
+                    "sublabel": "2 working",
+                    "active": true,
+                    "value": 1
+                },
+                "lua:rex.waiting_active": {
+                    "active": true
+                }
             }
         }"#;
-        let live: LiveStateSnapshot = serde_json::from_str(live_json).expect("deser live rex");
-        let rex = live.rex.expect("rex snapshot present");
-        assert_eq!(rex.blocked_count, 1);
-        assert_eq!(rex.working_count, 2);
-        assert_eq!(rex.done_count, 3);
-        assert_eq!(rex.waiting_label, "1 waiting");
-        assert_eq!(rex.summary, "1 waiting · 2 working");
+        let live: LiveStateSnapshot =
+            serde_json::from_str(live_json).expect("deser live lua_bindings");
+        assert_eq!(live.lua_bindings.len(), 2);
+        let waiting = live
+            .lua_bindings
+            .get("lua:rex.waiting_label")
+            .expect("waiting_label present");
+        assert_eq!(waiting.label.as_deref(), Some("1 waiting"));
+        assert_eq!(waiting.sublabel.as_deref(), Some("2 working"));
+        assert_eq!(waiting.active, Some(true));
+        assert_eq!(waiting.value, Some(1));
+        let active_only = live
+            .lua_bindings
+            .get("lua:rex.waiting_active")
+            .expect("waiting_active present");
+        assert_eq!(active_only.label, None);
+        assert_eq!(active_only.active, Some(true));
 
-        assert_eq!(
-            summarize_action(Some(&serde_json::json!({ "action": "focus_rex_waiting" }))),
-            "Rex: Focus Waiting Agent"
-        );
+        let roundtripped: LiveStateSnapshot =
+            serde_json::from_value(serde_json::to_value(&live).expect("ser live"))
+                .expect("roundtrip live");
+        assert_eq!(roundtripped.lua_bindings, live.lua_bindings);
     }
 }

@@ -3267,7 +3267,7 @@ end)
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn test_11_target_bound_auto_tab_switch_and_rex_bindings() {
+async fn test_11_target_bound_auto_tab_switch_and_lua_bindings() {
     let targets = Arc::new(TargetRegistry::new());
     targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
     targets.register(make_mock_target("impulse") as Arc<dyn TargetAgent>);
@@ -3430,42 +3430,41 @@ async fn test_11_target_bound_auto_tab_switch_and_rex_bindings() {
         "expected CycleTarget button press to broadcast active_tab_id = Some(\"impulse_tab\")"
     );
 
-    // 8. Verify `eval-lua` accepts `rex.*` bindings + `focus_rex_waiting` action cleanly.
-    let rex_lua = r#"
-deck:define_widget("rex_agents", {
-  name = "Rex Agents",
+    // 8. Verify `eval-lua` accepts custom userspace `lua:*` bindings cleanly.
+    let lua_widget = r#"
+deck:define_widget("custom_agents", {
+  name = "Userspace Monitor",
   col_span = 2,
   row_span = 1,
 }, function()
   return ui.col({ gap_px = 4, pad_px = 8 }, {
-    ui.label({ id = "rex_cnt", text = "0", bind = "rex.waiting_count" }),
-    ui.label({ id = "rex_lbl", text = "All clear", bind = "rex.waiting_label" }),
-    ui.label({ id = "rex_sum", text = "0 wait, 0 run, 0 done", bind = "rex.summary" }),
+    ui.label({ id = "plug_cnt", text = "0", bind = "lua:plugin.waiting_count" }),
+    ui.label({ id = "plug_lbl", text = "All clear", bind = "lua:plugin.waiting_label" }),
+    ui.label({ id = "plug_sum", text = "0 wait, 0 run, 0 done", bind = "lua:plugin.summary" }),
     ui.button({
-      id = "rex_btn",
+      id = "plug_btn",
       text = "Focus",
-      bind = "rex.waiting_active",
-      action = { action = "focus_rex_waiting" },
+      bind = "lua:plugin.waiting_active",
     }),
   })
 end)
 "#;
-    let rex_eval = api_request(
+    let plug_eval = api_request(
         &router,
         Method::POST,
         "/api/v1/meta-widgets/eval-lua",
-        Some(serde_json::json!({ "lua_code": rex_lua }).to_string()),
+        Some(serde_json::json!({ "lua_code": lua_widget }).to_string()),
         Some(TEST_API_TOKEN),
         "127.0.0.1:4170",
         Some("application/json"),
     )
     .await;
-    assert_eq!(rex_eval.status(), StatusCode::OK);
-    let rex_eval_json: serde_json::Value = response_json(rex_eval).await;
-    assert_eq!(rex_eval_json["ok"], true);
+    assert_eq!(plug_eval.status(), StatusCode::OK);
+    let plug_eval_json: serde_json::Value = response_json(plug_eval).await;
+    assert_eq!(plug_eval_json["ok"], true);
     assert_eq!(
-        rex_eval_json["template"]["default_actions"]["rex_btn"]["action"],
-        "focus_rex_waiting"
+        plug_eval_json["template"]["nodes"][1]["bind"],
+        "lua:plugin.waiting_count"
     );
 
     cancel.cancel();

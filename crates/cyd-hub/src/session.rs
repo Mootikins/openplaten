@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -263,6 +263,19 @@ pub struct LiveMediaState {
     pub art_hash16_hex: Option<String>,
 }
 
+/// Latest cached value published by a userspace Lua script via `ui:patch("lua:<key>", ...)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveLuaBindingValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<i32>,
+}
+
 /// Live host & media state snapshot exposed via `GET /api/v1/live-state` for Web & GPUI preview
 /// canvases and the Binding Picker.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -276,8 +289,8 @@ pub struct LiveStateSnapshot {
     pub muted: Option<bool>,
     pub active_target: Option<String>,
     pub media: LiveMediaState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rex: Option<crate::rex_monitor::LiveRexState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
 }
 
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
@@ -956,7 +969,6 @@ pub struct HubState {
     lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
-    rex_focus_cursor: AtomicUsize,
     sessions: Mutex<SessionTable>,
     device_status: Mutex<HashMap<String, DeviceRuntimeState>>,
     last_master_volume_drag: Mutex<Option<Instant>>,
@@ -1074,7 +1086,6 @@ impl HubState {
             lua_dispatch: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
-            rex_focus_cursor: AtomicUsize::new(0),
             sessions: Mutex::new(SessionTable::default()),
             device_status: Mutex::new(HashMap::new()),
             last_master_volume_drag: Mutex::new(None),
@@ -1841,10 +1852,40 @@ impl HubState {
         }
     }
 
-    /// Advance and return the round-robin focus index for `ButtonAction::FocusRexWaiting`.
-    #[must_use]
-    pub fn next_rex_focus_index(&self) -> usize {
-        self.rex_focus_cursor.fetch_add(1, Ordering::Relaxed)
+    /// Record the latest UI patch values published for a userspace `lua:<key>` binding so
+    /// desktop/web live preview canvases render custom Lua scripts in real time.
+    pub fn update_lua_binding(
+        &self,
+        binding_key: &str,
+        label: Option<&str>,
+        sublabel: Option<&str>,
+        active: Option<bool>,
+        value: Option<i32>,
+    ) {
+        const MAX_CACHED_LUA_BINDINGS: usize = 256;
+        if !binding_key.starts_with("lua:") {
+            return;
+        }
+        self.update_live_state(|st| {
+            if !st.lua_bindings.contains_key(binding_key)
+                && st.lua_bindings.len() >= MAX_CACHED_LUA_BINDINGS
+            {
+                return;
+            }
+            let entry = st.lua_bindings.entry(binding_key.to_owned()).or_default();
+            if let Some(lbl) = label {
+                entry.label = Some(lbl.to_owned());
+            }
+            if let Some(sub) = sublabel {
+                entry.sublabel = Some(sub.to_owned());
+            }
+            if let Some(act) = active {
+                entry.active = Some(act);
+            }
+            if let Some(val) = value {
+                entry.value = Some(val);
+            }
+        });
     }
 
     /// Update `live_state.active_target` and broadcast `host.active_target` patches to all
@@ -3974,23 +4015,6 @@ async fn handle_press_action(
                 hub_state.notify_active_target_changed();
                 let _ = hub_state.sync_target_bound_tab(&active_id);
             }
-        }
-        ButtonAction::FocusRexWaiting => {
-            let state_clone = Arc::clone(hub_state);
-            let dev_id = device_id.to_owned();
-            tokio::spawn(async move {
-                let toast_msg = match tokio::time::timeout(
-                    crate::rex_monitor::REX_CLI_TIMEOUT + Duration::from_millis(250),
-                    crate::rex_monitor::focus_next_rex_agent(&state_clone),
-                )
-                .await
-                {
-                    Ok(msg) => msg,
-                    Err(_) => "Rex focus timed out".to_owned(),
-                };
-                let _ = state_clone.broadcast_toast(toast_msg, 2_500);
-                record_latency(&state_clone, &dev_id, started);
-            });
         }
         ButtonAction::SwitchTab { tab_id } => {
             if !scene.has_tab(tab_id) {

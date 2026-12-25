@@ -435,9 +435,6 @@ pub enum ButtonAction {
     CycleTarget,
     /// Switch the active UI tab on the deck.
     SwitchTab { tab_id: String },
-    /// Focus the next waiting/actionable Rex terminal agent pane via `rex focus`.
-    #[serde(rename = "focus_rex_waiting")]
-    FocusRexWaiting,
 }
 
 /// Complete declarative scene document plus Hub-side widget action bindings.
@@ -770,12 +767,6 @@ impl SceneDocument {
             DataBinding::HostActiveTarget => base == "active_target" || base == "lbl_target",
             DataBinding::DeckBatteryPct => base == "deck_battery" || base == "lbl_battery",
             DataBinding::DeckWifiRssi => base == "deck_wifi" || base == "lbl_wifi",
-            DataBinding::RexWaitingCount => base == "rex_waiting_count",
-            DataBinding::RexWaitingLabel => base == "rex_waiting_label",
-            DataBinding::RexWaitingActive => {
-                base == "rex_waiting_active" || base == "btn_rex_waiting"
-            }
-            DataBinding::RexSummary => base == "rex_summary",
             DataBinding::LuaState(_) => false,
         }
     }

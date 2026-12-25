@@ -6,6 +6,7 @@
 mod action_builder;
 mod bindings;
 mod deck_ops;
+mod flasher;
 mod history;
 mod hub_client;
 mod icons;

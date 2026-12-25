@@ -664,6 +664,8 @@ impl ControlConsole {
 
         let preview_tree = render_composite_tree_interactive(
             &draft.nodes,
+            logical_w,
+            logical_h,
             preview_scale,
             default_foreground,
             self.studio.selected_node_idx,

@@ -1781,7 +1781,484 @@ const COMPOSITE_TEXT_MUTED: u32 = 0x94_a3_b8;
 const COMPOSITE_BG_TRACK: u32 = 0x1e_29_3b;
 const COMPOSITE_BG_SUBTLE: u32 = 0x0a_10_1a;
 
-/// Render a composite node tree natively in GPUI flexbox (non-interactive, used inside Deck Preview).
+/// Pre-computed LVGL-faithful hardware pixel slot size `(w, h)` for a composite node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeSlotSize {
+    pub w: f32,
+    pub h: f32,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+struct ParentCtx<'a> {
+    parent_is_row: bool,
+    parent_align_cross: Option<&'a str>,
+    parent_has_w: bool,
+    parent_has_h: bool,
+    has_growing_child: bool,
+}
+
+fn compute_container_has_growing_child(
+    nodes: &[CompositeNode],
+    children: &[Vec<usize>],
+) -> Vec<bool> {
+    children
+        .iter()
+        .map(|kids| kids.iter().any(|&k| nodes[k].grow.unwrap_or(0) > 0))
+        .collect()
+}
+
+fn node_resolved_pads(node: &CompositeNode) -> (f32, f32) {
+    match node.kind {
+        CompositeNodeKind::Button => {
+            let def_x = node.pad_px.filter(|&p| p > 0).map_or(10.0, f32::from);
+            let def_y = node.pad_px.filter(|&p| p > 0).map_or(6.0, f32::from);
+            (
+                node.pad_x_px.map_or(def_x, f32::from),
+                node.pad_y_px.map_or(def_y, f32::from),
+            )
+        }
+        CompositeNodeKind::Label if node.bg_rgb.is_some() => {
+            let def_x = node.pad_px.filter(|&p| p > 0).map_or(6.0, f32::from);
+            let def_y = node.pad_px.filter(|&p| p > 0).map_or(2.0, f32::from);
+            (
+                node.pad_x_px.map_or(def_x, f32::from),
+                node.pad_y_px.map_or(def_y, f32::from),
+            )
+        }
+        _ => {
+            let base = node.pad_px.map_or(0.0, f32::from);
+            (
+                node.pad_x_px.map_or(base, f32::from),
+                node.pad_y_px.map_or(base, f32::from),
+            )
+        }
+    }
+}
+
+fn node_resolved_border(node: &CompositeNode) -> f32 {
+    match node.kind {
+        CompositeNodeKind::Button => node.border_px.map_or(1.0, f32::from),
+        _ => {
+            if let Some(b) = node.border_px {
+                f32::from(b)
+            } else if node.border_rgb.is_some() {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn should_stretch_cross(node: &CompositeNode, pctx: ParentCtx<'_>) -> bool {
+    let base_stretch = matches!(pctx.parent_align_cross, None | Some("center" | "stretch"));
+    let is_square = node.square == Some(true);
+    match node.kind {
+        CompositeNodeKind::Row | CompositeNodeKind::Col => {
+            let cross_needs_grow = pctx.has_growing_child
+                && ((pctx.parent_is_row && node.kind == CompositeNodeKind::Col)
+                    || (!pctx.parent_is_row && node.kind == CompositeNodeKind::Row));
+            base_stretch || cross_needs_grow || is_square
+        }
+        CompositeNodeKind::Button => base_stretch || is_square,
+        CompositeNodeKind::Label => !pctx.parent_is_row,
+        CompositeNodeKind::Bar | CompositeNodeKind::Slider => {
+            if node.vertical.unwrap_or(false) {
+                pctx.parent_is_row
+            } else {
+                !pctx.parent_is_row
+            }
+        }
+        CompositeNodeKind::Image => {
+            let has_box = node.bg_rgb.is_some() || node.image_fit.as_deref() == Some("cover");
+            if has_box {
+                base_stretch || is_square || node.grow.unwrap_or(0) > 0
+            } else {
+                node.grow.unwrap_or(0) > 0
+                    || is_square
+                    || pctx.parent_align_cross == Some("stretch")
+            }
+        }
+        CompositeNodeKind::Spacer => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn estimate_node_fixed_dims(
+    nodes: &[CompositeNode],
+    children: &[Vec<usize>],
+    idx: usize,
+    parent_is_row: bool,
+) -> (f32, f32) {
+    let n = &nodes[idx];
+    let (pad_x, pad_y) = node_resolved_pads(n);
+    let border = node_resolved_border(n);
+
+    match n.kind {
+        CompositeNodeKind::Row | CompositeNodeKind::Col => {
+            let is_row = n.kind == CompositeNodeKind::Row;
+            let gap = f32::from(n.gap_px.unwrap_or(0));
+            let mut sum_w = 0.0_f32;
+            let mut max_w = 0.0_f32;
+            let mut sum_h = 0.0_f32;
+            let mut max_h = 0.0_f32;
+
+            for (i, &kid) in children[idx].iter().enumerate() {
+                let (kw, kh) = estimate_node_fixed_dims(nodes, children, kid, is_row);
+                if is_row {
+                    if i > 0 {
+                        sum_w += gap;
+                    }
+                    sum_w += kw;
+                    max_h = max_h.max(kh);
+                } else {
+                    max_w = max_w.max(kw);
+                    if i > 0 {
+                        sum_h += gap;
+                    }
+                    sum_h += kh;
+                }
+            }
+
+            let content_w = (if is_row { sum_w } else { max_w }) + 2.0 * pad_x + 2.0 * border;
+            let content_h = (if is_row { max_h } else { sum_h }) + 2.0 * pad_y + 2.0 * border;
+            (
+                n.w_px.filter(|&v| v > 0).map_or(content_w, f32::from),
+                n.h_px.filter(|&v| v > 0).map_or(content_h, f32::from),
+            )
+        }
+        CompositeNodeKind::Label => {
+            let fs = f32::from(n.font_size.filter(|&s| s > 0).unwrap_or(16));
+            let lines = if n.max_lines == Some(2) { 2.0 } else { 1.0 };
+            let est_h = (fs * 1.25 * lines) + 2.0 * pad_y + 2.0 * border + 4.0;
+            let chars = n.text.as_deref().map_or(0, |s| s.chars().count()) as f32;
+            let est_w = (chars * fs * 0.6) + 2.0 * pad_x + 2.0 * border;
+            (
+                n.w_px.filter(|&v| v > 0).map_or(est_w, f32::from),
+                n.h_px.filter(|&v| v > 0).map_or(est_h, f32::from),
+            )
+        }
+        CompositeNodeKind::Button => {
+            let fs = f32::from(n.font_size.filter(|&s| s > 0).unwrap_or(16));
+            let chars = n.text.as_deref().map_or(0, |s| s.chars().count()) as f32;
+            let icon_sz = n
+                .icon
+                .as_ref()
+                .map_or(0.0, |ic| f32::from(ic.size_px.unwrap_or(20)));
+            let gap = if chars > 0.0 && icon_sz > 0.0 {
+                f32::from(n.gap_px.unwrap_or(6))
+            } else {
+                0.0
+            };
+            let est_w = (chars * fs * 0.6) + icon_sz + gap + 2.0 * pad_x + 2.0 * border;
+            let est_h = if !parent_is_row && n.grow.unwrap_or(0) == 0 && n.h_px.unwrap_or(0) == 0 {
+                38.0
+            } else {
+                (fs * 1.25).max(icon_sz) + 2.0 * pad_y + 2.0 * border
+            };
+            (
+                n.w_px.filter(|&v| v > 0).map_or(est_w, f32::from),
+                n.h_px.filter(|&v| v > 0).map_or(est_h, f32::from),
+            )
+        }
+        CompositeNodeKind::Bar => {
+            if n.vertical.unwrap_or(false) {
+                (
+                    f32::from(n.w_px.filter(|&v| v > 0).unwrap_or(14)),
+                    f32::from(n.h_px.filter(|&v| v > 0).unwrap_or(80)),
+                )
+            } else {
+                (
+                    f32::from(n.w_px.filter(|&v| v > 0).unwrap_or(120)),
+                    f32::from(n.h_px.filter(|&v| v > 0).unwrap_or(14)),
+                )
+            }
+        }
+        CompositeNodeKind::Slider => {
+            if n.vertical.unwrap_or(false) {
+                (
+                    f32::from(n.w_px.filter(|&v| v > 0).unwrap_or(18)) + 12.0,
+                    f32::from(n.h_px.filter(|&v| v > 0).unwrap_or(120)).max(44.0),
+                )
+            } else {
+                (
+                    f32::from(n.w_px.filter(|&v| v > 0).unwrap_or(140)).max(44.0),
+                    f32::from(n.h_px.filter(|&v| v > 0).unwrap_or(16)) + 12.0,
+                )
+            }
+        }
+        CompositeNodeKind::Image => {
+            let fallback = n
+                .icon
+                .as_ref()
+                .map_or(24.0, |ic| f32::from(ic.size_px.unwrap_or(24)));
+            if n.square == Some(true) {
+                let side = n
+                    .w_px
+                    .filter(|&v| v > 0)
+                    .or_else(|| n.h_px.filter(|&v| v > 0))
+                    .map_or(fallback, f32::from);
+                (side, side)
+            } else {
+                (
+                    n.w_px.filter(|&v| v > 0).map_or(fallback, f32::from),
+                    n.h_px.filter(|&v| v > 0).map_or(fallback, f32::from),
+                )
+            }
+        }
+        CompositeNodeKind::Spacer => (
+            f32::from(n.w_px.unwrap_or(0)),
+            f32::from(n.h_px.unwrap_or(0)),
+        ),
+    }
+}
+
+/// Pre-compute LVGL-faithful hardware pixel slot sizes `(w, h)` for every node in `nodes`
+/// given the card's real hardware dimensions `(card_width_px, card_height_px)`.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn compute_composite_slot_sizes(
+    nodes: &[CompositeNode],
+    card_width_px: f32,
+    card_height_px: f32,
+) -> Vec<NodeSlotSize> {
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn solve_container(
+        nodes: &[CompositeNode],
+        children: &[Vec<usize>],
+        has_growing_child: &[bool],
+        idx: usize,
+        avail_w: f32,
+        avail_h: f32,
+        has_w: bool,
+        has_h: bool,
+        out: &mut [NodeSlotSize],
+    ) {
+        let node = &nodes[idx];
+        if !node.kind.is_container() {
+            return;
+        }
+        let (pad_x, pad_y) = node_resolved_pads(node);
+        let border = node_resolved_border(node);
+        let inner_w = (avail_w - 2.0 * pad_x - 2.0 * border).max(0.0);
+        let inner_h = (avail_h - 2.0 * pad_y - 2.0 * border).max(0.0);
+        let is_row = node.kind == CompositeNodeKind::Row;
+        let kids = &children[idx];
+        let gap = f32::from(node.gap_px.unwrap_or(0));
+        let total_gaps = if kids.len() > 1 {
+            gap * (kids.len() - 1) as f32
+        } else {
+            0.0
+        };
+
+        let mut total_grow = 0u32;
+        let mut fixed_sum = 0.0_f32;
+        for &kid in kids {
+            let g = nodes[kid].grow.unwrap_or(0);
+            if g > 0 {
+                total_grow += u32::from(g);
+            } else {
+                let (ew, eh) = estimate_node_fixed_dims(nodes, children, kid, is_row);
+                fixed_sum += if is_row { ew } else { eh };
+            }
+        }
+
+        let avail_main = if is_row { inner_w } else { inner_h };
+        let avail_cross = if is_row { inner_h } else { inner_w };
+        let remaining = (avail_main - total_gaps - fixed_sum).max(0.0);
+
+        for &kid in kids {
+            let kn = &nodes[kid];
+            let g = kn.grow.unwrap_or(0);
+            let (est_w, est_h) = estimate_node_fixed_dims(nodes, children, kid, is_row);
+            let kid_main = if g > 0 && total_grow > 0 {
+                remaining * (f32::from(g) / total_grow as f32)
+            } else if is_row {
+                est_w
+            } else {
+                est_h
+            };
+
+            let pctx = ParentCtx {
+                parent_is_row: is_row,
+                parent_align_cross: node.align_cross.as_deref(),
+                parent_has_w: has_w,
+                parent_has_h: has_h,
+                has_growing_child: has_growing_child[kid],
+            };
+            let stretch_cross = should_stretch_cross(kn, pctx);
+
+            let (kid_w, kid_h, kid_has_w, kid_has_h) = if is_row {
+                let kh_explicit = kn.h_px.unwrap_or(0) > 0
+                    || (kn.square == Some(true) && kn.w_px.unwrap_or(0) > 0)
+                    || (matches!(kn.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider)
+                        && !kn.vertical.unwrap_or(false));
+                let (kh, height_definite) = if kh_explicit {
+                    (est_h, true)
+                } else if stretch_cross && has_h {
+                    (avail_cross, true)
+                } else {
+                    (est_h, false)
+                };
+                let width_definite = if g > 0 {
+                    has_w
+                } else {
+                    kn.w_px.unwrap_or(0) > 0
+                };
+                (kid_main, kh, width_definite, height_definite)
+            } else {
+                let kw_explicit = kn.w_px.unwrap_or(0) > 0
+                    || (kn.square == Some(true) && kn.h_px.unwrap_or(0) > 0)
+                    || (matches!(kn.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider)
+                        && kn.vertical.unwrap_or(false));
+                let (kw, width_definite) = if kw_explicit {
+                    (est_w, true)
+                } else if stretch_cross && has_w {
+                    (avail_cross, true)
+                } else {
+                    (est_w, false)
+                };
+                let height_definite = if g > 0 {
+                    has_h
+                } else {
+                    kn.h_px.unwrap_or(0) > 0
+                };
+                (kw, kid_main, width_definite, height_definite)
+            };
+
+            if kn.square == Some(true) && kn.w_px.unwrap_or(0) == 0 && kn.h_px.unwrap_or(0) == 0 {
+                let side = kid_w.min(kid_h).max(16.0);
+                out[kid] = NodeSlotSize { w: side, h: side };
+                solve_container(
+                    nodes,
+                    children,
+                    has_growing_child,
+                    kid,
+                    side,
+                    side,
+                    true,
+                    true,
+                    out,
+                );
+            } else {
+                out[kid] = NodeSlotSize { w: kid_w, h: kid_h };
+                solve_container(
+                    nodes,
+                    children,
+                    has_growing_child,
+                    kid,
+                    kid_w,
+                    kid_h,
+                    kid_has_w,
+                    kid_has_h,
+                    out,
+                );
+            }
+        }
+    }
+
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let children = compute_children_map(nodes);
+    let has_growing_child = compute_container_has_growing_child(nodes, &children);
+    let mut out = vec![NodeSlotSize { w: 0.0, h: 0.0 }; nodes.len()];
+
+    let root = &nodes[0];
+    let mut root_w = root
+        .w_px
+        .filter(|&v| v > 0)
+        .map_or_else(|| card_width_px.max(0.0), f32::from);
+    let mut root_h = root
+        .h_px
+        .filter(|&v| v > 0)
+        .map_or_else(|| card_height_px.max(0.0), f32::from);
+    if root.square == Some(true) && root.w_px.unwrap_or(0) == 0 && root.h_px.unwrap_or(0) == 0 {
+        let side = root_w.min(root_h).max(16.0);
+        root_w = side;
+        root_h = side;
+    }
+    out[0] = NodeSlotSize {
+        w: root_w,
+        h: root_h,
+    };
+    solve_container(
+        nodes,
+        &children,
+        &has_growing_child,
+        0,
+        root_w,
+        root_h,
+        true,
+        true,
+        &mut out,
+    );
+    out
+}
+
+fn child_container_has_axes(
+    node: &CompositeNode,
+    is_root: bool,
+    parent_ctx: Option<ParentCtx<'_>>,
+) -> (bool, bool) {
+    if is_root {
+        return (true, true);
+    }
+    let Some(pctx) = parent_ctx else {
+        return (true, true);
+    };
+    let stretch_cross = should_stretch_cross(node, pctx);
+    if pctx.parent_is_row {
+        let has_w = if node.grow.unwrap_or(0) > 0 {
+            pctx.parent_has_w
+        } else {
+            node.w_px.unwrap_or(0) > 0
+        };
+        let has_h = node.h_px.unwrap_or(0) > 0 || (stretch_cross && pctx.parent_has_h);
+        (has_w, has_h)
+    } else {
+        let has_w = node.w_px.unwrap_or(0) > 0 || (stretch_cross && pctx.parent_has_w);
+        let has_h = if node.grow.unwrap_or(0) > 0 {
+            pctx.parent_has_h
+        } else {
+            node.h_px.unwrap_or(0) > 0
+        };
+        (has_w, has_h)
+    }
+}
+
+fn build_square_image_slot_wrapper(
+    node: &CompositeNode,
+    is_root: bool,
+    parent_ctx: Option<ParentCtx<'_>>,
+) -> Div {
+    let mut wrap = div()
+        .overflow_hidden()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    if is_root {
+        wrap = wrap.size_full();
+    } else {
+        if let Some(g) = node.grow
+            && g > 0
+        {
+            wrap = wrap.flex_grow(f32::from(g)).flex_basis(px(0.0));
+        }
+        if let Some(pctx) = parent_ctx {
+            if !pctx.parent_is_row && pctx.parent_has_w {
+                wrap = wrap.w_full();
+            } else if pctx.parent_is_row && pctx.parent_has_h {
+                wrap = wrap.h_full();
+            }
+        }
+    }
+    wrap
+}
+
 /// Live preview context optionally threaded into composite tree rendering when Live Data is toggled on.
 #[derive(Clone, Copy)]
 pub struct LivePreviewContext<'a> {
@@ -1790,9 +2267,12 @@ pub struct LivePreviewContext<'a> {
 }
 
 /// Render a composite node tree natively in GPUI flexbox (non-interactive, used inside Deck Preview).
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn render_composite_tree_readonly(
     nodes: &[CompositeNode],
+    card_width_px: f32,
+    card_height_px: f32,
     scale: f32,
     default_fg: u32,
     preview_active: bool,
@@ -1810,6 +2290,8 @@ pub fn render_composite_tree_readonly(
             .child("Empty composite");
     }
     let children = compute_children_map(nodes);
+    let has_growing_child = compute_container_has_growing_child(nodes, &children);
+    let slots = compute_composite_slot_sizes(nodes, card_width_px, card_height_px);
     div()
         .size_full()
         .overflow_hidden()
@@ -1818,7 +2300,10 @@ pub fn render_composite_tree_readonly(
         .child(render_node_readonly(
             nodes,
             &children,
+            &has_growing_child,
+            &slots,
             0,
+            None,
             scale,
             default_fg,
             preview_active,
@@ -1831,7 +2316,10 @@ pub fn render_composite_tree_readonly(
 fn render_node_readonly(
     nodes: &[CompositeNode],
     children: &[Vec<usize>],
+    has_growing_child: &[bool],
+    slots: &[NodeSlotSize],
     idx: usize,
+    parent_ctx: Option<ParentCtx<'_>>,
     scale: f32,
     default_fg: u32,
     preview_active: bool,
@@ -1840,7 +2328,33 @@ fn render_node_readonly(
 ) -> Div {
     let node = &nodes[idx];
     let node_active = effective_node_is_active(node, preview_active, live_ctx);
-    let mut el = apply_node_layout_styles(div(), node, idx == 0, scale);
+
+    if node.kind == CompositeNodeKind::Image
+        && node.square == Some(true)
+        && node.w_px.unwrap_or(0) == 0
+        && node.h_px.unwrap_or(0) == 0
+    {
+        let side = slots.get(idx).map_or(24.0, |s| s.w.min(s.h)).max(16.0);
+        let side_px = (side * scale.clamp(0.25, 2.0)).max(12.0);
+        let slot_wrap = build_square_image_slot_wrapper(node, idx == 0, parent_ctx);
+        let img_box = decorate_image_node(
+            div()
+                .w(px(side_px))
+                .h(px(side_px))
+                .flex_shrink_0()
+                .overflow_hidden(),
+            node,
+            scale,
+            default_fg,
+            node_active,
+            live_ctx,
+            asset_source,
+            Some(side),
+        );
+        return slot_wrap.child(img_box);
+    }
+
+    let mut el = apply_node_layout_styles(div(), node, idx == 0, parent_ctx, scale);
     let eff_bg = effective_node_bg(node, node_active);
 
     match node.kind {
@@ -1850,11 +2364,22 @@ fn render_node_readonly(
                 el = el.bg(rgb(bg & MAX_RGB_COLOR));
             }
             el = apply_node_border_and_radius(el, node, scale, eff_bg.is_some());
+            let (self_has_w, self_has_h) = child_container_has_axes(node, idx == 0, parent_ctx);
             for &kid in &children[idx] {
+                let kid_pctx = ParentCtx {
+                    parent_is_row: true,
+                    parent_align_cross: node.align_cross.as_deref(),
+                    parent_has_w: self_has_w,
+                    parent_has_h: self_has_h,
+                    has_growing_child: has_growing_child[kid],
+                };
                 el = el.child(render_node_readonly(
                     nodes,
                     children,
+                    has_growing_child,
+                    slots,
                     kid,
+                    Some(kid_pctx),
                     scale,
                     default_fg,
                     preview_active,
@@ -1869,11 +2394,22 @@ fn render_node_readonly(
                 el = el.bg(rgb(bg & MAX_RGB_COLOR));
             }
             el = apply_node_border_and_radius(el, node, scale, eff_bg.is_some());
+            let (self_has_w, self_has_h) = child_container_has_axes(node, idx == 0, parent_ctx);
             for &kid in &children[idx] {
+                let kid_pctx = ParentCtx {
+                    parent_is_row: false,
+                    parent_align_cross: node.align_cross.as_deref(),
+                    parent_has_w: self_has_w,
+                    parent_has_h: self_has_h,
+                    has_growing_child: has_growing_child[kid],
+                };
                 el = el.child(render_node_readonly(
                     nodes,
                     children,
+                    has_growing_child,
+                    slots,
                     kid,
+                    Some(kid_pctx),
                     scale,
                     default_fg,
                     preview_active,
@@ -1894,7 +2430,7 @@ fn render_node_readonly(
             );
         }
         CompositeNodeKind::Slider => {
-            el = decorate_slider_node(el, node, scale, node_active, live_ctx);
+            el = decorate_slider_node(el, node, parent_ctx, scale, node_active, live_ctx);
         }
         CompositeNodeKind::Label => {
             el = decorate_label_node(
@@ -1916,10 +2452,11 @@ fn render_node_readonly(
                 node_active,
                 live_ctx,
                 asset_source,
+                None,
             );
         }
         CompositeNodeKind::Bar => {
-            el = decorate_bar_node(el, node, scale, node_active, live_ctx);
+            el = decorate_bar_node(el, node, parent_ctx, scale, node_active, live_ctx);
         }
         CompositeNodeKind::Spacer => {
             el = el.min_w(px(2.0)).min_h(px(2.0));
@@ -1962,6 +2499,8 @@ impl<V: 'static> Clone for StudioCanvasCallbacks<V> {
 #[allow(clippy::too_many_arguments)]
 pub fn render_composite_tree_interactive<V: 'static>(
     nodes: &[CompositeNode],
+    card_width_px: f32,
+    card_height_px: f32,
     scale: f32,
     default_fg: u32,
     selected_idx: usize,
@@ -1992,6 +2531,8 @@ pub fn render_composite_tree_interactive<V: 'static>(
             .into_any_element();
     }
     let children = compute_children_map(nodes);
+    let has_growing_child = compute_container_has_growing_child(nodes, &children);
+    let slots = compute_composite_slot_sizes(nodes, card_width_px, card_height_px);
     div()
         .size_full()
         .overflow_hidden()
@@ -2000,7 +2541,10 @@ pub fn render_composite_tree_interactive<V: 'static>(
         .child(render_node_interactive(
             nodes,
             &children,
+            &has_growing_child,
+            &slots,
             0,
+            None,
             scale,
             default_fg,
             selected_idx,
@@ -2017,7 +2561,10 @@ pub fn render_composite_tree_interactive<V: 'static>(
 fn render_node_interactive<V: 'static>(
     nodes: &[CompositeNode],
     children: &[Vec<usize>],
+    has_growing_child: &[bool],
+    slots: &[NodeSlotSize],
     idx: usize,
+    parent_ctx: Option<ParentCtx<'_>>,
     scale: f32,
     default_fg: u32,
     selected_idx: usize,
@@ -2032,139 +2579,194 @@ fn render_node_interactive<V: 'static>(
     let node_active = effective_node_is_active(node, preview_active, live_ctx);
     let eff_bg = effective_node_bg(node, node_active);
 
-    let mut base = apply_node_layout_styles(div(), node, idx == 0, scale).cursor_pointer();
+    let is_square_flex_image = node.kind == CompositeNodeKind::Image
+        && node.square == Some(true)
+        && node.w_px.unwrap_or(0) == 0
+        && node.h_px.unwrap_or(0) == 0;
 
-    match node.kind {
-        CompositeNodeKind::Row => {
-            base = apply_container_alignment(base.flex().flex_row(), node);
-            if let Some(bg) = eff_bg {
-                base = base.bg(rgb(bg & MAX_RGB_COLOR));
+    let base = if is_square_flex_image {
+        let side = slots.get(idx).map_or(24.0, |s| s.w.min(s.h)).max(16.0);
+        let side_px = (side * scale.clamp(0.25, 2.0)).max(12.0);
+        let mut img_box = decorate_image_node(
+            div()
+                .w(px(side_px))
+                .h(px(side_px))
+                .flex_shrink_0()
+                .overflow_hidden(),
+            node,
+            scale,
+            default_fg,
+            node_active,
+            live_ctx,
+            asset_source,
+            Some(side),
+        );
+        if is_selected {
+            img_box = img_box.border_2().border_color(rgb(COMPOSITE_ACCENT));
+        }
+        build_square_image_slot_wrapper(node, idx == 0, parent_ctx)
+            .cursor_pointer()
+            .child(img_box)
+    } else {
+        let mut base =
+            apply_node_layout_styles(div(), node, idx == 0, parent_ctx, scale).cursor_pointer();
+
+        match node.kind {
+            CompositeNodeKind::Row => {
+                base = apply_container_alignment(base.flex().flex_row(), node);
+                if let Some(bg) = eff_bg {
+                    base = base.bg(rgb(bg & MAX_RGB_COLOR));
+                }
+                base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
+                if is_selected {
+                    base = base
+                        .border_2()
+                        .border_color(rgb(COMPOSITE_ACCENT))
+                        .bg(rgba(0x38bd_f816));
+                }
+                let (self_has_w, self_has_h) = child_container_has_axes(node, idx == 0, parent_ctx);
+                for &kid in &children[idx] {
+                    let kid_pctx = ParentCtx {
+                        parent_is_row: true,
+                        parent_align_cross: node.align_cross.as_deref(),
+                        parent_has_w: self_has_w,
+                        parent_has_h: self_has_h,
+                        has_growing_child: has_growing_child[kid],
+                    };
+                    base = base.child(render_node_interactive(
+                        nodes,
+                        children,
+                        has_growing_child,
+                        slots,
+                        kid,
+                        Some(kid_pctx),
+                        scale,
+                        default_fg,
+                        selected_idx,
+                        preview_active,
+                        live_ctx,
+                        asset_source,
+                        callbacks,
+                        cx,
+                    ));
+                }
             }
-            base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
-            if is_selected {
-                base = base
-                    .border_2()
-                    .border_color(rgb(COMPOSITE_ACCENT))
-                    .bg(rgba(0x38bd_f816));
+            CompositeNodeKind::Col => {
+                base = apply_container_alignment(base.flex().flex_col(), node);
+                if let Some(bg) = eff_bg {
+                    base = base.bg(rgb(bg & MAX_RGB_COLOR));
+                }
+                base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
+                if is_selected {
+                    base = base
+                        .border_2()
+                        .border_color(rgb(COMPOSITE_ACCENT))
+                        .bg(rgba(0x38bd_f816));
+                }
+                let (self_has_w, self_has_h) = child_container_has_axes(node, idx == 0, parent_ctx);
+                for &kid in &children[idx] {
+                    let kid_pctx = ParentCtx {
+                        parent_is_row: false,
+                        parent_align_cross: node.align_cross.as_deref(),
+                        parent_has_w: self_has_w,
+                        parent_has_h: self_has_h,
+                        has_growing_child: has_growing_child[kid],
+                    };
+                    base = base.child(render_node_interactive(
+                        nodes,
+                        children,
+                        has_growing_child,
+                        slots,
+                        kid,
+                        Some(kid_pctx),
+                        scale,
+                        default_fg,
+                        selected_idx,
+                        preview_active,
+                        live_ctx,
+                        asset_source,
+                        callbacks,
+                        cx,
+                    ));
+                }
             }
-            for &kid in &children[idx] {
-                base = base.child(render_node_interactive(
-                    nodes,
-                    children,
-                    kid,
+            CompositeNodeKind::Button => {
+                base = decorate_button_node(
+                    base,
+                    node,
                     scale,
                     default_fg,
-                    selected_idx,
-                    preview_active,
+                    node_active,
                     live_ctx,
                     asset_source,
-                    callbacks,
-                    cx,
-                ));
+                );
+                if is_selected {
+                    base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
+                }
             }
-        }
-        CompositeNodeKind::Col => {
-            base = apply_container_alignment(base.flex().flex_col(), node);
-            if let Some(bg) = eff_bg {
-                base = base.bg(rgb(bg & MAX_RGB_COLOR));
+            CompositeNodeKind::Slider => {
+                base = decorate_slider_node(base, node, parent_ctx, scale, node_active, live_ctx);
+                if is_selected {
+                    base = base
+                        .rounded_md()
+                        .border_2()
+                        .border_color(rgb(COMPOSITE_ACCENT))
+                        .bg(rgba(0x38bd_f818));
+                }
             }
-            base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
-            if is_selected {
-                base = base
-                    .border_2()
-                    .border_color(rgb(COMPOSITE_ACCENT))
-                    .bg(rgba(0x38bd_f816));
-            }
-            for &kid in &children[idx] {
-                base = base.child(render_node_interactive(
-                    nodes,
-                    children,
-                    kid,
+            CompositeNodeKind::Label => {
+                base = decorate_label_node(
+                    base,
+                    node,
                     scale,
                     default_fg,
-                    selected_idx,
-                    preview_active,
+                    node_active,
                     live_ctx,
                     asset_source,
-                    callbacks,
-                    cx,
-                ));
+                );
+                if is_selected {
+                    base = base
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(COMPOSITE_ACCENT))
+                        .bg(rgba(0x38bd_f820));
+                }
+            }
+            CompositeNodeKind::Image => {
+                base = decorate_image_node(
+                    base,
+                    node,
+                    scale,
+                    default_fg,
+                    node_active,
+                    live_ctx,
+                    asset_source,
+                    None,
+                );
+                if is_selected {
+                    base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
+                }
+            }
+            CompositeNodeKind::Bar => {
+                base = decorate_bar_node(base, node, parent_ctx, scale, node_active, live_ctx);
+                if is_selected {
+                    base = base.border_1().border_color(rgb(COMPOSITE_ACCENT));
+                }
+            }
+            CompositeNodeKind::Spacer => {
+                base = base.min_w(px(6.0)).min_h(px(6.0)).rounded_sm();
+                if is_selected {
+                    base = base
+                        .border_1()
+                        .border_color(rgb(COMPOSITE_ACCENT))
+                        .bg(rgba(0x38bd_f81e));
+                } else {
+                    base = base.border_1().border_color(rgba(0x3246_6644));
+                }
             }
         }
-        CompositeNodeKind::Button => {
-            base = decorate_button_node(
-                base,
-                node,
-                scale,
-                default_fg,
-                node_active,
-                live_ctx,
-                asset_source,
-            );
-            if is_selected {
-                base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
-            }
-        }
-        CompositeNodeKind::Slider => {
-            base = decorate_slider_node(base, node, scale, node_active, live_ctx);
-            if is_selected {
-                base = base
-                    .rounded_md()
-                    .border_2()
-                    .border_color(rgb(COMPOSITE_ACCENT))
-                    .bg(rgba(0x38bd_f818));
-            }
-        }
-        CompositeNodeKind::Label => {
-            base = decorate_label_node(
-                base,
-                node,
-                scale,
-                default_fg,
-                node_active,
-                live_ctx,
-                asset_source,
-            );
-            if is_selected {
-                base = base
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(COMPOSITE_ACCENT))
-                    .bg(rgba(0x38bd_f820));
-            }
-        }
-        CompositeNodeKind::Image => {
-            base = decorate_image_node(
-                base,
-                node,
-                scale,
-                default_fg,
-                node_active,
-                live_ctx,
-                asset_source,
-            );
-            if is_selected {
-                base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
-            }
-        }
-        CompositeNodeKind::Bar => {
-            base = decorate_bar_node(base, node, scale, node_active, live_ctx);
-            if is_selected {
-                base = base.border_1().border_color(rgb(COMPOSITE_ACCENT));
-            }
-        }
-        CompositeNodeKind::Spacer => {
-            base = base.min_w(px(6.0)).min_h(px(6.0)).rounded_sm();
-            if is_selected {
-                base = base
-                    .border_1()
-                    .border_color(rgb(COMPOSITE_ACCENT))
-                    .bg(rgba(0x38bd_f81e));
-            } else {
-                base = base.border_1().border_color(rgba(0x3246_6644));
-            }
-        }
-    }
+        base
+    };
 
     let mut interactive = base
         .id(("studio-preview-node", idx))
@@ -2337,16 +2939,22 @@ fn apply_node_border_and_radius(
     el
 }
 
-fn apply_node_layout_styles(mut el: Div, node: &CompositeNode, is_root: bool, scale: f32) -> Div {
+#[allow(clippy::too_many_lines)]
+fn apply_node_layout_styles(
+    mut el: Div,
+    node: &CompositeNode,
+    is_root: bool,
+    parent_ctx: Option<ParentCtx<'_>>,
+    scale: f32,
+) -> Div {
     let scale = scale.clamp(0.25, 2.0);
     el = el.overflow_hidden().min_w(px(0.0)).min_h(px(0.0));
 
+    let grow = node.grow.unwrap_or(0);
     if is_root {
         el = el.size_full();
-    } else if let Some(g) = node.grow
-        && g > 0
-    {
-        el = el.flex_grow(f32::from(g)).flex_basis(px(0.0));
+    } else if grow > 0 {
+        el = el.flex_grow(f32::from(grow)).flex_basis(px(0.0));
     } else if node.w_px.is_some() || node.h_px.is_some() {
         el = el.flex_shrink_0();
     }
@@ -2358,16 +2966,62 @@ fn apply_node_layout_styles(mut el: Div, node: &CompositeNode, is_root: bool, sc
         (node.w_px, node.h_px)
     };
 
-    if let Some(w) = eff_w
-        && w > 0
-    {
-        el = el.w(px((f32::from(w) * scale).max(4.0)));
+    // Slider & Bar manage their own cross-axis thickness and stretch inside their decorators.
+    if !matches!(
+        node.kind,
+        CompositeNodeKind::Slider | CompositeNodeKind::Bar
+    ) {
+        if let Some(w) = eff_w
+            && w > 0
+        {
+            el = el.w(px((f32::from(w) * scale).max(4.0)));
+        }
+        if let Some(h) = eff_h
+            && h > 0
+        {
+            el = el.h(px((f32::from(h) * scale).max(4.0)));
+        }
     }
-    if let Some(h) = eff_h
-        && h > 0
-    {
-        el = el.h(px((f32::from(h) * scale).max(4.0)));
+
+    // Apply LVGL-faithful cross-axis stretching and non-growing defaults.
+    if let Some(pctx) = parent_ctx {
+        let stretch_cross = should_stretch_cross(node, pctx);
+        match node.kind {
+            CompositeNodeKind::Row | CompositeNodeKind::Col | CompositeNodeKind::Image => {
+                if !pctx.parent_is_row {
+                    if eff_w.unwrap_or(0) == 0 && stretch_cross && pctx.parent_has_w {
+                        el = el.w_full();
+                    }
+                } else if eff_h.unwrap_or(0) == 0 && stretch_cross && pctx.parent_has_h {
+                    el = el.h_full();
+                }
+            }
+            CompositeNodeKind::Button => {
+                if !pctx.parent_is_row {
+                    if eff_w.unwrap_or(0) == 0 && stretch_cross && pctx.parent_has_w {
+                        el = el.w_full();
+                    }
+                    if grow == 0 && eff_h.unwrap_or(0) == 0 {
+                        el = el.h(px((38.0 * scale).max(16.0))).flex_shrink_0();
+                    }
+                } else if eff_h.unwrap_or(0) == 0 && stretch_cross && pctx.parent_has_h {
+                    el = el.h_full();
+                }
+            }
+            CompositeNodeKind::Label => {
+                if !pctx.parent_is_row {
+                    if eff_w.unwrap_or(0) == 0 && pctx.parent_has_w {
+                        el = el.w_full();
+                    }
+                    if grow == 0 {
+                        el = el.flex_shrink_0();
+                    }
+                }
+            }
+            CompositeNodeKind::Bar | CompositeNodeKind::Slider | CompositeNodeKind::Spacer => {}
+        }
     }
+
     // Preserve exact 0px gap & 0px pad without clamping up to 1px!
     if let Some(gap) = node.gap_px {
         el = el.gap(px(if gap == 0 {
@@ -2431,19 +3085,22 @@ fn decorate_button_node(
         .unwrap_or_default();
     let fs = scaled_font_px(node.font_size, scale);
     let icon_pos = node.icon_pos.as_deref().unwrap_or("left");
+    let btn_gap = f32::from(node.gap_px.unwrap_or(6)) * scale;
 
     let mut styled = el
         .flex()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap(px(btn_gap))
         .bg(rgb(bg))
         .text_size(px(fs))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(fg));
 
     if node.pad_px.is_none() && node.pad_x_px.is_none() && node.pad_y_px.is_none() {
-        styled = styled.px_1p5().py_0p5();
+        styled = styled
+            .px(px((10.0 * scale).max(2.0)))
+            .py(px((6.0 * scale).max(1.0)));
     }
 
     styled = match icon_pos {
@@ -2560,15 +3217,21 @@ fn decorate_label_node(
     }
 
     if let Some(bg) = effective_node_bg(node, preview_active) {
-        styled = styled.bg(rgb(bg & MAX_RGB_COLOR)).px_1();
+        styled = styled.bg(rgb(bg & MAX_RGB_COLOR));
+        if node.pad_px.is_none() && node.pad_x_px.is_none() && node.pad_y_px.is_none() {
+            styled = styled
+                .px(px((6.0 * scale).max(2.0)))
+                .py(px((2.0 * scale).max(1.0)));
+        }
         styled = apply_node_border_and_radius(styled, node, scale, true);
     }
     styled
 }
 
 fn decorate_slider_node(
-    el: Div,
+    mut el: Div,
     node: &CompositeNode,
+    parent_ctx: Option<ParentCtx<'_>>,
     scale: f32,
     preview_active: bool,
     live_ctx: Option<LivePreviewContext<'_>>,
@@ -2579,16 +3242,37 @@ fn decorate_slider_node(
         effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
     let ratio = effective_node_ratio(node, live_ctx).clamp(0.05, 1.0);
     let is_vertical = node.vertical.unwrap_or(false);
+    let grow = node.grow.unwrap_or(0);
+    let parent_is_row = parent_ctx.is_some_and(|p| p.parent_is_row);
+    let parent_has_w = parent_ctx.is_none_or(|p| p.parent_has_w);
+    let parent_has_h = parent_ctx.is_none_or(|p| p.parent_has_h);
 
     if is_vertical {
+        let track_w = f32::from(node.w_px.filter(|&w| w > 0).unwrap_or(18));
+        let wrap_w = ((track_w + 12.0) * scale).max(14.0);
+        el = el.w(px(wrap_w));
+        if parent_is_row && grow == 0 {
+            el = el.flex_shrink_0();
+        }
+        if let Some(h) = node.h_px
+            && h > 0
+        {
+            el = el.h(px((f32::from(h.max(44)) * scale).max(24.0)));
+        } else if !parent_is_row && grow > 0 {
+            // flex_grow already applied
+        } else if parent_has_h {
+            el = el.h_full();
+        } else {
+            el = el.h(px((120.0 * scale).max(24.0)));
+        }
         el.flex()
             .items_center()
             .justify_center()
-            .py_0p5()
+            .py(px((6.0 * scale).max(2.0)))
             .min_h(px(24.0))
             .child(
                 div()
-                    .w(px((18.0 * scale).clamp(10.0, 22.0)))
+                    .w(px((track_w * scale).clamp(8.0, 32.0)))
                     .h_full()
                     .min_h(px(20.0))
                     .rounded_full()
@@ -2602,25 +3286,47 @@ fn decorate_slider_node(
                     .child(div().w_full().h(relative(ratio)).bg(rgb(fill_fg))),
             )
     } else {
-        el.flex().items_center().w_full().min_h(px(12.0)).child(
-            div()
-                .w_full()
-                .h(px((10.0 * scale).clamp(6.0, 14.0)))
-                .rounded_full()
-                .bg(rgb(track_bg))
-                .border_1()
-                .border_color(rgb(COMPOSITE_BORDER))
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .child(div().h_full().w(relative(ratio)).bg(rgb(fill_fg))),
-        )
+        let track_h = f32::from(node.h_px.filter(|&h| h > 0).unwrap_or(16));
+        let wrap_h = ((track_h + 12.0) * scale).max(14.0);
+        el = el.h(px(wrap_h));
+        if !parent_is_row && grow == 0 {
+            el = el.flex_shrink_0();
+        }
+        if let Some(w) = node.w_px
+            && w > 0
+        {
+            el = el.w(px((f32::from(w.max(44)) * scale).max(24.0)));
+        } else if parent_is_row && grow > 0 {
+            // flex_grow already applied
+        } else if parent_has_w {
+            el = el.w_full();
+        } else {
+            el = el.w(px((140.0 * scale).max(24.0)));
+        }
+        el.flex()
+            .items_center()
+            .px(px((6.0 * scale).max(2.0)))
+            .min_h(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .h(px((track_h * scale).clamp(6.0, 24.0)))
+                    .rounded_full()
+                    .bg(rgb(track_bg))
+                    .border_1()
+                    .border_color(rgb(COMPOSITE_BORDER))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .child(div().h_full().w(relative(ratio)).bg(rgb(fill_fg))),
+            )
     }
 }
 
 fn decorate_bar_node(
-    el: Div,
+    mut el: Div,
     node: &CompositeNode,
+    parent_ctx: Option<ParentCtx<'_>>,
     scale: f32,
     preview_active: bool,
     live_ctx: Option<LivePreviewContext<'_>>,
@@ -2631,12 +3337,29 @@ fn decorate_bar_node(
         effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
     let ratio = effective_node_ratio(node, live_ctx).clamp(0.03, 1.0);
     let is_vertical = node.vertical.unwrap_or(false);
+    let grow = node.grow.unwrap_or(0);
+    let parent_is_row = parent_ctx.is_some_and(|p| p.parent_is_row);
+    let parent_has_w = parent_ctx.is_none_or(|p| p.parent_has_w);
+    let parent_has_h = parent_ctx.is_none_or(|p| p.parent_has_h);
 
     if is_vertical {
-        let w_px = (f32::from(node.w_px.unwrap_or(10)) * scale).clamp(5.0, 24.0);
-        el.w(px(w_px))
-            .h_full()
-            .min_h(px(16.0))
+        let w_px = (f32::from(node.w_px.filter(|&w| w > 0).unwrap_or(14)) * scale).max(4.0);
+        el = el.w(px(w_px));
+        if parent_is_row && grow == 0 {
+            el = el.flex_shrink_0();
+        }
+        if let Some(h) = node.h_px
+            && h > 0
+        {
+            el = el.h(px((f32::from(h) * scale).max(8.0)));
+        } else if !parent_is_row && grow > 0 {
+            // flex_grow already applied
+        } else if parent_has_h {
+            el = el.h_full();
+        } else {
+            el = el.h(px((80.0 * scale).max(16.0)));
+        }
+        el.min_h(px(16.0))
             .rounded_full()
             .bg(rgb(track_bg))
             .overflow_hidden()
@@ -2645,10 +3368,23 @@ fn decorate_bar_node(
             .justify_end()
             .child(div().w_full().h(relative(ratio)).bg(rgb(fill_fg)))
     } else {
-        let h_px = (f32::from(node.h_px.unwrap_or(8)) * scale).clamp(5.0, 18.0);
-        el.w_full()
-            .h(px(h_px))
-            .rounded_full()
+        let h_px = (f32::from(node.h_px.filter(|&h| h > 0).unwrap_or(14)) * scale).max(4.0);
+        el = el.h(px(h_px));
+        if !parent_is_row && grow == 0 {
+            el = el.flex_shrink_0();
+        }
+        if let Some(w) = node.w_px
+            && w > 0
+        {
+            el = el.w(px((f32::from(w) * scale).max(8.0)));
+        } else if parent_is_row && grow > 0 {
+            // flex_grow already applied
+        } else if parent_has_w {
+            el = el.w_full();
+        } else {
+            el = el.w(px((120.0 * scale).max(16.0)));
+        }
+        el.rounded_full()
             .bg(rgb(track_bg))
             .overflow_hidden()
             .flex()
@@ -2657,6 +3393,7 @@ fn decorate_bar_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decorate_image_node(
     el: Div,
     node: &CompositeNode,
@@ -2665,6 +3402,7 @@ fn decorate_image_node(
     preview_active: bool,
     live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
+    square_side_px: Option<f32>,
 ) -> Div {
     let bg = effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
     let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
@@ -2696,7 +3434,9 @@ fn decorate_image_node(
         let default_sz = node
             .w_px
             .or(node.h_px)
-            .map_or(24.0, |v| f32::from(v.min(64)));
+            .map(|v| f32::from(v.min(64)))
+            .or_else(|| square_side_px.map(|s| (s * 0.45).clamp(24.0, 64.0)))
+            .unwrap_or(24.0);
         return base.child(render_lucide_icon(
             spec,
             default_sz,
@@ -2706,7 +3446,11 @@ fn decorate_image_node(
         ));
     }
 
-    if node.w_px.is_none() && node.h_px.is_none() {
+    if square_side_px.is_none()
+        && node.w_px.is_none()
+        && node.h_px.is_none()
+        && node.grow.unwrap_or(0) == 0
+    {
         base = base
             .min_w(px((24.0 * scale).max(14.0)))
             .min_h(px((24.0 * scale).max(14.0)));
@@ -3693,5 +4437,193 @@ mod tests {
         );
         let warnings = find_node_action_warnings(&nodes, &actions);
         assert_eq!(warnings, vec![(1, "Missing ID"), (2, "No action")]);
+    }
+
+    #[test]
+    fn slot_solver_media_player_3x4_on_8x4_matches_lvgl_square_art_and_controls_row() {
+        // 3x4 card on 8x4 1024x600 grid -> ~369x528 hardware pixels
+        let (card_w, card_h) = compute_real_card_pixels(1024, 600, 8, 4, 3, 4);
+        assert!((368..=370).contains(&card_w), "card_w={card_w}");
+        assert!((526..=530).contains(&card_h), "card_h={card_h}");
+
+        let nodes = vec![
+            // 0: root Col (pad 10, gap 8)
+            CompositeNode {
+                pad_px: Some(10),
+                gap_px: Some(8),
+                ..CompositeNode::new(CompositeNodeKind::Col, None)
+            },
+            // 1: media_art Image (grow: 1, square: true, no explicit w/h)
+            CompositeNode {
+                id: Some("media_art".to_owned()),
+                grow: Some(1),
+                square: Some(true),
+                bg_rgb: Some(0x001E_293B),
+                ..CompositeNode::new(CompositeNodeKind::Image, Some(0))
+            },
+            // 2: title Label
+            CompositeNode {
+                id: Some("media_title".to_owned()),
+                text: Some("Track Title".to_owned()),
+                font_size: Some(20),
+                ..CompositeNode::new(CompositeNodeKind::Label, Some(0))
+            },
+            // 3: artist Label
+            CompositeNode {
+                id: Some("media_artist".to_owned()),
+                text: Some("Artist Name".to_owned()),
+                font_size: Some(14),
+                ..CompositeNode::new(CompositeNodeKind::Label, Some(0))
+            },
+            // 4: progress Bar
+            CompositeNode {
+                id: Some("media_prog".to_owned()),
+                h_px: Some(8),
+                ..CompositeNode::new(CompositeNodeKind::Bar, Some(0))
+            },
+            // 5: playback controls Row (h_px: 56, gap: 8)
+            CompositeNode {
+                id: Some("row_controls".to_owned()),
+                h_px: Some(56),
+                gap_px: Some(8),
+                ..CompositeNode::new(CompositeNodeKind::Row, Some(0))
+            },
+            // 6: prev Button (grow: 1)
+            CompositeNode {
+                id: Some("btn_prev".to_owned()),
+                grow: Some(1),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(5))
+            },
+            // 7: play/pause Button (grow: 2)
+            CompositeNode {
+                id: Some("btn_play_pause".to_owned()),
+                grow: Some(2),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(5))
+            },
+            // 8: next Button (grow: 1)
+            CompositeNode {
+                id: Some("btn_next".to_owned()),
+                grow: Some(1),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(5))
+            },
+        ];
+
+        let slots = compute_composite_slot_sizes(&nodes, f32::from(card_w), f32::from(card_h));
+        let inner_w = f32::from(card_w) - 20.0;
+
+        // Album art expands to fill flex slot and clamps to exact 1:1 square >= 150px
+        let art = slots[1];
+        assert!(
+            (art.w - art.h).abs() < 1e-3,
+            "media_art must be 1:1 square, got {}x{}",
+            art.w,
+            art.h
+        );
+        assert!(
+            art.w >= 150.0,
+            "media_art square side should be >= 150px, got {}",
+            art.w
+        );
+
+        // Playback controls row spans full inner width and exact 56px height
+        let row = slots[5];
+        assert!(
+            (row.w - inner_w).abs() < 1e-2,
+            "controls row width {} should equal inner_w {}",
+            row.w,
+            inner_w
+        );
+        assert!((row.h - 56.0).abs() < 1e-2, "controls row height={}", row.h);
+
+        // Each playback button stretches to full 56px height and splits width 1:2:1
+        for &btn_idx in &[6usize, 7, 8] {
+            assert!(
+                (slots[btn_idx].h - 56.0).abs() < 1e-2,
+                "button {btn_idx} height {} should be 56.0",
+                slots[btn_idx].h
+            );
+        }
+        assert!(
+            (slots[7].w - slots[6].w * 2.0).abs() < 1e-2,
+            "play button {} should be 2x prev button {}",
+            slots[7].w,
+            slots[6].w
+        );
+        assert!(
+            (slots[6].w - slots[8].w).abs() < 1e-2,
+            "prev {} and next {} should have equal width",
+            slots[6].w,
+            slots[8].w
+        );
+    }
+
+    #[test]
+    fn slot_solver_rex_composite_3x1_distributes_40_60_widths_and_full_height() {
+        let (card_w, card_h) = compute_real_card_pixels(1024, 600, 8, 4, 3, 1);
+        let nodes = vec![
+            // 0: root Row (pad 10, gap 8)
+            CompositeNode {
+                pad_px: Some(10),
+                gap_px: Some(8),
+                ..CompositeNode::new(CompositeNodeKind::Row, None)
+            },
+            // 1: btn_rex_focus (grow: 2)
+            CompositeNode {
+                id: Some("btn_rex_focus".to_owned()),
+                text: Some("Rex".to_owned()),
+                grow: Some(2),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+            // 2: col_rex_info (grow: 3)
+            CompositeNode {
+                id: Some("col_rex_info".to_owned()),
+                grow: Some(3),
+                gap_px: Some(4),
+                ..CompositeNode::new(CompositeNodeKind::Col, Some(0))
+            },
+            // 3: status title Label
+            CompositeNode {
+                id: Some("lbl_rex_title".to_owned()),
+                text: Some("Session".to_owned()),
+                font_size: Some(16),
+                ..CompositeNode::new(CompositeNodeKind::Label, Some(2))
+            },
+            // 4: status detail Label
+            CompositeNode {
+                id: Some("lbl_rex_status".to_owned()),
+                text: Some("Active".to_owned()),
+                font_size: Some(14),
+                ..CompositeNode::new(CompositeNodeKind::Label, Some(2))
+            },
+        ];
+
+        let slots = compute_composite_slot_sizes(&nodes, f32::from(card_w), f32::from(card_h));
+        let inner_h = f32::from(card_h) - 20.0;
+        let btn = slots[1];
+        let col = slots[2];
+        let combined_w = btn.w + col.w;
+        let btn_ratio = btn.w / combined_w;
+        let col_ratio = col.w / combined_w;
+
+        assert!(
+            (btn_ratio - 0.40).abs() < 0.01,
+            "btn_rex_focus width ratio should be ~40%, got {btn_ratio:.3}"
+        );
+        assert!(
+            (col_ratio - 0.60).abs() < 0.01,
+            "col_rex_info width ratio should be ~60%, got {col_ratio:.3}"
+        );
+        assert!(
+            (btn.h - inner_h).abs() < 1e-2,
+            "btn_rex_focus height {} should stretch to full inner_h {}",
+            btn.h,
+            inner_h
+        );
+        assert!(
+            (col.h - inner_h).abs() < 1e-2,
+            "col_rex_info height {} should stretch to full inner_h {}",
+            col.h,
+            inner_h
+        );
     }
 }

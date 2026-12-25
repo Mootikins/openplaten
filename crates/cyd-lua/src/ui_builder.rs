@@ -291,10 +291,6 @@ pub enum DataBinding {
     HostActiveTarget,
     DeckBatteryPct,
     DeckWifiRssi,
-    RexWaitingCount,
-    RexWaitingLabel,
-    RexWaitingActive,
-    RexSummary,
     LuaState(String),
 }
 
@@ -336,10 +332,6 @@ impl DataBinding {
             "host.active_target" => Ok(Self::HostActiveTarget),
             "deck.battery_pct" => Ok(Self::DeckBatteryPct),
             "deck.wifi_rssi" => Ok(Self::DeckWifiRssi),
-            "rex.waiting_count" => Ok(Self::RexWaitingCount),
-            "rex.waiting_label" => Ok(Self::RexWaitingLabel),
-            "rex.waiting_active" => Ok(Self::RexWaitingActive),
-            "rex.summary" => Ok(Self::RexSummary),
             other => {
                 if let Some(key) = other.strip_prefix("lua:") {
                     if Self::is_valid_lua_key(key) {
@@ -380,10 +372,6 @@ impl DataBinding {
             Self::HostActiveTarget => Cow::Borrowed("host.active_target"),
             Self::DeckBatteryPct => Cow::Borrowed("deck.battery_pct"),
             Self::DeckWifiRssi => Cow::Borrowed("deck.wifi_rssi"),
-            Self::RexWaitingCount => Cow::Borrowed("rex.waiting_count"),
-            Self::RexWaitingLabel => Cow::Borrowed("rex.waiting_label"),
-            Self::RexWaitingActive => Cow::Borrowed("rex.waiting_active"),
-            Self::RexSummary => Cow::Borrowed("rex.summary"),
             Self::LuaState(key) => Cow::Owned(format!("lua:{key}")),
         }
     }

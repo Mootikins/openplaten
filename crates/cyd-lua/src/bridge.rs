@@ -42,6 +42,21 @@ pub const DEFAULT_STATE_MAX_KEY_BYTES: usize = 128;
 /// Default maximum JSON-serialized value size in [`StateStore`] (64 KiB).
 pub const DEFAULT_STATE_MAX_VALUE_BYTES: usize = 64 * 1024;
 
+/// Default timeout for allowlisted `ctx:exec(...)` calls (1.5 seconds).
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 1_500;
+/// Maximum permitted timeout for `ctx:exec(...)` calls (5 seconds).
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 5_000;
+/// Default stdout/stderr cap for `ctx:exec(...)` calls (256 KiB).
+pub const DEFAULT_EXEC_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// Maximum stdout/stderr cap for `ctx:exec(...)` calls (512 KiB).
+pub const MAX_EXEC_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+/// Maximum number of arguments accepted by `ctx:exec(...)`.
+pub const MAX_EXEC_ARGS: usize = 64;
+/// Maximum byte length of a single argument passed to `ctx:exec(...)`.
+pub const MAX_EXEC_ARG_BYTES: usize = 4096;
+/// Maximum byte length of the `program` name passed to `ctx:exec(...)`.
+pub const MAX_EXEC_PROGRAM_BYTES: usize = 256;
+
 /// Boxed `Send` future returned by [`LuaHostBridge`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -182,6 +197,36 @@ pub struct HttpResponse {
     pub headers: BTreeMap<String, String>,
     /// Response body string.
     pub body: String,
+}
+
+/// Request payload for capability-gated, zero-shell `ctx:exec(program, args, opts)` invocations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    /// Allowlisted executable name (no shell interpretation).
+    pub program: String,
+    /// Command-line arguments passed directly to `argv`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Wall-clock timeout in milliseconds (clamped to [`MAX_EXEC_TIMEOUT_MS`]).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Maximum stdout/stderr bytes captured per stream (clamped to [`MAX_EXEC_MAX_OUTPUT_BYTES`]).
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+}
+
+/// Response returned to Lua scripts from `ctx:exec(program, args, opts)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResponse {
+    /// `true` when the process exited with status code `0`.
+    pub ok: bool,
+    /// Process exit code, or `None` if terminated by signal.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// Captured UTF-8 stdout (lossy-converted if non-UTF-8, truncated to `max_output_bytes`).
+    pub stdout: String,
+    /// Captured UTF-8 stderr (lossy-converted if non-UTF-8, truncated to `max_output_bytes`).
+    pub stderr: String,
 }
 
 /// Security and resource limits enforced on `ctx:http()` requests before calling the bridge.
@@ -566,6 +611,17 @@ pub trait LuaHostBridge: Send + Sync + 'static {
         &self,
         opts: HttpRequestOpts,
     ) -> BoxFuture<'_, Result<HttpResponse, LuaHostErr>>;
+
+    /// Executes an explicitly allowlisted local executable with direct `argv` (zero shell).
+    ///
+    /// Denied by default unless the host bridge explicitly configures an executable allowlist.
+    fn exec_process(&self, _req: ExecRequest) -> BoxFuture<'_, Result<ExecResponse, LuaHostErr>> {
+        Box::pin(async {
+            Err(LuaHostErr::permission_denied(
+                "ctx:exec() is disabled by default (configure lua_allowed_exec on cyd-hub)",
+            ))
+        })
+    }
 }
 
 /// Bounded capacity settings for [`StateStore`].

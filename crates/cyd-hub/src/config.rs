@@ -334,6 +334,9 @@ pub struct HubConfig {
     pub deck_ping_interval: Duration,
     /// Post-auth idle read deadline before tearing down silent/zombie deck sessions (default `20s`).
     pub deck_idle_read_timeout: Duration,
+    /// Explicitly allowlisted executable names that userspace Lua scripts may invoke via
+    /// zero-shell `ctx:exec(program, args)` (deny-by-default empty list).
+    pub lua_allowed_exec: Vec<String>,
 }
 
 impl HubConfig {
@@ -351,6 +354,7 @@ impl HubConfig {
             allowed_flasher_origins: Vec::new(),
             deck_ping_interval: DEFAULT_DECK_PING_INTERVAL,
             deck_idle_read_timeout: DEFAULT_DECK_IDLE_READ_TIMEOUT,
+            lua_allowed_exec: Vec::new(),
         }
     }
 
@@ -446,6 +450,7 @@ pub struct HubFileConfig {
     pub paired_devices: Vec<PairedDeviceFileEntry>,
     pub paired_agents: Vec<PairedAgentFileEntry>,
     pub agent_policy: Option<CapabilityPolicy>,
+    pub lua_allowed_exec: Vec<String>,
 }
 
 impl HubFileConfig {

@@ -4,7 +4,9 @@
 //! and Bottom Telemetry Strip.
 
 use gpui::prelude::*;
-use gpui::{Context, CursorStyle, Div, FontWeight, MouseButton, Window, div, px, rgb, rgba};
+use gpui::{
+    Context, CursorStyle, Div, FontWeight, MouseButton, Window, div, px, relative, rgb, rgba,
+};
 use gpui_component::IconName;
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
@@ -13,6 +15,7 @@ use crate::bindings::{
     friendly_binding_label, resolve_live_binding_permille, resolve_live_binding_text,
 };
 use crate::deck_ops::{DropFootprintKind, compute_drop_preview_state};
+use crate::flasher::{FLASH_BAUD_OPTIONS, firmware_build_chip_label};
 use crate::hub_client::{
     ActiveTransport, DeviceSnapshot, MAX_HUB_WSS_URL_LEN, MAX_RGB_COLOR, MAX_WIFI_PASS_LEN,
     MAX_WIFI_SSID_LEN, MetaWidgetSource, TabScope, WidgetDef, WidgetKind, summarize_action,
@@ -21,7 +24,7 @@ use crate::icons::{HubIconAssetSource, render_lucide_icon, ui_icon};
 use crate::inputs::{compact_metric_input, labeled_input};
 use crate::studio::{
     DeckWidgetDrag, DragGhost, HW_CHROME_H_PX, HW_GRID_GAP_PX, HW_GRID_PAD_PX, LivePreviewContext,
-    SPAN_PRESETS, TemplateToDeckDrag, render_composite_tree_readonly,
+    SPAN_PRESETS, TemplateToDeckDrag, compute_real_card_pixels, render_composite_tree_readonly,
     render_draggable_scrollbar_rail,
 };
 use crate::theme::{
@@ -31,9 +34,9 @@ use crate::theme::{
 };
 use crate::ui::{
     COLOR_PRESETS, ContextMenuTarget, ControlConsole, DECK_GRID_PRESETS, DeckWidgetResizeState,
-    MAX_COLS_PER_TAB, MAX_ROWS_PER_TAB, PaneLayout, compute_value_ratio, compute_widget_rect,
-    format_bytes_human, format_fingerprint_grouped, format_latency_ms, format_power_pill,
-    local_clock_hh_mm,
+    FlashPhase, MAX_COLS_PER_TAB, MAX_ROWS_PER_TAB, PaneLayout, compute_value_ratio,
+    compute_widget_rect, format_bytes_human, format_fingerprint_grouped, format_latency_ms,
+    format_power_pill, local_clock_hh_mm,
 };
 use crate::ui_shared::{
     action_button, danger_button, disclosure_header, icon_action_btn, icon_step_btn, kv_row,
@@ -503,6 +506,15 @@ impl ControlConsole {
                     let widget_id_resize = widget.id.clone();
                     let console_weak = cx.entity().downgrade();
 
+                    let (card_width_px, card_height_px) = compute_real_card_pixels(
+                        scene.screen_w,
+                        scene.screen_h,
+                        tab.cols,
+                        tab.rows,
+                        widget.col_span,
+                        widget.row_span,
+                    );
+
                     render_widget_tile(
                         idx,
                         widget,
@@ -510,6 +522,8 @@ impl ControlConsole {
                         y,
                         w,
                         h,
+                        f32::from(card_width_px),
+                        f32::from(card_height_px),
                         scale,
                         is_selected,
                         is_blocker,
@@ -2443,6 +2457,44 @@ impl ControlConsole {
                     )
                     .child(
                         div()
+                            .id("footer-flash-firmware-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if self.flash_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .bg(if self.flash_modal.open {
+                                rgba(0x38bd_f81e)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.flash_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
+                            .hover(|s| {
+                                s.border_color(rgb(BORDER_STRONG))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                            })
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.open_flash_modal(window, cx);
+                            }))
+                            .child(ui_icon(IconName::Cpu, 11.0, ACCENT))
+                            .child("Flash Firmware"),
+                    )
+                    .child(
+                        div()
                             .id("footer-devices-expand-btn")
                             .px_2()
                             .py_0p5()
@@ -2545,6 +2597,43 @@ impl ControlConsole {
                                     }))
                                     .child(ui_icon(IconName::Network, 11.0, ACCENT))
                                     .child("Wi-Fi Setup"),
+                            )
+                            .child(
+                                div()
+                                    .id("drawer-flash-firmware-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.0))
+                                    .bg(if self.flash_modal.open {
+                                        rgba(0x38bd_f81e)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_color(if self.flash_modal.open {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_color(if self.flash_modal.open {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .hover(|s| {
+                                        s.border_color(rgb(BORDER_STRONG))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.open_flash_modal(window, cx);
+                                    }))
+                                    .child(ui_icon(IconName::Cpu, 11.0, ACCENT))
+                                    .child("Flash Firmware"),
                             ),
                     )
                     .child(
@@ -2812,6 +2901,674 @@ impl ControlConsole {
                     ),
             )
     }
+
+    // --- Centered Native ESP32-S3 Firmware Flasher Modal Overlay ---
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_flash_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.flash_modal.open {
+            return None;
+        }
+
+        let is_active = self.flash_modal.is_active();
+        let matched_hub_id = self.flash_matched_hub_device_id();
+        let valid_plan = self
+            .flash_modal
+            .parsed_plan
+            .as_ref()
+            .and_then(|res| res.as_ref().ok());
+        let can_flash =
+            !is_active && self.flash_modal.selected_port.is_some() && valid_plan.is_some();
+
+        let port_chips: Vec<_> = self
+            .flash_modal
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(idx, port)| {
+                let is_sel = self
+                    .flash_modal
+                    .selected_port
+                    .as_deref()
+                    .is_some_and(|sel| sel.eq_ignore_ascii_case(&port.port_name));
+                let port_name = port.port_name.clone();
+                let dot_color = if port.is_espressif {
+                    SEMANTIC_SUCCESS
+                } else if port.vid.is_some() {
+                    ACCENT
+                } else {
+                    TEXT_MUTED
+                };
+
+                div()
+                    .id(("flash-port-chip", idx))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(10.5))
+                    .font_weight(if is_sel {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if is_sel {
+                        rgba(0x38bd_f81e)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .text_color(if is_sel {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .when(!is_active, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.flash_select_port(port_name.clone(), cx);
+                            }))
+                    })
+                    .child(div().size(px(6.0)).rounded_full().bg(rgb(dot_color)))
+                    .child(port.label.clone())
+            })
+            .collect();
+
+        let build_chips: Vec<_> = self
+            .flash_modal
+            .detected_builds
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let path_str = path.display().to_string();
+                let is_sel = self.flash_modal.firmware_path.trim() == path_str.as_str();
+                let chip_label = firmware_build_chip_label(path);
+                let path_clone = path.clone();
+
+                div()
+                    .id(("flash-build-chip", idx))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if is_sel {
+                        rgba(0x38bd_f81e)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .text_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .when(!is_active, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.flash_select_firmware_path(&path_clone, window, cx);
+                            }))
+                    })
+                    .child(ui_icon(IconName::FolderOpen, 10.5, ACCENT))
+                    .child(chip_label)
+            })
+            .collect();
+
+        let baud_chips: Vec<_> = FLASH_BAUD_OPTIONS
+            .iter()
+            .enumerate()
+            .map(|(idx, &baud)| {
+                let is_sel = self.flash_modal.baud == baud;
+                div()
+                    .id(("flash-baud-chip", idx))
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .font_weight(if is_sel {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if is_sel {
+                        rgba(0x38bd_f81e)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .text_color(if is_sel {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .when(!is_active, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.flash_select_baud(baud, cx);
+                            }))
+                    })
+                    .child(format!("{baud}"))
+            })
+            .collect();
+
+        let plan_summary_pill = match &self.flash_modal.parsed_plan {
+            Some(Ok(plan)) => {
+                let mb = (plan.total_bytes as f64) / (1024.0 * 1024.0);
+                let size_text = if mb >= 0.1 {
+                    format!("{mb:.2} MB")
+                } else {
+                    format_bytes_human(u32::try_from(plan.total_bytes).unwrap_or(u32::MAX))
+                };
+                let seg_word = if plan.segments.len() == 1 {
+                    "segment"
+                } else {
+                    "segments"
+                };
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgba(0x22c5_5e18))
+                    .border_1()
+                    .border_color(rgb(SEMANTIC_SUCCESS))
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(SEMANTIC_SUCCESS))
+                    .child(format!("{} {seg_word} · {size_text}", plan.segments.len()))
+            }
+            Some(Err(err)) => div()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgba(0xef44_4418))
+                .border_1()
+                .border_color(rgb(SEMANTIC_DANGER))
+                .text_size(px(10.0))
+                .text_color(rgb(SEMANTIC_DANGER))
+                .child(err.clone()),
+            None => div()
+                .text_size(px(10.0))
+                .text_color(rgb(TEXT_MUTED))
+                .child("Select a build or paste a path"),
+        };
+
+        let segment_pills: Vec<_> = valid_plan.map_or_else(Vec::new, |plan| {
+            plan.segments
+                .iter()
+                .map(|seg| {
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(BG_INSET))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .font_family("Consolas")
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(format!(
+                            "0x{:x} {} ({})",
+                            seg.offset,
+                            seg.label,
+                            format_bytes_human(u32::try_from(seg.bytes.len()).unwrap_or(u32::MAX))
+                        ))
+                })
+                .collect()
+        });
+
+        let progress_ratio = self.flash_modal.progress_fraction();
+        let progress_pct = (progress_ratio * 100.0).round() as u32;
+        let bar_color = match self.flash_modal.phase {
+            FlashPhase::Succeeded => SEMANTIC_SUCCESS,
+            FlashPhase::Failed => SEMANTIC_DANGER,
+            FlashPhase::ReleasingSerial | FlashPhase::ReclaimingSerial => SEMANTIC_WARN,
+            _ => ACCENT,
+        };
+
+        let log_rows: Vec<_> = if self.flash_modal.logs.is_empty() {
+            vec![
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Idle — select COM port and firmware build, then click Flash ESP32-S3."),
+            ]
+        } else {
+            self.flash_modal
+                .logs
+                .iter()
+                .map(|line| {
+                    let color = if line.starts_with("ERROR:") {
+                        SEMANTIC_DANGER
+                    } else if line.starts_with("Flashed ") || line.starts_with("Connected:") {
+                        SEMANTIC_SUCCESS
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .text_color(rgb(color))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(line.clone())
+                })
+                .collect()
+        };
+
+        Some(
+            div()
+                .id("flash-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0508_0dcc))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if !view.flash_modal.is_active() {
+                        view.close_flash_modal(window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .id("flash-modal-card")
+                        .w(px(620.0))
+                        .max_w_full()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER_STRONG))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        // Header row
+                        .child(
+                            div()
+                                .pb_2()
+                                .border_b_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(ui_icon(IconName::Cpu, 16.0, ACCENT))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .child("Flash ESP32-S3 Firmware"),
+                                        )
+                                        .when_some(
+                                            self.flash_modal.chip_badge.as_ref(),
+                                            |el, badge| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgba(0x22c5_5e18))
+                                                        .border_1()
+                                                        .border_color(rgb(SEMANTIC_SUCCESS))
+                                                        .font_family("Consolas")
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(SEMANTIC_SUCCESS))
+                                                        .child(badge.clone()),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("flash-modal-close-x")
+                                        .p_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .bg(rgb(BG_ELEVATED))
+                                        .when(!is_active, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.close_flash_modal(window, cx);
+                                                }))
+                                        })
+                                        .child(ui_icon(
+                                            IconName::Close,
+                                            12.0,
+                                            if is_active {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_SECONDARY
+                                            },
+                                        )),
+                                ),
+                        )
+                        // Section 1: Serial Port Picker
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(section_label("Serial Port"))
+                                        .child(
+                                            div()
+                                                .id("flash-scan-ports-btn")
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(rgb(BORDER_SUBTLE))
+                                                .bg(rgb(BG_ELEVATED))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(px(10.0))
+                                                .text_color(if is_active {
+                                                    rgb(TEXT_MUTED)
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .when(!is_active, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.border_color(rgb(ACCENT)))
+                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                            view.flash_scan_ports(cx);
+                                                        }))
+                                                })
+                                                .child(ui_icon(
+                                                    IconName::RefreshCw,
+                                                    10.5,
+                                                    if is_active { TEXT_MUTED } else { ACCENT },
+                                                ))
+                                                .child("Scan Ports"),
+                                        ),
+                                )
+                                .child(if port_chips.is_empty() {
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(BG_INSET))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .text_xs()
+                                        .text_color(rgb(SEMANTIC_WARN))
+                                        .child("No serial ports detected. Plug in your ESP32-S3 over USB and click Scan Ports.")
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(port_chips)
+                                        .into_any_element()
+                                })
+                                .when_some(matched_hub_id, |el, dev_id| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(ACCENT))
+                                            .child(ui_icon(IconName::Info, 11.0, ACCENT))
+                                            .child(format!(
+                                                "Paired Hub device '{dev_id}' will auto-release COM before flashing and reclaim afterwards."
+                                            )),
+                                    )
+                                }),
+                        )
+                        // Section 2: Firmware Image Selector
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(section_label("Firmware Image"))
+                                        .child(plan_summary_pill),
+                                )
+                                .when(!build_chips.is_empty(), |el| {
+                                    el.child(div().flex().flex_wrap().gap_1().children(build_chips))
+                                })
+                                .child(Input::new(&self.inputs.flash_path).xsmall())
+                                .when(!segment_pills.is_empty(), |el| {
+                                    el.child(
+                                        div().flex().flex_wrap().gap_1().children(segment_pills),
+                                    )
+                                }),
+                        )
+                        // Section 3: Baud Rate Selector
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(section_label("Flash Baud Rate"))
+                                .child(div().flex().items_center().gap_1().children(baud_chips)),
+                        )
+                        // Section 4: Live Progress & 5-Line Status Log
+                        .child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(BG_INSET))
+                                .border_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(match self.flash_modal.phase {
+                                                    FlashPhase::Succeeded => rgb(SEMANTIC_SUCCESS),
+                                                    FlashPhase::Failed => rgb(SEMANTIC_DANGER),
+                                                    _ => rgb(TEXT_PRIMARY),
+                                                })
+                                                .child(self.flash_modal.phase_label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bar_color))
+                                                .child(format!("{progress_pct}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(rgb(BG_ELEVATED))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(progress_ratio))
+                                                .bg(rgb(bar_color)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .children(log_rows),
+                                ),
+                        )
+                        // Footer Actions
+                        .child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(if is_active {
+                                            rgb(SEMANTIC_WARN)
+                                        } else {
+                                            rgb(TEXT_MUTED)
+                                        })
+                                        .child(if is_active {
+                                            "Flashing in progress — do not unplug USB or close window."
+                                        } else {
+                                            "Native espflash stub · Auto-resets ESP32-S3 after write."
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("flash-modal-close-btn")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgb(BORDER_SUBTLE))
+                                                .bg(rgb(BG_ELEVATED))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_active {
+                                                    rgb(TEXT_MUTED)
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .when(!is_active, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.border_color(rgb(BORDER_STRONG))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |view, _, window, cx| {
+                                                                view.close_flash_modal(window, cx);
+                                                            },
+                                                        ))
+                                                })
+                                                .child("Close"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("flash-modal-start-btn")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .bg(if can_flash {
+                                                    rgb(ACCENT_CTA)
+                                                } else {
+                                                    rgb(BG_ELEVATED)
+                                                })
+                                                .border_color(if can_flash {
+                                                    rgb(ACCENT)
+                                                } else {
+                                                    rgb(BORDER_SUBTLE)
+                                                })
+                                                .text_color(if can_flash {
+                                                    rgb(TEXT_PRIMARY)
+                                                } else {
+                                                    rgb(TEXT_MUTED)
+                                                })
+                                                .when(can_flash, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(0x1d_4e_d8)))
+                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                            view.start_firmware_flash(cx);
+                                                        }))
+                                                })
+                                                .child(ui_icon(
+                                                    IconName::Cpu,
+                                                    12.0,
+                                                    if can_flash {
+                                                        TEXT_PRIMARY
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    },
+                                                ))
+                                                .child(if is_active {
+                                                    "Flashing..."
+                                                } else {
+                                                    "Flash ESP32-S3"
+                                                }),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+    }
 }
 
 // --- Proportional Deck Canvas Widget Tile Renderer (with Live Data & LVGL Radius/Border) ---
@@ -2824,6 +3581,8 @@ pub(crate) fn render_widget_tile(
     y: f32,
     w: f32,
     h: f32,
+    card_width_px: f32,
+    card_height_px: f32,
     scale: f32,
     selected: bool,
     is_shrink_blocker: bool,
@@ -3142,6 +3901,8 @@ pub(crate) fn render_widget_tile(
         WidgetKind::Composite => {
             tile = tile.child(render_composite_tree_readonly(
                 &widget.nodes,
+                card_width_px,
+                card_height_px,
                 scale,
                 fg_color,
                 preview_active,

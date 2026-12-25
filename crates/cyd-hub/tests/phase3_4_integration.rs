@@ -5,7 +5,6 @@
 //!   and pushing `WidgetPatch` + `Toast` frames to connected mock decks
 //! - Live host telemetry `WidgetPatch` loop pushing `gauge_cpu` and `gauge_ram` deltas
 
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +15,9 @@ use cyd_agent::{
     AgentExecutor, Capability, CapabilityPolicy, MediaCmd, MockEvent, MockOsBackend, TargetOs,
 };
 use cyd_hub::{
-    ApiToken, HubConfig, HubLuaBridge, HubState, LocalAgentTarget, PairedDevice,
-    SPA_CONTENT_SECURITY_POLICY, TargetAgent, TargetRegistry, build_router_with_options,
-    default_phase1b_scene, run_deck_session, spawn_telemetry_patch_loop,
+    ApiToken, HubConfig, HubLuaBridge, HubState, LocalAgentTarget, PairedDevice, TargetAgent,
+    TargetRegistry, build_router_with_port, default_phase1b_scene, run_deck_session,
+    spawn_telemetry_patch_loop,
 };
 use cyd_lua::{InteractionMeta, LuaRuntimeConfig, LuaSupervisor};
 use cyd_protocol::{
@@ -217,71 +216,17 @@ async fn send_get(
 }
 
 #[tokio::test]
-async fn test_1_static_spa_serves_without_token_enforces_loopback_host_and_protects_api() {
-    let dir = std::env::temp_dir().join(format!("cyd-hub-spa-test-{}", uuid::Uuid::new_v4()));
-    let assets_dir = dir.join("assets");
-    fs::create_dir_all(&assets_dir).expect("create spa dirs");
-    fs::write(
-        dir.join("index.html"),
-        "<!doctype html><html>cyd-deck SPA</html>",
-    )
-    .expect("index");
-    fs::write(assets_dir.join("app.js"), "console.log('cyd-deck');").expect("app.js");
-
+async fn test_1_control_api_enforces_loopback_host_and_bearer_auth() {
     let targets = Arc::new(TargetRegistry::new());
     targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
     let state = make_hub_state(targets);
-    let router = build_router_with_options(state, Some(4170), Some(dir.clone()));
+    let router = build_router_with_port(state, Some(4170));
 
-    // 1. `GET /` succeeds WITHOUT Bearer token on valid loopback Host and sets strict CSP + nosniff
-    let resp = send_get(&router, "/", "127.0.0.1:4170", None).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("text/html; charset=utf-8")
-    );
-    assert_eq!(
-        resp.headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|v| v.to_str().ok()),
-        Some(SPA_CONTENT_SECURITY_POLICY)
-    );
-    assert_eq!(
-        resp.headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
-            .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
-    );
-
-    // 2. `GET /assets/app.js` serves JS without Bearer token
-    let asset_resp = send_get(&router, "/assets/app.js", "localhost:4170", None).await;
-    assert_eq!(asset_resp.status(), StatusCode::OK);
-    assert_eq!(
-        asset_resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/javascript; charset=utf-8")
-    );
-    assert_eq!(
-        asset_resp
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|v| v.to_str().ok()),
-        Some(SPA_CONTENT_SECURITY_POLICY)
-    );
-
-    // 2b. Path traversal under `/assets/` MUST be rejected (403 Forbidden).
-    let trav_resp = send_get(&router, "/assets/../index.html", "127.0.0.1:4170", None).await;
-    assert_eq!(trav_resp.status(), StatusCode::FORBIDDEN);
-
-    // 3. Forged `Host: evil.com` on `GET /` MUST still be rejected with 403 Forbidden!
-    let evil_resp = send_get(&router, "/", "evil.com", None).await;
+    // 1. Forged `Host: evil.com` MUST be rejected with 403 Forbidden.
+    let evil_resp = send_get(&router, "/api/v1/health", "evil.com", Some(TEST_API_TOKEN)).await;
     assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
 
-    // 4. `/api/v1/health` STILL requires Bearer token (401 without token, 200 with token)!
+    // 2. `/api/v1/health` requires Bearer token (401 without token, 200 with token).
     let unauth_api = send_get(&router, "/api/v1/health", "127.0.0.1:4170", None).await;
     assert_eq!(unauth_api.status(), StatusCode::UNAUTHORIZED);
 
@@ -293,8 +238,6 @@ async fn test_1_static_spa_serves_without_token_enforces_loopback_host_and_prote
     )
     .await;
     assert_eq!(auth_api.status(), StatusCode::OK);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

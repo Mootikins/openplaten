@@ -15,8 +15,8 @@ use cyd_hub::{
     ApiToken, DEFAULT_BIND_ADDR, DEFAULT_TELEMETRY_PATCH_INTERVAL, DEV_BENCH_PSK, HubConfig,
     HubFileConfig, HubLuaBridge, HubPairingInfo, HubState, HubStore, HubTlsIdentity,
     LocalAgentTarget, PairedDevice, PairedDeviceMeta, TargetAgent, TargetRegistry,
-    default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor,
-    serve_control_api_with_web_dir, serve_wss_hub_listener, spawn_telemetry_patch_loop,
+    default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor, serve_control_api,
+    serve_wss_hub_listener, spawn_telemetry_patch_loop,
 };
 use cyd_lua::{LuaRuntimeConfig, LuaSupervisor};
 use cyd_protocol::Psk;
@@ -79,14 +79,14 @@ struct Cli {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Directory containing built Config SPA assets (`index.html`, `assets/*`).
-    /// Auto-detects `web/app/dist` if omitted and present.
-    #[arg(long)]
-    web_dir: Option<PathBuf>,
-
     /// Optional directory containing Lua 5.4 scripts (`*.lua`) to load into `LuaSupervisor`.
     #[arg(long)]
     scripts_dir: Option<PathBuf>,
+
+    /// Explicitly allowlist an executable name for userspace Lua `ctx:exec(...)` calls
+    /// (repeatable; zero-shell direct `argv` only; deny-by-default when omitted).
+    #[arg(long = "lua-allow-exec")]
+    lua_allow_exec: Vec<String>,
 
     /// Opt local standalone agent into Phase 1B preset capabilities (`MediaControl`,
     /// `VolumeControl`, and allowlisted `NamedHotkeys` for `"edit.copy"` / `"edit.paste"`).
@@ -123,17 +123,6 @@ fn apply_standalone_preset(policy: &mut CapabilityPolicy) {
         "edit.paste",
         HotkeySpec::physical(PhysicalKey::KeyV, [Modifier::Mod]),
     );
-}
-
-fn resolve_web_dir(explicit: Option<&PathBuf>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        return Some(dir.clone());
-    }
-    let default_dist = PathBuf::from("web/app/dist");
-    if default_dist.join("index.html").is_file() {
-        return Some(default_dist);
-    }
-    None
 }
 
 fn build_hub_config(
@@ -183,10 +172,17 @@ fn build_hub_config(
         config
             .allowed_flasher_origins
             .clone_from(&fcfg.allowed_flasher_origins);
+        config.lua_allowed_exec.clone_from(&fcfg.lua_allowed_exec);
         config.paired_devices = fcfg.parse_paired_devices()?;
         config.paired_agents = fcfg.parse_paired_agents()?;
         // Immediately wipe raw api_token and hex PSK copies from the parsed file config.
         fcfg.zeroize_secrets();
+    }
+    for prog in &cli.lua_allow_exec {
+        let trimmed = prog.trim();
+        if !trimmed.is_empty() && !config.lua_allowed_exec.iter().any(|p| p == trimmed) {
+            config.lua_allowed_exec.push(trimmed.to_owned());
+        }
     }
     if let Some(ref dev_id) = cli.dev_bench_device {
         tracing::warn!(
@@ -424,17 +420,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let web_dir = resolve_web_dir(cli.web_dir.as_ref());
 
     eprintln!(
-        "Config UI: http://{local_addr}/#token={}",
+        "Control API: http://{local_addr} | Token: {}",
         state.config().api_token.as_str()
     );
 
     tracing::info!(
         mode = ?cli.mode,
         bind = %local_addr,
-        web_dir = ?web_dir,
         serial_scan = state.config().serial_scan_enabled,
         explicit_port = ?cli.serial_port,
         paired_devices = state.config().paired_devices.len(),
@@ -462,9 +456,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let api_cancel = cancel.clone();
     let api_state = Arc::clone(&state);
-    let api_task = tokio::spawn(async move {
-        serve_control_api_with_web_dir(listener, api_state, web_dir, api_cancel).await
-    });
+    let api_task =
+        tokio::spawn(async move { serve_control_api(listener, api_state, api_cancel).await });
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutdown signal received; stopping cyd-hub");
