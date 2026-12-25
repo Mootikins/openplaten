@@ -481,7 +481,7 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_pad_all(root_scr_, 0, 0);
     lv_obj_set_style_border_width(root_scr_, 0, 0);
 
-    // --- Top Chrome Bar (1024x48, flex row: left=brand+tabs, right=clock+power+link) ---
+    // --- Top Chrome Bar (1024x48, explicit non-nested anchor regions so right cluster never clips) ---
     chrome_bar_ = lv_obj_create(root_scr_);
     lv_obj_remove_flag(chrome_bar_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(chrome_bar_, 0, 0);
@@ -492,35 +492,18 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_border_width(chrome_bar_, 1, 0);
     lv_obj_set_style_border_side(chrome_bar_, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(chrome_bar_, lv_color_hex(kColBorderSubtle), 0);
-    lv_obj_set_style_pad_hor(chrome_bar_, 14, 0);
-    lv_obj_set_style_pad_ver(chrome_bar_, 0, 0);
-    lv_obj_set_style_pad_column(chrome_bar_, 12, 0);
-    lv_obj_set_flex_flow(chrome_bar_, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(
-        chrome_bar_, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(chrome_bar_, 0, 0);
 
-    // Left cluster: Brand + Interactive Tab Strip (flex-grow prevents collision with right cluster)
-    lv_obj_t* chrome_left = lv_obj_create(chrome_bar_);
-    lv_obj_remove_flag(chrome_left, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(chrome_left, 0, 38);
-    lv_obj_set_flex_grow(chrome_left, 1);
-    lv_obj_set_style_min_width(chrome_left, 0, 0);
-    lv_obj_set_style_bg_opa(chrome_left, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(chrome_left, 0, 0);
-    lv_obj_set_style_pad_all(chrome_left, 0, 0);
-    lv_obj_set_style_pad_column(chrome_left, 12, 0);
-    lv_obj_set_flex_flow(chrome_left, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(
-        chrome_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-    lv_obj_t* brand = lv_label_create(chrome_left);
+    lv_obj_t* brand = lv_label_create(chrome_bar_);
     lv_label_set_text(brand, "cyd-deck");
     lv_obj_set_style_text_font(brand, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(brand, lv_color_hex(kColTextPrimary), 0);
+    lv_obj_align(brand, LV_ALIGN_LEFT_MID, 14, 0);
 
-    tab_strip_ = lv_obj_create(chrome_left);
+    tab_strip_ = lv_obj_create(chrome_bar_);
     lv_obj_remove_flag(tab_strip_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(tab_strip_, LV_SIZE_CONTENT, 34);
+    lv_obj_set_size(tab_strip_, b::kLcdHRes - 580, 34);
+    lv_obj_align(tab_strip_, LV_ALIGN_LEFT_MID, 132, 0);
     lv_obj_set_style_bg_opa(tab_strip_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(tab_strip_, 0, 0);
     lv_obj_set_style_pad_all(tab_strip_, 0, 0);
@@ -529,10 +512,11 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_flex_align(
         tab_strip_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    // Right cluster: Live Clock (HH:MM) + Battery/Power Pill + USB/Wi-Fi Link Pill
+    // Right cluster: explicit fixed width anchored flush-right so LVGL never collapses it
     lv_obj_t* chrome_right = lv_obj_create(chrome_bar_);
     lv_obj_remove_flag(chrome_right, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(chrome_right, LV_SIZE_CONTENT, 38);
+    lv_obj_set_size(chrome_right, 430, 38);
+    lv_obj_align(chrome_right, LV_ALIGN_RIGHT_MID, -14, 0);
     lv_obj_set_style_bg_opa(chrome_right, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(chrome_right, 0, 0);
     lv_obj_set_style_pad_all(chrome_right, 0, 0);
@@ -555,13 +539,15 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_border_color(chrome_power_pill_, lv_color_hex(kColBorderAccent), 0);
     lv_obj_set_style_radius(chrome_power_pill_, 8, 0);
     lv_obj_set_style_pad_hor(chrome_power_pill_, 10, 0);
-    lv_obj_set_style_pad_ver(chrome_power_pill_, 3, 0);
+    lv_obj_set_style_pad_ver(chrome_power_pill_, 0, 0);
+    lv_obj_set_flex_flow(chrome_power_pill_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        chrome_power_pill_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     chrome_power_lbl_ = lv_label_create(chrome_power_pill_);
     lv_label_set_text(chrome_power_lbl_, "PWR USB");
     lv_obj_set_style_text_font(chrome_power_lbl_, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(chrome_power_lbl_, lv_color_hex(kColBorderAccent), 0);
-    lv_obj_center(chrome_power_lbl_);
 
     status_pill_ = lv_obj_create(chrome_right);
     lv_obj_remove_flag(status_pill_, LV_OBJ_FLAG_SCROLLABLE);
@@ -572,13 +558,15 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_border_color(status_pill_, lv_color_hex(kColStatusWait), 0);
     lv_obj_set_style_radius(status_pill_, 14, 0);
     lv_obj_set_style_pad_hor(status_pill_, 12, 0);
-    lv_obj_set_style_pad_ver(status_pill_, 3, 0);
+    lv_obj_set_style_pad_ver(status_pill_, 0, 0);
+    lv_obj_set_flex_flow(status_pill_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        status_pill_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     status_label_ = lv_label_create(status_pill_);
-    lv_label_set_text(status_label_, "Waiting for Hub · USB");
+    lv_label_set_text(status_label_, "Waiting - USB");
     lv_obj_set_style_text_font(status_label_, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusWait), 0);
-    lv_obj_center(status_label_);
 
     // --- Dynamic Scene Grid Panel (1024x552, hidden until first scene commits) ---
     grid_panel_ = lv_obj_create(root_scr_);
@@ -2364,20 +2352,19 @@ void LvglSceneUi::update_status_locked(const UiNotification& notif) noexcept {
     if (status_pill_ != nullptr && status_label_ != nullptr) {
         if (notif.connected) {
             const char* xport_str =
-                (notif.active_transport == ActiveTransportCode::Wifi) ? "Connected · Wi-Fi"
-                                                                      : "Connected · USB";
+                (notif.active_transport == ActiveTransportCode::Wifi) ? "Wi-Fi" : "USB";
             lv_label_set_text(status_label_, xport_str);
             lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusOk), 0);
             lv_obj_set_style_border_color(status_pill_, lv_color_hex(kColStatusOk), 0);
             lv_obj_set_style_bg_color(status_pill_, lv_color_hex(0x0B2920u), 0);
         } else {
-            const char* wait_str = "Offline · Standby";
+            const char* wait_str = "Standby";
             if (notif.usb_active && notif.wifi_connected) {
-                wait_str = "Waiting for Hub · USB/Wi-Fi";
+                wait_str = "Waiting - USB/Wi-Fi";
             } else if (notif.usb_active) {
-                wait_str = "Waiting for Hub · USB";
+                wait_str = "Waiting - USB";
             } else if (notif.wifi_connected) {
-                wait_str = "Waiting for Hub · Wi-Fi";
+                wait_str = "Waiting - Wi-Fi";
             }
             lv_label_set_text(status_label_, wait_str);
             lv_obj_set_style_text_color(status_label_, lv_color_hex(kColStatusWait), 0);
