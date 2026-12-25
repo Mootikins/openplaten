@@ -5,6 +5,9 @@ import type {
   DevicesResponse,
   HealthResponse,
   HubPairingInfo,
+  IconCatalogResponse,
+  IconRenderResponse,
+  IconSpec,
   MetaWidgetDeleteResponse,
   MetaWidgetsListResponse,
   MetaWidgetTemplate,
@@ -475,5 +478,103 @@ export class HubApiClient {
       "DELETE",
       `/api/v1/meta-widgets/${encodedId}`
     );
+  }
+
+  listIcons(params?: {
+    q?: string;
+    category?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<IconCatalogResponse> {
+    const qs = new URLSearchParams();
+    if (params?.q !== undefined && params.q !== "") {
+      qs.set("q", params.q);
+    }
+    if (params?.category !== undefined && params.category !== "") {
+      qs.set("category", params.category);
+    }
+    if (params?.limit !== undefined) {
+      qs.set("limit", String(params.limit));
+    }
+    if (params?.offset !== undefined) {
+      qs.set("offset", String(params.offset));
+    }
+    const suffix = qs.toString();
+    return this.requestJson<IconCatalogResponse>(
+      "GET",
+      suffix ? `/api/v1/icons?${suffix}` : "/api/v1/icons"
+    );
+  }
+
+  async getIconSvg(
+    name: string,
+    opts?: { colorHex?: string; strokeWidth?: number }
+  ): Promise<string> {
+    if (!this.token) {
+      throw new HubApiError(
+        401,
+        "missing_token",
+        "Enter the Hub Bearer token to fetch Lucide icons."
+      );
+    }
+    const encodedName = encodeURIComponent(name);
+    const qs = new URLSearchParams();
+    if (opts?.colorHex) {
+      const cleanHex = opts.colorHex.replace(/^#/, "").trim();
+      if (/^[0-9a-fA-F]{6}$/.test(cleanHex)) {
+        qs.set("color", cleanHex.toLowerCase());
+      }
+    }
+    if (typeof opts?.strokeWidth === "number" && Number.isFinite(opts.strokeWidth)) {
+      qs.set("stroke_width", opts.strokeWidth.toFixed(1));
+    }
+    const suffix = qs.toString();
+    const path = suffix
+      ? `/api/v1/icons/${encodedName}.svg?${suffix}`
+      : `/api/v1/icons/${encodedName}.svg`;
+
+    const targetUrl = this.resolveRequestUrl(path);
+    let response: Response;
+    try {
+      response = await fetch(targetUrl, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          Accept: "image/svg+xml",
+        },
+        cache: "no-store",
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Network request failed";
+      throw new HubApiError(
+        0,
+        "network_error",
+        `Cannot reach cyd-hub at ${this.baseUrl} (${detail}).`
+      );
+    }
+
+    if (!response.ok) {
+      throw new HubApiError(
+        response.status,
+        `http_${response.status}`,
+        response.statusText || `Hub returned HTTP ${response.status} for icon "${name}".`
+      );
+    }
+
+    return response.text();
+  }
+
+  renderIcon(spec: IconSpec): Promise<IconRenderResponse> {
+    const body: Record<string, unknown> = { name: spec.name };
+    if (typeof spec.color_rgb === "number") {
+      body["color_rgb"] = spec.color_rgb;
+    }
+    if (typeof spec.size_px === "number") {
+      body["size_px"] = spec.size_px;
+    }
+    if (typeof spec.stroke_width_x10 === "number") {
+      body["stroke_width_x10"] = spec.stroke_width_x10;
+    }
+    return this.requestJson<IconRenderResponse>("POST", "/api/v1/icons/render", body);
   }
 }

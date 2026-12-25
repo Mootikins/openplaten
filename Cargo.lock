@@ -365,8 +365,11 @@ name = "cyd-assets"
 version = "0.1.0"
 dependencies = [
  "cyd-protocol",
+ "flate2",
  "image",
  "resvg",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tracing",
@@ -414,6 +417,7 @@ name = "cyd-lua"
 version = "0.1.0"
 dependencies = [
  "cyd-agent",
+ "cyd-assets",
  "cyd-protocol",
  "mlua",
  "serde",

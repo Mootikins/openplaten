@@ -52,4 +52,24 @@ menu "cyd-deck Firmware Configuration"
             Optional development fallback pinned Hub ECDSA P-256 certificate PEM (use \n for line breaks).
             Used ONLY when NVS cyd_net/cert_pem is unset. Leave empty in production builds.
 
+    config CYD_BAT_ADC_GPIO
+        int "Optional VBAT resistor-divider ADC1 GPIO (-1 = disabled)"
+        range -1 10
+        default -1
+        help
+            Optional ESP32-S3 ADC1 GPIO (GPIO1..GPIO10; ADC2 is rejected because it conflicts
+            with Wi-Fi) wired to an external battery voltage divider.
+            On Waveshare ESP32-S3-Touch-LCD-5 / 5B, GPIO6 (AD header pin) is the safe free
+            ADC1 pin (all other GPIO1..10 pins are reserved by RGB LCD, I2C, or Touch IRQ).
+            Keep disabled (-1) on stock PCBs without a VBAT divider wired.
+
+    config CYD_BAT_ADC_DIVIDER_X100
+        int "VBAT resistor-divider ratio x100 (e.g. 300 = 3.00:1 for 200k/100k)"
+        range 100 1000
+        default 300
+        help
+            Voltage divider scaling factor multiplied by 100:
+              VBAT_mV = ADC_pin_mV * CONFIG_CYD_BAT_ADC_DIVIDER_X100 / 100.
+            Default 300 matches a 3:1 divider (e.g. 200k top / 100k bottom).
+
 endmenu

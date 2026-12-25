@@ -13,16 +13,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use cyd_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL};
-use cyd_assets::EncodedAsset;
+use cyd_assets::{
+    AssetError, EncodedAsset, IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX,
+    MIN_STROKE_WIDTH_X10, normalize_icon_name, transcode_lucide_icon,
+};
 use cyd_lua::{InteractionMeta, LoadReport, LuaSupervisor};
 use cyd_protocol::{
     ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
     Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
-    Lane, MAX_ASSET_CHUNK, MAX_PATCHES_PER_FRAME, MAX_WIRE_USB_FRAME, PROTOCOL_VERSION, Payload,
-    PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet,
-    ProvisionNetAck, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta,
-    WidgetPatch, compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
+    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_PATCHES_PER_FRAME, MAX_WIRE_USB_FRAME,
+    PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError, ProtoErrorCode,
+    ProtocolError, ProvisionNet, ProvisionNetAck, ReleaseReason, Superseded, Telemetry, Toast,
+    UsbCobsCodec, WidgetDelta, WidgetPatch, compute_transcript_mac, decode_envelope,
+    encode_envelope, verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -35,7 +39,7 @@ use tokio_util::codec::{Decoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::assets::HubAssetStore;
+use crate::assets::{AssetMetadata, HubAssetError, HubAssetStore, parse_hash16_hex};
 use crate::config::{ConfigError, HubConfig};
 use crate::meta_widgets::{
     MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
@@ -44,7 +48,8 @@ use crate::meta_widgets::{
 };
 use crate::router::TargetRegistry;
 use crate::scene::{
-    ButtonAction, SceneDocument, SceneError, build_scene_transfer, encode_scene_cbor,
+    ButtonAction, CompositeNodeKind, MAX_RGB_COLOR, SceneDocument, SceneError,
+    build_scene_transfer, encode_scene_cbor,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
 use crate::store::{HubStore, StoreError};
@@ -86,8 +91,8 @@ pub const MIN_TOAST_DURATION_MS: u32 = 250;
 /// Maximum allowed toast banner duration in milliseconds.
 pub const MAX_TOAST_DURATION_MS: u32 = 10_000;
 
-/// Per-session `known_assets` LRU entry cap matching firmware `kMaxCachedAssets = 32`.
-pub const MAX_DEVICE_KNOWN_ASSETS: usize = 32;
+/// Per-session `known_assets` LRU entry cap matching firmware `kMaxCachedAssets = 64`.
+pub const MAX_DEVICE_KNOWN_ASSETS: usize = 64;
 
 /// Per-session `known_assets` LRU byte cap (`768 KiB`), mirroring firmware's 1 MiB PSRAM pool
 /// with headroom so evicted device assets are re-probed rather than assumed cached.
@@ -107,7 +112,7 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CANCEL_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Maximum number of queued pending asset uploads per connected deck session.
-const MAX_PENDING_ASSETS_PER_SESSION: usize = 32;
+const MAX_PENDING_ASSETS_PER_SESSION: usize = 64;
 
 /// Timeout waiting for a device `AssetAck` after `AssetPutStart` or `AssetPutCommit` so an
 /// unresponsive device can never stall Bulk scene delivery forever.
@@ -345,8 +350,8 @@ impl EventDeduplicator {
     }
 }
 
-/// Bounded 32-entry / 768 KiB LRU tracking assets known to be cached on a single connected deck
-/// (matches firmware `kMaxCachedAssets = 32` and 1 MiB PSRAM eviction budget with headroom).
+/// Bounded 64-entry / 768 KiB LRU tracking assets known to be cached on a single connected deck
+/// (matches firmware `kMaxCachedAssets = 64` and 1 MiB PSRAM eviction budget with headroom).
 #[derive(Debug, Default)]
 struct KnownAssetsLru {
     entries: VecDeque<([u8; 16], usize)>,
@@ -401,7 +406,7 @@ enum SessionControl {
         new_session_id: u64,
         reason: Option<String>,
     },
-    /// Live scene edit broadcast (`PUT /api/v1/scene`): keeps the 32-entry `known_assets` LRU.
+    /// Live scene edit broadcast (`PUT /api/v1/scene`): keeps the 64-entry `known_assets` LRU.
     PushScene,
     /// Explicit full resync (`POST /api/v1/devices/{id}/scene/resync`): clears `known_assets` LRU
     /// so evicted device assets are cleanly re-probed/re-uploaded.
@@ -487,6 +492,353 @@ struct LuaDispatchTable {
     cancel: CancellationToken,
 }
 
+/// Cache key for transcoded Lucide icons: `(normalized_name, color_rgb, size_px, stroke_width_x10)`.
+type IconCacheKey = (String, u32, u16, u8);
+
+/// Hard upper bound on entries retained in [`IconLruCache`] (bounds memory even if callers
+/// request arbitrary icon color/size combinations over long Hub uptime).
+pub const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+/// Bounded LRU map from `(name, color_rgb, size_px, stroke_width_x10)` to `hash16`.
+#[derive(Debug, Default)]
+struct IconLruCache {
+    entries: HashMap<IconCacheKey, ([u8; 16], u64)>,
+    tick: u64,
+}
+
+impl IconLruCache {
+    fn get(&mut self, key: &IconCacheKey) -> Option<[u8; 16]> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        Some(entry.0)
+    }
+
+    fn remove(&mut self, key: &IconCacheKey) {
+        self.entries.remove(key);
+    }
+
+    fn insert(&mut self, key: IconCacheKey, hash16: [u8; 16]) {
+        self.tick = self.tick.wrapping_add(1);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_ICON_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (hash16, self.tick));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Default foreground color used when resolving a Lucide icon with no explicit or inherited RGB.
+const DEFAULT_ICON_FG_RGB: u32 = 0x00F1_F5F9;
+
+/// Default top-level button icon canvas size in pixels.
+const DEFAULT_WIDGET_ICON_SIZE_PX: u16 = 36;
+
+/// Default composite button/generic node icon canvas size in pixels.
+const DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX: u16 = 24;
+
+/// Default composite `Image` node icon canvas size in pixels.
+const DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX: u16 = 32;
+
+/// Default Lucide icon stroke width multiplied by 10 (`2.0`).
+const DEFAULT_ICON_STROKE_WIDTH_X10: u8 = 20;
+
+fn resolve_icon_into(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    name: &str,
+    color_rgb: u32,
+    size_px: u16,
+    stroke_width_x10: u8,
+) -> Result<AssetMetadata, HubAssetError> {
+    let norm = normalize_icon_name(name)
+        .ok_or_else(|| HubAssetError::Transcode(AssetError::UnknownIcon(name.to_owned())))?;
+    let masked_rgb = color_rgb & MAX_RGB_COLOR;
+    let clamped_size = size_px.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+    let clamped_sw = stroke_width_x10.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10);
+    let key = (norm.to_owned(), masked_rgb, clamped_size, clamped_sw);
+
+    let cached_hash16 = icon_cache.lock().ok().and_then(|mut guard| guard.get(&key));
+    if let Some(hash16) = cached_hash16 {
+        if let Some(encoded) = assets.get_by_hash16(&hash16) {
+            return Ok(AssetMetadata::from_encoded(&encoded));
+        }
+        // Evicted from HubAssetStore LRU -> purge stale cache mapping before re-transcoding.
+        if let Ok(mut guard) = icon_cache.lock() {
+            guard.remove(&key);
+        }
+    }
+
+    let encoded = transcode_lucide_icon(norm, masked_rgb, clamped_size, clamped_sw)?;
+    let hash16 = encoded.hash16;
+    let meta = assets.insert_encoded(encoded)?;
+    if let Ok(mut guard) = icon_cache.lock() {
+        guard.insert(key, hash16);
+    }
+    Ok(meta)
+}
+
+fn map_icon_err_to_scene_err(err: HubAssetError) -> SceneError {
+    match err {
+        HubAssetError::Transcode(AssetError::UnknownIcon(name)) => SceneError::UnknownIcon(name),
+        other => SceneError::IconRender(other.to_string()),
+    }
+}
+
+fn scene_has_any_icons(scene: &SceneDocument) -> bool {
+    scene.tabs.iter().any(|tab| {
+        tab.widgets.iter().any(|w| {
+            w.icon.is_some()
+                || w.active_icon.is_some()
+                || w.nodes
+                    .iter()
+                    .any(|n| n.icon.is_some() || n.active_icon.is_some())
+        })
+    })
+}
+
+fn resolve_scene_icons_into(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    scene: &mut SceneDocument,
+) -> Result<(), SceneError> {
+    for tab in &mut scene.tabs {
+        for widget in &mut tab.widgets {
+            let widget_fg = widget.fg_rgb;
+            let widget_default_size = widget
+                .icon
+                .as_ref()
+                .and_then(|i| i.size_px)
+                .unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+            if let Some(ref spec) = widget.icon {
+                let color =
+                    spec.color_rgb.or(widget_fg).unwrap_or(DEFAULT_ICON_FG_RGB) & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let meta = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                    .map_err(map_icon_err_to_scene_err)?;
+                widget.img_hash16 = Some(meta.hash16_hex);
+            }
+            // Pre-transcode and warm cache for `active_icon` without overwriting default `img_hash16`.
+            if let Some(ref spec) = widget.active_icon {
+                let color = spec
+                    .color_rgb
+                    .or(widget.active_fg_rgb)
+                    .or(widget_fg)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(widget_default_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                    .map_err(map_icon_err_to_scene_err)?;
+            }
+            for node in &mut widget.nodes {
+                let fallback_size = match node.kind {
+                    CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                    _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                };
+                let node_default_size = node
+                    .icon
+                    .as_ref()
+                    .and_then(|i| i.size_px)
+                    .unwrap_or(fallback_size);
+                if let Some(ref spec) = node.icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(fallback_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let meta =
+                        resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                            .map_err(map_icon_err_to_scene_err)?;
+                    node.img_hash16 = Some(meta.hash16_hex);
+                }
+                if let Some(ref spec) = node.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.active_fg_rgb)
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(node_default_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                        .map_err(map_icon_err_to_scene_err)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Self-heal any evicted Lucide scene icons back into [`HubAssetStore`] on demand without
+/// mutating `scene` (e.g., if heavy album-art churn evicted static icons from the LRU).
+fn ensure_scene_icons_cached(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    scene: &SceneDocument,
+) {
+    for tab in &scene.tabs {
+        for widget in &tab.widgets {
+            let widget_fg = widget.fg_rgb;
+            let widget_default_size = widget
+                .icon
+                .as_ref()
+                .and_then(|i| i.size_px)
+                .unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+            if let Some(ref spec) = widget.icon {
+                let color =
+                    spec.color_rgb.or(widget_fg).unwrap_or(DEFAULT_ICON_FG_RGB) & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+            }
+            if let Some(ref spec) = widget.active_icon {
+                let color = spec
+                    .color_rgb
+                    .or(widget.active_fg_rgb)
+                    .or(widget_fg)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(widget_default_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+            }
+            for node in &widget.nodes {
+                let fallback_size = match node.kind {
+                    CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                    _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                };
+                let node_default_size = node
+                    .icon
+                    .as_ref()
+                    .and_then(|i| i.size_px)
+                    .unwrap_or(fallback_size);
+                if let Some(ref spec) = node.icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(fallback_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+                }
+                if let Some(ref spec) = node.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.active_fg_rgb)
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(node_default_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveStyleTarget<'a> {
+    default_icon: Option<&'a IconSpec>,
+    default_img_hash16: Option<&'a str>,
+    active_icon: Option<&'a IconSpec>,
+    default_label: &'a str,
+    active_label: Option<&'a str>,
+    default_bg_rgb: Option<u32>,
+    active_bg_rgb: Option<u32>,
+    default_fg_rgb: Option<u32>,
+    active_fg_rgb: Option<u32>,
+    default_icon_size: u16,
+}
+
+fn find_active_style_target<'a>(
+    scene: &'a SceneDocument,
+    widget_id: &str,
+) -> Option<ActiveStyleTarget<'a>> {
+    for tab in &scene.tabs {
+        for widget in &tab.widgets {
+            if widget.id == widget_id {
+                return Some(ActiveStyleTarget {
+                    default_icon: widget.icon.as_ref(),
+                    default_img_hash16: widget.img_hash16.as_deref(),
+                    active_icon: widget.active_icon.as_ref(),
+                    default_label: widget.label.as_str(),
+                    active_label: widget.active_label.as_deref(),
+                    default_bg_rgb: widget.bg_rgb,
+                    active_bg_rgb: widget.active_bg_rgb,
+                    default_fg_rgb: widget.fg_rgb,
+                    active_fg_rgb: widget.active_fg_rgb,
+                    default_icon_size: DEFAULT_WIDGET_ICON_SIZE_PX,
+                });
+            }
+            for node in &widget.nodes {
+                if node.id.as_deref() == Some(widget_id) {
+                    let default_icon_size = match node.kind {
+                        CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                        _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                    };
+                    return Some(ActiveStyleTarget {
+                        default_icon: node.icon.as_ref(),
+                        default_img_hash16: node.img_hash16.as_deref(),
+                        active_icon: node.active_icon.as_ref(),
+                        default_label: node.text.as_deref().unwrap_or(""),
+                        active_label: node.active_label.as_deref(),
+                        default_bg_rgb: node.bg_rgb,
+                        active_bg_rgb: node.active_bg_rgb,
+                        default_fg_rgb: node.fg_rgb.or(widget.fg_rgb),
+                        active_fg_rgb: node.active_fg_rgb,
+                        default_icon_size,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Walk every tab, widget, and composite node in `scene` and resolve any `icon` specification
+/// into a cached LVGL `RGB565A8` asset registered in `state.assets()`, setting `img_hash16`.
+///
+/// Widgets and composite nodes with `icon: None` preserve their existing `img_hash16` untouched.
+pub fn resolve_scene_icons(state: &HubState, scene: &mut SceneDocument) -> Result<(), SceneError> {
+    resolve_scene_icons_into(&state.assets, &state.icon_cache, scene)
+}
+
 /// Central shared Hub state owned across session actors, the USB scanner, and the Control API.
 ///
 /// All internal locks are synchronous `std::sync::{Mutex, RwLock}` and are **never** held across
@@ -497,6 +849,7 @@ pub struct HubState {
     targets: Arc<TargetRegistry>,
     serial_leases: Arc<SerialLeaseManager>,
     assets: Arc<HubAssetStore>,
+    icon_cache: Arc<Mutex<IconLruCache>>,
     transcode_permits: Arc<Semaphore>,
     store: Option<Arc<HubStore>>,
     pairing_info: RwLock<HubPairingInfo>,
@@ -540,11 +893,12 @@ impl HubState {
     pub fn with_store(
         config: HubConfig,
         targets: Arc<TargetRegistry>,
-        scene: SceneDocument,
+        mut scene: SceneDocument,
         store: Option<Arc<HubStore>>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
         let assets = Arc::new(HubAssetStore::default());
+        let icon_cache = Arc::new(Mutex::new(IconLruCache::default()));
         let mut initial_user_meta_widgets = BTreeMap::new();
         if let Some(ref disk_store) = store {
             match disk_store.load_asset_blobs() {
@@ -593,11 +947,18 @@ impl HubState {
                 }
             }
         }
+        if let Err(err) = resolve_scene_icons_into(&assets, &icon_cache, &mut scene) {
+            tracing::warn!(
+                error = %err,
+                "failed resolving one or more Lucide icons in initial scene"
+            );
+        }
         Ok(Self {
             config,
             targets,
             serial_leases: Arc::new(SerialLeaseManager::new()),
             assets,
+            icon_cache,
             transcode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
             store,
             pairing_info: RwLock::new(HubPairingInfo::default()),
@@ -637,6 +998,78 @@ impl HubState {
     #[must_use]
     pub fn assets(&self) -> &Arc<HubAssetStore> {
         &self.assets
+    }
+
+    /// Synchronously resolve a Lucide icon `(name, color_rgb, size_px, stroke_width_x10)` using
+    /// the in-memory icon cache and register its transcoded `RGB565A8` asset in [`HubAssetStore`].
+    pub fn resolve_icon_sync(
+        &self,
+        name: &str,
+        color_rgb: u32,
+        size_px: u16,
+        stroke_width_x10: u8,
+    ) -> Result<[u8; 16], HubAssetError> {
+        let meta = resolve_icon_into(
+            &self.assets,
+            &self.icon_cache,
+            name,
+            color_rgb,
+            size_px,
+            stroke_width_x10,
+        )?;
+        parse_hash16_hex(&meta.hash16_hex)
+    }
+
+    /// Asynchronously resolve a Lucide icon, returning immediately on cache hit and gating
+    /// cache-miss transcoding with `transcode_permits` inside `tokio::task::spawn_blocking`.
+    pub async fn resolve_icon_async(
+        &self,
+        name: &str,
+        color_rgb: u32,
+        size_px: u16,
+        stroke_width_x10: u8,
+    ) -> Result<AssetMetadata, HubAssetError> {
+        let norm = normalize_icon_name(name)
+            .ok_or_else(|| HubAssetError::Transcode(AssetError::UnknownIcon(name.to_owned())))?;
+        let masked_rgb = color_rgb & MAX_RGB_COLOR;
+        let clamped_size = size_px.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+        let clamped_sw = stroke_width_x10.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10);
+        let key = (norm.to_owned(), masked_rgb, clamped_size, clamped_sw);
+
+        let cached_hash16 = self
+            .icon_cache
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get(&key));
+        if let Some(hash16) = cached_hash16 {
+            if let Some(encoded) = self.assets.get_by_hash16(&hash16) {
+                return Ok(AssetMetadata::from_encoded(&encoded));
+            }
+            if let Ok(mut guard) = self.icon_cache.lock() {
+                guard.remove(&key);
+            }
+        }
+
+        let permit = self
+            .acquire_transcode_permit()
+            .await
+            .map_err(|_| HubAssetError::LockPoisoned)?;
+        let assets = Arc::clone(&self.assets);
+        let icon_cache = Arc::clone(&self.icon_cache);
+        let owned_name = norm.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            resolve_icon_into(
+                &assets,
+                &icon_cache,
+                &owned_name,
+                masked_rgb,
+                clamped_size,
+                clamped_sw,
+            )
+        })
+        .await
+        .map_err(|_| HubAssetError::LockPoisoned)?
     }
 
     /// Attach a running [`LuaSupervisor`] and its loaded script handler index so deck widget
@@ -940,8 +1373,32 @@ impl HubState {
         let next_rev = self.scene_snapshot().revision.saturating_add(1).max(1);
         incoming.revision = next_rev;
 
-        // Validate all semantic, grid, img_hash16, and <= 16 KiB wire CBOR bounds BEFORE persisting.
+        // Validate all semantic, grid, icon name, and img_hash16 bounds BEFORE transcoding/persisting.
         incoming.validate()?;
+
+        // Gate Lucide icon transcoding with `transcode_permits` inside `spawn_blocking`.
+        if scene_has_any_icons(&incoming) {
+            let permit = self.acquire_transcode_permit().await.map_err(|err| {
+                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                    "icon transcoder unavailable: {err}"
+                )))
+            })?;
+            let assets = Arc::clone(&self.assets);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            incoming = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                resolve_scene_icons_into(&assets, &icon_cache, &mut incoming)?;
+                Ok::<SceneDocument, SceneError>(incoming)
+            })
+            .await
+            .map_err(|err| {
+                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                    "icon resolution task failed: {err}"
+                )))
+            })??;
+        }
+
+        // Validate <= 16 KiB wire CBOR bounds AFTER icon resolution so resolved img_hash16 bytes are included.
         let _ = encode_scene_cbor(&incoming)?;
 
         let updated = Arc::new(incoming);
@@ -1089,14 +1546,97 @@ impl HubState {
         self.sessions.lock().map_or(0, |g| g.active.len())
     }
 
+    /// Resolve declarative active-state icon/label/bg/fg overrides on `delta` whenever
+    /// `delta.active` is `Some(is_active)` and the target widget or composite node defines
+    /// matching `active_*` fields in `scene` (without overriding fields explicitly set on `delta`).
+    pub fn apply_declarative_active_styles(&self, scene: &SceneDocument, delta: &mut WidgetDelta) {
+        let Some(is_active) = delta.active else {
+            return;
+        };
+        let Some(target) = find_active_style_target(scene, &delta.widget_id) else {
+            return;
+        };
+
+        if delta.img_hash16.is_none() && target.active_icon.is_some() {
+            if is_active {
+                if let Some(spec) = target.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(target.active_fg_rgb)
+                        .or(target.default_fg_rgb)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec
+                        .size_px
+                        .or_else(|| target.default_icon.and_then(|i| i.size_px))
+                        .unwrap_or(target.default_icon_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    if let Ok(hash16) = self.resolve_icon_sync(&spec.name, color, size, stroke) {
+                        delta.img_hash16 = Some(hash16);
+                    }
+                }
+            } else if let Some(spec) = target.default_icon {
+                let color = spec
+                    .color_rgb
+                    .or(target.default_fg_rgb)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(target.default_icon_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                if let Ok(hash16) = self.resolve_icon_sync(&spec.name, color, size, stroke) {
+                    delta.img_hash16 = Some(hash16);
+                }
+            } else if let Some(hex_str) = target.default_img_hash16
+                && let Ok(hash16) = parse_hash16_hex(hex_str)
+            {
+                delta.img_hash16 = Some(hash16);
+            } else {
+                // Iconless widget with `active_icon`: emit clear sentinel so inactive state does
+                // not stay stuck displaying the active icon.
+                delta.img_hash16 = Some([0u8; 16]);
+            }
+        }
+
+        if delta.label.is_none() && target.active_label.is_some() {
+            delta.label = if is_active {
+                target.active_label.map(str::to_owned)
+            } else {
+                Some(target.default_label.to_owned())
+            };
+        }
+
+        if delta.bg_rgb.is_none() && target.active_bg_rgb.is_some() {
+            delta.bg_rgb = if is_active {
+                target.active_bg_rgb
+            } else {
+                target.default_bg_rgb.or(Some(0x001E_293B))
+            };
+        }
+
+        if delta.fg_rgb.is_none() && target.active_fg_rgb.is_some() {
+            delta.fg_rgb = if is_active {
+                target.active_fg_rgb
+            } else {
+                target.default_fg_rgb.or(Some(0x00F8_FAFC))
+            };
+        }
+    }
+
     /// Broadcast a coalesced [`WidgetPatch`] (split into chunks of at most
     /// [`MAX_PATCHES_PER_FRAME`]) tagged with the Hub's current `scene_revision` to every
-    /// connected authenticated deck session. Returns the count of deck sessions queued.
+    /// connected authenticated deck session. Automatically applies declarative `active_*`
+    /// icon/label/bg/fg styles for any delta carrying `active: Some(_)`.
+    /// Returns the count of deck sessions queued.
     pub fn broadcast_widget_patch(&self, deltas: &[WidgetDelta]) -> usize {
         if deltas.is_empty() {
             return 0;
         }
-        let base_rev = self.scene_snapshot().revision;
+        let scene = self.scene_snapshot();
+        let base_rev = scene.revision;
         let senders: Vec<mpsc::Sender<SessionControl>> = self
             .sessions
             .lock()
@@ -1105,13 +1645,20 @@ impl HubState {
             return 0;
         }
 
+        let mut resolved_deltas = deltas.to_vec();
+        for delta in &mut resolved_deltas {
+            if delta.active.is_some() {
+                self.apply_declarative_active_styles(&scene, delta);
+            }
+        }
+
         let mut delivered_sessions = 0usize;
-        for chunk in deltas.chunks(MAX_PATCHES_PER_FRAME) {
+        for chunk in split_widget_deltas_by_frame_budget(base_rev, resolved_deltas) {
             let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
             let patch = WidgetPatch {
                 base_rev,
                 patch_seq,
-                deltas: chunk.to_vec(),
+                deltas: chunk,
                 active_tab_id: None,
             };
             let mut chunk_sent = 0usize;
@@ -1638,7 +2185,7 @@ where
                 hub_state.set_session_applied_scene_rev(&device_id, session_id, applied_scene_rev);
             } else {
                 queue_missing_scene_assets(&hub_state, &scene_doc, &known_assets, &writer_tx);
-                let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
+                enqueue_scene_reliable(&writer_tx, payloads).await;
             }
         }
         Err(err) => {
@@ -1706,7 +2253,7 @@ where
                                     &known_assets,
                                     &writer_tx,
                                 );
-                                let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
+                                enqueue_scene_reliable(&writer_tx, payloads).await;
                             }
                             Err(err) => {
                                 tracing::error!(device_id = %device_id, error = %err, "scene push encode failed");
@@ -1733,7 +2280,7 @@ where
                                     &known_assets,
                                     &writer_tx,
                                 );
-                                let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
+                                enqueue_scene_reliable(&writer_tx, payloads).await;
                             }
                             Err(err) => {
                                 tracing::error!(device_id = %device_id, error = %err, "scene resync encode failed");
@@ -2389,7 +2936,7 @@ async fn handle_inbound_envelope(
                 *applied_scene_rev = None;
                 hub_state.set_session_applied_scene_rev(device_id, session_id, None);
                 queue_missing_scene_assets(hub_state, &doc, known_assets, writer_tx);
-                let _ = writer_tx.try_send(WriterCommand::QueueScene(payloads));
+                enqueue_scene_reliable(writer_tx, payloads).await;
             }
         }
         Payload::ReleaseAll(rel) => {
@@ -3070,6 +3617,71 @@ fn enqueue_payload_to_scheduler(scheduler: &mut PriorityScheduler<Payload>, payl
     }
 }
 
+/// Splits `deltas` into `WidgetPatch` batches that respect BOTH [`MAX_PATCHES_PER_FRAME`]
+/// and the strict [`MAX_CBOR_PAYLOAD`] (4,096 B) wire frame limit so active-state style
+/// expansion or multi-widget bursts can never fail CBOR encoding and drop the deck session.
+fn split_widget_deltas_by_frame_budget(
+    base_rev: u64,
+    deltas: Vec<WidgetDelta>,
+) -> Vec<Vec<WidgetDelta>> {
+    // Reserve headroom for variable-width CBOR seq/ack/patch_seq headers.
+    const MAX_PATCH_FRAME_BYTES: usize = MAX_CBOR_PAYLOAD - 32;
+
+    let fits_wire_budget = |candidate: &[WidgetDelta]| -> bool {
+        let probe = Envelope::new(
+            u64::MAX,
+            Some(u64::MAX),
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev,
+                patch_seq: u64::MAX,
+                deltas: candidate.to_vec(),
+                active_tab_id: None,
+            }),
+        );
+        encode_envelope(&probe).is_ok_and(|bytes| bytes.len() <= MAX_PATCH_FRAME_BYTES)
+    };
+
+    let mut batches: Vec<Vec<WidgetDelta>> = Vec::new();
+    let mut current: Vec<WidgetDelta> = Vec::new();
+
+    for delta in deltas {
+        if current.len() >= MAX_PATCHES_PER_FRAME {
+            batches.push(std::mem::take(&mut current));
+        }
+        current.push(delta);
+        if current.len() > 1 && !fits_wire_budget(&current) {
+            let overflow = current.pop();
+            batches.push(std::mem::take(&mut current));
+            if let Some(d) = overflow {
+                current.push(d);
+            }
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+const SCENE_QUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn enqueue_scene_reliable(writer_tx: &mpsc::Sender<WriterCommand>, payloads: Vec<Payload>) {
+    match tokio::time::timeout(
+        SCENE_QUEUE_TIMEOUT,
+        writer_tx.send(WriterCommand::QueueScene(payloads)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            tracing::debug!("writer channel closed before QueueScene could be delivered");
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for writer channel headroom to queue scene");
+        }
+    }
+}
+
 fn queue_missing_asset_hashes(
     hub_state: &HubState,
     hashes: impl IntoIterator<Item = [u8; 16]>,
@@ -3077,7 +3689,15 @@ fn queue_missing_asset_hashes(
     writer_tx: &mpsc::Sender<WriterCommand>,
 ) {
     let mut already_queued = HashSet::new();
+    let mut queued_count = 0usize;
     for hash16 in hashes {
+        if queued_count >= MAX_PENDING_ASSETS_PER_SESSION {
+            tracing::debug!(
+                cap = MAX_PENDING_ASSETS_PER_SESSION,
+                "reached per-scene asset queue cap; leaving writer channel headroom for QueueScene"
+            );
+            break;
+        }
         // Skip the all-zero clear-image sentinel (`[0u8; 16]`).
         if hash16 == [0u8; 16] || !already_queued.insert(hash16) {
             continue;
@@ -3088,14 +3708,18 @@ fn queue_missing_asset_hashes(
         if is_known {
             continue;
         }
-        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16)
-            && let Err(err) = writer_tx.try_send(WriterCommand::QueueAsset(asset))
-        {
-            tracing::warn!(
-                hash16 = %hex::encode(hash16),
-                error = %err,
-                "failed to queue scene asset upload"
-            );
+        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16) {
+            match writer_tx.try_send(WriterCommand::QueueAsset(asset)) {
+                Ok(()) => queued_count += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        hash16 = %hex::encode(hash16),
+                        error = %err,
+                        "failed to queue scene asset upload"
+                    );
+                    break;
+                }
+            }
         }
     }
 }
@@ -3107,9 +3731,19 @@ fn queue_missing_scene_assets(
     writer_tx: &mpsc::Sender<WriterCommand>,
 ) {
     let hashes = doc.referenced_asset_hashes();
-    if !hashes.is_empty() {
-        queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
+    if hashes.is_empty() {
+        return;
     }
+    // Self-heal any static Lucide scene icons evicted from HubAssetStore LRU (e.g. after heavy
+    // album-art churn) before queueing uploads for reconnect or resync.
+    if scene_has_any_icons(doc)
+        && hashes
+            .iter()
+            .any(|h| *h != [0u8; 16] && hub_state.assets.get_by_hash16(h).is_none())
+    {
+        ensure_scene_icons_cached(&hub_state.assets, &hub_state.icon_cache, doc);
+    }
+    queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
 }
 
 /// Bounded wait when `writer_tx` is momentarily full so a `WidgetPatch` referencing a new
@@ -3368,7 +4002,7 @@ fn handle_writer_asset_ack(
                 tracing::debug!(
                     hash16 = %hex::encode(upload.asset.hash16),
                     bytes = total_len,
-                    "asset upload committed and marked known in 32-entry / 768 KiB LRU"
+                    "asset upload committed and marked known in 64-entry / 768 KiB LRU"
                 );
                 *active_asset = None;
             } else {
@@ -3970,7 +4604,8 @@ mod tests {
     }
 
     #[test]
-    fn known_assets_lru_caps_at_32_entries_and_768_kib_bytes() {
+    fn known_assets_lru_caps_at_64_entries_and_768_kib_bytes() {
+        assert_eq!(MAX_DEVICE_KNOWN_ASSETS, 64);
         let mut lru = KnownAssetsLru::default();
         for i in 0..MAX_DEVICE_KNOWN_ASSETS {
             let mut h = [0u8; 16];
@@ -4005,6 +4640,132 @@ mod tests {
         assert!(!lru.contains(&big_a));
         assert!(lru.contains(&big_b));
         assert_eq!(lru.total_bytes(), 400 * 1024);
+    }
+
+    #[test]
+    fn icon_lru_cache_caps_at_512_entries_and_evicts_lru() {
+        let mut cache = IconLruCache::default();
+        for i in 0..640u32 {
+            let key = (format!("icon-{i}"), i, 32u16, 20u8);
+            let mut h = [0u8; 16];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            cache.insert(key, h);
+            assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.len(), MAX_ICON_CACHE_ENTRIES);
+        // Oldest keys (0..128) were evicted while most recent (128..640) remain
+        assert_eq!(cache.get(&("icon-0".to_owned(), 0, 32, 20)), None);
+        assert!(cache.get(&("icon-128".to_owned(), 128, 32, 20)).is_some());
+        // Promoting icon-128 keeps it alive when one more entry is inserted, evicting icon-129
+        cache.insert(("icon-extra".to_owned(), 9999, 32, 20), [0xEE; 16]);
+        assert_eq!(cache.len(), MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.get(&("icon-128".to_owned(), 128, 32, 20)).is_some());
+        assert_eq!(cache.get(&("icon-129".to_owned(), 129, 32, 20)), None);
+    }
+
+    #[test]
+    fn apply_declarative_active_styles_restores_custom_img_hash16_and_clears_iconless_widgets() {
+        let token = crate::config::ApiToken::new("test-active-styles-token-01234567").expect("tok");
+        let cfg = HubConfig::new(token);
+        let mut scene = crate::scene::default_phase1b_scene();
+
+        // Case A: custom uploaded `img_hash16` (no default `icon`) + `active_icon`
+        let custom_hash_hex = "0123456789abcdef0123456789abcdef";
+        let custom_hash = parse_hash16_hex(custom_hash_hex).expect("hex");
+        let btn_copy = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == "btn_copy")
+            .expect("btn_copy");
+        btn_copy.icon = None;
+        btn_copy.img_hash16 = Some(custom_hash_hex.to_owned());
+        btn_copy.active_icon = Some(IconSpec::with_style("pause", 0x00FF_FFFF, 36));
+
+        // Case B: iconless widget (`icon: None`, `img_hash16: None`) + `active_icon`
+        let btn_paste = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == "btn_paste")
+            .expect("btn_paste");
+        btn_paste.icon = None;
+        btn_paste.img_hash16 = None;
+        btn_paste.active_icon = Some(IconSpec::with_style("play", 0x00FF_FFFF, 36));
+
+        let state = HubState::new(cfg, Arc::new(TargetRegistry::new()), scene).expect("hub state");
+        let snap = state.scene_snapshot();
+        let pause_hash = state
+            .resolve_icon_sync("pause", 0x00FF_FFFF, 36, 20)
+            .expect("pause");
+        let play_hash = state
+            .resolve_icon_sync("play", 0x00FF_FFFF, 36, 20)
+            .expect("play");
+
+        let make_delta = |id: &str, active: bool| WidgetDelta {
+            widget_id: id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: Some(active),
+            visible: None,
+            enabled: None,
+        };
+
+        // Case A: active=true -> pause_hash; active=false -> restores custom_hash
+        let mut custom_on = make_delta("btn_copy", true);
+        state.apply_declarative_active_styles(&snap, &mut custom_on);
+        assert_eq!(custom_on.img_hash16, Some(pause_hash));
+
+        let mut custom_off = make_delta("btn_copy", false);
+        state.apply_declarative_active_styles(&snap, &mut custom_off);
+        assert_eq!(custom_off.img_hash16, Some(custom_hash));
+
+        // Case B: active=true -> play_hash; active=false -> clear sentinel [0u8; 16]
+        let mut iconless_on = make_delta("btn_paste", true);
+        state.apply_declarative_active_styles(&snap, &mut iconless_on);
+        assert_eq!(iconless_on.img_hash16, Some(play_hash));
+
+        let mut iconless_off = make_delta("btn_paste", false);
+        state.apply_declarative_active_styles(&snap, &mut iconless_off);
+        assert_eq!(iconless_off.img_hash16, Some([0u8; 16]));
+    }
+
+    #[test]
+    fn ensure_scene_icons_cached_self_heals_after_asset_store_eviction() {
+        // Tiny 2-entry AssetCache forces eviction of earlier icons when more icons are inserted
+        let small_assets = HubAssetStore::new(cyd_assets::AssetCache::new(2, 64 * 1024));
+        let icon_cache = Mutex::new(IconLruCache::default());
+        let mut scene = crate::scene::default_phase1b_scene();
+        scene.tabs.truncate(1);
+        scene.tabs[0].widgets.retain(|w| w.id == "btn_copy");
+
+        resolve_scene_icons_into(&small_assets, &icon_cache, &mut scene).expect("resolve");
+        let copy_hash = parse_hash16_hex(
+            scene.tabs[0].widgets[0]
+                .img_hash16
+                .as_deref()
+                .expect("hash"),
+        )
+        .expect("hex");
+        assert!(small_assets.get_by_hash16(&copy_hash).is_some());
+
+        // Churn 2 unrelated assets to evict `copy_hash` from small_assets
+        let _ = resolve_icon_into(&small_assets, &icon_cache, "play", 0x00FF_FFFF, 24, 20);
+        let _ = resolve_icon_into(&small_assets, &icon_cache, "pause", 0x00FF_FFFF, 24, 20);
+        assert!(
+            small_assets.get_by_hash16(&copy_hash).is_none(),
+            "expected copy icon to be evicted by churn"
+        );
+
+        // Self-heal restores `copy_hash` cleanly back into HubAssetStore!
+        ensure_scene_icons_cached(&small_assets, &icon_cache, &scene);
+        assert!(
+            small_assets.get_by_hash16(&copy_hash).is_some(),
+            "expected ensure_scene_icons_cached to self-heal evicted scene icon"
+        );
     }
 
     #[test]
@@ -4268,5 +5029,92 @@ mod tests {
             .pop_next_sendable(&mut credits)
             .expect("toast 2 preserved");
         assert!(matches!(remaining2, Payload::Toast(_)));
+    }
+
+    #[test]
+    fn split_widget_deltas_by_frame_budget_keeps_24_large_media_deltas_under_4096_bytes() {
+        let deltas: Vec<WidgetDelta> = (0..24)
+            .map(|i| WidgetDelta {
+                widget_id: format!("media_card_long_widget_identifier_{i:02}"),
+                label: Some("A".repeat(80)),
+                sublabel: Some("B".repeat(60)),
+                bg_rgb: Some(0x001E_293B),
+                fg_rgb: Some(0x00F8_FAFC),
+                value: Some(500),
+                sparkline_push: None,
+                img_hash16: Some([u8::try_from(i + 1).expect("idx"); 16]),
+                active: Some(true),
+                visible: Some(true),
+                enabled: Some(true),
+            })
+            .collect();
+
+        let batches = split_widget_deltas_by_frame_budget(7, deltas);
+        assert!(
+            batches.len() >= 2,
+            "expected large burst to split across frames"
+        );
+        let total: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(total, 24);
+
+        for (idx, batch) in batches.into_iter().enumerate() {
+            let env = Envelope::new(
+                u64::try_from(idx + 1).expect("seq"),
+                None,
+                Payload::WidgetPatch(WidgetPatch {
+                    base_rev: 7,
+                    patch_seq: u64::try_from(idx + 1).expect("patch_seq"),
+                    deltas: batch,
+                    active_tab_id: None,
+                }),
+            );
+            let encoded = encode_envelope(&env).expect("every split patch must encode cleanly");
+            assert!(
+                encoded.len() <= MAX_CBOR_PAYLOAD,
+                "encoded length {} exceeds MAX_CBOR_PAYLOAD {}",
+                encoded.len(),
+                MAX_CBOR_PAYLOAD
+            );
+        }
+    }
+
+    #[test]
+    fn queue_missing_asset_hashes_caps_at_64_leaving_headroom_for_queue_scene() {
+        let token = crate::config::ApiToken::new("test-queue-scene-cap-token-012345").expect("tok");
+        let cfg = HubConfig::new(token);
+        let state = HubState::new(
+            cfg,
+            Arc::new(TargetRegistry::new()),
+            crate::scene::default_phase1b_scene(),
+        )
+        .expect("hub state");
+        let mut hashes = Vec::new();
+        for i in 0..144u32 {
+            let hash16 = state
+                .resolve_icon_sync("play", 0x0010_0000 + i, 24, 20)
+                .expect("resolve icon");
+            hashes.push(hash16);
+        }
+
+        let known = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let (writer_tx, mut writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
+        queue_missing_asset_hashes(&state, hashes, &known, &writer_tx);
+
+        // Writer channel still has ample headroom for QueueScene without blocking or dropping.
+        writer_tx
+            .try_send(WriterCommand::QueueScene(Vec::new()))
+            .expect("QueueScene must never be starved by large scene icon counts");
+
+        let mut asset_cmds = 0usize;
+        let mut scene_cmds = 0usize;
+        while let Ok(cmd) = writer_rx.try_recv() {
+            match cmd {
+                WriterCommand::QueueAsset(_) => asset_cmds += 1,
+                WriterCommand::QueueScene(_) => scene_cmds += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(asset_cmds, MAX_PENDING_ASSETS_PER_SESSION);
+        assert_eq!(scene_cmds, 1);
     }
 }

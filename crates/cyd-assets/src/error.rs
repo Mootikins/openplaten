@@ -69,4 +69,8 @@ pub enum AssetError {
     /// Encoded asset `hash16` or `sha256_full` did not match the payload bytes.
     #[error("encoded asset hash mismatch")]
     HashMismatch,
+
+    /// Requested Lucide icon name is invalid or not present in the offline icon pack.
+    #[error("unknown Lucide icon `{0}`")]
+    UnknownIcon(String),
 }

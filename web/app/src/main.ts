@@ -10,6 +10,7 @@ import {
   persistCredentials,
 } from "./api.ts";
 import { cloneScene, DeckEditorView, scenesEqual } from "./editor.ts";
+import { IconService } from "./iconPicker.ts";
 import { createDefaultSceneDocument, tickPreviewClocks } from "./scenePreview.ts";
 import {
   createBuiltinMetaWidgetTemplates,
@@ -273,9 +274,13 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 class HubConsoleApp {
   private readonly state: AppState;
   private readonly api: HubApiClient;
+  private readonly iconService: IconService;
   private pollTimer: number | null = null;
   private clockTimer: number | null = null;
   private refreshInFlight = false;
+  private authDrawerOpen = false;
+  private readonly authFormEl: HTMLFormElement;
+  private readonly authToggleBtn: HTMLButtonElement;
 
   // Persistent DOM mounts (keeps form inputs focused across polls & updates)
   private readonly connBadge: HTMLSpanElement;
@@ -369,10 +374,12 @@ class HubConsoleApp {
     };
 
     this.api = new HubApiClient(this.state.baseUrl, this.state.token);
+    this.iconService = new IconService(this.api);
+    this.authDrawerOpen = !this.state.token;
 
     const shell = el("div", "app-shell");
 
-    // --- 1. Auth Connection Bar ---
+    // --- 1. Compact Unified Header Bar (Brand + Workspace Tabs + Hub Status + Collapsible Auth) ---
     const authBar = el("header", "auth-bar");
     const authTop = el("div", "auth-bar-top");
 
@@ -380,11 +387,26 @@ class HubConsoleApp {
     const mark = el("div", "brand-mark", "CYD");
     mark.setAttribute("aria-hidden", "true");
     const brandText = el("div");
-    brandText.append(
-      el("h1", undefined, "cyd-deck Editor & Hub Console"),
-      el("p", undefined, "Live Scene Editor · Asset Transcoder · Multi-Computer Deck Telemetry")
-    );
+    brandText.appendChild(el("h1", undefined, "cyd-deck Studio"));
     brand.append(mark, brandText);
+
+    // Inline Workspace Switcher Tabs
+    const navTabs = el("nav", "app-nav-tabs");
+    navTabs.setAttribute("aria-label", "Primary Workspace Views");
+    this.navDeckBtn = el("button", "app-nav-tab active");
+    this.navDeckBtn.type = "button";
+    this.navDeckDirtyDot = el("span", "nav-dirty-dot hidden");
+    this.navDeckDirtyDot.title = "Unsaved Deck Editor changes";
+    this.navDeckBtn.append(el("span", undefined, "Deck Editor"), this.navDeckDirtyDot);
+    this.navDeckBtn.addEventListener("click", () => this.switchPage("deck_editor"));
+
+    this.navStudioBtn = el("button", "app-nav-tab");
+    this.navStudioBtn.type = "button";
+    this.navStudioDirtyDot = el("span", "nav-dirty-dot hidden");
+    this.navStudioDirtyDot.title = "Unsaved Meta-Widget Studio changes";
+    this.navStudioBtn.append(el("span", undefined, "Meta-Widget Studio"), this.navStudioDirtyDot);
+    this.navStudioBtn.addEventListener("click", () => this.switchPage("meta_studio"));
+    navTabs.append(this.navDeckBtn, this.navStudioBtn);
 
     const statusCluster = el("div", "status-cluster");
     this.lastSyncEl = el("span", "tag", "Not synced");
@@ -393,11 +415,20 @@ class HubConsoleApp {
     dot.setAttribute("aria-hidden", "true");
     this.connBadgeText = el("span", undefined, this.state.connectionDetail);
     this.connBadge.append(dot, this.connBadgeText);
-    statusCluster.append(this.lastSyncEl, this.connBadge);
 
-    authTop.append(brand, statusCluster);
+    this.authToggleBtn = el("button", "btn btn-xs btn-ghost", this.authDrawerOpen ? "Hide Auth ▲" : "Hub Auth ▾");
+    this.authToggleBtn.type = "button";
+    this.authToggleBtn.title = "Toggle Hub URL & Bearer token connection bar";
+    this.authToggleBtn.addEventListener("click", () => {
+      this.authDrawerOpen = !this.authDrawerOpen;
+      this.syncAuthDrawer();
+    });
+    statusCluster.append(this.lastSyncEl, this.connBadge, this.authToggleBtn);
+
+    authTop.append(brand, navTabs, statusCluster);
 
     const authForm = el("form", "auth-controls");
+    this.authFormEl = authForm;
     authForm.addEventListener("submit", (evt) => {
       evt.preventDefault();
       this.applyCredentialsAndRefresh();
@@ -429,7 +460,7 @@ class HubConsoleApp {
     this.tokenInput.autocomplete = "off";
     this.tokenInput.spellcheck = false;
 
-    const toggleVisBtn = el("button", "btn btn-ghost", "Show");
+    const toggleVisBtn = el("button", "btn btn-ghost btn-sm", "Show");
     toggleVisBtn.type = "button";
     toggleVisBtn.addEventListener("click", () => {
       const hidden = this.tokenInput.type === "password";
@@ -437,7 +468,7 @@ class HubConsoleApp {
       toggleVisBtn.textContent = hidden ? "Hide" : "Show";
     });
 
-    const clearTokenBtn = el("button", "btn btn-ghost", "Clear");
+    const clearTokenBtn = el("button", "btn btn-ghost btn-sm", "Clear");
     clearTokenBtn.type = "button";
     clearTokenBtn.title = "Clear Bearer token from session storage";
     clearTokenBtn.addEventListener("click", () => {
@@ -445,6 +476,9 @@ class HubConsoleApp {
       this.state.token = "";
       clearStoredToken(this.state.baseUrl);
       this.api.setCredentials(this.state.baseUrl, "");
+      this.iconService.reset();
+      this.authDrawerOpen = true;
+      this.syncAuthDrawer();
       this.state.connectionState = "idle";
       this.state.connectionDetail = "Auth Required";
       this.state.health = null;
@@ -480,7 +514,7 @@ class HubConsoleApp {
 
     // Connect / Refresh / Auto-poll controls
     const authActions = el("div", "auth-actions");
-    const connectBtn = el("button", "btn btn-primary", "Connect / Refresh");
+    const connectBtn = el("button", "btn btn-primary btn-sm", "Connect / Refresh");
     connectBtn.type = "submit";
 
     const autoLabel = el("label", "toggle-inline");
@@ -491,44 +525,12 @@ class HubConsoleApp {
       this.state.autoPoll = autoCheck.checked;
       this.syncPollTimer();
     });
-    autoLabel.append(autoCheck, document.createTextNode("Auto-poll 5s"));
+    autoLabel.append(autoCheck, document.createTextNode("Poll 5s"));
 
     authActions.append(connectBtn, autoLabel);
     authForm.append(urlField, tokenField, authActions);
     authBar.append(authTop, authForm);
-
-    // --- 1b. Top Navigation Bar (Deck Editor <-> Meta-Widget Studio) ---
-    const topNav = el("nav", "app-top-nav");
-    topNav.setAttribute("aria-label", "Primary Workspace Views");
-
-    const navTabs = el("div", "app-nav-tabs");
-    this.navDeckBtn = el("button", "app-nav-tab active");
-    this.navDeckBtn.type = "button";
-    this.navDeckDirtyDot = el("span", "nav-dirty-dot hidden");
-    this.navDeckDirtyDot.title = "Unsaved Deck Editor changes";
-    this.navDeckBtn.append(
-      el("span", undefined, "Deck Editor"),
-      this.navDeckDirtyDot
-    );
-    this.navDeckBtn.addEventListener("click", () => this.switchPage("deck_editor"));
-
-    this.navStudioBtn = el("button", "app-nav-tab");
-    this.navStudioBtn.type = "button";
-    this.navStudioDirtyDot = el("span", "nav-dirty-dot hidden");
-    this.navStudioDirtyDot.title = "Unsaved Meta-Widget Studio changes";
-    this.navStudioBtn.append(
-      el("span", undefined, "Meta-Widget Studio"),
-      this.navStudioDirtyDot
-    );
-    this.navStudioBtn.addEventListener("click", () => this.switchPage("meta_studio"));
-
-    navTabs.append(this.navDeckBtn, this.navStudioBtn);
-    const navMeta = el(
-      "span",
-      "mono-label app-nav-meta",
-      "Composite Flexbox Builder · Lua 5.4 Codegen · Unsaved edits preserved across views"
-    );
-    topNav.append(navTabs, navMeta);
+    this.syncAuthDrawer();
 
     // --- 2. Notice Banner Mount ---
     this.noticeMount = el("div");
@@ -541,20 +543,9 @@ class HubConsoleApp {
     this.metricsMount.setAttribute("aria-label", "Hub Overview Metrics");
 
     // --- 4. Interactive Deck Layout Editor Panel ---
-    const scenePanel = el("section", "panel");
-    const sceneHead = el("div", "panel-head");
-    const sceneHeadText = el("div");
-    sceneHeadText.append(
-      el("h2", undefined, "Interactive Deck Layout Editor"),
-      el(
-        "p",
-        "panel-sub",
-        "Edit tabs, grid widgets, colors, LVGL icons, and Hub-side action bindings — then Push to Deck via PUT /api/v1/scene."
-      )
-    );
-    sceneHead.appendChild(sceneHeadText);
+    const scenePanel = el("section", "panel deck-editor-panel");
     this.sceneMount = el("div");
-    scenePanel.append(sceneHead, this.sceneMount);
+    scenePanel.appendChild(this.sceneMount);
 
     // --- 5. Two-Column Operations Grid: Devices + Toast (left) | Targets + Hub WSS Pairing (right) ---
     const dashGrid = el("div", "dashboard-grid");
@@ -794,22 +785,11 @@ class HubConsoleApp {
     // --- 6. Dedicated Meta-Widget Studio Page Container ---
     this.studioPageEl = el("div", "page-view view-hidden");
     const studioPanel = el("section", "panel studio-page-panel");
-    const studioHead = el("div", "panel-head");
-    const studioHeadText = el("div");
-    studioHeadText.append(
-      el("h2", undefined, "Meta-Widget Studio"),
-      el(
-        "p",
-        "panel-sub",
-        "Design reusable composite flexbox cards with drag-and-drop primitives, live LVGL-scaled preview, action bindings, and live Lua 5.4 codegen."
-      )
-    );
-    studioHead.appendChild(studioHeadText);
     this.studioMount = el("div");
-    studioPanel.append(studioHead, this.studioMount);
+    studioPanel.appendChild(this.studioMount);
     this.studioPageEl.appendChild(studioPanel);
 
-    shell.append(authBar, topNav, this.noticeMount, this.deckPageEl, this.studioPageEl);
+    shell.append(authBar, this.noticeMount, this.deckPageEl, this.studioPageEl);
     root.replaceChildren(shell);
 
     // Mount Interactive Editor View
@@ -852,6 +832,12 @@ class HubConsoleApp {
     }
   }
 
+  private syncAuthDrawer(): void {
+    this.authFormEl.classList.toggle("auth-controls-collapsed", !this.authDrawerOpen);
+    this.authToggleBtn.textContent = this.authDrawerOpen ? "Hide Auth ▲" : "Hub Auth ▾";
+    this.authToggleBtn.setAttribute("aria-expanded", this.authDrawerOpen ? "true" : "false");
+  }
+
   private switchPage(page: AppPage): void {
     this.state.activePage = page;
     this.syncNavTabs();
@@ -879,6 +865,7 @@ class HubConsoleApp {
       connected: this.state.connectionState === "connected",
       saveBusy: this.state.studioSaveBusy,
       deleteBusyId: this.state.studioDeleteBusyId,
+      iconService: this.iconService,
     };
   }
 
@@ -1000,6 +987,7 @@ class HubConsoleApp {
       editorError: this.state.editorError,
       resyncDeviceId: this.state.resyncDeviceId,
       resyncBusy,
+      iconService: this.iconService,
       onDraftMutated: () => {
         this.renderMetrics();
         this.syncNavTabs();
@@ -1084,6 +1072,7 @@ class HubConsoleApp {
         this.provisionWssUrlInput.value = "";
         this.lastPairingRenderKey = "";
         this.lastSuggestedUrlsKey = "";
+        this.iconService.reset();
       }
       this.api.setCredentials(normalizedUrl, token);
       persistCredentials({ baseUrl: normalizedUrl, token });
@@ -1144,6 +1133,10 @@ class HubConsoleApp {
 
       if (!wasConnected) {
         needsEditorFullRender = true;
+        this.authDrawerOpen = false;
+        this.syncAuthDrawer();
+        this.iconService.clearFailedIcons();
+        void this.iconService.ensureCatalog();
       }
 
       const firstConnected = devicesResp.devices.find((d) => d.connected);
@@ -1223,6 +1216,10 @@ class HubConsoleApp {
       };
       if (wasConnected) {
         needsEditorFullRender = true;
+      }
+      if (err instanceof HubApiError && err.status === 401) {
+        this.authDrawerOpen = true;
+        this.syncAuthDrawer();
       }
     } finally {
       this.refreshInFlight = false;

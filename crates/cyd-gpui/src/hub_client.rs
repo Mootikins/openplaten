@@ -79,6 +79,12 @@ pub const MAX_NODE_GAP_PX: u16 = 64;
 /// Maximum container padding in pixels (`wire_node` key 10).
 pub const MAX_NODE_PAD_PX: u16 = 64;
 
+/// Maximum SVG payload size accepted from `GET /api/v1/icons/{name}.svg` (128 KiB).
+const MAX_ICON_SVG_BYTES: u64 = 128 * 1024;
+
+/// Maximum Lucide icon identifier length in ASCII bytes.
+pub const MAX_ICON_NAME_LEN: usize = 64;
+
 /// Maximum API response body size read from loopback Hub (4 MiB).
 const MAX_RESPONSE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -104,6 +110,10 @@ pub enum HubClientError {
     /// Invalid meta-widget template identifier path segment.
     #[error("invalid meta-widget template id: {0}")]
     InvalidTemplateId(&'static str),
+
+    /// Invalid Lucide icon name path segment.
+    #[error("invalid icon name: {0}")]
+    InvalidIconName(&'static str),
 
     /// Invalid Wi-Fi & WSS provisioning request payload.
     #[error("invalid provision request: {0}")]
@@ -549,6 +559,155 @@ impl CompositeNodeKind {
     }
 }
 
+/// Normalize a Lucide icon name by trimming whitespace and stripping any `"lucide:"` prefix.
+#[must_use]
+pub fn normalize_icon_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("lucide:")
+        .or_else(|| trimmed.strip_prefix("LUCIDE:"))
+        .unwrap_or(trimmed);
+    stripped.trim().to_ascii_lowercase()
+}
+
+/// Validate a Lucide icon name path segment (`1..=64` ASCII `[a-z0-9-]`, preventing path traversal).
+pub fn validate_icon_name(raw: &str) -> Result<String, HubClientError> {
+    let normalized = normalize_icon_name(raw);
+    if normalized.is_empty() || normalized.len() > MAX_ICON_NAME_LEN {
+        return Err(HubClientError::InvalidIconName(
+            "icon name length must be 1..=64 bytes",
+        ));
+    }
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(HubClientError::InvalidIconName(
+            "icon name must contain only lowercase ASCII letters, digits, or `-`",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Declarative Lucide icon specification shared by [`WidgetDef`] and [`CompositeNode`].
+///
+/// Deserializes BOTH string shorthand (`"play"`, `"lucide:play"`) AND structured objects
+/// (`{ "name": "play", "color_rgb": ..., "size_px": ..., "stroke_width_x10": ... }`),
+/// while always serializing cleanly as an object with optional fields omitted when `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IconSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width_x10: Option<u8>,
+}
+
+impl IconSpec {
+    /// Construct a minimal [`IconSpec`] for the given Lucide icon name.
+    #[must_use]
+    pub fn named(name: impl AsRef<str>) -> Self {
+        Self {
+            name: normalize_icon_name(name.as_ref()),
+            color_rgb: None,
+            size_px: None,
+            stroke_width_x10: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IconSpecWire {
+    Shorthand(String),
+    Object {
+        name: String,
+        #[serde(default)]
+        color_rgb: Option<u32>,
+        #[serde(default)]
+        size_px: Option<u16>,
+        #[serde(default)]
+        stroke_width_x10: Option<u8>,
+    },
+}
+
+impl<'de> Deserialize<'de> for IconSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match IconSpecWire::deserialize(deserializer)? {
+            IconSpecWire::Shorthand(raw) => {
+                let name = normalize_icon_name(&raw);
+                if name.is_empty() {
+                    return Err(serde::de::Error::custom("icon name cannot be empty"));
+                }
+                Ok(Self {
+                    name,
+                    color_rgb: None,
+                    size_px: None,
+                    stroke_width_x10: None,
+                })
+            }
+            IconSpecWire::Object {
+                name,
+                color_rgb,
+                size_px,
+                stroke_width_x10,
+            } => {
+                let normalized = normalize_icon_name(&name);
+                if normalized.is_empty() {
+                    return Err(serde::de::Error::custom("icon name cannot be empty"));
+                }
+                Ok(Self {
+                    name: normalized,
+                    color_rgb: color_rgb.map(|c| c & MAX_RGB_COLOR),
+                    size_px,
+                    stroke_width_x10,
+                })
+            }
+        }
+    }
+}
+
+/// Single icon entry returned by `GET /api/v1/icons`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconCatalogItem {
+    pub name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// Response returned by `GET /api/v1/icons`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconCatalogResponse {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<IconCatalogItem>,
+}
+
+/// Request body for `POST /api/v1/icons/render`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconRenderRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width_x10: Option<u8>,
+}
+
 /// Flat pre-order composite node matching `crates/cyd-hub/src/scene.rs` verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositeNode {
@@ -585,6 +744,16 @@ pub struct CompositeNode {
     pub max_value: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fg_rgb: Option<u32>,
 }
 
 impl CompositeNode {
@@ -609,6 +778,11 @@ impl CompositeNode {
             min_value: None,
             max_value: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
         }
     }
 }
@@ -728,6 +902,16 @@ pub struct WidgetDef {
     pub long_press_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fg_rgb: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<CompositeNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1194,12 +1378,44 @@ fn format_node_opts_lua(node: &CompositeNode) -> String {
     if let Some(ref hash) = node.img_hash16 {
         fields.push(format!("img_hash16 = {}", lua_quote(hash)));
     }
+    if let Some(ref ic) = node.icon {
+        fields.push(format!("icon = {}", format_icon_spec_lua(ic)));
+    }
+    if let Some(ref aic) = node.active_icon {
+        fields.push(format!("active_icon = {}", format_icon_spec_lua(aic)));
+    }
+    if let Some(ref albl) = node.active_label {
+        fields.push(format!("active_label = {}", lua_quote(albl)));
+    }
+    if let Some(abg) = node.active_bg_rgb {
+        fields.push(format!("active_bg_rgb = 0x{abg:06X}"));
+    }
+    if let Some(afg) = node.active_fg_rgb {
+        fields.push(format!("active_fg_rgb = 0x{afg:06X}"));
+    }
 
     if fields.is_empty() {
         "{}".to_owned()
     } else {
         format!("{{ {} }}", fields.join(", "))
     }
+}
+
+fn format_icon_spec_lua(spec: &IconSpec) -> String {
+    if spec.color_rgb.is_none() && spec.size_px.is_none() && spec.stroke_width_x10.is_none() {
+        return lua_quote(&spec.name);
+    }
+    let mut parts = vec![format!("name = {}", lua_quote(&spec.name))];
+    if let Some(c) = spec.color_rgb {
+        parts.push(format!("color_rgb = 0x{c:06X}"));
+    }
+    if let Some(sz) = spec.size_px {
+        parts.push(format!("size_px = {sz}"));
+    }
+    if let Some(sw) = spec.stroke_width_x10 {
+        parts.push(format!("stroke_width_x10 = {sw}"));
+    }
+    format!("{{ {} }}", parts.join(", "))
 }
 
 fn push_indent(out: &mut String, level: usize) {
@@ -1433,6 +1649,91 @@ impl HubClient {
         self.delete_json(&path)
     }
 
+    /// `GET /api/v1/icons?q=&category=&limit=&offset=`
+    pub fn list_icons(
+        &self,
+        q: Option<&str>,
+        category: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<IconCatalogResponse, HubClientError> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(q_val) = q
+            && !q_val.is_empty()
+        {
+            params.push(format!("q={}", percent_encode_query(q_val)));
+        }
+        if let Some(cat_val) = category
+            && !cat_val.is_empty()
+        {
+            params.push(format!("category={}", percent_encode_query(cat_val)));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={lim}"));
+        }
+        if let Some(off) = offset {
+            params.push(format!("offset={off}"));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/icons".to_owned()
+        } else {
+            format!("/api/v1/icons?{}", params.join("&"))
+        };
+        self.get_json(&path)
+    }
+
+    /// `GET /api/v1/icons/{name}.svg` — fetches raw SVG bytes authenticated with the Bearer token.
+    pub fn fetch_icon_svg(&self, name: &str) -> Result<Vec<u8>, HubClientError> {
+        let valid_name = validate_icon_name(name)?;
+        let path = format!("/api/v1/icons/{valid_name}.svg");
+        let auth = self.token.authorization_header();
+        let mut response = self
+            .agent
+            .get(&self.endpoint(&path))
+            .header("Authorization", auth.as_str())
+            .header("Accept", "image/svg+xml, */*")
+            .call()
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_ICON_SVG_BYTES)
+            .read_to_vec()
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        if (200..300).contains(&status) {
+            return Ok(bytes);
+        }
+        let (code, message) = if let Ok(api_err) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
+            (api_err.error, api_err.message)
+        } else {
+            (
+                "http_error".to_owned(),
+                sanitize_fallback_error_body(&bytes, status),
+            )
+        };
+        if status == 401 || status == 403 {
+            return Err(HubClientError::AuthError { status, message });
+        }
+        Err(HubClientError::ApiError {
+            status,
+            code,
+            message,
+        })
+    }
+
+    /// `POST /api/v1/icons/render`
+    #[allow(dead_code)]
+    pub fn render_icon(
+        &self,
+        req: &IconRenderRequest,
+    ) -> Result<serde_json::Value, HubClientError> {
+        let _ = validate_icon_name(&req.name)?;
+        self.post_json("/api/v1/icons/render", req)
+    }
+
     fn endpoint(&self, path: &str) -> String {
         format!("{}{}", self.base_url.as_str(), path)
     }
@@ -1532,6 +1833,19 @@ fn parse_json_response<T: for<'de> Deserialize<'de>>(
         code,
         message,
     })
+}
+
+/// Percent-encode a query parameter value strictly (RFC 3986 unreserved bytes pass through).
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Sanitize an unstructured non-JSON HTTP error body by stripping control characters and
@@ -2639,6 +2953,174 @@ mod tests {
             client.provision_net("../bad", &req),
             Err(HubClientError::InvalidDeviceId(_))
         ));
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn icon_spec_deserializes_string_shorthand_and_object_and_serializes_object() {
+        let plain: IconSpec = serde_json::from_str(r#""play""#).expect("shorthand play");
+        assert_eq!(plain.name, "play");
+        assert_eq!(plain.color_rgb, None);
+        assert_eq!(plain.size_px, None);
+        assert_eq!(plain.stroke_width_x10, None);
+
+        let prefixed: IconSpec =
+            serde_json::from_str(r#""lucide:volume-2""#).expect("shorthand lucide:volume-2");
+        assert_eq!(prefixed.name, "volume-2");
+
+        let obj_json = r#"{
+            "name": "lucide:Pause",
+            "color_rgb": 3718648,
+            "size_px": 28,
+            "stroke_width_x10": 25
+        }"#;
+        let obj: IconSpec = serde_json::from_str(obj_json).expect("object icon spec");
+        assert_eq!(obj.name, "pause");
+        assert_eq!(obj.color_rgb, Some(0x0038_BDF8));
+        assert_eq!(obj.size_px, Some(28));
+        assert_eq!(obj.stroke_width_x10, Some(25));
+
+        // Serializes as object omitting None fields
+        let ser_plain = serde_json::to_value(&plain).expect("serialize plain");
+        assert_eq!(ser_plain, serde_json::json!({ "name": "play" }));
+
+        let ser_obj = serde_json::to_value(&obj).expect("serialize obj");
+        assert_eq!(
+            ser_obj,
+            serde_json::json!({
+                "name": "pause",
+                "color_rgb": 3_718_648,
+                "size_px": 28,
+                "stroke_width_x10": 25
+            })
+        );
+
+        // Empty icon names rejected
+        assert!(serde_json::from_str::<IconSpec>(r#""""#).is_err());
+        assert!(serde_json::from_str::<IconSpec>(r#""lucide:""#).is_err());
+        assert!(serde_json::from_str::<IconSpec>(r#"{"name": "   "}"#).is_err());
+
+        // Path traversal rejected by validate_icon_name
+        assert!(validate_icon_name("play").is_ok());
+        assert!(validate_icon_name("lucide:volume-x").is_ok());
+        assert!(validate_icon_name("../secret").is_err());
+        assert!(validate_icon_name("a/b").is_err());
+        assert!(validate_icon_name("bad name").is_err());
+    }
+
+    #[test]
+    fn widget_def_and_composite_node_roundtrip_state_icons_and_styles() {
+        let widget_json = r#"{
+            "id": "btn_mute",
+            "kind": "button",
+            "label": "Mute",
+            "row": 0,
+            "col": 1,
+            "row_span": 1,
+            "col_span": 1,
+            "icon": "lucide:volume-2",
+            "active_icon": { "name": "volume-x", "color_rgb": 15680580, "size_px": 32, "stroke_width_x10": 25 },
+            "active_label": "Muted",
+            "active_bg_rgb": 10033947,
+            "active_fg_rgb": 16317180
+        }"#;
+        let w: WidgetDef = serde_json::from_str(widget_json).expect("widget with state styles");
+        assert_eq!(w.icon.as_ref().map(|i| i.name.as_str()), Some("volume-2"));
+        assert_eq!(
+            w.active_icon.as_ref().map(|i| i.name.as_str()),
+            Some("volume-x")
+        );
+        assert_eq!(w.active_label.as_deref(), Some("Muted"));
+        assert_eq!(w.active_bg_rgb, Some(0x0099_1B1B));
+        assert_eq!(w.active_fg_rgb, Some(0x00F8_FAFC));
+
+        let reser = serde_json::to_string(&w).expect("serialize widget");
+        let reparsed: WidgetDef = serde_json::from_str(&reser).expect("reparse widget");
+        assert_eq!(w, reparsed);
+
+        let node_json = r#"{
+            "kind": "button",
+            "parent_idx": 0,
+            "id": "btn_rec",
+            "text": "Rec",
+            "icon": "circle",
+            "active_icon": { "name": "square", "size_px": 24 },
+            "active_label": "Stop",
+            "active_bg_rgb": 15680580,
+            "active_fg_rgb": 16317180
+        }"#;
+        let n: CompositeNode = serde_json::from_str(node_json).expect("node with state styles");
+        assert_eq!(n.icon.as_ref().map(|i| i.name.as_str()), Some("circle"));
+        assert_eq!(
+            n.active_icon.as_ref().map(|i| i.name.as_str()),
+            Some("square")
+        );
+        assert_eq!(n.active_label.as_deref(), Some("Stop"));
+        assert_eq!(n.active_bg_rgb, Some(0x00EF_4444));
+        assert_eq!(n.active_fg_rgb, Some(0x00F8_FAFC));
+    }
+
+    #[test]
+    fn icons_list_and_svg_fetch_send_bearer_auth_and_validate_names() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. GET /api/v1/icons?q=vol&category=audio&limit=50&offset=0
+            let (mut stream, _) = listener.accept().expect("accept list_icons");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with(
+                    "GET /api/v1/icons?q=vol&category=audio&limit=50&offset=0 HTTP/1.1"
+                ),
+                "unexpected request: {req}"
+            );
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer icon-tok"),
+                "missing auth header"
+            );
+            let body = r#"{"version":"0.460.0","total":1,"categories":["audio"],"items":[{"name":"volume-2","tags":["sound","speaker"],"categories":["audio"]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write list resp");
+            let _ = stream.flush();
+
+            // 2. GET /api/v1/icons/volume-2.svg
+            let (mut stream, _) = listener.accept().expect("accept fetch_icon_svg");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("GET /api/v1/icons/volume-2.svg HTTP/1.1"),
+                "unexpected svg request: {req}"
+            );
+            let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/></svg>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                svg.len(),
+                svg
+            );
+            stream.write_all(resp.as_bytes()).expect("write svg resp");
+            let _ = stream.flush();
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("icon-tok".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let catalog = client
+            .list_icons(Some("vol"), Some("audio"), Some(50), Some(0))
+            .expect("list_icons");
+        assert_eq!(catalog.total, 1);
+        assert_eq!(catalog.items[0].name, "volume-2");
+
+        let svg_bytes = client.fetch_icon_svg("lucide:volume-2").expect("fetch svg");
+        assert!(svg_bytes.starts_with(b"<svg"));
+
+        assert!(client.fetch_icon_svg("../bad").is_err());
 
         server.join().expect("server thread");
     }

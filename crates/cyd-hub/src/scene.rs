@@ -9,6 +9,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use cyd_agent::{AgentCommand, HotkeyMode, KeyCode, MediaCmd, Modifier, PhysicalKey, VolumeTarget};
+use cyd_assets::{
+    IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10,
+    lucide_exists,
+};
 use cyd_protocol::{
     MAX_LABEL_LEN, MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, Payload, SceneBegin, SceneChunk, SceneCommit,
 };
@@ -101,6 +105,14 @@ pub enum SceneError {
     /// CBOR decoding error.
     #[error("scene CBOR decode error: {0}")]
     Decode(String),
+
+    /// Widget or composite node referenced an unknown Lucide icon name.
+    #[error("unknown Lucide icon `{0}`")]
+    UnknownIcon(String),
+
+    /// Failed to render or cache a Lucide icon asset.
+    #[error("icon render error: {0}")]
+    IconRender(String),
 }
 
 /// Visual widget catalog supported in v1 (`protocol/schema.cddl`).
@@ -205,6 +217,21 @@ pub struct CompositeNode {
     /// Optional 16-byte LVGL asset cache key as 32 lowercase hex characters (`Image` / `Button`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    /// Optional Lucide icon specification resolved to an LVGL asset by the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconSpec>,
+    /// Optional Lucide icon displayed when this node's runtime state is `active = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_icon: Option<IconSpec>,
+    /// Optional label text displayed when this node's runtime state is `active = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
+    /// Optional 24-bit RGB background color applied when `active = true` (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bg_rgb: Option<u32>,
+    /// Optional 24-bit RGB foreground color applied when `active = true` (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fg_rgb: Option<u32>,
 }
 
 /// Declarative widget definition stored in [`SceneDocument`].
@@ -248,6 +275,21 @@ pub struct WidgetDef {
     /// Optional 16-byte LVGL asset cache key as 32 lowercase hex characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    /// Optional Lucide icon specification resolved to an LVGL asset by the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconSpec>,
+    /// Optional Lucide icon displayed when this widget's runtime state is `active = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_icon: Option<IconSpec>,
+    /// Optional label text displayed when this widget's runtime state is `active = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
+    /// Optional 24-bit RGB background color applied when `active = true` (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bg_rgb: Option<u32>,
+    /// Optional 24-bit RGB foreground color applied when `active = true` (`<= 0x00FFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fg_rgb: Option<u32>,
     /// Flat pre-order composite flex child nodes (`WidgetKind::Composite` only; `1..=24` nodes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<CompositeNode>,
@@ -906,8 +948,66 @@ pub(crate) fn validate_composite_nodes<'a>(
                 "composite node img_hash16 must be 32 valid hex characters",
             ));
         }
+        if let Some(ref icon) = n.icon {
+            validate_icon_spec(icon)?;
+        }
+        validate_active_state_fields(
+            n.active_icon.as_ref(),
+            n.active_label.as_deref(),
+            n.active_bg_rgb,
+            n.active_fg_rgb,
+        )?;
     }
 
+    Ok(())
+}
+
+fn validate_icon_spec(spec: &IconSpec) -> Result<(), SceneError> {
+    if !lucide_exists(&spec.name) {
+        return Err(SceneError::UnknownIcon(spec.name.clone()));
+    }
+    if spec.color_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation("icon color_rgb exceeds 0x00FFFFFF"));
+    }
+    if spec
+        .size_px
+        .is_some_and(|sz| !(MIN_ICON_SIZE_PX..=MAX_ICON_SIZE_PX).contains(&sz))
+    {
+        return Err(SceneError::Validation("icon size_px must be in 16..=96"));
+    }
+    if spec
+        .stroke_width_x10
+        .is_some_and(|sw| !(MIN_STROKE_WIDTH_X10..=MAX_STROKE_WIDTH_X10).contains(&sw))
+    {
+        return Err(SceneError::Validation(
+            "icon stroke_width_x10 must be in 10..=30",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_active_state_fields(
+    active_icon: Option<&IconSpec>,
+    active_label: Option<&str>,
+    active_background: Option<u32>,
+    active_foreground: Option<u32>,
+) -> Result<(), SceneError> {
+    if let Some(icon) = active_icon {
+        validate_icon_spec(icon)?;
+    }
+    if let Some(lbl) = active_label
+        && (lbl.len() > MAX_LABEL_LEN || lbl.chars().any(char::is_control))
+    {
+        return Err(SceneError::Validation(
+            "active_label exceeds MAX_LABEL_LEN or contains control characters",
+        ));
+    }
+    if active_background.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation("active_bg_rgb exceeds 0x00FFFFFF"));
+    }
+    if active_foreground.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation("active_fg_rgb exceeds 0x00FFFFFF"));
+    }
     Ok(())
 }
 
@@ -963,6 +1063,15 @@ fn validate_widget<'a>(
             "widget img_hash16 must be 32 valid hex characters",
         ));
     }
+    if let Some(ref icon) = w.icon {
+        validate_icon_spec(icon)?;
+    }
+    validate_active_state_fields(
+        w.active_icon.as_ref(),
+        w.active_label.as_deref(),
+        w.active_bg_rgb,
+        w.active_fg_rgb,
+    )?;
     if let Some(ref tid) = w.template_id
         && (tid.is_empty() || tid.len() > MAX_WIDGET_ID_LEN || tid.contains('\0'))
     {
@@ -1080,7 +1189,19 @@ pub fn build_scene_transfer(doc: &SceneDocument) -> Result<([u8; 32], Vec<Payloa
     Ok((sha256, payloads))
 }
 
+#[cfg(test)]
 fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDef {
+    make_button_icon(id, label, row, col, bg_rgb, None)
+}
+
+fn make_button_icon(
+    id: &str,
+    label: &str,
+    row: u8,
+    col: u8,
+    bg_rgb: u32,
+    icon: Option<&str>,
+) -> WidgetDef {
     WidgetDef {
         id: id.to_owned(),
         kind: WidgetKind::Button,
@@ -1097,6 +1218,11 @@ fn make_button(id: &str, label: &str, row: u8, col: u8, bg_rgb: u32) -> WidgetDe
         value: None,
         long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
         img_hash16: None,
+        icon: icon.map(IconSpec::new),
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
         nodes: Vec::new(),
         template_id: None,
     }
@@ -1109,6 +1235,7 @@ fn make_button_span(
     pos: (u8, u8),
     span: (u8, u8),
     bg_rgb: u32,
+    icon: Option<&str>,
 ) -> WidgetDef {
     WidgetDef {
         id: id.to_owned(),
@@ -1126,6 +1253,11 @@ fn make_button_span(
         value: None,
         long_press_ms: Some(DEFAULT_LONG_PRESS_MS),
         img_hash16: None,
+        icon: icon.map(IconSpec::new),
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
         nodes: Vec::new(),
         template_id: None,
     }
@@ -1166,16 +1298,38 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (0, 4),
             (1, 1),
             0x0005_9669,
+            Some("timer"),
         ),
         // (col=5, row=0) 1x2 Master Volume Strip composite meta-widget
         crate::meta_widgets::instantiate_template(&vol_tpl, "widget_volume_strip", 0, 5),
         // (col=2..=4, row=1) Quick Actions Row
-        make_button("btn_copy", "Copy", 1, 2, 0x0033_4155),
-        make_button("btn_paste", "Paste", 1, 3, 0x0033_4155),
-        make_button("btn_cycle_pc", "Switch PC", 1, 4, 0x007C_3AED),
+        make_button_icon("btn_copy", "Copy", 1, 2, 0x0033_4155, Some("copy")),
+        make_button_icon("btn_paste", "Paste", 1, 3, 0x0033_4155, Some("clipboard")),
+        make_button_icon(
+            "btn_cycle_pc",
+            "Switch PC",
+            1,
+            4,
+            0x007C_3AED,
+            Some("monitor"),
+        ),
         // (col=5, row=2..=3) Right-edge navigation & safety keys
-        make_button("btn_tab_utils", "Utilities ->", 2, 5, 0x004F_46E5),
-        make_button("btn_release_keys", "Panic Rel", 3, 5, 0x0099_1B1B),
+        make_button_icon(
+            "btn_tab_utils",
+            "Utilities ->",
+            2,
+            5,
+            0x004F_46E5,
+            Some("layers"),
+        ),
+        make_button_icon(
+            "btn_release_keys",
+            "Panic Rel",
+            3,
+            5,
+            0x0099_1B1B,
+            Some("shield-exclamation-point"),
+        ),
     ];
 
     let utilities_widgets = vec![
@@ -1186,11 +1340,38 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (0, 0),
             (1, 2),
             0x004F_46E5,
+            Some("arrow-left"),
         ),
-        make_button("btn_util_mute", "Mute", 0, 2, 0x00B4_5309),
-        make_button("btn_util_vol_25", "Vol 25%", 0, 3, 0x001E_293B),
-        make_button("btn_util_vol_75", "Vol 75%", 0, 4, 0x001E_293B),
-        make_button("btn_util_vol_100", "Vol 100%", 0, 5, 0x001E_293B),
+        WidgetDef {
+            icon: Some(IconSpec::with_style("volume-2", 0x00E2_E8F0, 28)),
+            active_icon: Some(IconSpec::with_style("volume-x", 0x00F8_FAFC, 28)),
+            active_bg_rgb: Some(0x0099_1B1B),
+            ..make_button_icon("btn_util_mute", "Mute", 0, 2, 0x00B4_5309, None)
+        },
+        make_button_icon(
+            "btn_util_vol_25",
+            "Vol 25%",
+            0,
+            3,
+            0x001E_293B,
+            Some("volume-1"),
+        ),
+        make_button_icon(
+            "btn_util_vol_75",
+            "Vol 75%",
+            0,
+            4,
+            0x001E_293B,
+            Some("volume-2"),
+        ),
+        make_button_icon(
+            "btn_util_vol_100",
+            "Vol 100%",
+            0,
+            5,
+            0x001E_293B,
+            Some("volume-2"),
+        ),
         make_button_span(
             "btn_util_cycle",
             "Switch PC",
@@ -1198,6 +1379,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (1, 0),
             (1, 2),
             0x007C_3AED,
+            Some("monitor"),
         ),
         make_button_span(
             "btn_hold_ptt",
@@ -1206,6 +1388,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (1, 2),
             (1, 2),
             0x0005_9669,
+            Some("mic"),
         ),
         make_button_span(
             "btn_util_release",
@@ -1214,6 +1397,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (1, 4),
             (1, 2),
             0x0099_1B1B,
+            Some("shield-exclamation-point"),
         ),
         make_button_span(
             "btn_util_stop",
@@ -1222,6 +1406,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (2, 0),
             (1, 2),
             0x007F_1D1D,
+            Some("square"),
         ),
         make_button_span(
             "btn_util_stats",
@@ -1230,6 +1415,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             (2, 2),
             (1, 2),
             0x000F_766E,
+            Some("activity"),
         ),
     ];
 
@@ -1689,6 +1875,11 @@ mod tests {
             min_value: None,
             max_value: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
         }
     }
 
@@ -1770,6 +1961,11 @@ mod tests {
                 value: None,
                 long_press_ms: None,
                 img_hash16: None,
+                icon: None,
+                active_icon: None,
+                active_label: None,
+                active_bg_rgb: None,
+                active_fg_rgb: None,
                 nodes: n20,
                 template_id: None,
             });

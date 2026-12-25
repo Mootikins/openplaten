@@ -90,7 +90,7 @@ enum class LinkKind : uint8_t {
 cyd::hal::IoExpander g_io_expander{};
 cyd::hal::DisplayRgb g_display{};
 cyd::hal::TouchGt911 g_touch{};
-cyd::hal::PowerStateOnlySource g_power_source{};
+cyd::hal::CompositeBatterySource g_power_source{};
 cyd::DevicePowerDisplayController g_power_ctrl{};
 cyd::SerialModeMux g_serial_mux{};
 cyd::CreditWindow g_credits{16u, 8u};
@@ -567,6 +567,9 @@ void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
 }
 
 void sync_ui_power_state(const cyd::PowerTelemetry& pwr) noexcept {
+    if (pwr.external_power.has_value()) {
+        g_power_ctrl.set_external_power(pwr.external_power);
+    }
     if (g_ui != nullptr) {
         g_ui->notify_power_state(
             pwr.usb_bus_active,
@@ -1883,6 +1886,11 @@ extern "C" void app_main(void) {
     // 4. CH422G single-owner shadow expander (forces SD_CS=1, LCD_BL=0)
     const bool ioexp_ok = (g_io_expander.init(i2c_bus) == ESP_OK);
     g_ioexp_ready.store(ioexp_ok, std::memory_order_relaxed);
+
+    // 4B. Auto-detect optional external battery sensor once at boot:
+    //     safe I2C fuel gauges (0x55 BQ27441, 0x0B LC709203F — never 0x20..0x3F!),
+    //     or opt-in CONFIG_CYD_BAT_ADC_GPIO divider, else honest PowerStateOnlySource.
+    g_power_source.init(i2c_bus);
 
     // 5. Phase 0A whitelisted I2C probe (disabled by default for ~1.5s fast boot;
     //    enable -DCYD_PHASE0A_I2C_PROBE=1 for initial board bring-up scans)

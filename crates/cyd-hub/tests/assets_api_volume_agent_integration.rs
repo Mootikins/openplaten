@@ -200,21 +200,63 @@ impl MockDeck {
         };
         assert!(ack.authenticated);
 
-        let mut bulk_frames = 0u32;
+        let mut scene_bulk_frames = 0u32;
         let committed_rev = loop {
             let env = self.recv_envelope().await;
-            if env.msg_type().lane() == Lane::Bulk {
-                bulk_frames += 1;
-            }
-            if let Payload::SceneCommit(commit) = env.payload {
-                break commit.rev;
+            let seq = env.seq;
+            match env.payload {
+                Payload::AssetPutStart(start) => {
+                    self.send_payload_with_ack(
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: start.hash16,
+                            next_offset: start.total_len,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                    self.send_payload(Payload::CreditGrant(CreditGrant {
+                        lane: Lane::Bulk,
+                        credits: 1,
+                    }))
+                    .await;
+                }
+                Payload::AssetPutCommit(commit) => {
+                    self.send_payload_with_ack(
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: commit.hash16,
+                            next_offset: 0,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                    self.send_payload(Payload::CreditGrant(CreditGrant {
+                        lane: Lane::Bulk,
+                        credits: 1,
+                    }))
+                    .await;
+                }
+                Payload::SceneCommit(commit) => {
+                    scene_bulk_frames += 1;
+                    break commit.rev;
+                }
+                _ => {
+                    if env.msg_type().lane() == Lane::Bulk {
+                        scene_bulk_frames += 1;
+                    }
+                }
             }
         };
-        self.send_payload(Payload::CreditGrant(CreditGrant {
-            lane: Lane::Bulk,
-            credits: bulk_frames,
-        }))
-        .await;
+        if scene_bulk_frames > 0 {
+            self.send_payload(Payload::CreditGrant(CreditGrant {
+                lane: Lane::Bulk,
+                credits: scene_bulk_frames,
+            }))
+            .await;
+        }
         if send_scene_applied {
             self.send_payload(Payload::SceneApplied(SceneApplied {
                 rev: committed_rev,
@@ -346,8 +388,11 @@ async fn test_1_asset_upload_paced_bulk_sync_control_preemption_and_known_assets
     .await;
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list_val: serde_json::Value = response_json(list_resp).await;
-    assert_eq!(list_val["assets"].as_array().expect("array").len(), 1);
-    assert_eq!(list_val["assets"][0]["hash16"], meta.hash16_hex);
+    let listed = list_val["assets"].as_array().expect("array");
+    assert!(
+        listed.iter().any(|a| a["hash16"] == meta.hash16_hex),
+        "uploaded asset must appear in GET /api/v1/assets"
+    );
 
     // Verify the transcoded `.lvgl` asset persisted under `<data_dir>/assets/<hash16>.lvgl`
     // and survives a simulated Hub restart (`HubState::with_store` preloads it).
@@ -374,8 +419,13 @@ async fn test_1_asset_upload_paced_bulk_sync_control_preemption_and_known_assets
     .await;
     assert_eq!(restarted_assets_resp.status(), StatusCode::OK);
     let restarted_list: serde_json::Value = response_json(restarted_assets_resp).await;
-    assert_eq!(restarted_list["assets"].as_array().expect("array").len(), 1);
-    assert_eq!(restarted_list["assets"][0]["hash16"], meta.hash16_hex);
+    let restarted_assets = restarted_list["assets"].as_array().expect("array");
+    assert!(
+        restarted_assets
+            .iter()
+            .any(|a| a["hash16"] == meta.hash16_hex),
+        "persisted uploaded asset must reload into HubAssetStore after restart"
+    );
 
     // 2. Edit scene via PUT /api/v1/scene attaching `img_hash16` to btn_play_pause
     let mut edited = (*state.scene_snapshot()).clone();
@@ -634,9 +684,46 @@ async fn test_1_asset_upload_paced_bulk_sync_control_preemption_and_known_assets
         }),
     )
     .await;
-    match deck.recv_envelope().await.payload {
-        Payload::SceneBegin(b) => assert_eq!(b.rev, 3),
-        other => panic!("expected SceneBegin(3) after re-probe commit, got {other:?}"),
+    // Fast-path ACK any remaining re-probed icon assets until SceneBegin(3) arrives!
+    loop {
+        let env = deck.recv_envelope().await;
+        let seq = env.seq;
+        match env.payload {
+            Payload::AssetPutStart(s) => {
+                deck.send_payload_with_ack(
+                    Some(seq),
+                    Payload::AssetAck(AssetAck {
+                        hash16: s.hash16,
+                        next_offset: s.total_len,
+                        ok: true,
+                        err: None,
+                    }),
+                )
+                .await;
+                deck.send_payload(Payload::CreditGrant(CreditGrant {
+                    lane: Lane::Bulk,
+                    credits: 2,
+                }))
+                .await;
+            }
+            Payload::AssetPutCommit(c) => {
+                deck.send_payload_with_ack(
+                    Some(seq),
+                    Payload::AssetAck(AssetAck {
+                        hash16: c.hash16,
+                        next_offset: 0,
+                        ok: true,
+                        err: None,
+                    }),
+                )
+                .await;
+            }
+            Payload::SceneBegin(b) => {
+                assert_eq!(b.rev, 3);
+                break;
+            }
+            other => panic!("expected SceneBegin(3) after re-probe commits, got {other:?}"),
+        }
     }
 
     cancel.cancel();
@@ -1115,6 +1202,11 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
             value: None,
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         })
@@ -1725,6 +1817,8 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             album: "Hurry Up, We're Dreaming".to_owned(),
             is_playing: true,
             thumbnail_bytes: Some(png_thumb),
+            position_ms: None,
+            duration_ms: None,
         }));
 
     let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
@@ -1784,18 +1878,38 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
                     }
                 }
                 Payload::AssetPutStart(start) => {
-                    assert_eq!(start.width, 96);
-                    assert_eq!(start.height, 96);
-                    assert_eq!(start.fmt, cyd_protocol::AssetFormat::Rgb565);
-                    assert_eq!(start.target, cyd_protocol::AssetTarget::Psram);
-                    saw_asset_put_start = true;
-                    // Acknowledge as already cached so Bulk lane stays clear.
-                    deck.send_payload(Payload::AssetAck(AssetAck {
-                        hash16: start.hash16,
-                        next_offset: start.total_len,
-                        ok: true,
-                        err: None,
+                    if start.width == 96 && start.height == 96 {
+                        assert_eq!(start.fmt, cyd_protocol::AssetFormat::Rgb565);
+                        assert_eq!(start.target, cyd_protocol::AssetTarget::Psram);
+                        saw_asset_put_start = true;
+                    }
+                    // Acknowledge as already cached so Bulk lane stays clear (handles both album art and pause icon).
+                    deck.send_payload_with_ack(
+                        Some(env.seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: start.hash16,
+                            next_offset: start.total_len,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                    deck.send_payload(Payload::CreditGrant(CreditGrant {
+                        lane: Lane::Bulk,
+                        credits: 2,
                     }))
+                    .await;
+                }
+                Payload::AssetPutCommit(commit) => {
+                    deck.send_payload_with_ack(
+                        Some(env.seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: commit.hash16,
+                            next_offset: 0,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
                     .await;
                 }
                 _ => {}
@@ -1827,7 +1941,13 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
     assert_eq!(cached.width, 96);
     assert_eq!(cached.height, 96);
 
-    // 2. Switching to a track WITHOUT thumbnail clears stale album art via [0u8; 16]!
+    // 2. Switching to a track WITHOUT thumbnail restores the fallback `eighth-notes` icon on `media_art`!
+    let expected_fallback_art = state
+        .resolve_icon_sync("eighth-notes", 0x0064_748B, 40, 20)
+        .expect("resolve fallback music icon");
+    let expected_play_icon = state
+        .resolve_icon_sync("play", 0x00F8_FAFC, 26, 20)
+        .expect("resolve play icon");
     deck.send_payload(Payload::CreditGrant(CreditGrant {
         lane: Lane::Control,
         credits: 32,
@@ -1842,9 +1962,11 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             album: String::new(),
             is_playing: true,
             thumbnail_bytes: None,
+            position_ms: None,
+            duration_ms: None,
         }));
 
-    let mut saw_no_art_clear = false;
+    let mut saw_no_art_fallback = false;
     let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < clear_deadline {
         if let Ok(Some(Ok(raw))) =
@@ -1855,22 +1977,22 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
                 && p.deltas.iter().any(|d| {
                     d.widget_id == "media_title" && d.label.as_deref() == Some("Podcast Episode 42")
                 })
-                && p.deltas
-                    .iter()
-                    .any(|d| d.widget_id == "media_art" && d.img_hash16 == Some([0u8; 16]))
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_art" && d.img_hash16 == Some(expected_fallback_art)
+                })
             {
-                saw_no_art_clear = true;
+                saw_no_art_fallback = true;
                 break;
             }
         }
     }
     assert!(
-        saw_no_art_clear,
-        "expected media_art to clear stale album art via [0u8; 16] on artless track"
+        saw_no_art_fallback,
+        "expected media_art to restore fallback Lucide music icon on artless track"
     );
 
     // 3. When playback stops (NowPlaying -> None), composite media_player resets back to
-    //    Nothing Playing and emits [0u8; 16] clear sentinel!
+    //    Nothing Playing, restores fallback music icon on media_art, and swaps btn_play_pause to `play`!
     deck.send_payload(Payload::CreditGrant(CreditGrant {
         lane: Lane::Control,
         credits: 32,
@@ -1889,9 +2011,14 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
                 && p.deltas.iter().any(|d| {
                     d.widget_id == "media_title" && d.label.as_deref() == Some("Nothing Playing")
                 })
-                && p.deltas
-                    .iter()
-                    .any(|d| d.widget_id == "media_art" && d.img_hash16 == Some([0u8; 16]))
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_art" && d.img_hash16 == Some(expected_fallback_art)
+                })
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "btn_play_pause"
+                        && d.active == Some(false)
+                        && d.img_hash16 == Some(expected_play_icon)
+                })
                 && p.deltas.iter().any(|d| {
                     d.widget_id == "media_prog" && d.value == Some(0) && d.active == Some(false)
                 })
@@ -1903,7 +2030,7 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
     }
     assert!(
         saw_reset,
-        "expected composite media_player reset + [0u8; 16] clear when SMTC reports None"
+        "expected composite media_player reset + fallback music & play icon patches when SMTC reports None"
     );
 
     cancel.cancel();
@@ -1945,6 +2072,8 @@ async fn test_7_remote_wss_agent_transfers_large_base64_now_playing_thumbnail_wi
         album: "Hi-Res Album".to_owned(),
         is_playing: true,
         thumbnail_bytes: Some(large_thumb.clone()),
+        position_ms: None,
+        duration_ms: None,
     }));
     let executor = AgentExecutor::new(backend, policy);
 
@@ -2253,4 +2382,564 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
         owned.shutdown().await;
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_9_lucide_icon_api_scene_resolution_and_lua_dynamic_icon_swap() {
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets, None);
+    let router = build_router_with_port(Arc::clone(&state), Some(4170));
+
+    // 1. Startup automatically resolved default scene icons into img_hash16 + HubAssetStore
+    let initial_scene = state.scene_snapshot();
+    let copy_btn = initial_scene.tabs[0]
+        .widgets
+        .iter()
+        .find(|w| w.id == "btn_copy")
+        .expect("btn_copy present");
+    assert_eq!(
+        copy_btn.icon.as_ref().map(|i| i.name.as_str()),
+        Some("copy")
+    );
+    let copy_hash_hex = copy_btn
+        .img_hash16
+        .as_deref()
+        .expect("startup must resolve btn_copy icon into img_hash16");
+    let copy_hash = cyd_hub::parse_hash16_hex(copy_hash_hex).expect("valid hex");
+    assert!(state.assets().get_by_hash16(&copy_hash).is_some());
+
+    // 2. GET /api/v1/icons requires auth, supports q/category/limit/offset
+    let unauth = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/icons?q=play",
+        None,
+        None,
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let search_resp = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/icons?q=play&category=media&limit=10&offset=0",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_body: cyd_hub::IconSearchResult = response_json(search_resp).await;
+    assert_eq!(search_body.version, "1.96.0");
+    assert!(search_body.total >= 1);
+    assert_eq!(search_body.items[0].name, "play");
+
+    // 3. GET /api/v1/icons/play.svg?color=38BDF8&stroke_width=1.8 returns SVG with strict headers
+    let svg_resp = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/icons/play.svg?color=38BDF8&stroke_width=1.8",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(svg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=86400, immutable")
+    );
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let svg_bytes = axum::body::to_bytes(svg_resp.into_body(), 64 * 1024)
+        .await
+        .expect("svg bytes");
+    let svg_text = std::str::from_utf8(&svg_bytes).expect("utf8");
+    assert!(svg_text.contains("color=\"#38bdf8\""));
+    assert!(svg_text.contains("stroke=\"#38bdf8\""));
+    assert!(svg_text.contains("stroke-width=\"1.8\""));
+
+    // Invalid icon name -> 400, unknown valid-syntax icon -> 404
+    let bad_svg = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/icons/Bad_Name!.svg",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(bad_svg.status(), StatusCode::BAD_REQUEST);
+
+    let missing_svg = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/icons/no-such-lucide-icon.svg",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(missing_svg.status(), StatusCode::NOT_FOUND);
+
+    // 4. POST /api/v1/icons/render transcodes, caches in HubAssetStore, and returns metadata
+    let render_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/icons/render",
+        Some(
+            serde_json::json!({
+                "name": "lucide:play",
+                "color_rgb": 0x0038_BDF8,
+                "size_px": 28,
+                "stroke_width_x10": 20
+            })
+            .to_string(),
+        ),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(render_resp.status(), StatusCode::OK);
+    let rendered: serde_json::Value = response_json(render_resp).await;
+    assert_eq!(rendered["width"], 28);
+    assert_eq!(rendered["height"], 28);
+    assert_eq!(rendered["format"], "rgb565a8");
+    assert_eq!(rendered["icon"]["name"], "play");
+    let rendered_hash =
+        cyd_hub::parse_hash16_hex(rendered["hash16_hex"].as_str().expect("hex")).expect("hash16");
+    assert!(state.assets().get_by_hash16(&rendered_hash).is_some());
+
+    // 5. PUT /api/v1/scene rejects unknown icon, out-of-range color_rgb/size_px/stroke_width_x10 with 400
+    let bad_icon_specs = [
+        cyd_hub::IconSpec::new("totally-fake-icon"),
+        cyd_hub::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: Some(0x0100_0000),
+            size_px: None,
+            stroke_width_x10: None,
+        },
+        cyd_hub::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: None,
+            size_px: Some(8),
+            stroke_width_x10: None,
+        },
+        cyd_hub::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: None,
+            size_px: Some(128),
+            stroke_width_x10: None,
+        },
+        cyd_hub::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: None,
+            size_px: None,
+            stroke_width_x10: Some(5),
+        },
+        cyd_hub::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: None,
+            size_px: None,
+            stroke_width_x10: Some(40),
+        },
+    ];
+    for bad_spec in bad_icon_specs {
+        let mut bad_icon_scene = (*state.scene_snapshot()).clone();
+        bad_icon_scene.tabs[0].widgets[2].icon = Some(bad_spec);
+        let bad_scene_resp = api_request(
+            &router,
+            Method::PUT,
+            "/api/v1/scene",
+            Some(serde_json::to_string(&bad_icon_scene).expect("json")),
+            Some(TEST_API_TOKEN),
+            "127.0.0.1:4170",
+            Some("application/json"),
+        )
+        .await;
+        assert_eq!(bad_scene_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 6. PUT /api/v1/scene resolves icon shorthand and preserves custom img_hash16 when icon is None
+    let mut good_scene = (*state.scene_snapshot()).clone();
+    good_scene.tabs[0].widgets[2].icon =
+        Some(cyd_hub::IconSpec::with_style("pause", 0x0022_C55E, 32));
+    good_scene.tabs[0].widgets[2].img_hash16 = None;
+    let custom_hash = "deadbeefdeadbeefdeadbeefdeadbeef".to_owned();
+    good_scene.tabs[0].widgets[4].icon = None;
+    good_scene.tabs[0].widgets[4].img_hash16 = Some(custom_hash.clone());
+    let put_ok = api_request(
+        &router,
+        Method::PUT,
+        "/api/v1/scene",
+        Some(serde_json::to_string(&good_scene).expect("json")),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(put_ok.status(), StatusCode::OK);
+    let updated: SceneDocument = response_json(put_ok).await;
+    let expected_pause = hex::encode(
+        state
+            .resolve_icon_sync("pause", 0x0022_C55E, 32, 20)
+            .expect("pause hash"),
+    );
+    assert_eq!(
+        updated.tabs[0].widgets[2].img_hash16.as_deref(),
+        Some(expected_pause.as_str())
+    );
+    assert_eq!(
+        updated.tabs[0].widgets[4].img_hash16.as_deref(),
+        Some(custom_hash.as_str())
+    );
+
+    // 7. Lua script ctx:ui():patch with `icon` resolves & pushes WidgetPatch with img_hash16 to deck!
+    let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0x99u8; 32]).await;
+
+    let bridge = Arc::new(cyd_hub::HubLuaBridge::new(Arc::clone(&state)));
+    let sup = cyd_lua::LuaSupervisor::spawn(cyd_lua::LuaRuntimeConfig::default(), bridge)
+        .expect("spawn lua");
+    sup.load_or_reload_script(
+        "icon_swapper",
+        r#"
+        deck:on("do_swap", function(ctx)
+            local ok, err = ctx:ui():patch("btn_focus_pomo", {
+                icon = { name = "lucide:activity", color = 0x38BDF8, size = 32, stroke_width = 2.0 }
+            })
+            if not ok then return nil, err end
+            return true
+        end)
+        "#,
+    )
+    .await
+    .expect("load lua");
+
+    let expected_activity = state
+        .resolve_icon_sync("activity", 0x0038_BDF8, 32, 20)
+        .expect("activity hash");
+    let out = sup
+        .invoke_widget_event(
+            "icon_swapper",
+            "do_swap",
+            cyd_lua::InteractionMeta::new(TEST_DEVICE_ID, "local", updated.revision),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke");
+    assert!(out.is_ok(), "lua icon swap failed: {:?}", out.error);
+
+    let mut saw_icon_patch = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && p.deltas
+                .iter()
+                .any(|d| d.widget_id == "btn_focus_pomo" && d.img_hash16 == Some(expected_activity))
+        {
+            saw_icon_patch = true;
+            break;
+        }
+    }
+    assert!(
+        saw_icon_patch,
+        "expected Lua ctx:ui():patch icon swap to emit WidgetPatch with resolved img_hash16"
+    );
+
+    sup.shutdown().await;
+    cancel.cancel();
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_10_smtc_live_timeline_progress_and_declarative_active_state_styles() {
+    let targets = Arc::new(TargetRegistry::new());
+    let local = make_mock_target("local");
+    targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets, None);
+
+    // 1. Add declarative active_icon + active_label + active_bg_rgb + active_fg_rgb onto btn_focus_pomo
+    let mut custom_scene = (*state.scene_snapshot()).clone();
+    let pomo = custom_scene.tabs[0]
+        .widgets
+        .iter_mut()
+        .find(|w| w.id == "btn_focus_pomo")
+        .expect("btn_focus_pomo");
+    pomo.active_icon = Some(cyd_hub::IconSpec::with_style("pause", 0x00FF_FFFF, 36));
+    pomo.active_label = Some("Focusing...".to_owned());
+    pomo.active_bg_rgb = Some(0x00DC_2626);
+    pomo.active_fg_rgb = Some(0x00FF_FFFF);
+    state
+        .update_scene_and_broadcast(custom_scene)
+        .await
+        .expect("update scene with declarative active styles");
+
+    // Pre-warming must have cached `active_icon` without overwriting default `img_hash16`!
+    let expected_pomo_default = state
+        .resolve_icon_sync("timer", 0x00F8_FAFC, 36, 20)
+        .expect("timer default hash");
+    let expected_pomo_active = state
+        .resolve_icon_sync("pause", 0x00FF_FFFF, 36, 20)
+        .expect("pause active hash");
+    assert_ne!(expected_pomo_default, expected_pomo_active);
+    let snap = state.scene_snapshot();
+    let pomo_snap = snap.tabs[0]
+        .widgets
+        .iter()
+        .find(|w| w.id == "btn_focus_pomo")
+        .expect("btn_focus_pomo");
+    assert_eq!(
+        pomo_snap.img_hash16.as_deref(),
+        Some(hex::encode(expected_pomo_default).as_str()),
+        "active_icon pre-warming must NOT overwrite default img_hash16"
+    );
+
+    let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0xAAu8; 32]).await;
+    let expected_rev = snap.revision;
+    wait_until(Duration::from_secs(1), || {
+        state
+            .active_applied_sessions()
+            .iter()
+            .any(|(_, rev)| *rev == Some(expected_rev))
+    })
+    .await;
+
+    // 2. Broadcast `active: true` -> resolves active_icon, active_label, active_bg_rgb, active_fg_rgb!
+    let mut delta_on = cyd_protocol::WidgetDelta {
+        widget_id: "btn_focus_pomo".to_owned(),
+        label: None,
+        sublabel: None,
+        bg_rgb: None,
+        fg_rgb: None,
+        value: None,
+        sparkline_push: None,
+        img_hash16: None,
+        active: Some(true),
+        visible: None,
+        enabled: None,
+    };
+    state.broadcast_widget_patch(std::slice::from_ref(&delta_on));
+
+    let mut saw_active_on = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && let Some(d) = p.deltas.iter().find(|d| d.widget_id == "btn_focus_pomo")
+        {
+            assert_eq!(d.active, Some(true));
+            assert_eq!(d.img_hash16, Some(expected_pomo_active));
+            assert_eq!(d.label.as_deref(), Some("Focusing..."));
+            assert_eq!(d.bg_rgb, Some(0x00DC_2626));
+            assert_eq!(d.fg_rgb, Some(0x00FF_FFFF));
+            saw_active_on = true;
+            break;
+        }
+    }
+    assert!(saw_active_on, "expected declarative active=true patch");
+
+    // 3. Broadcast `active: false` -> restores default icon, label, bg_rgb, fg_rgb!
+    delta_on.active = Some(false);
+    state.broadcast_widget_patch(&[delta_on]);
+
+    let mut saw_active_off = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && let Some(d) = p.deltas.iter().find(|d| d.widget_id == "btn_focus_pomo")
+        {
+            assert_eq!(d.active, Some(false));
+            assert_eq!(d.img_hash16, Some(expected_pomo_default));
+            assert_eq!(d.label.as_deref(), Some("Focus 25m"));
+            assert_eq!(d.bg_rgb, Some(0x0005_9669));
+            assert_eq!(d.fg_rgb, Some(0x00F8_FAFC));
+            saw_active_off = true;
+            break;
+        }
+    }
+    assert!(
+        saw_active_off,
+        "expected declarative active=false restore patch"
+    );
+
+    // 4. Built-in composite `btn_mute` flips declaratively via active=true/false (volume-x + #991B1B)!
+    let expected_mute_active = state
+        .resolve_icon_sync("volume-x", 0x00F8_FAFC, 22, 20)
+        .expect("volume-x hash");
+    let expected_mute_default = state
+        .resolve_icon_sync("volume-2", 0x00E2_E8F0, 22, 20)
+        .expect("volume-2 hash");
+    let mut mute_d = cyd_protocol::WidgetDelta {
+        widget_id: "btn_mute".to_owned(),
+        label: None,
+        sublabel: None,
+        bg_rgb: None,
+        fg_rgb: None,
+        value: None,
+        sparkline_push: None,
+        img_hash16: None,
+        active: Some(true),
+        visible: None,
+        enabled: None,
+    };
+    state.apply_declarative_active_styles(&state.scene_snapshot(), &mut mute_d);
+    assert_eq!(mute_d.img_hash16, Some(expected_mute_active));
+    assert_eq!(mute_d.bg_rgb, Some(0x0099_1B1B));
+
+    let mut unmute_d = cyd_protocol::WidgetDelta {
+        active: Some(false),
+        img_hash16: None,
+        bg_rgb: None,
+        ..mute_d
+    };
+    state.apply_declarative_active_styles(&state.scene_snapshot(), &mut unmute_d);
+    assert_eq!(unmute_d.img_hash16, Some(expected_mute_default));
+    assert_eq!(unmute_d.bg_rgb, Some(0x00B4_5309));
+
+    // 5. Real SMTC timeline position_ms/duration_ms -> media_prog 0..=1000 AND live progress
+    //    updates even when title/artist/is_playing/thumbnail are UNCHANGED!
+    deck.send_payload(Payload::CreditGrant(CreditGrant {
+        lane: Lane::Control,
+        credits: 64,
+    }))
+    .await;
+    local
+        .executor()
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Time".to_owned(),
+            artist: "Hans Zimmer".to_owned(),
+            album: "Inception".to_owned(),
+            is_playing: true,
+            thumbnail_bytes: None,
+            position_ms: Some(50_000),
+            duration_ms: Some(200_000), // 250 permille
+        }));
+
+    let telemetry_task = spawn_telemetry_patch_loop(
+        Arc::clone(&state),
+        Duration::from_millis(60),
+        cancel.clone(),
+    );
+
+    let mut saw_initial_250 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
+        {
+            let env = decode_envelope(&raw).expect("cbor");
+            if let Payload::WidgetPatch(p) = env.payload
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_prog" && d.value == Some(250) && d.active == Some(true)
+                })
+            {
+                saw_initial_250 = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_initial_250,
+        "expected initial media_prog = 250 permille"
+    );
+
+    // Advance ONLY position_ms (title/artist/is_playing/thumbnail completely unchanged!) -> 750 permille
+    local
+        .executor()
+        .backend()
+        .set_now_playing(Some(cyd_agent::NowPlayingInfo {
+            title: "Time".to_owned(),
+            artist: "Hans Zimmer".to_owned(),
+            album: "Inception".to_owned(),
+            is_playing: true,
+            thumbnail_bytes: None,
+            position_ms: Some(150_000),
+            duration_ms: Some(200_000), // 750 permille
+        }));
+
+    let mut saw_updated_750 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(raw))) =
+            tokio::time::timeout(Duration::from_millis(200), deck.framed.next()).await
+        {
+            let env = decode_envelope(&raw).expect("cbor");
+            if let Payload::WidgetPatch(p) = env.payload
+                && p.deltas.iter().any(|d| {
+                    d.widget_id == "media_prog"
+                        && d.value.is_some_and(|v| v >= 750)
+                        && d.active == Some(true)
+                })
+            {
+                // Verify lightweight progress-only update (no redundant media_title resend!)
+                assert!(
+                    !p.deltas.iter().any(|d| d.widget_id == "media_title"),
+                    "unchanged metadata should emit lightweight media_prog-only delta"
+                );
+                saw_updated_750 = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_updated_750,
+        "expected lightweight media_prog update to >= 750 permille when only position_ms changed"
+    );
+
+    cancel.cancel();
+    let _ = telemetry_task.await;
+    let _ = session_task.await;
 }

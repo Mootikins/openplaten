@@ -27,7 +27,7 @@ use cyd_hub::{
     decode_wire_scene_cbor, default_phase1b_scene, run_deck_session, run_deck_session_with_port,
 };
 use cyd_protocol::{
-    ActiveTransport, AuthChallenge, AuthResponse, CreditGrant, DOMAIN_DEVICE_TRANSCRIPT,
+    ActiveTransport, AssetAck, AuthChallenge, AuthResponse, CreditGrant, DOMAIN_DEVICE_TRANSCRIPT,
     DOMAIN_HUB_TRANSCRIPT, DisplayState, Envelope, HandshakeTranscript, Hello, HelloAck,
     InputEvent, InputKind, Lane, MAX_SCENE_CHUNK, MeasurementSource, PROTOCOL_VERSION, Payload,
     PowerTelemetry, ProtoErrorCode, Psk, SceneApplied, Telemetry, UsbCobsCodec,
@@ -203,12 +203,55 @@ impl MockDeckPeer {
         }
     }
 
-    /// Receive the complete `SceneBegin -> SceneChunk* -> SceneCommit` transfer,
+    /// Receive the complete `SceneBegin -> SceneChunk* -> SceneCommit` transfer
+    /// (fast-path acknowledging any preceding icon `AssetPutStart`/`AssetPutCommit` probes),
     /// validate its SHA-256 digest, replenish Bulk credits, and return `(rev, raw_cbor)`.
     async fn recv_full_scene(&mut self) -> (u64, Vec<u8>) {
-        let begin = match self.recv_envelope().await.payload {
-            Payload::SceneBegin(b) => b,
-            other => panic!("expected SceneBegin, got {other:?}"),
+        let begin = loop {
+            let env = self.recv_envelope().await;
+            let seq = env.seq;
+            match env.payload {
+                Payload::AssetPutStart(start) => {
+                    let ack_seq = self.next_seq;
+                    self.next_seq += 1;
+                    let cbor = encode_envelope(&Envelope::new(
+                        ack_seq,
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: start.hash16,
+                            next_offset: start.total_len,
+                            ok: true,
+                            err: None,
+                        }),
+                    ))
+                    .expect("encode");
+                    self.framed.send(Bytes::from(cbor)).await.expect("send");
+                    self.send_payload(Payload::CreditGrant(CreditGrant {
+                        lane: Lane::Bulk,
+                        credits: 2,
+                    }))
+                    .await;
+                }
+                Payload::AssetPutCommit(commit) => {
+                    let ack_seq = self.next_seq;
+                    self.next_seq += 1;
+                    let cbor = encode_envelope(&Envelope::new(
+                        ack_seq,
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: commit.hash16,
+                            next_offset: 0,
+                            ok: true,
+                            err: None,
+                        }),
+                    ))
+                    .expect("encode");
+                    self.framed.send(Bytes::from(cbor)).await.expect("send");
+                }
+                Payload::CreditGrant(_) => {}
+                Payload::SceneBegin(b) => break b,
+                other => panic!("expected SceneBegin, got {other:?}"),
+            }
         };
 
         let mut bulk_frames_received: u32 = 1;

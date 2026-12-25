@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use cyd_agent::{AgentCommand, MediaCmd, VolumeTarget};
+use cyd_assets::IconSpec;
 use cyd_lua::{LuaCompositeNode, LuaNodeKind, LuaWidgetTemplateDef};
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN};
 use serde::{Deserialize, Serialize};
@@ -266,6 +267,11 @@ fn convert_lua_node(n: &LuaCompositeNode) -> CompositeNode {
         min_value: n.min_value,
         max_value: n.max_value,
         img_hash16: n.img_hash16.clone(),
+        icon: n.icon.clone(),
+        active_icon: n.active_icon.clone(),
+        active_label: n.active_label.clone(),
+        active_bg_rgb: n.active_bg_rgb,
+        active_fg_rgb: n.active_fg_rgb,
     }
 }
 
@@ -294,6 +300,11 @@ pub fn instantiate_template(
         value: None,
         long_press_ms: None,
         img_hash16: None,
+        icon: None,
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
         nodes: tpl.nodes.clone(),
         template_id: Some(tpl.id.clone()),
     }
@@ -328,6 +339,11 @@ fn node_base(kind: CompositeNodeKind, parent_idx: Option<i16>) -> CompositeNode 
         min_value: None,
         max_value: None,
         img_hash16: None,
+        icon: None,
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
     }
 }
 
@@ -354,6 +370,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             w_px: Some(96),
             h_px: Some(96),
             bg_rgb: Some(0x001E_293B),
+            icon: Some(IconSpec::with_style("eighth-notes", 0x0064_748B, 40)),
             ..node_base(CompositeNodeKind::Image, Some(1))
         },
         // 3: right metadata Col (title, artist, spacer, progress bar)
@@ -403,31 +420,35 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
         // 9: Previous track button
         CompositeNode {
             id: Some("btn_prev".to_owned()),
-            text: Some("<<".to_owned()),
+            text: Some(String::new()),
             grow: Some(1),
             bg_rgb: Some(0x001E_293B),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(16),
+            icon: Some(IconSpec::with_style("skip-back", 0x00E2_E8F0, 24)),
             ..node_base(CompositeNodeKind::Button, Some(8))
         },
         // 10: Play / Pause button
         CompositeNode {
             id: Some("btn_play_pause".to_owned()),
-            text: Some("Play / Pause".to_owned()),
+            text: Some(String::new()),
             grow: Some(2),
             bg_rgb: Some(0x0025_63EB),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(16),
+            icon: Some(IconSpec::with_style("play", 0x00F8_FAFC, 26)),
+            active_icon: Some(IconSpec::with_style("pause", 0x00F8_FAFC, 26)),
             ..node_base(CompositeNodeKind::Button, Some(8))
         },
         // 11: Next track button
         CompositeNode {
             id: Some("btn_next".to_owned()),
-            text: Some(">>".to_owned()),
+            text: Some(String::new()),
             grow: Some(1),
             bg_rgb: Some(0x001E_293B),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(16),
+            icon: Some(IconSpec::with_style("skip-forward", 0x00E2_E8F0, 24)),
             ..node_base(CompositeNodeKind::Button, Some(8))
         },
     ];
@@ -508,7 +529,14 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             gap_px: Some(4),
             ..node_base(CompositeNodeKind::Row, Some(4))
         },
-        // 6: "CPU" static Label
+        // 6: CPU icon (20px)
+        CompositeNode {
+            w_px: Some(20),
+            h_px: Some(20),
+            icon: Some(IconSpec::with_style("cpu", 0x0038_BDF8, 20)),
+            ..node_base(CompositeNodeKind::Image, Some(5))
+        },
+        // 7: "CPU" static Label
         CompositeNode {
             text: Some("CPU".to_owned()),
             font_size: Some(14),
@@ -516,7 +544,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             grow: Some(1),
             ..node_base(CompositeNodeKind::Label, Some(5))
         },
-        // 7: CPU percentage Label
+        // 8: CPU percentage Label
         CompositeNode {
             id: Some("lbl_cpu".to_owned()),
             text: Some("0%".to_owned()),
@@ -524,7 +552,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             fg_rgb: Some(0x0022_C55E),
             ..node_base(CompositeNodeKind::Label, Some(5))
         },
-        // 8: CPU Bar (0..1000)
+        // 9: CPU Bar (0..1000)
         CompositeNode {
             id: Some("bar_cpu".to_owned()),
             h_px: Some(10),
@@ -535,28 +563,35 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             max_value: Some(1000),
             ..node_base(CompositeNodeKind::Bar, Some(4))
         },
-        // 9: RAM header Row
+        // 10: RAM header Row
         CompositeNode {
             gap_px: Some(4),
             ..node_base(CompositeNodeKind::Row, Some(4))
         },
-        // 10: "RAM" static Label
+        // 11: RAM icon (20px)
+        CompositeNode {
+            w_px: Some(20),
+            h_px: Some(20),
+            icon: Some(IconSpec::with_style("memory-stick", 0x00A8_55F7, 20)),
+            ..node_base(CompositeNodeKind::Image, Some(10))
+        },
+        // 12: "RAM" static Label
         CompositeNode {
             text: Some("RAM".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0094_A3B8),
             grow: Some(1),
-            ..node_base(CompositeNodeKind::Label, Some(9))
+            ..node_base(CompositeNodeKind::Label, Some(10))
         },
-        // 11: RAM percentage Label
+        // 13: RAM percentage Label
         CompositeNode {
             id: Some("lbl_ram".to_owned()),
             text: Some("0%".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x00A8_55F7),
-            ..node_base(CompositeNodeKind::Label, Some(9))
+            ..node_base(CompositeNodeKind::Label, Some(10))
         },
-        // 12: RAM Bar (0..1000)
+        // 14: RAM Bar (0..1000)
         CompositeNode {
             id: Some("bar_ram".to_owned()),
             h_px: Some(10),
@@ -640,31 +675,36 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
         // 6: Volume Down button
         CompositeNode {
             id: Some("btn_vol_down".to_owned()),
-            text: Some("-".to_owned()),
+            text: Some(String::new()),
             grow: Some(1),
             bg_rgb: Some(0x001E_293B),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(20),
+            icon: Some(IconSpec::with_style("minus", 0x00E2_E8F0, 22)),
             ..node_base(CompositeNodeKind::Button, Some(5))
         },
         // 7: Volume Up button
         CompositeNode {
             id: Some("btn_vol_up".to_owned()),
-            text: Some("+".to_owned()),
+            text: Some(String::new()),
             grow: Some(1),
             bg_rgb: Some(0x001E_293B),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(20),
+            icon: Some(IconSpec::with_style("plus", 0x00E2_E8F0, 22)),
             ..node_base(CompositeNodeKind::Button, Some(5))
         },
         // 8: Mute Toggle button
         CompositeNode {
             id: Some("btn_mute".to_owned()),
-            text: Some("MUTE".to_owned()),
+            text: Some(String::new()),
             h_px: Some(34),
             bg_rgb: Some(0x00B4_5309),
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(14),
+            icon: Some(IconSpec::with_style("volume-2", 0x00E2_E8F0, 22)),
+            active_icon: Some(IconSpec::with_style("volume-x", 0x00F8_FAFC, 22)),
+            active_bg_rgb: Some(0x0099_1B1B),
             ..node_base(CompositeNodeKind::Button, Some(0))
         },
     ];
@@ -844,11 +884,44 @@ fn format_node_opts_lua(node: &CompositeNode) -> String {
     if let Some(ref hash) = node.img_hash16 {
         fields.push(format!("img_hash16 = {}", lua_quote(hash)));
     }
+    if let Some(ref icon) = node.icon {
+        fields.push(format_icon_field_lua("icon", icon));
+    }
+    if let Some(ref active_icon) = node.active_icon {
+        fields.push(format_icon_field_lua("active_icon", active_icon));
+    }
+    if let Some(ref active_label) = node.active_label {
+        fields.push(format!("active_label = {}", lua_quote(active_label)));
+    }
+    if let Some(active_bg) = node.active_bg_rgb {
+        fields.push(format!("active_bg_rgb = 0x{active_bg:06X}"));
+    }
+    if let Some(active_fg) = node.active_fg_rgb {
+        fields.push(format!("active_fg_rgb = 0x{active_fg:06X}"));
+    }
 
     if fields.is_empty() {
         "{}".to_owned()
     } else {
         format!("{{ {} }}", fields.join(", "))
+    }
+}
+
+fn format_icon_field_lua(key: &str, icon: &IconSpec) -> String {
+    if icon.color_rgb.is_none() && icon.size_px.is_none() && icon.stroke_width_x10.is_none() {
+        format!("{key} = {}", lua_quote(&icon.name))
+    } else {
+        let mut icon_fields = vec![format!("name = {}", lua_quote(&icon.name))];
+        if let Some(c) = icon.color_rgb {
+            icon_fields.push(format!("color_rgb = 0x{c:06X}"));
+        }
+        if let Some(sz) = icon.size_px {
+            icon_fields.push(format!("size_px = {sz}"));
+        }
+        if let Some(sw) = icon.stroke_width_x10 {
+            icon_fields.push(format!("stroke_width_x10 = {sw}"));
+        }
+        format!("{key} = {{ {} }}", icon_fields.join(", "))
     }
 }
 

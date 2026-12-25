@@ -5,16 +5,18 @@ use std::collections::{BTreeMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Point, ScrollHandle, div, px, relative, rgb, rgba,
+    AnyElement, Context, Div, FontWeight, MouseButton, Point, ScrollHandle, Window, div, px,
+    relative, rgb, rgba,
 };
 use thiserror::Error;
 
 use crate::hub_client::{
-    CompositeNode, CompositeNodeKind, MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB,
+    CompositeNode, CompositeNodeKind, IconSpec, MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB,
     MAX_NODE_GAP_PX, MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX,
     MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_WIDGET_ID_LEN, MetaWidgetSource,
-    MetaWidgetTemplate, SceneDocument, WidgetDef, WidgetKind,
+    MetaWidgetTemplate, SceneDocument, TabDef, WidgetDef, WidgetKind,
 };
+use crate::icons::{HubIconAssetSource, render_lucide_icon};
 
 /// Protected built-in meta-widget template IDs (matching `crates/cyd-hub/src/meta_widgets.rs`).
 pub const BUILTIN_TEMPLATE_IDS: [&str; 3] = ["media_player", "sys_monitor", "volume_strip"];
@@ -22,8 +24,103 @@ pub const BUILTIN_TEMPLATE_IDS: [&str; 3] = ["media_player", "sys_monitor", "vol
 /// Maximum widgets allowed on a single tab (`protocol/schema.cddl`).
 const MAX_WIDGETS_PER_TAB: usize = 24;
 
-/// Cell-span selector presets (`(col_span, row_span)`).
-pub const SPAN_PRESETS: [(u8, u8); 5] = [(1, 1), (1, 2), (2, 1), (2, 2), (3, 2)];
+/// Expanded cell-span selector presets (`(col_span, row_span)`), including `2×3` media cards.
+pub const SPAN_PRESETS: [(u8, u8); 10] = [
+    (1, 1),
+    (1, 2),
+    (1, 3),
+    (2, 1),
+    (2, 2),
+    (2, 3),
+    (3, 1),
+    (3, 2),
+    (3, 3),
+    (4, 2),
+];
+
+/// Floating drag-and-drop preview ghost rendered natively by GPUI during drag gestures.
+pub struct DragGhost {
+    pub badge: String,
+    pub title: String,
+    pub accent_rgb: u32,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgba(0x0e15_22ee))
+            .border_1()
+            .border_color(rgb(self.accent_rgb & MAX_RGB_COLOR))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(0x0a_10_1a))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(self.accent_rgb & MAX_RGB_COLOR))
+                    .child(self.badge.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xee_f2_f7))
+                    .whitespace_nowrap()
+                    .child(self.title.clone()),
+            )
+    }
+}
+
+/// Typed drag payload for dragging a widget tile onto another cell on the Deck Canvas.
+#[derive(Debug, Clone)]
+pub struct DeckWidgetDrag {
+    pub widget_id: String,
+    pub label: String,
+    pub col_span: u8,
+    pub row_span: u8,
+}
+
+/// Typed drag payload for dragging a Meta-Widget template from the sidebar onto a Deck Canvas cell.
+#[derive(Debug, Clone)]
+pub struct TemplateToDeckDrag {
+    pub template_id: String,
+    pub name: String,
+    pub col_span: u8,
+    pub row_span: u8,
+}
+
+/// Typed drag payload for dragging a primitive from the Studio Palette onto the Tree or Canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct PaletteKindDrag {
+    pub kind: CompositeNodeKind,
+}
+
+/// Typed drag payload for reordering/reparenting an existing node inside the Studio Tree or Canvas.
+#[derive(Debug, Clone)]
+pub struct StudioNodeDrag {
+    pub node_idx: usize,
+    pub label: String,
+    pub kind: CompositeNodeKind,
+}
+
+/// Drop insertion semantics for Studio tree & canvas drag-and-drop.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeDropMode {
+    /// Drop inside a container node (`Row`/`Col`) as its last child (falls back to sibling `After` if leaf).
+    Into,
+    /// Insert immediately before `target_idx` under `target_idx`'s parent container.
+    Before,
+    /// Insert immediately after `target_idx` under `target_idx`'s parent container.
+    After,
+}
 
 /// Supported font size presets matching `crates/cyd-hub/src/scene.rs`.
 pub const FONT_SIZE_PRESETS: [u8; 5] = [14, 16, 20, 24, 32];
@@ -217,6 +314,10 @@ pub enum StudioTreeError {
     RootNotContainer,
     #[error("cannot delete the root container node")]
     CannotDeleteRoot,
+    #[error("cannot move or reparent the root container node")]
+    CannotMoveRoot,
+    #[error("cannot drop a container into itself or one of its own descendants")]
+    CycleDetected,
     #[error("selected node index is out of bounds")]
     InvalidNodeIndex,
     #[error("active tab not found in scene")]
@@ -227,6 +328,13 @@ pub enum StudioTreeError {
     TabCompositeNodeLimitExceeded,
     #[error("no open {col_span}×{row_span} grid slot available on active tab")]
     NoOpenGridSlot { col_span: u8, row_span: u8 },
+    #[error("slot ({col},{row}) cannot fit {col_span}×{row_span} without overlap or clipping")]
+    TargetSlotOccupied {
+        col: u8,
+        row: u8,
+        col_span: u8,
+        row_span: u8,
+    },
 }
 
 /// Interactive state for the Meta-Widget Studio view.
@@ -802,6 +910,206 @@ pub fn delete_node_subtree(
     Ok(old_to_new[parent_idx].unwrap_or(0))
 }
 
+/// Returns `true` if `candidate` equals `ancestor` or descends from `ancestor` in `nodes`.
+#[must_use]
+pub fn is_descendant(nodes: &[CompositeNode], ancestor: usize, candidate: usize) -> bool {
+    if ancestor >= nodes.len() || candidate >= nodes.len() {
+        return false;
+    }
+    let mut cur = candidate;
+    let mut steps = 0usize;
+    while steps <= nodes.len() {
+        if cur == ancestor {
+            return true;
+        }
+        let Some(p) = nodes[cur].parent_idx else {
+            return false;
+        };
+        let Ok(pu) = usize::try_from(p) else {
+            return false;
+        };
+        if pu >= cur || pu >= nodes.len() {
+            return false;
+        }
+        cur = pu;
+        steps += 1;
+    }
+    false
+}
+
+/// Maximum relative depth of the subtree rooted at `root_idx` (`0` for a leaf node).
+#[must_use]
+pub fn subtree_max_rel_depth(nodes: &[CompositeNode], root_idx: usize) -> usize {
+    fn max_depth(idx: usize, children: &[Vec<usize>]) -> usize {
+        children[idx]
+            .iter()
+            .map(|&c| 1 + max_depth(c, children))
+            .max()
+            .unwrap_or(0)
+    }
+    if root_idx >= nodes.len() {
+        return 0;
+    }
+    let children = compute_children_map(nodes);
+    max_depth(root_idx, &children)
+}
+
+/// Drag-reorder or drag-reparent node `src_idx` (and its entire subtree) relative to `target_idx`.
+///
+/// Enforces:
+/// - Root (`0`) cannot be dragged.
+/// - Cycle prevention: cannot drop a node onto itself or any of its own descendants.
+/// - Strict depth bound: `dest_parent_depth + 1 + subtree_max_rel_depth(src_idx) <= MAX_COMPOSITE_DEPTH (4)`.
+/// - Canonical pre-order re-indexing of all `parent_idx` references.
+pub fn reparent_or_reorder_node(
+    nodes: &mut Vec<CompositeNode>,
+    src_idx: usize,
+    target_idx: usize,
+    mode: TreeDropMode,
+) -> Result<usize, StudioTreeError> {
+    if src_idx >= nodes.len() || target_idx >= nodes.len() {
+        return Err(StudioTreeError::InvalidNodeIndex);
+    }
+    if src_idx == 0 {
+        return Err(StudioTreeError::CannotMoveRoot);
+    }
+    if is_descendant(nodes, src_idx, target_idx) {
+        return Err(StudioTreeError::CycleDetected);
+    }
+
+    let (dest_parent, insert_pos_hint) = resolve_drop_destination(nodes, target_idx, mode)?;
+    if is_descendant(nodes, src_idx, dest_parent) {
+        return Err(StudioTreeError::CycleDetected);
+    }
+
+    let depths = compute_node_depths(nodes);
+    let sub_depth = subtree_max_rel_depth(nodes, src_idx);
+    if depths[dest_parent] + 1 + sub_depth > MAX_COMPOSITE_DEPTH {
+        return Err(StudioTreeError::MaxDepthExceeded);
+    }
+
+    let old_parent = nodes[src_idx]
+        .parent_idx
+        .and_then(|p| usize::try_from(p).ok())
+        .filter(|&p| p < src_idx)
+        .unwrap_or(0);
+
+    let mut children = compute_children_map(nodes);
+    children[old_parent].retain(|&c| c != src_idx);
+
+    let dest_children = &mut children[dest_parent];
+    match insert_pos_hint {
+        DropPositionHint::Append => dest_children.push(src_idx),
+        DropPositionHint::Before(anchor) => {
+            if let Some(pos) = dest_children.iter().position(|&c| c == anchor) {
+                dest_children.insert(pos, src_idx);
+            } else {
+                dest_children.push(src_idx);
+            }
+        }
+        DropPositionHint::After(anchor) => {
+            if let Some(pos) = dest_children.iter().position(|&c| c == anchor) {
+                dest_children.insert(pos + 1, src_idx);
+            } else {
+                dest_children.push(src_idx);
+            }
+        }
+    }
+
+    let (rebuilt, old_to_new) = rebuild_preorder(nodes, &children);
+    *nodes = rebuilt;
+    Ok(old_to_new[src_idx].unwrap_or(0))
+}
+
+/// Insert a brand-new primitive of `kind` at `target_idx` using `mode` (used when dragging from
+/// the Studio Palette directly onto a Node Tree row or Studio Canvas node).
+pub fn insert_node_at(
+    nodes: &mut Vec<CompositeNode>,
+    target_idx: usize,
+    kind: CompositeNodeKind,
+    mode: TreeDropMode,
+) -> Result<usize, StudioTreeError> {
+    if nodes.len() >= MAX_NODES_PER_COMPOSITE {
+        return Err(StudioTreeError::MaxNodesReached);
+    }
+    if nodes.is_empty() {
+        return insert_node(nodes, 0, kind);
+    }
+    let clamped_target = target_idx.min(nodes.len() - 1);
+    let (dest_parent, insert_pos_hint) = resolve_drop_destination(nodes, clamped_target, mode)?;
+    let depths = compute_node_depths(nodes);
+    if depths[dest_parent] + 1 > MAX_COMPOSITE_DEPTH {
+        return Err(StudioTreeError::MaxDepthExceeded);
+    }
+
+    let new_node = default_node_for_kind(nodes, kind, i16::try_from(dest_parent).ok());
+    let mut children = compute_children_map(nodes);
+    let temp_idx = nodes.len();
+    nodes.push(new_node);
+    children.push(Vec::new());
+
+    let dest_children = &mut children[dest_parent];
+    match insert_pos_hint {
+        DropPositionHint::Append => dest_children.push(temp_idx),
+        DropPositionHint::Before(anchor) => {
+            if let Some(pos) = dest_children.iter().position(|&c| c == anchor) {
+                dest_children.insert(pos, temp_idx);
+            } else {
+                dest_children.push(temp_idx);
+            }
+        }
+        DropPositionHint::After(anchor) => {
+            if let Some(pos) = dest_children.iter().position(|&c| c == anchor) {
+                dest_children.insert(pos + 1, temp_idx);
+            } else {
+                dest_children.push(temp_idx);
+            }
+        }
+    }
+
+    let (rebuilt, old_to_new) = rebuild_preorder(nodes, &children);
+    *nodes = rebuilt;
+    Ok(old_to_new[temp_idx].unwrap_or(nodes.len().saturating_sub(1)))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DropPositionHint {
+    Append,
+    Before(usize),
+    After(usize),
+}
+
+fn resolve_drop_destination(
+    nodes: &[CompositeNode],
+    target_idx: usize,
+    mode: TreeDropMode,
+) -> Result<(usize, DropPositionHint), StudioTreeError> {
+    if target_idx == 0 {
+        if nodes.first().is_some_and(|n| n.kind.is_container()) {
+            return Ok((0, DropPositionHint::Append));
+        }
+        return Err(StudioTreeError::RootNotContainer);
+    }
+
+    let target_parent = nodes[target_idx]
+        .parent_idx
+        .and_then(|p| usize::try_from(p).ok())
+        .filter(|&p| p < target_idx && nodes[p].kind.is_container())
+        .unwrap_or(0);
+
+    match mode {
+        TreeDropMode::Into => {
+            if nodes[target_idx].kind.is_container() {
+                Ok((target_idx, DropPositionHint::Append))
+            } else {
+                Ok((target_parent, DropPositionHint::After(target_idx)))
+            }
+        }
+        TreeDropMode::Before => Ok((target_parent, DropPositionHint::Before(target_idx))),
+        TreeDropMode::After => Ok((target_parent, DropPositionHint::After(target_idx))),
+    }
+}
+
 fn collect_subtree(idx: usize, children: &[Vec<usize>], out: &mut HashSet<usize>) {
     if !out.insert(idx) {
         return;
@@ -884,6 +1192,71 @@ pub fn set_node_h_px(node: &mut CompositeNode, h: Option<u16>) {
     node.h_px = h.map(|v| v.min(MAX_NODE_H_PX));
 }
 
+/// Step `w_px` by `delta` (`0..=1024`; stepping to `0` clears back to `None` / auto).
+pub fn step_node_w_px(node: &mut CompositeNode, delta: i16) {
+    let cur = i32::from(node.w_px.unwrap_or(0));
+    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_W_PX)) as u16;
+    node.w_px = if next == 0 { None } else { Some(next) };
+}
+
+/// Step `h_px` by `delta` (`0..=600`; stepping to `0` clears back to `None` / auto).
+pub fn step_node_h_px(node: &mut CompositeNode, delta: i16) {
+    let cur = i32::from(node.h_px.unwrap_or(0));
+    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_H_PX)) as u16;
+    node.h_px = if next == 0 { None } else { Some(next) };
+}
+
+/// Step `gap_px` by `delta` (`0..=64`).
+pub fn step_node_gap_px(node: &mut CompositeNode, delta: i16) {
+    let cur = i32::from(node.gap_px.unwrap_or(0));
+    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_GAP_PX)) as u16;
+    node.gap_px = Some(next);
+}
+
+/// Step `pad_px` by `delta` (`0..=64`).
+pub fn step_node_pad_px(node: &mut CompositeNode, delta: i16) {
+    let cur = i32::from(node.pad_px.unwrap_or(0));
+    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_PAD_PX)) as u16;
+    node.pad_px = Some(next);
+}
+
+/// Check if a rectangle `(col, row, col_span, row_span)` fits inside `tab` without overlapping
+/// any widget other than `ignore_widget_id`.
+#[must_use]
+pub fn is_grid_rect_open(
+    tab: &TabDef,
+    ignore_widget_id: Option<&str>,
+    col: u8,
+    row: u8,
+    col_span: u8,
+    row_span: u8,
+) -> bool {
+    let cols = usize::from(tab.cols.max(1));
+    let rows = usize::from(tab.rows.max(1));
+    let c0 = usize::from(col);
+    let r0 = usize::from(row);
+    let cs = usize::from(col_span.max(1));
+    let rs = usize::from(row_span.max(1));
+    if c0 + cs > cols || r0 + rs > rows {
+        return false;
+    }
+    let c1 = c0 + cs;
+    let r1 = r0 + rs;
+    for w in &tab.widgets {
+        if ignore_widget_id == Some(w.id.as_str()) {
+            continue;
+        }
+        let wc0 = usize::from(w.col);
+        let wr0 = usize::from(w.row);
+        let wc1 = wc0 + usize::from(w.col_span.max(1));
+        let wr1 = wr0 + usize::from(w.row_span.max(1));
+        if c0 < wc1 && c1 > wc0 && r0 < wr1 && r1 > wr0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Instantiate a [`MetaWidgetTemplate`] onto the active tab of `scene`:
 /// - Finds the first open non-overlapping `(col, row)` cell slot for `(default_col_span, default_row_span)`.
 /// - Enforces tab widget limit (`24`) and tab total composite node limit (`96`).
@@ -894,6 +1267,27 @@ pub fn instantiate_meta_widget_into_scene(
     scene: &mut SceneDocument,
     tab_id: &str,
     tpl: &MetaWidgetTemplate,
+) -> Result<String, StudioTreeError> {
+    instantiate_meta_widget_impl(scene, tab_id, tpl, None)
+}
+
+/// Instantiate a [`MetaWidgetTemplate`] at an explicit `(col, row)` cell on `tab_id` (used when
+/// dragging a Meta-Widget from the sidebar directly onto a Deck Canvas cell).
+pub fn instantiate_meta_widget_at(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    tpl: &MetaWidgetTemplate,
+    col: u8,
+    row: u8,
+) -> Result<String, StudioTreeError> {
+    instantiate_meta_widget_impl(scene, tab_id, tpl, Some((col, row)))
+}
+
+fn instantiate_meta_widget_impl(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    tpl: &MetaWidgetTemplate,
+    explicit_slot: Option<(u8, u8)>,
 ) -> Result<String, StudioTreeError> {
     let tab_pos = scene
         .tabs
@@ -917,8 +1311,32 @@ pub fn instantiate_meta_widget_into_scene(
     let col_span = tpl.default_col_span.clamp(1, cols.max(1));
     let row_span = tpl.default_row_span.clamp(1, rows.max(1));
 
-    let (place_col, place_row) = find_open_grid_slot(&scene.tabs[tab_pos], col_span, row_span)
-        .ok_or(StudioTreeError::NoOpenGridSlot { col_span, row_span })?;
+    let (place_col, place_row) = if let Some((c, r)) = explicit_slot {
+        let clamped_c = c.min(cols.saturating_sub(col_span));
+        let clamped_r = r.min(rows.saturating_sub(row_span));
+        if is_grid_rect_open(&scene.tabs[tab_pos], None, c, r, col_span, row_span) {
+            (c, r)
+        } else if is_grid_rect_open(
+            &scene.tabs[tab_pos],
+            None,
+            clamped_c,
+            clamped_r,
+            col_span,
+            row_span,
+        ) {
+            (clamped_c, clamped_r)
+        } else {
+            return Err(StudioTreeError::TargetSlotOccupied {
+                col: c,
+                row: r,
+                col_span,
+                row_span,
+            });
+        }
+    } else {
+        find_open_grid_slot(&scene.tabs[tab_pos], col_span, row_span)
+            .ok_or(StudioTreeError::NoOpenGridSlot { col_span, row_span })?
+    };
 
     // Collect every existing widget & sub-node ID across the entire scene.
     let mut used_ids: HashSet<String> = HashSet::new();
@@ -972,6 +1390,11 @@ pub fn instantiate_meta_widget_into_scene(
         value: None,
         long_press_ms: None,
         img_hash16: None,
+        icon: None,
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
         nodes: inst_nodes,
         template_id: Some(tpl.id.clone()),
     };
@@ -1075,7 +1498,13 @@ const COMPOSITE_BG_SUBTLE: u32 = 0x0a_10_1a;
 
 /// Render a composite node tree natively in GPUI flexbox (non-interactive, used inside Deck Preview).
 #[must_use]
-pub fn render_composite_tree_readonly(nodes: &[CompositeNode], scale: f32, default_fg: u32) -> Div {
+pub fn render_composite_tree_readonly(
+    nodes: &[CompositeNode],
+    scale: f32,
+    default_fg: u32,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+) -> Div {
     if nodes.is_empty() {
         return div()
             .size_full()
@@ -1092,7 +1521,15 @@ pub fn render_composite_tree_readonly(nodes: &[CompositeNode], scale: f32, defau
         .overflow_hidden()
         .flex()
         .flex_col()
-        .child(render_node_readonly(nodes, &children, 0, scale, default_fg))
+        .child(render_node_readonly(
+            nodes,
+            &children,
+            0,
+            scale,
+            default_fg,
+            preview_active,
+            asset_source,
+        ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1102,47 +1539,62 @@ fn render_node_readonly(
     idx: usize,
     scale: f32,
     default_fg: u32,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
 ) -> Div {
     let node = &nodes[idx];
     let mut el = apply_node_layout_styles(div(), node, idx == 0, scale);
+    let eff_bg = effective_node_bg(node, preview_active);
 
     match node.kind {
         CompositeNodeKind::Row => {
             el = el.flex().flex_row().items_stretch();
-            if let Some(bg) = node.bg_rgb {
+            if let Some(bg) = eff_bg {
                 el = el.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
             }
             for &kid in &children[idx] {
                 el = el.child(render_node_readonly(
-                    nodes, children, kid, scale, default_fg,
+                    nodes,
+                    children,
+                    kid,
+                    scale,
+                    default_fg,
+                    preview_active,
+                    asset_source,
                 ));
             }
         }
         CompositeNodeKind::Col => {
             el = el.flex().flex_col().items_stretch();
-            if let Some(bg) = node.bg_rgb {
+            if let Some(bg) = eff_bg {
                 el = el.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
             }
             for &kid in &children[idx] {
                 el = el.child(render_node_readonly(
-                    nodes, children, kid, scale, default_fg,
+                    nodes,
+                    children,
+                    kid,
+                    scale,
+                    default_fg,
+                    preview_active,
+                    asset_source,
                 ));
             }
         }
         CompositeNodeKind::Button => {
-            el = decorate_button_node(el, node, scale, default_fg);
+            el = decorate_button_node(el, node, scale, default_fg, preview_active, asset_source);
         }
         CompositeNodeKind::Slider => {
-            el = decorate_slider_node(el, node, scale);
+            el = decorate_slider_node(el, node, scale, preview_active);
         }
         CompositeNodeKind::Label => {
-            el = decorate_label_node(el, node, scale, default_fg);
+            el = decorate_label_node(el, node, scale, default_fg, preview_active, asset_source);
         }
         CompositeNodeKind::Image => {
-            el = decorate_image_node(el, node, scale);
+            el = decorate_image_node(el, node, scale, default_fg, preview_active, asset_source);
         }
         CompositeNodeKind::Bar => {
-            el = decorate_bar_node(el, node, scale);
+            el = decorate_bar_node(el, node, scale, preview_active);
         }
         CompositeNodeKind::Spacer => {
             el = el.min_w(px(2.0)).min_h(px(2.0));
@@ -1152,25 +1604,51 @@ fn render_node_readonly(
     el
 }
 
-/// Render a composite node tree natively in GPUI flexbox with click-to-select highlights on EVERY
-/// sub-node (used by the Studio Live Scaled Flexbox Preview).
+/// Callback bundle for Studio Canvas interactive click + drag-and-drop operations.
+pub struct StudioCanvasCallbacks<V: 'static> {
+    pub select: fn(usize, &mut V, &mut Context<V>),
+    pub drop_palette: fn(usize, CompositeNodeKind, &mut V, &mut Context<V>),
+    pub drop_node: fn(usize, usize, &mut V, &mut Context<V>),
+}
+
+impl<V: 'static> Copy for StudioCanvasCallbacks<V> {}
+impl<V: 'static> Clone for StudioCanvasCallbacks<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Render a composite node tree natively in GPUI flexbox with click-to-select highlights AND
+/// drag-and-drop reorder/reparent/palette-insert on EVERY sub-node (used by the Studio Live Preview).
+#[allow(clippy::too_many_arguments)]
 pub fn render_composite_tree_interactive<V: 'static>(
     nodes: &[CompositeNode],
     scale: f32,
     default_fg: u32,
     selected_idx: usize,
-    on_select: fn(usize, &mut V, &mut Context<V>),
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+    callbacks: StudioCanvasCallbacks<V>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     if nodes.is_empty() {
         return div()
+            .id("studio-preview-empty-drop")
             .size_full()
             .flex()
             .items_center()
             .justify_center()
             .text_xs()
             .text_color(rgb(COMPOSITE_TEXT_MUTED))
-            .child("Empty composite — add primitives from Palette")
+            .drag_over::<PaletteKindDrag>(|s, _, _, _| {
+                s.border_2()
+                    .border_color(rgb(COMPOSITE_ACCENT))
+                    .bg(rgba(0x38bd_f820))
+            })
+            .on_drop(cx.listener(move |view, payload: &PaletteKindDrag, _, cx| {
+                (callbacks.drop_palette)(0, payload.kind, view, cx);
+            }))
+            .child("Empty composite — drag or click primitives from Palette")
             .into_any_element();
     }
     let children = compute_children_map(nodes);
@@ -1186,7 +1664,9 @@ pub fn render_composite_tree_interactive<V: 'static>(
             scale,
             default_fg,
             selected_idx,
-            on_select,
+            preview_active,
+            asset_source,
+            callbacks,
             cx,
         ))
         .into_any_element()
@@ -1200,18 +1680,21 @@ fn render_node_interactive<V: 'static>(
     scale: f32,
     default_fg: u32,
     selected_idx: usize,
-    on_select: fn(usize, &mut V, &mut Context<V>),
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+    callbacks: StudioCanvasCallbacks<V>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let node = &nodes[idx];
     let is_selected = idx == selected_idx;
+    let eff_bg = effective_node_bg(node, preview_active);
 
     let mut base = apply_node_layout_styles(div(), node, idx == 0, scale).cursor_pointer();
 
     match node.kind {
         CompositeNodeKind::Row => {
             base = base.flex().flex_row().items_stretch();
-            if let Some(bg) = node.bg_rgb {
+            if let Some(bg) = eff_bg {
                 base = base.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
             }
             if is_selected {
@@ -1229,14 +1712,16 @@ fn render_node_interactive<V: 'static>(
                     scale,
                     default_fg,
                     selected_idx,
-                    on_select,
+                    preview_active,
+                    asset_source,
+                    callbacks,
                     cx,
                 ));
             }
         }
         CompositeNodeKind::Col => {
             base = base.flex().flex_col().items_stretch();
-            if let Some(bg) = node.bg_rgb {
+            if let Some(bg) = eff_bg {
                 base = base.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
             }
             if is_selected {
@@ -1254,19 +1739,22 @@ fn render_node_interactive<V: 'static>(
                     scale,
                     default_fg,
                     selected_idx,
-                    on_select,
+                    preview_active,
+                    asset_source,
+                    callbacks,
                     cx,
                 ));
             }
         }
         CompositeNodeKind::Button => {
-            base = decorate_button_node(base, node, scale, default_fg);
+            base =
+                decorate_button_node(base, node, scale, default_fg, preview_active, asset_source);
             if is_selected {
                 base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
             }
         }
         CompositeNodeKind::Slider => {
-            base = decorate_slider_node(base, node, scale);
+            base = decorate_slider_node(base, node, scale, preview_active);
             if is_selected {
                 base = base
                     .rounded_md()
@@ -1276,7 +1764,7 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Label => {
-            base = decorate_label_node(base, node, scale, default_fg);
+            base = decorate_label_node(base, node, scale, default_fg, preview_active, asset_source);
             if is_selected {
                 base = base
                     .rounded_sm()
@@ -1286,13 +1774,13 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Image => {
-            base = decorate_image_node(base, node, scale);
+            base = decorate_image_node(base, node, scale, default_fg, preview_active, asset_source);
             if is_selected {
                 base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
             }
         }
         CompositeNodeKind::Bar => {
-            base = decorate_bar_node(base, node, scale);
+            base = decorate_bar_node(base, node, scale, preview_active);
             if is_selected {
                 base = base.border_1().border_color(rgb(COMPOSITE_ACCENT));
             }
@@ -1310,12 +1798,93 @@ fn render_node_interactive<V: 'static>(
         }
     }
 
-    base.id(("studio-preview-node", idx))
+    let mut interactive = base
+        .id(("studio-preview-node", idx))
         .on_click(cx.listener(move |view, _, _, cx| {
             cx.stop_propagation();
-            on_select(idx, view, cx);
+            (callbacks.select)(idx, view, cx);
         }))
-        .into_any_element()
+        .drag_over::<PaletteKindDrag>(|s, _, _, _| {
+            s.border_2()
+                .border_color(rgb(0x22_c5_5e))
+                .bg(rgba(0x22c5_5e24))
+        })
+        .drag_over::<StudioNodeDrag>(move |s, payload, _, _| {
+            if payload.node_idx == idx {
+                s
+            } else {
+                s.border_2()
+                    .border_color(rgb(COMPOSITE_ACCENT))
+                    .bg(rgba(0x38bd_f824))
+            }
+        })
+        .on_drop(cx.listener(move |view, payload: &PaletteKindDrag, _, cx| {
+            cx.stop_propagation();
+            (callbacks.drop_palette)(idx, payload.kind, view, cx);
+        }))
+        .on_drop(cx.listener(move |view, payload: &StudioNodeDrag, _, cx| {
+            cx.stop_propagation();
+            if payload.node_idx != idx {
+                (callbacks.drop_node)(payload.node_idx, idx, view, cx);
+            }
+        }));
+
+    if idx > 0 {
+        let drag_label = node
+            .text
+            .clone()
+            .or_else(|| node.id.clone())
+            .unwrap_or_else(|| node.kind.display_name().to_owned());
+        let drag_kind = node.kind;
+        interactive = interactive.on_drag(
+            StudioNodeDrag {
+                node_idx: idx,
+                label: drag_label,
+                kind: drag_kind,
+            },
+            |payload, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    badge: payload.kind.short_tag().to_owned(),
+                    title: format!("#{} {}", payload.node_idx, payload.label),
+                    accent_rgb: COMPOSITE_ACCENT,
+                })
+            },
+        );
+    }
+
+    interactive.into_any_element()
+}
+
+fn effective_node_bg(node: &CompositeNode, preview_active: bool) -> Option<u32> {
+    if preview_active {
+        node.active_bg_rgb.or(node.bg_rgb)
+    } else {
+        node.bg_rgb
+    }
+}
+
+fn effective_node_fg(node: &CompositeNode, preview_active: bool) -> Option<u32> {
+    if preview_active {
+        node.active_fg_rgb.or(node.fg_rgb)
+    } else {
+        node.fg_rgb
+    }
+}
+
+fn effective_node_icon(node: &CompositeNode, preview_active: bool) -> Option<&IconSpec> {
+    if preview_active {
+        node.active_icon.as_ref().or(node.icon.as_ref())
+    } else {
+        node.icon.as_ref()
+    }
+}
+
+fn effective_node_text(node: &CompositeNode, preview_active: bool) -> Option<String> {
+    if preview_active {
+        node.active_label.clone().or_else(|| node.text.clone())
+    } else {
+        node.text.clone()
+    }
 }
 
 fn apply_node_layout_styles(mut el: Div, node: &CompositeNode, is_root: bool, scale: f32) -> Div {
@@ -1359,19 +1928,33 @@ fn scaled_font_px(font_size: Option<u8>, scale: f32) -> f32 {
     (raw * scale).clamp(8.5, 28.0)
 }
 
-fn decorate_button_node(el: Div, node: &CompositeNode, scale: f32, default_fg: u32) -> Div {
-    let bg = node.bg_rgb.unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
-    let fg = node.fg_rgb.unwrap_or(default_fg) & MAX_RGB_COLOR;
-    let label = node
-        .text
-        .clone()
-        .or_else(|| node.id.clone())
-        .unwrap_or_else(|| "Btn".to_owned());
+fn decorate_button_node(
+    el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    default_fg: u32,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+) -> Div {
+    let bg = effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
+    let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
+    let icon_spec = effective_node_icon(node, preview_active);
+    let label = effective_node_text(node, preview_active)
+        .or_else(|| {
+            if icon_spec.is_some() {
+                None
+            } else {
+                node.id.clone()
+            }
+        })
+        .unwrap_or_default();
     let fs = scaled_font_px(node.font_size, scale);
 
-    el.flex()
+    let mut styled = el
+        .flex()
         .items_center()
         .justify_center()
+        .gap_1()
         .px_1p5()
         .py_0p5()
         .rounded_md()
@@ -1381,15 +1964,30 @@ fn decorate_button_node(el: Div, node: &CompositeNode, scale: f32, default_fg: u
         .text_size(px(fs))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(fg))
-        .whitespace_nowrap()
-        .child(label)
+        .whitespace_nowrap();
+
+    if let Some(spec) = icon_spec {
+        styled = styled.child(render_lucide_icon(spec, 20.0, scale, fg, asset_source));
+    }
+    if !label.is_empty() {
+        styled = styled.child(label);
+    } else if icon_spec.is_none() {
+        styled = styled.child("Btn");
+    }
+    styled
 }
 
-fn decorate_label_node(el: Div, node: &CompositeNode, scale: f32, default_fg: u32) -> Div {
-    let fg = node.fg_rgb.unwrap_or(default_fg) & MAX_RGB_COLOR;
-    let text = node
-        .text
-        .clone()
+fn decorate_label_node(
+    el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    default_fg: u32,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+) -> Div {
+    let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
+    let icon_spec = effective_node_icon(node, preview_active);
+    let text = effective_node_text(node, preview_active)
         .or_else(|| node.id.clone())
         .unwrap_or_else(|| "Label".to_owned());
     let fs = scaled_font_px(node.font_size, scale);
@@ -1397,6 +1995,7 @@ fn decorate_label_node(el: Div, node: &CompositeNode, scale: f32, default_fg: u3
     let mut styled = el
         .flex()
         .items_center()
+        .gap_1()
         .text_size(px(fs))
         .font_weight(if node.font_size.unwrap_or(16) >= 20 {
             FontWeight::BOLD
@@ -1404,18 +2003,24 @@ fn decorate_label_node(el: Div, node: &CompositeNode, scale: f32, default_fg: u3
             FontWeight::MEDIUM
         })
         .text_color(rgb(fg))
-        .whitespace_nowrap()
-        .child(text);
+        .whitespace_nowrap();
 
-    if let Some(bg) = node.bg_rgb {
+    if let Some(spec) = icon_spec {
+        styled = styled.child(render_lucide_icon(spec, 18.0, scale, fg, asset_source));
+    }
+    styled = styled.child(text);
+
+    if let Some(bg) = effective_node_bg(node, preview_active) {
         styled = styled.bg(rgb(bg & MAX_RGB_COLOR)).rounded_sm().px_1();
     }
     styled
 }
 
-fn decorate_slider_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
-    let track_bg = node.bg_rgb.unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
-    let fill_fg = node.fg_rgb.unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
+fn decorate_slider_node(el: Div, node: &CompositeNode, scale: f32, preview_active: bool) -> Div {
+    let track_bg =
+        effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
+    let fill_fg =
+        effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
     let ratio = compute_node_value_ratio(node).clamp(0.05, 1.0);
     let is_vertical = node.vertical.unwrap_or(false);
 
@@ -1457,9 +2062,11 @@ fn decorate_slider_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
     }
 }
 
-fn decorate_bar_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
-    let track_bg = node.bg_rgb.unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
-    let fill_fg = node.fg_rgb.unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
+fn decorate_bar_node(el: Div, node: &CompositeNode, scale: f32, preview_active: bool) -> Div {
+    let track_bg =
+        effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
+    let fill_fg =
+        effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
     let ratio = compute_node_value_ratio(node).clamp(0.03, 1.0);
     let h_px = (f32::from(node.h_px.unwrap_or(8)) * scale).clamp(5.0, 16.0);
 
@@ -1473,14 +2080,20 @@ fn decorate_bar_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
         .child(div().h_full().w(relative(ratio)).bg(rgb(fill_fg)))
 }
 
-fn decorate_image_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
-    let bg = node.bg_rgb.unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
-    let badge = node
-        .id
-        .as_deref()
-        .map_or("IMG".to_owned(), |id| id.chars().take(10).collect());
+fn decorate_image_node(
+    el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    default_fg: u32,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
+) -> Div {
+    let bg = effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
+    let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
+    let icon_spec = effective_node_icon(node, preview_active);
 
-    el.flex()
+    let base = el
+        .flex()
         .flex_col()
         .items_center()
         .justify_center()
@@ -1490,145 +2103,214 @@ fn decorate_image_node(el: Div, node: &CompositeNode, scale: f32) -> Div {
         .border_1()
         .border_color(rgb(COMPOSITE_BORDER))
         .min_w(px((32.0 * scale).max(20.0)))
-        .min_h(px((32.0 * scale).max(20.0)))
-        .child(
-            div()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(COMPOSITE_BG_SUBTLE))
-                .text_size(px((10.0 * scale).clamp(8.0, 11.0)))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(COMPOSITE_ACCENT))
-                .child("IMG"),
-        )
-        .child(
-            div()
-                .text_size(px((9.5 * scale).clamp(7.5, 10.0)))
-                .text_color(rgb(COMPOSITE_TEXT_MUTED))
-                .whitespace_nowrap()
-                .child(badge),
-        )
+        .min_h(px((32.0 * scale).max(20.0)));
+
+    if let Some(spec) = icon_spec {
+        return base.child(render_lucide_icon(spec, 32.0, scale, fg, asset_source));
+    }
+
+    let badge = node
+        .id
+        .as_deref()
+        .map_or("IMG".to_owned(), |id| id.chars().take(10).collect());
+
+    base.child(
+        div()
+            .px_1()
+            .rounded_sm()
+            .bg(rgb(COMPOSITE_BG_SUBTLE))
+            .text_size(px((10.0 * scale).clamp(8.0, 11.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(COMPOSITE_ACCENT))
+            .child("IMG"),
+    )
+    .child(
+        div()
+            .text_size(px((9.5 * scale).clamp(7.5, 10.0)))
+            .text_color(rgb(COMPOSITE_TEXT_MUTED))
+            .whitespace_nowrap()
+            .child(badge),
+    )
 }
 
-// --- Visible Styled Scrollbar Rail Helper ---
+// --- Interactive Draggable Scrollbar Rail ---
+
+/// Minimum draggable scrollbar thumb height in logical pixels.
+pub const SCROLLBAR_MIN_THUMB_PX: f32 = 22.0;
+
+/// Active drag state captured when the user grabs a scrollbar thumb or clicks its track.
+#[derive(Clone)]
+pub struct ScrollbarDragState {
+    pub rail_id: &'static str,
+    pub handle: ScrollHandle,
+    pub track_origin_y: f32,
+    pub track_h: f32,
+    pub grab_offset_px: f32,
+    pub thumb_h_px: f32,
+}
+
+/// Pure geometry math computing `(thumb_top_px, thumb_h_px)` within a vertical scrollbar track.
+#[must_use]
+pub fn compute_scrollbar_thumb_px(
+    view_h: f32,
+    max_y: f32,
+    scrolled_y: f32,
+    track_h: f32,
+    min_thumb_px: f32,
+) -> (f32, f32) {
+    let track_h = track_h.max(1.0);
+    let view_h = view_h.max(1.0);
+    let max_y = max_y.max(0.0);
+    if max_y <= 0.5 {
+        return (0.0, track_h);
+    }
+    let total_h = view_h + max_y;
+    let min_t = min_thumb_px.min(track_h).max(8.0_f32.min(track_h));
+    let thumb_h = ((view_h / total_h) * track_h).clamp(min_t, track_h);
+    let travel = (track_h - thumb_h).max(0.0);
+    let progress = (scrolled_y.clamp(0.0, max_y) / max_y).clamp(0.0, 1.0);
+    (progress * travel, thumb_h)
+}
+
+/// Pure drag math converting a window-space `pointer_y` into a clamped negative `ScrollHandle`
+/// `offset.y` in `[-max_y, 0.0]`.
+#[must_use]
+pub fn compute_scroll_offset_from_drag(
+    pointer_y: f32,
+    track_origin_y: f32,
+    track_h: f32,
+    grab_offset_px: f32,
+    thumb_h_px: f32,
+    max_y: f32,
+) -> f32 {
+    let max_y = max_y.max(0.0);
+    if max_y <= 0.5 {
+        return 0.0;
+    }
+    let travel = (track_h - thumb_h_px).max(1.0);
+    let desired_top = (pointer_y - track_origin_y - grab_offset_px).clamp(0.0, travel);
+    let progress = (desired_top / travel).clamp(0.0, 1.0);
+    -(progress * max_y)
+}
 
 /// Compute `(thumb_top_ratio, thumb_height_ratio)` from a GPUI [`ScrollHandle`].
 #[must_use]
 pub fn compute_scrollbar_metrics(handle: &ScrollHandle) -> (f32, f32) {
     let max_y = f32::from(handle.max_offset().y).max(0.0);
     let view_h = f32::from(handle.bounds().size.height).max(1.0);
-    if max_y <= 0.5 {
-        return (0.0, 1.0);
-    }
-    let total_h = view_h + max_y;
-    let thumb_h_ratio = (view_h / total_h).clamp(0.14, 0.92);
     let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
-    let progress = (scrolled / max_y).clamp(0.0, 1.0);
-    let top_ratio = progress * (1.0 - thumb_h_ratio);
-    (top_ratio, thumb_h_ratio)
+    let (top_px, thumb_px) =
+        compute_scrollbar_thumb_px(view_h, max_y, scrolled, view_h, SCROLLBAR_MIN_THUMB_PX);
+    (
+        (top_px / view_h).clamp(0.0, 1.0),
+        (thumb_px / view_h).clamp(0.0, 1.0),
+    )
 }
 
-/// Render a crisp dark-studio vertical scrollbar rail paired with `.overflow_y_scroll().track_scroll(handle)`.
-/// Includes clickable `▲` / `▼` step buttons and a proportional scroll thumb indicator.
-pub fn render_scrollbar_rail<V: 'static>(
+/// Render an interactive dark-studio vertical scrollbar rail paired with
+/// `.overflow_y_scroll().track_scroll(&handle)`:
+/// - Proportional thumb height and exact thumb offset from `ScrollHandle`.
+/// - Mouse-down + drag on the thumb for 1:1 direct scrolling.
+/// - Click-to-jump anywhere on the rail track (immediately scrolling and starting drag).
+pub fn render_draggable_scrollbar_rail<V: 'static>(
     id_prefix: &'static str,
     handle: ScrollHandle,
+    is_dragging: bool,
+    on_start_drag: fn(ScrollbarDragState, &mut V, &mut Context<V>),
     cx: &mut Context<V>,
-) -> Div {
+) -> gpui::Stateful<Div> {
+    let max_y = f32::from(handle.max_offset().y).max(0.0);
+    let is_scrollable = max_y > 0.5;
     let (top_ratio, height_ratio) = compute_scrollbar_metrics(&handle);
-    let is_scrollable = f32::from(handle.max_offset().y) > 0.5;
-    let up_handle = handle.clone();
-    let down_handle = handle;
+    let track_handle = handle;
 
     div()
-        .w(px(12.0))
+        .id((id_prefix, 0usize))
+        .w(px(10.0))
         .h_full()
         .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_0p5()
-        .child(
-            div()
-                .id((id_prefix, 1usize))
-                .w(px(12.0))
-                .h(px(12.0))
-                .rounded_sm()
-                .bg(rgb(0x0a_10_1a))
-                .border_1()
-                .border_color(rgb(0x22_30_47))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.0))
-                .text_color(rgb(0x94_a3_b8))
-                .hover(|s| s.border_color(rgb(0x38_bd_f8)).text_color(rgb(0xee_f2_f7)))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    let cur = up_handle.offset();
-                    let next_y = (f32::from(cur.y) + 72.0).min(0.0);
-                    up_handle.set_offset(Point {
-                        x: cur.x,
+        .rounded_full()
+        .bg(rgb(0x0a_10_1a))
+        .border_1()
+        .border_color(if is_dragging {
+            rgb(0x38_bd_f8)
+        } else {
+            rgb(0x22_30_47)
+        })
+        .relative()
+        .overflow_hidden()
+        .when(is_scrollable, gpui::Styled::cursor_pointer)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let cur_max_y = f32::from(track_handle.max_offset().y).max(0.0);
+                if cur_max_y <= 0.5 {
+                    return;
+                }
+                let bounds = track_handle.bounds();
+                let track_origin_y = f32::from(bounds.origin.y);
+                let track_h = f32::from(bounds.size.height).max(24.0);
+                let scrolled = (-f32::from(track_handle.offset().y)).clamp(0.0, cur_max_y);
+                let (thumb_top_px, thumb_h_px) = compute_scrollbar_thumb_px(
+                    track_h,
+                    cur_max_y,
+                    scrolled,
+                    track_h,
+                    SCROLLBAR_MIN_THUMB_PX,
+                );
+                let click_y = f32::from(ev.position.y);
+                let click_rel = click_y - track_origin_y;
+                let on_thumb = click_rel >= thumb_top_px && click_rel <= thumb_top_px + thumb_h_px;
+                let grab_offset_px = if on_thumb {
+                    click_rel - thumb_top_px
+                } else {
+                    let center_grab = thumb_h_px * 0.5;
+                    let next_y = compute_scroll_offset_from_drag(
+                        click_y,
+                        track_origin_y,
+                        track_h,
+                        center_grab,
+                        thumb_h_px,
+                        cur_max_y,
+                    );
+                    let cur_x = track_handle.offset().x;
+                    track_handle.set_offset(Point {
+                        x: cur_x,
                         y: px(next_y),
                     });
-                    cx.notify();
-                }))
-                .child("▲"),
+                    center_grab
+                };
+                on_start_drag(
+                    ScrollbarDragState {
+                        rail_id: id_prefix,
+                        handle: track_handle.clone(),
+                        track_origin_y,
+                        track_h,
+                        grab_offset_px,
+                        thumb_h_px,
+                    },
+                    view,
+                    cx,
+                );
+            }),
         )
         .child(
             div()
-                .flex_1()
-                .min_h(px(16.0))
-                .w(px(8.0))
+                .absolute()
+                .left(px(1.0))
+                .right(px(1.0))
+                .top(relative(top_ratio))
+                .h(relative(height_ratio))
+                .min_h(px(SCROLLBAR_MIN_THUMB_PX))
                 .rounded_full()
-                .bg(rgb(0x0a_10_1a))
-                .border_1()
-                .border_color(rgb(0x22_30_47))
-                .relative()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .top(relative(top_ratio))
-                        .h(relative(height_ratio))
-                        .min_h(px(14.0))
-                        .rounded_full()
-                        .bg(if is_scrollable {
-                            rgb(0x38_bd_f8)
-                        } else {
-                            rgb(0x22_30_47)
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .id((id_prefix, 2usize))
-                .w(px(12.0))
-                .h(px(12.0))
-                .rounded_sm()
-                .bg(rgb(0x0a_10_1a))
-                .border_1()
-                .border_color(rgb(0x22_30_47))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.0))
-                .text_color(rgb(0x94_a3_b8))
-                .hover(|s| s.border_color(rgb(0x38_bd_f8)).text_color(rgb(0xee_f2_f7)))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    let cur = down_handle.offset();
-                    let max_y = f32::from(down_handle.max_offset().y).max(0.0);
-                    let next_y = (f32::from(cur.y) - 72.0).max(-max_y);
-                    down_handle.set_offset(Point {
-                        x: cur.x,
-                        y: px(next_y),
-                    });
-                    cx.notify();
-                }))
-                .child("▼"),
+                .bg(if is_dragging {
+                    rgb(0x7d_d3_fc)
+                } else if is_scrollable {
+                    rgb(0x38_bd_f8)
+                } else {
+                    rgb(0x1e_29_3b)
+                }),
         )
 }
 
@@ -1928,6 +2610,208 @@ mod tests {
                 "id #{n} exceeded 64 bytes: {}",
                 next.len()
             );
+        }
+    }
+
+    #[test]
+    fn reparent_and_reorder_enforces_cycle_and_max_depth_guards() {
+        let mut nodes = vec![
+            CompositeNode::new(CompositeNodeKind::Col, None), // 0: root
+            CompositeNode {
+                id: Some("row_a".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Row, Some(0))
+            }, // 1
+            CompositeNode {
+                id: Some("btn_1".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(1))
+            }, // 2
+            CompositeNode {
+                id: Some("col_b".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Col, Some(0))
+            }, // 3
+            CompositeNode {
+                id: Some("lbl_1".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Label, Some(3))
+            }, // 4
+        ];
+
+        // Cannot drag root
+        assert_eq!(
+            reparent_or_reorder_node(&mut nodes, 0, 3, TreeDropMode::Into),
+            Err(StudioTreeError::CannotMoveRoot)
+        );
+
+        // Cannot drop container onto itself or its own descendant (cycle guard!)
+        assert_eq!(
+            reparent_or_reorder_node(&mut nodes, 1, 1, TreeDropMode::Into),
+            Err(StudioTreeError::CycleDetected)
+        );
+        assert_eq!(
+            reparent_or_reorder_node(&mut nodes, 1, 2, TreeDropMode::Into),
+            Err(StudioTreeError::CycleDetected)
+        );
+
+        // Reparent btn_1 (2) INTO col_b (3)
+        let moved_idx =
+            reparent_or_reorder_node(&mut nodes, 2, 3, TreeDropMode::Into).expect("reparent btn_1");
+        assert_strict_preorder(&nodes);
+        assert_eq!(nodes[moved_idx].id.as_deref(), Some("btn_1"));
+        let col_b_idx = nodes
+            .iter()
+            .position(|n| n.id.as_deref() == Some("col_b"))
+            .expect("col_b");
+        assert_eq!(nodes[moved_idx].parent_idx, i16::try_from(col_b_idx).ok());
+
+        // Reorder btn_1 BEFORE lbl_1 inside col_b
+        let lbl_idx = nodes
+            .iter()
+            .position(|n| n.id.as_deref() == Some("lbl_1"))
+            .expect("lbl_1");
+        let before_idx =
+            reparent_or_reorder_node(&mut nodes, moved_idx, lbl_idx, TreeDropMode::Before)
+                .expect("reorder before");
+        assert_strict_preorder(&nodes);
+        assert_eq!(nodes[before_idx].id.as_deref(), Some("btn_1"));
+        assert!(
+            before_idx
+                < nodes
+                    .iter()
+                    .position(|n| n.id.as_deref() == Some("lbl_1"))
+                    .expect("lbl_1")
+        );
+
+        // Reorder btn_1 AFTER lbl_1 inside col_b
+        let lbl_idx2 = nodes
+            .iter()
+            .position(|n| n.id.as_deref() == Some("lbl_1"))
+            .expect("lbl_1");
+        let after_idx =
+            reparent_or_reorder_node(&mut nodes, before_idx, lbl_idx2, TreeDropMode::After)
+                .expect("reorder after");
+        assert_strict_preorder(&nodes);
+        assert_eq!(nodes[after_idx].id.as_deref(), Some("btn_1"));
+        assert!(
+            after_idx
+                > nodes
+                    .iter()
+                    .position(|n| n.id.as_deref() == Some("lbl_1"))
+                    .expect("lbl_1")
+        );
+
+        // Depth guard: dragging a subtree of rel-depth 1 into a depth-4 container exceeds MAX_COMPOSITE_DEPTH (4)
+        let mut deep = vec![
+            CompositeNode::new(CompositeNodeKind::Col, None), // 0 (d=0)
+            CompositeNode::new(CompositeNodeKind::Row, Some(0)), // 1 (d=1)
+            CompositeNode::new(CompositeNodeKind::Col, Some(1)), // 2 (d=2)
+            CompositeNode::new(CompositeNodeKind::Row, Some(2)), // 3 (d=3)
+            CompositeNode::new(CompositeNodeKind::Col, Some(3)), // 4 (d=4)
+            CompositeNode::new(CompositeNodeKind::Row, Some(0)), // 5 (d=1, subtree rel depth 1)
+            CompositeNode::new(CompositeNodeKind::Button, Some(5)), // 6 (d=2)
+        ];
+        // Dropping subtree (5 -> 6) into depth-3 container (3) would put button at depth 5 -> rejected!
+        assert_eq!(
+            reparent_or_reorder_node(&mut deep, 5, 3, TreeDropMode::Into),
+            Err(StudioTreeError::MaxDepthExceeded)
+        );
+        // Dropping leaf (6) into depth-3 container (3) lands at depth 4 -> allowed!
+        let ok_leaf =
+            reparent_or_reorder_node(&mut deep, 6, 3, TreeDropMode::Into).expect("depth 4 ok");
+        assert_strict_preorder(&deep);
+        assert_eq!(compute_node_depths(&deep)[ok_leaf], MAX_COMPOSITE_DEPTH);
+    }
+
+    #[test]
+    fn instantiate_meta_widget_at_places_exact_cell_and_rejects_overlap() {
+        let mut scene = SceneDocument {
+            revision: 1,
+            name: "Deck".to_owned(),
+            screen_w: 1024,
+            screen_h: 600,
+            long_press_ms: 500,
+            active_tab: "main".to_owned(),
+            tabs: vec![TabDef {
+                id: "main".to_owned(),
+                title: "Main".to_owned(),
+                scope: TabScope::Global,
+                cols: 6,
+                rows: 4,
+                widgets: Vec::new(),
+            }],
+            actions: BTreeMap::new(),
+        };
+
+        let tpl = MetaWidgetTemplate {
+            id: "media_tall".to_owned(),
+            name: "Media 2x3".to_owned(),
+            description: String::new(),
+            default_col_span: 2,
+            default_row_span: 3,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00F8_FAFC),
+            nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            lua_code: None,
+        };
+
+        let wid = instantiate_meta_widget_at(&mut scene, "main", &tpl, 2, 1).expect("place at 2,1");
+        assert_eq!(wid, "mw_media_tall");
+        assert_eq!(scene.tabs[0].widgets[0].col, 2);
+        assert_eq!(scene.tabs[0].widgets[0].row, 1);
+        assert_eq!(scene.tabs[0].widgets[0].col_span, 2);
+        assert_eq!(scene.tabs[0].widgets[0].row_span, 3);
+
+        // Overlapping drop at (3, 2) must fail cleanly
+        assert!(matches!(
+            instantiate_meta_widget_at(&mut scene, "main", &tpl, 3, 2),
+            Err(StudioTreeError::TargetSlotOccupied { .. })
+        ));
+    }
+
+    #[test]
+    fn scrollbar_thumb_geometry_and_drag_offset_math_are_exact_and_clamped() {
+        // Non-scrollable pane returns full track height and 0 offset
+        let (top, h) = compute_scrollbar_thumb_px(300.0, 0.0, 0.0, 300.0, 22.0);
+        assert!((top - 0.0).abs() < 1e-4);
+        assert!((h - 300.0).abs() < 1e-4);
+        assert!(
+            (compute_scroll_offset_from_drag(150.0, 100.0, 300.0, 10.0, 300.0, 0.0) - 0.0).abs()
+                < 1e-4
+        );
+
+        // View 200px, max_y 600px (total 800px) -> thumb = 25% of track (50px), travel = 150px
+        let (top0, h0) = compute_scrollbar_thumb_px(200.0, 600.0, 0.0, 200.0, 22.0);
+        assert!((top0 - 0.0).abs() < 1e-3);
+        assert!((h0 - 50.0).abs() < 1e-3);
+
+        let (top_mid, _) = compute_scrollbar_thumb_px(200.0, 600.0, 300.0, 200.0, 22.0);
+        assert!((top_mid - 75.0).abs() < 1e-3);
+
+        let (top_end, _) = compute_scrollbar_thumb_px(200.0, 600.0, 600.0, 200.0, 22.0);
+        assert!((top_end - 150.0).abs() < 1e-3);
+
+        // Extremely tall content clamps thumb to min_thumb_px (22.0)
+        let (_, min_h) = compute_scrollbar_thumb_px(200.0, 20_000.0, 0.0, 200.0, 22.0);
+        assert!((min_h - 22.0).abs() < 1e-3);
+
+        // Dragging midpoint maps back to -300.0 exactly
+        let off_mid = compute_scroll_offset_from_drag(175.0, 100.0, 200.0, 0.0, 50.0, 600.0);
+        assert!((off_mid - (-300.0)).abs() < 1e-3);
+
+        // Dragging past top/bottom clamps cleanly to [ -max_y, 0.0 ]
+        let off_above = compute_scroll_offset_from_drag(0.0, 100.0, 200.0, 10.0, 50.0, 600.0);
+        assert!((off_above - 0.0).abs() < 1e-3);
+        let off_below = compute_scroll_offset_from_drag(999.0, 100.0, 200.0, 10.0, 50.0, 600.0);
+        assert!((off_below - (-600.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scrollbar_thumb_never_panics_below_8px_viewport() {
+        for tiny in [0.0_f32, 0.5, 1.0, 4.0, 7.9, 8.0] {
+            let (top, h) = compute_scrollbar_thumb_px(tiny, 500.0, 250.0, tiny, 22.0);
+            assert!(top >= 0.0 && top.is_finite());
+            assert!(h >= 1.0 && h <= tiny.max(1.0) + 1e-4);
+            assert!(top + h <= tiny.max(1.0) + 1e-4);
         }
     }
 }

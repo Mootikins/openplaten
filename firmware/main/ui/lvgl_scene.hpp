@@ -125,6 +125,8 @@ private:
         lv_obj_t* sub_label      = nullptr;
         lv_obj_t* control        = nullptr;  // lv_slider or lv_bar
         lv_image_dsc_t image_dsc{};          // Persistent descriptor (never stack temporary!)
+        uint16_t box_w           = 0;        // Fixed image container width (0 = auto-size)
+        uint16_t box_h           = 0;        // Fixed image container height (0 = auto-size)
         uint8_t pinned_slot      = kInvalidAssetSlot;
         std::array<uint8_t, 16> pinned_hash16{};
         bool has_pinned_asset    = false;
@@ -149,6 +151,8 @@ private:
         lv_obj_t* label_obj          = nullptr;  // Child lv_label for Button sub-nodes
         lv_obj_t* image_obj          = nullptr;  // Image obj or Button child lv_image
         lv_image_dsc_t image_dsc{};              // Persistent descriptor (never stack temporary!)
+        uint16_t box_w               = 0;        // Fixed image container width (0 = auto-size)
+        uint16_t box_h               = 0;        // Fixed image container height (0 = auto-size)
         uint8_t pinned_slot          = kInvalidAssetSlot;
         std::array<uint8_t, 16> pinned_hash16{};
         bool has_pinned_asset        = false;
@@ -206,7 +210,9 @@ private:
         uint8_t& pinned_slot,
         std::array<uint8_t, 16>& pinned_hash16,
         bool& has_pinned_asset,
-        const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
+        const std::optional<std::array<uint8_t, 16>>& target_hash,
+        uint16_t box_w = 0u,
+        uint16_t box_h = 0u) noexcept;
     void unpin_widget_asset_locked(RenderedWidget& rw) noexcept;
     void unpin_subnode_asset_locked(RenderedSubNode& sn) noexcept;
     void unpin_all_rendered_assets_locked() noexcept;

@@ -988,7 +988,9 @@ void LvglSceneUi::sync_image_binding_locked(
     uint8_t& pinned_slot,
     std::array<uint8_t, 16>& pinned_hash16,
     bool& has_pinned_asset,
-    const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
+    const std::optional<std::array<uint8_t, 16>>& target_hash,
+    uint16_t box_w,
+    uint16_t box_h) noexcept {
     if (image_obj == nullptr || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
         return;
     }
@@ -1057,6 +1059,31 @@ void LvglSceneUi::sync_image_binding_locked(
     pinned_hash16    = *target_hash;
     has_pinned_asset = true;
 
+    // Never clip corners on transparent RGB565A8 stroke icons (e.g. square/monitor/shield-alert);
+    // preserve rounded corners for opaque RGB565 album art & photos.
+    if (hdr.cf == kLvglCfRgb565A8) {
+        lv_obj_set_style_radius(image_obj, 0, 0);
+        lv_obj_set_style_clip_corner(image_obj, false, 0);
+    } else {
+        lv_obj_set_style_radius(image_obj, 8, 0);
+        lv_obj_set_style_clip_corner(image_obj, true, 0);
+    }
+
+    // For fixed-size image boxes, center smaller placeholder icons at crisp 1:1 scale
+    // (explicitly resetting LVGL scale after ALIGN_CONTAIN -> ALIGN_CENTER switch),
+    // and scale down larger artwork with ALIGN_CONTAIN.
+    if (box_w > 0u || box_h > 0u) {
+        const bool smaller_than_box =
+            (box_w == 0u || hdr.width < box_w) &&
+            (box_h == 0u || hdr.height < box_h);
+        if (smaller_than_box) {
+            lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CENTER);
+            lv_image_set_scale(image_obj, LV_SCALE_NONE);
+        } else {
+            lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CONTAIN);
+        }
+    }
+
     lv_image_set_src(image_obj, &image_dsc);
     lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
 }
@@ -1085,14 +1112,14 @@ void LvglSceneUi::sync_widget_image_locked(
     RenderedWidget& rw,
     const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
     sync_image_binding_locked(rw.image_obj, rw.image_dsc, rw.pinned_slot, rw.pinned_hash16,
-                              rw.has_pinned_asset, target_hash);
+                              rw.has_pinned_asset, target_hash, rw.box_w, rw.box_h);
 }
 
 void LvglSceneUi::sync_subnode_image_locked(
     RenderedSubNode& sn,
     const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
     sync_image_binding_locked(sn.image_obj, sn.image_dsc, sn.pinned_slot, sn.pinned_hash16,
-                              sn.has_pinned_asset, target_hash);
+                              sn.has_pinned_asset, target_hash, sn.box_w, sn.box_h);
 }
 
 void LvglSceneUi::apply_subnode_enabled_locked(RenderedSubNode& sn, bool enabled) noexcept {
@@ -1530,21 +1557,69 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 break;
             }
             case WireNodeKind::Image: {
-                obj = lv_image_create(parent_obj);
-                lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
-                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_set_style_radius(obj, 10, 0);
-                lv_obj_set_style_clip_corner(obj, true, 0);
-                if (n.w_px > 0u) {
-                    lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
-                }
-                if (n.h_px > 0u) {
-                    lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
-                }
-                if (!is_root && n.grow > 0u) {
-                    lv_obj_set_flex_grow(obj, n.grow);
+                if (n.bg_rgb.has_value()) {
+                    // Wrap inside a rounded background box (radius=10, clip_corner=true) so
+                    // transparent RGB565A8 placeholder icons (e.g. 48x48 lucide:music) stay
+                    // unclipped & crisply centered inside the rounded box (e.g. 96x96 slate)
+                    // until live opaque RGB565 album art swaps in.
+                    lv_obj_t* box = lv_obj_create(parent_obj);
+                    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+                    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+                    lv_obj_set_style_border_width(box, 0, 0);
+                    lv_obj_set_style_pad_all(box, 0, 0);
+                    lv_obj_set_style_bg_color(box, lv_color_hex(*n.bg_rgb), 0);
+                    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+                    lv_obj_set_style_radius(box, 10, 0);
+                    lv_obj_set_style_clip_corner(box, true, 0);
+                    if (n.w_px > 0u) {
+                        lv_obj_set_width(box, static_cast<int32_t>(n.w_px));
+                    } else if (is_root || (!parent_is_row && parent_has_w)) {
+                        lv_obj_set_width(box, lv_pct(100));
+                    } else if (n.grow == 0u) {
+                        lv_obj_set_width(box, LV_SIZE_CONTENT);
+                    }
+                    if (n.h_px > 0u) {
+                        lv_obj_set_height(box, static_cast<int32_t>(n.h_px));
+                    } else if (is_root || (parent_is_row && parent_has_h)) {
+                        lv_obj_set_height(box, lv_pct(100));
+                    } else if (n.grow == 0u) {
+                        lv_obj_set_height(box, LV_SIZE_CONTENT);
+                    }
+                    if (!is_root && n.grow > 0u) {
+                        lv_obj_set_flex_grow(box, n.grow);
+                    }
+
+                    obj = lv_image_create(box);
+                    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+                    lv_obj_set_width(obj, (n.w_px > 0u || n.grow > 0u) ? lv_pct(100) : LV_SIZE_CONTENT);
+                    lv_obj_set_height(obj, (n.h_px > 0u || n.grow > 0u) ? lv_pct(100) : LV_SIZE_CONTENT);
+                    lv_obj_center(obj);
+                    lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
+                    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+
+                    vis_obj = box;
+                    if (sn != nullptr) {
+                        sn->container_obj = box;
+                    }
+                } else {
+                    obj = lv_image_create(parent_obj);
+                    lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
+                    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_set_style_radius(obj, 10, 0);
+                    lv_obj_set_style_clip_corner(obj, true, 0);
+                    if (n.w_px > 0u) {
+                        lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    }
+                    if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    }
+                    if (!is_root && n.grow > 0u) {
+                        lv_obj_set_flex_grow(obj, n.grow);
+                    }
                 }
                 if (sn != nullptr) {
+                    sn->box_w     = n.w_px;
+                    sn->box_h     = n.h_px;
                     sn->image_obj = obj;
                     sync_subnode_image_locked(*sn, n.img_hash16);
                 }
@@ -1582,8 +1657,10 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 }
                 lv_obj_set_style_bg_color(
                     obj, lv_color_hex(n.bg_rgb.value_or(kColBorderSubtle)), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
                 lv_obj_set_style_bg_color(
                     obj, lv_color_hex(n.fg_rgb.value_or(kColBorderAccent)), LV_PART_INDICATOR);
+                lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_INDICATOR);
                 lv_obj_set_style_radius(obj, 7, LV_PART_MAIN);
                 lv_obj_set_style_radius(obj, 7, LV_PART_INDICATOR);
                 break;
@@ -1809,6 +1886,9 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
                         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
                         lv_obj_set_style_text_color(lbl, lv_color_hex(w.fg_rgb), 0);
+                        if (w.label.empty()) {
+                            lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+                        }
                         rw.primary_label = lbl;
 
                         lv_obj_t* sub = lv_label_create(card);
@@ -1981,6 +2061,8 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         lv_obj_add_flag(art, LV_OBJ_FLAG_EVENT_BUBBLE);
                         lv_obj_set_style_radius(art, 10, 0);
                         lv_obj_set_style_clip_corner(art, true, 0);
+                        rw.box_w     = static_cast<uint16_t>(art_px);
+                        rw.box_h     = static_cast<uint16_t>(art_px);
                         rw.image_obj = art;
                         sync_widget_image_locked(rw, w.img_hash16);
 
@@ -2106,8 +2188,15 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
             if (rw.primary_label != nullptr && rw.kind != WireWidgetKind::Clock) {
                 char lbl_buf[kMaxLabelLen + 1]{};
                 copy_cstr(lbl_buf, sizeof(lbl_buf), w->label.view());
-                lv_label_set_text(rw.primary_label, lbl_buf);
+                set_label_text_if_changed(rw.primary_label, lbl_buf);
                 lv_obj_set_style_text_color(rw.primary_label, lv_color_hex(w->fg_rgb), 0);
+                if (rw.kind == WireWidgetKind::Button) {
+                    if (w->label.empty()) {
+                        lv_obj_add_flag(rw.primary_label, LV_OBJ_FLAG_HIDDEN);
+                    } else {
+                        lv_obj_remove_flag(rw.primary_label, LV_OBJ_FLAG_HIDDEN);
+                    }
+                }
             }
 
             if ((rw.kind == WireWidgetKind::Button || rw.kind == WireWidgetKind::MediaCard) &&
@@ -2274,9 +2363,31 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                         break;
                     }
                     case WireNodeKind::Image: {
-                        sync_subnode_image_locked(sn, n.img_hash16);
-                        if (!n.visible) {
-                            lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_HIDDEN);
+                        if (sn.container_obj != nullptr) {
+                            if (n.bg_rgb.has_value()) {
+                                lv_obj_set_style_bg_color(sn.container_obj, lv_color_hex(*n.bg_rgb), 0);
+                                lv_obj_set_style_bg_opa(sn.container_obj, LV_OPA_COVER, 0);
+                            } else {
+                                lv_obj_set_style_bg_opa(sn.container_obj, LV_OPA_TRANSP, 0);
+                            }
+                            if (n.visible) {
+                                lv_obj_remove_flag(sn.container_obj, LV_OBJ_FLAG_HIDDEN);
+                            } else {
+                                lv_obj_add_flag(sn.container_obj, LV_OBJ_FLAG_HIDDEN);
+                            }
+                            // Hiding sn.container_obj hides its child; never toggle HIDDEN on sn.obj for !n.visible.
+                            sync_subnode_image_locked(sn, n.img_hash16);
+                        } else {
+                            if (n.bg_rgb.has_value()) {
+                                lv_obj_set_style_bg_color(sn.obj, lv_color_hex(*n.bg_rgb), 0);
+                                lv_obj_set_style_bg_opa(sn.obj, LV_OPA_COVER, 0);
+                            }
+                            sync_subnode_image_locked(sn, n.img_hash16);
+                            if (!n.visible) {
+                                lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_HIDDEN);
+                            } else if (sn.has_pinned_asset) {
+                                lv_obj_remove_flag(sn.obj, LV_OBJ_FLAG_HIDDEN);
+                            }
                         }
                         break;
                     }

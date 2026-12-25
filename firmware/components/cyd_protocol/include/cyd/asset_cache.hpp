@@ -11,7 +11,7 @@
 
 namespace cyd {
 
-inline constexpr size_t  kMaxCachedAssets     = 32u;
+inline constexpr size_t  kMaxCachedAssets     = 64u;
 inline constexpr uint8_t kInvalidAssetSlot    = 0xFFu;
 inline constexpr size_t  kAssetBufferAlign    = 4u;   // Matches LV_DRAW_BUF_ALIGN = 4
 inline constexpr size_t  kLvglImageHeaderSize = 12u;   // LVGL v9.3 lv_image_header_t

@@ -14,6 +14,10 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use cyd_assets::{
+    IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10,
+    normalize_icon_name,
+};
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN};
 use mlua::{ChunkMode, Function, Lua, Table, UserData, Value};
 use serde::{Deserialize, Serialize};
@@ -116,6 +120,16 @@ pub struct LuaCompositeNode {
     pub max_value: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub img_hash16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_icon: Option<IconSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fg_rgb: Option<u32>,
 }
 
 /// Declarative meta-widget template produced by `deck:define_widget(...)` during script init.
@@ -528,6 +542,11 @@ fn default_node(kind: LuaNodeKind) -> LuaCompositeNode {
         min_value: None,
         max_value: None,
         img_hash16: None,
+        icon: None,
+        active_icon: None,
+        active_label: None,
+        active_bg_rgb: None,
+        active_fg_rgb: None,
     }
 }
 
@@ -585,6 +604,31 @@ fn parse_node_opts(kind: LuaNodeKind, tbl: &Table) -> Result<LuaCompositeNode, S
         None => None,
     };
 
+    let icon_val = tbl
+        .raw_get::<Value>("icon")
+        .map_err(|e| format!("failed to read `icon`: {e}"))?;
+    let icon = parse_lua_icon_value(&icon_val, "icon")?;
+
+    let active_icon_val = tbl
+        .raw_get::<Value>("active_icon")
+        .map_err(|e| format!("failed to read `active_icon`: {e}"))?;
+    let active_icon = parse_lua_icon_value(&active_icon_val, "active_icon")?;
+
+    let active_label = raw_opt_string(tbl, "active_label", MAX_LABEL_LEN)?;
+    if let Some(ref lbl) = active_label
+        && lbl.chars().any(char::is_control)
+    {
+        return Err("ui node `active_label` cannot contain control characters".to_owned());
+    }
+    let active_background = match raw_opt_rgb(tbl, "active_bg_rgb")? {
+        Some(c) => Some(c),
+        None => raw_opt_rgb(tbl, "active_bg")?,
+    };
+    let active_foreground = match raw_opt_rgb(tbl, "active_fg_rgb")? {
+        Some(c) => Some(c),
+        None => raw_opt_rgb(tbl, "active_fg")?,
+    };
+
     Ok(LuaCompositeNode {
         kind,
         parent_idx: None,
@@ -603,7 +647,257 @@ fn parse_node_opts(kind: LuaNodeKind, tbl: &Table) -> Result<LuaCompositeNode, S
         min_value,
         max_value,
         img_hash16,
+        icon,
+        active_icon,
+        active_label,
+        active_bg_rgb: active_background,
+        active_fg_rgb: active_foreground,
     })
+}
+
+fn parse_lua_icon_value(val: &Value, field: &str) -> Result<Option<IconSpec>, String> {
+    match val {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            if bytes.contains(&0) {
+                return Err(format!("`{field}` cannot contain embedded NUL bytes"));
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("`{field}` must be valid UTF-8"))?;
+            let norm = normalize_icon_name(text).ok_or_else(|| {
+                format!(
+                    "`{field}` name `{text}` must be a valid Lucide icon name (1..=64 ASCII [a-z0-9-])"
+                )
+            })?;
+            Ok(Some(IconSpec::new(norm)))
+        }
+        Value::Table(tbl) => {
+            reject_metatable(tbl, &format!("ui node {field}"))?;
+            let Some(raw_name) = raw_opt_string(tbl, "name", 128)? else {
+                return Err(format!("`{field}` table must specify a `name` string"));
+            };
+            let norm = normalize_icon_name(&raw_name).ok_or_else(|| {
+                format!(
+                    "`{field}.name` `{raw_name}` must be a valid Lucide icon name (1..=64 ASCII [a-z0-9-])"
+                )
+            })?;
+
+            let color_rgb = match raw_opt_rgb(tbl, "color_rgb")? {
+                Some(c) => Some(c),
+                None => raw_opt_rgb(tbl, "color")?,
+            };
+            let size_px = match raw_opt_u16(tbl, "size_px", MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX)? {
+                Some(sz) => Some(sz),
+                None => raw_opt_u16(tbl, "size", MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX)?,
+            };
+            let stroke_width_x10 = match raw_opt_u8(
+                tbl,
+                "stroke_width_x10",
+                MIN_STROKE_WIDTH_X10,
+                MAX_STROKE_WIDTH_X10,
+            )? {
+                Some(sw) => Some(sw),
+                None => raw_opt_stroke_width_float(tbl, "stroke_width")?,
+            };
+
+            Ok(Some(IconSpec {
+                name: norm.to_owned(),
+                color_rgb,
+                size_px,
+                stroke_width_x10,
+            }))
+        }
+        other => Err(format!(
+            "`{field}` must be a string or table, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn raw_opt_stroke_width_float(tbl: &Table, key: &str) -> Result<Option<u8>, String> {
+    let raw = tbl
+        .raw_get::<Value>(key)
+        .map_err(|e| format!("failed to read `{key}`: {e}"))?;
+    match raw {
+        Value::Nil => Ok(None),
+        Value::Integer(i) => {
+            let scaled = i
+                .checked_mul(10)
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| format!("`{key}` ({i}) must be in 1.0..=3.0"))?;
+            if !(MIN_STROKE_WIDTH_X10..=MAX_STROKE_WIDTH_X10).contains(&scaled) {
+                return Err(format!("`{key}` ({i}) must be in 1.0..=3.0"));
+            }
+            Ok(Some(scaled))
+        }
+        Value::Number(f) => {
+            if !f.is_finite() || !(1.0..=3.0).contains(&f) {
+                return Err(format!(
+                    "`{key}` ({f}) must be a finite number in 1.0..=3.0"
+                ));
+            }
+            let scaled = (f * 10.0).round() as u8;
+            Ok(Some(
+                scaled.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10),
+            ))
+        }
+        other => Err(format!(
+            "`{key}` must be a number in 1.0..=3.0, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+/// Validates and canonicalizes an optional `"icon"` field in a `ctx:ui():patch(...)` JSON object.
+///
+/// Accepts either string shorthand (`"play"` / `"lucide:play"`) or a table object supporting both
+/// Lua-friendly (`color`, `size`, `stroke_width`) and canonical (`color_rgb`, `size_px`,
+/// `stroke_width_x10`) keys.
+pub(crate) fn normalize_patch_icon_field(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let Some(raw) = obj.get("icon") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+
+    let spec = parse_json_icon_value(raw)?;
+    let canonical = serde_json::to_value(&spec)
+        .map_err(|e| format!("failed to serialize normalized icon spec: {e}"))?;
+    obj.insert("icon".to_owned(), canonical);
+    Ok(())
+}
+
+fn parse_json_icon_value(val: &serde_json::Value) -> Result<IconSpec, String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let norm = normalize_icon_name(s).ok_or_else(|| {
+                format!(
+                    "`icon` name `{s}` must be a valid Lucide icon name (1..=64 ASCII [a-z0-9-])"
+                )
+            })?;
+            Ok(IconSpec::new(norm))
+        }
+        serde_json::Value::Object(map) => {
+            let raw_name = map
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`icon` object must specify a `name` string".to_owned())?;
+            let norm = normalize_icon_name(raw_name).ok_or_else(|| {
+                format!(
+                    "`icon.name` `{raw_name}` must be a valid Lucide icon name (1..=64 ASCII [a-z0-9-])"
+                )
+            })?;
+
+            let color_rgb =
+                parse_json_opt_rgb(map, "color_rgb")?.or(parse_json_opt_rgb(map, "color")?);
+            let size_px =
+                parse_json_opt_u16(map, "size_px", MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX)?.or(
+                    parse_json_opt_u16(map, "size", MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX)?,
+                );
+            let stroke_width_x10 = match parse_json_opt_u8(
+                map,
+                "stroke_width_x10",
+                MIN_STROKE_WIDTH_X10,
+                MAX_STROKE_WIDTH_X10,
+            )? {
+                Some(sw) => Some(sw),
+                None => parse_json_opt_stroke_width(map, "stroke_width")?,
+            };
+
+            Ok(IconSpec {
+                name: norm.to_owned(),
+                color_rgb,
+                size_px,
+                stroke_width_x10,
+            })
+        }
+        _ => Err("`icon` must be a string or object".to_owned()),
+    }
+}
+
+fn parse_json_opt_rgb(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u32>, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| format!("`icon.{key}` must be an RGB integer"))?;
+            if raw > u64::from(MAX_UI_RGB) {
+                return Err(format!("`icon.{key}` ({raw:#x}) exceeds 0x00FFFFFF"));
+            }
+            Ok(Some(raw as u32))
+        }
+    }
+}
+
+fn parse_json_opt_u16(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    min: u16,
+    max: u16,
+) -> Result<Option<u16>, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| format!("`icon.{key}` must be an integer in {min}..={max}"))?;
+            if !(min..=max).contains(&raw) {
+                return Err(format!("`icon.{key}` ({raw}) must be in {min}..={max}"));
+            }
+            Ok(Some(raw))
+        }
+    }
+}
+
+fn parse_json_opt_u8(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    min: u8,
+    max: u8,
+) -> Result<Option<u8>, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| format!("`icon.{key}` must be an integer in {min}..={max}"))?;
+            if !(min..=max).contains(&raw) {
+                return Err(format!("`icon.{key}` ({raw}) must be in {min}..={max}"));
+            }
+            Ok(Some(raw))
+        }
+    }
+}
+
+fn parse_json_opt_stroke_width(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u8>, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| format!("`icon.{key}` must be a number in 1.0..=3.0"))?;
+            if !f.is_finite() || !(1.0..=3.0).contains(&f) {
+                return Err(format!("`icon.{key}` ({f}) must be in 1.0..=3.0"));
+            }
+            let scaled = (f * 10.0).round() as u8;
+            Ok(Some(
+                scaled.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10),
+            ))
+        }
+    }
 }
 
 fn raw_opt_string(tbl: &Table, key: &str, max_bytes: usize) -> Result<Option<String>, String> {

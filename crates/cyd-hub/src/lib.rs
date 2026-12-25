@@ -44,6 +44,7 @@ pub use config::{
     DEFAULT_DECK_PING_INTERVAL, HubConfig, HubFileConfig, PairedAgent, PairedAgentFileEntry,
     PairedDevice, PairedDeviceFileEntry, validate_flasher_origin,
 };
+pub use cyd_assets::{IconSearchItem, IconSearchResult, IconSpec};
 pub use lua_bridge::{HubLuaBridge, load_scripts_from_dir};
 pub use meta_widgets::{
     BUILTIN_META_WIDGET_IDS, MAX_TEMPLATE_DESCRIPTION_LEN, MAX_TEMPLATE_LUA_CODE_BYTES,
@@ -84,7 +85,7 @@ pub use session::{
     MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS,
     MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, SLIDER_IDLE_TIMEOUT, SceneUpdateError,
     SessionControlError, SessionError, SessionOutcome, UNIFORM_AUTH_REJECT_REASON,
-    run_deck_session, run_deck_session_with_port,
+    resolve_scene_icons, run_deck_session, run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
@@ -114,6 +115,10 @@ pub const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Polling interval for OS SMTC Now Playing metadata & album art updates.
 pub const NOW_PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Local interpolation interval for smooth 1-second `media_prog` playback bar ticks
+/// between SMTC truth polls.
+pub const MEDIA_PROGRESS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Window after a user drags a master volume slider during which telemetry polling skips
 /// patching the slider so the Hub never fights the user's finger.
@@ -216,6 +221,8 @@ struct NowPlayingSyncCache {
     had_album_art: bool,
     thumb_sha256: Option<[u8; 32]>,
     thumb_hash16: Option<[u8; 16]>,
+    last_prog_permille: Option<i32>,
+    anchored: Option<(u64, u64, std::time::Instant, bool)>,
     target_id: Option<String>,
     scene_rev: Option<u64>,
     applied_sessions: Vec<(u64, Option<u64>)>,
@@ -233,9 +240,36 @@ impl NowPlayingSyncCache {
             || self.scene_rev != Some(scene_rev)
         {
             self.now_playing_key = None;
+            self.last_prog_permille = None;
+            self.anchored = None;
             self.target_id = Some(target_id.to_owned());
             self.scene_rev = Some(scene_rev);
             self.applied_sessions = current_applied_sessions;
+        }
+    }
+}
+
+/// Compute normalized `0..=1000` media progress permille from optional SMTC timeline fields.
+///
+/// When `duration_ms` is `None` or `0` (live stream or player without timeline support), falls
+/// back to `1000` while playing and `0` when paused/stopped.
+#[must_use]
+fn compute_media_progress_permille(
+    position_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    is_playing: bool,
+) -> i32 {
+    match duration_ms {
+        Some(dur) if dur > 0 => {
+            let pos = position_ms.unwrap_or(0).min(dur);
+            (((u128::from(pos) * 1000) / u128::from(dur)) as i32).clamp(0, 1000)
+        }
+        _ => {
+            if is_playing {
+                1000
+            } else {
+                0
+            }
         }
     }
 }
@@ -600,50 +634,110 @@ async fn transcode_album_art_cached(
     }
 }
 
+struct NowPlayingPatch<'a> {
+    title: &'a str,
+    artist: &'a str,
+    img_hash16: Option<[u8; 16]>,
+    fallback_art_hash16: Option<[u8; 16]>,
+    progress_permille: i32,
+    is_playing: bool,
+}
+
 fn build_now_playing_deltas(
     scene_doc: &SceneDocument,
     media_ids: Vec<String>,
-    title: &str,
-    artist: &str,
-    img_hash16: Option<[u8; 16]>,
-    is_playing: bool,
+    patch: &NowPlayingPatch<'_>,
 ) -> Vec<WidgetDelta> {
     let mut deltas = Vec::with_capacity(media_ids.len() + 5);
     for widget_id in media_ids {
         let mut card = empty_widget_delta(widget_id);
-        card.label = Some(title.to_owned());
-        card.sublabel = Some(artist.to_owned());
-        card.img_hash16 = img_hash16;
-        card.active = Some(is_playing);
+        card.label = Some(patch.title.to_owned());
+        card.sublabel = Some(patch.artist.to_owned());
+        card.img_hash16 = patch.img_hash16;
+        card.active = Some(patch.is_playing);
         deltas.push(card);
     }
     if scene_doc.has_widget("media_title") {
         let mut d = empty_widget_delta("media_title".to_owned());
-        d.label = Some(title.to_owned());
+        d.label = Some(patch.title.to_owned());
         deltas.push(d);
     }
     if scene_doc.has_widget("media_artist") {
         let mut d = empty_widget_delta("media_artist".to_owned());
-        d.label = Some(artist.to_owned());
+        d.label = Some(patch.artist.to_owned());
         deltas.push(d);
     }
     if scene_doc.has_widget("media_art") {
         let mut d = empty_widget_delta("media_art".to_owned());
-        d.img_hash16 = Some(img_hash16.unwrap_or(CLEAR_IMG_HASH16));
+        let resolved_art = match patch.img_hash16 {
+            Some(h) if h != CLEAR_IMG_HASH16 => Some(h),
+            _ => patch.fallback_art_hash16.or(Some(CLEAR_IMG_HASH16)),
+        };
+        d.img_hash16 = resolved_art;
         deltas.push(d);
     }
     if scene_doc.has_widget("media_prog") {
         let mut d = empty_widget_delta("media_prog".to_owned());
-        d.value = Some(if is_playing { 1000 } else { 0 });
-        d.active = Some(is_playing);
+        d.value = Some(patch.progress_permille.clamp(0, 1000));
+        d.active = Some(patch.is_playing);
         deltas.push(d);
     }
     if scene_doc.has_widget("btn_play_pause") {
         let mut play_btn = empty_widget_delta("btn_play_pause".to_owned());
-        play_btn.active = Some(is_playing);
+        play_btn.active = Some(patch.is_playing);
         deltas.push(play_btn);
     }
     deltas
+}
+
+async fn resolve_fallback_media_art_icon(
+    state: &Arc<HubState>,
+    need_fallback_art: bool,
+) -> Option<[u8; 16]> {
+    if !need_fallback_art {
+        return None;
+    }
+    state
+        .resolve_icon_async("eighth-notes", 0x0064_748B, 40, 20)
+        .await
+        .ok()
+        .and_then(|meta| parse_hash16_hex(&meta.hash16_hex).ok())
+}
+
+fn push_interpolated_media_progress(state: &HubState, cache: &mut NowPlayingSyncCache) {
+    let current_applied_sessions = state.active_applied_sessions();
+    let scene_doc = state.scene_snapshot();
+    let active_target = state.targets().active_target_id();
+    if current_applied_sessions.is_empty()
+        || current_applied_sessions != cache.applied_sessions
+        || cache.scene_rev != Some(scene_doc.revision)
+        || active_target.as_deref() != cache.target_id.as_deref()
+        || !scene_doc.has_widget("media_prog")
+    {
+        cache.anchored = None;
+        cache.last_prog_permille = None;
+        return;
+    }
+    let Some((pos_ms, dur_ms, anchored_at, true)) = cache.anchored else {
+        return;
+    };
+    if dur_ms == 0 {
+        return;
+    }
+    let elapsed_ms = u64::try_from(anchored_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let interp_pos = pos_ms.saturating_add(elapsed_ms).min(dur_ms);
+    let permille = compute_media_progress_permille(Some(interp_pos), Some(dur_ms), true);
+    let should_push = match cache.last_prog_permille {
+        None => true,
+        Some(prev) => (permille - prev).abs() >= 2 || (permille != prev && permille == 1000),
+    };
+    if should_push {
+        let mut d = empty_widget_delta("media_prog".to_owned());
+        d.value = Some(permille);
+        d.active = Some(true);
+        let _ = state.broadcast_widget_patch(&[d]);
+        cache.last_prog_permille = Some(permille);
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -651,6 +745,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     let current_applied_sessions = state.active_applied_sessions();
     if current_applied_sessions.is_empty() {
         cache.applied_sessions.clear();
+        cache.anchored = None;
+        cache.last_prog_permille = None;
         return;
     }
     let scene_doc = state.scene_snapshot();
@@ -660,6 +756,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         || scene_doc.has_widget("media_artist")
         || scene_doc.has_widget("media_prog");
     if media_ids.is_empty() && !has_composite_media {
+        cache.anchored = None;
+        cache.last_prog_permille = None;
         return;
     }
     let scene_rev = scene_doc.revision;
@@ -669,6 +767,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
             .targets()
             .resolve_action_context("hub-telemetry", scene_rev, None, deadline)
     else {
+        cache.anchored = None;
+        cache.last_prog_permille = None;
         return;
     };
     cache.sync_session_context(current_applied_sessions, &ctx.target_id, scene_rev);
@@ -678,83 +778,118 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         .dispatch(&ctx, AgentCommand::GetNowPlaying)
         .await
     else {
+        cache.anchored = None;
+        cache.last_prog_permille = None;
         return;
     };
 
-    match maybe_np {
-        Some(np) => {
-            let raw_title = sanitize_media_text(&np.title, MAX_LABEL_LEN);
-            let title = if raw_title.is_empty() {
-                "Now Playing".to_owned()
+    if let Some(np) = maybe_np {
+        let raw_title = sanitize_media_text(&np.title, MAX_LABEL_LEN);
+        let title = if raw_title.is_empty() {
+            "Now Playing".to_owned()
+        } else {
+            raw_title
+        };
+        let raw_artist = sanitize_media_text(&np.artist, MAX_LABEL_LEN);
+        let artist = if raw_artist.is_empty() {
+            let raw_album = sanitize_media_text(&np.album, MAX_LABEL_LEN);
+            if raw_album.is_empty() {
+                "Windows Media".to_owned()
             } else {
-                raw_title
-            };
-            let raw_artist = sanitize_media_text(&np.artist, MAX_LABEL_LEN);
-            let artist = if raw_artist.is_empty() {
-                let raw_album = sanitize_media_text(&np.album, MAX_LABEL_LEN);
-                if raw_album.is_empty() {
-                    "Windows Media".to_owned()
-                } else {
-                    raw_album
-                }
-            } else {
-                raw_artist
-            };
-
-            let thumb_bytes = np.thumbnail_bytes.filter(|b| !b.is_empty());
-            let thumb_sha256 = thumb_bytes
-                .as_ref()
-                .map(|b| -> [u8; 32] { Sha256::digest(b).into() });
-
-            let key = (title.clone(), artist.clone(), np.is_playing, thumb_sha256);
-            if cache.now_playing_key.as_ref() == Some(&key) {
-                return;
+                raw_album
             }
+        } else {
+            raw_artist
+        };
 
-            let transcoded_hash16 = match (thumb_bytes, thumb_sha256) {
-                (Some(bytes), Some(digest)) => {
-                    transcode_album_art_cached(state, bytes, digest, cache).await
-                }
-                _ => None,
-            };
+        let progress_permille =
+            compute_media_progress_permille(np.position_ms, np.duration_ms, np.is_playing);
+        cache.anchored = match np.duration_ms {
+            Some(dur) if dur > 0 => Some((
+                np.position_ms.unwrap_or(0).min(dur),
+                dur,
+                std::time::Instant::now(),
+                np.is_playing,
+            )),
+            _ => None,
+        };
 
-            let art_transcode_failed = thumb_sha256.is_some() && transcoded_hash16.is_none();
-            let img_hash16 = match transcoded_hash16 {
-                Some(h) => {
-                    cache.had_album_art = true;
-                    Some(h)
-                }
-                None if cache.had_album_art => {
-                    cache.had_album_art = false;
-                    Some(CLEAR_IMG_HASH16)
-                }
-                None => None,
-            };
+        let thumb_bytes = np.thumbnail_bytes.filter(|b| !b.is_empty());
+        let thumb_sha256 = thumb_bytes
+            .as_ref()
+            .map(|b| -> [u8; 32] { Sha256::digest(b).into() });
 
+        let key = (title.clone(), artist.clone(), np.is_playing, thumb_sha256);
+        if cache.now_playing_key.as_ref() == Some(&key) {
+            if cache.last_prog_permille != Some(progress_permille)
+                && scene_doc.has_widget("media_prog")
+            {
+                let mut d = empty_widget_delta("media_prog".to_owned());
+                d.value = Some(progress_permille);
+                d.active = Some(np.is_playing);
+                let _ = state.broadcast_widget_patch(&[d]);
+                cache.last_prog_permille = Some(progress_permille);
+            }
+            return;
+        }
+
+        let transcoded_hash16 = match (thumb_bytes, thumb_sha256) {
+            (Some(bytes), Some(digest)) => {
+                transcode_album_art_cached(state, bytes, digest, cache).await
+            }
+            _ => None,
+        };
+
+        let art_transcode_failed = thumb_sha256.is_some() && transcoded_hash16.is_none();
+        let img_hash16 = match transcoded_hash16 {
+            Some(h) => {
+                cache.had_album_art = true;
+                Some(h)
+            }
+            None if cache.had_album_art => {
+                cache.had_album_art = false;
+                Some(CLEAR_IMG_HASH16)
+            }
+            None => None,
+        };
+
+        let fallback_art_hash16 =
+            resolve_fallback_media_art_icon(state, transcoded_hash16.is_none()).await;
+
+        let deltas = build_now_playing_deltas(
+            &scene_doc,
+            media_ids,
+            &NowPlayingPatch {
+                title: &title,
+                artist: &artist,
+                img_hash16,
+                fallback_art_hash16,
+                progress_permille,
+                is_playing: np.is_playing,
+            },
+        );
+        let _ = state.broadcast_widget_patch(&deltas);
+        cache.last_prog_permille = Some(progress_permille);
+        cache.now_playing_key = (!art_transcode_failed).then_some(key);
+    } else {
+        cache.anchored = None;
+        cache.last_prog_permille = None;
+        if cache.now_playing_key.take().is_some() {
+            cache.had_album_art = false;
+            let fallback_art_hash16 = resolve_fallback_media_art_icon(state, true).await;
             let deltas = build_now_playing_deltas(
                 &scene_doc,
                 media_ids,
-                &title,
-                &artist,
-                img_hash16,
-                np.is_playing,
+                &NowPlayingPatch {
+                    title: "Nothing Playing",
+                    artist: "Windows Media",
+                    img_hash16: Some(CLEAR_IMG_HASH16),
+                    fallback_art_hash16,
+                    progress_permille: 0,
+                    is_playing: false,
+                },
             );
             let _ = state.broadcast_widget_patch(&deltas);
-            cache.now_playing_key = (!art_transcode_failed).then_some(key);
-        }
-        None => {
-            if cache.now_playing_key.take().is_some() {
-                cache.had_album_art = false;
-                let deltas = build_now_playing_deltas(
-                    &scene_doc,
-                    media_ids,
-                    "Nothing Playing",
-                    "Windows Media",
-                    Some(CLEAR_IMG_HASH16),
-                    false,
-                );
-                let _ = state.broadcast_widget_patch(&deltas);
-            }
         }
     }
 }
@@ -780,6 +915,11 @@ pub fn spawn_telemetry_patch_loop(
     } else {
         NOW_PLAYING_POLL_INTERVAL
     };
+    let prog_every = if stats_every < MEDIA_PROGRESS_TICK_INTERVAL {
+        stats_every.max(Duration::from_millis(100))
+    } else {
+        MEDIA_PROGRESS_TICK_INTERVAL
+    };
 
     tokio::spawn(async move {
         let mut stats_ticker = tokio::time::interval(stats_every);
@@ -793,6 +933,10 @@ pub fn spawn_telemetry_patch_loop(
         let mut media_ticker = tokio::time::interval(media_every);
         media_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         media_ticker.tick().await; // skip immediate tick at t=0
+
+        let mut prog_ticker = tokio::time::interval(prog_every);
+        prog_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        prog_ticker.tick().await; // skip immediate tick at t=0
 
         let mut cache = TelemetrySyncCache::default();
         let mut clock_cache = LocalClockSyncCache::default();
@@ -812,6 +956,11 @@ pub fn spawn_telemetry_patch_loop(
                 _ = vol_ticker.tick() => {
                     if let Some((scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
                         poll_and_push_volume(&state, &scene_doc, &ctx, &mut cache).await;
+                    }
+                }
+                _ = prog_ticker.tick() => {
+                    if let Ok(mut np_cache) = smtc_cache.try_lock() {
+                        push_interpolated_media_progress(&state, &mut np_cache);
                     }
                 }
                 _ = media_ticker.tick() => {
@@ -978,47 +1127,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_now_playing_deltas_clears_composite_media_art_on_artless_track_and_stop() {
+    fn compute_media_progress_permille_handles_timeline_clamping_and_live_streams() {
+        assert_eq!(
+            compute_media_progress_permille(Some(60_000), Some(180_000), true),
+            333
+        );
+        assert_eq!(
+            compute_media_progress_permille(Some(90_000), Some(180_000), false),
+            500
+        );
+        // Position exceeding duration clamps cleanly to 1000
+        assert_eq!(
+            compute_media_progress_permille(Some(250_000), Some(180_000), true),
+            1000
+        );
+        assert_eq!(
+            compute_media_progress_permille(None, Some(180_000), true),
+            0
+        );
+        // Live stream / no duration falls back to 1000 while playing, 0 when paused
+        assert_eq!(compute_media_progress_permille(None, None, true), 1000);
+        assert_eq!(compute_media_progress_permille(None, None, false), 0);
+        assert_eq!(
+            compute_media_progress_permille(Some(500), Some(0), true),
+            1000
+        );
+    }
+
+    #[test]
+    fn build_now_playing_deltas_uses_fallback_icon_and_real_progress_permille() {
         let scene = default_phase1b_scene();
         let art_hash = [0xABu8; 16];
+        let fallback_music = [0xCDu8; 16];
 
-        // 1. Track with artwork sets media_art to Some(art_hash)
+        // 1. Track with artwork sets media_art to Some(art_hash) and media_prog to real permille
         let with_art = build_now_playing_deltas(
             &scene,
             Vec::new(),
-            "Song A",
-            "Artist A",
-            Some(art_hash),
-            true,
+            &NowPlayingPatch {
+                title: "Song A",
+                artist: "Artist A",
+                img_hash16: Some(art_hash),
+                fallback_art_hash16: Some(fallback_music),
+                progress_permille: 425,
+                is_playing: true,
+            },
         );
         let art_delta = with_art
             .iter()
             .find(|d| d.widget_id == "media_art")
             .expect("media_art delta");
         assert_eq!(art_delta.img_hash16, Some(art_hash));
+        let prog_delta = with_art
+            .iter()
+            .find(|d| d.widget_id == "media_prog")
+            .expect("media_prog delta");
+        assert_eq!(prog_delta.value, Some(425));
+        assert_eq!(prog_delta.active, Some(true));
+        let play_delta = with_art
+            .iter()
+            .find(|d| d.widget_id == "btn_play_pause")
+            .expect("btn_play_pause delta");
+        assert_eq!(play_delta.active, Some(true));
+        assert_eq!(
+            play_delta.img_hash16, None,
+            "btn_play_pause icon is resolved declaratively by HubState::broadcast_widget_patch"
+        );
 
-        // 2. Artless track (img_hash16 = None) still clears stale media_art via CLEAR_IMG_HASH16
-        let artless =
-            build_now_playing_deltas(&scene, Vec::new(), "Song B", "Artist B", None, true);
-        let clear_artless = artless
+        // 2. Artless track (img_hash16 = None) patches media_art to fallback_music instead of blank
+        let artless = build_now_playing_deltas(
+            &scene,
+            Vec::new(),
+            &NowPlayingPatch {
+                title: "Song B",
+                artist: "Artist B",
+                img_hash16: None,
+                fallback_art_hash16: Some(fallback_music),
+                progress_permille: 1000,
+                is_playing: true,
+            },
+        );
+        let fallback_artless = artless
             .iter()
             .find(|d| d.widget_id == "media_art")
-            .expect("media_art clear delta on artless track");
-        assert_eq!(clear_artless.img_hash16, Some(CLEAR_IMG_HASH16));
+            .expect("media_art fallback delta on artless track");
+        assert_eq!(fallback_artless.img_hash16, Some(fallback_music));
 
-        // 3. Playback stop (Some(CLEAR_IMG_HASH16)) emits CLEAR_IMG_HASH16 on media_art
+        // 3. Playback stop (Some(CLEAR_IMG_HASH16)) patches media_art to fallback_music & prog=0
         let stopped = build_now_playing_deltas(
             &scene,
             Vec::new(),
-            "Nothing Playing",
-            "Windows Media",
-            Some(CLEAR_IMG_HASH16),
-            false,
+            &NowPlayingPatch {
+                title: "Nothing Playing",
+                artist: "Windows Media",
+                img_hash16: Some(CLEAR_IMG_HASH16),
+                fallback_art_hash16: Some(fallback_music),
+                progress_permille: 0,
+                is_playing: false,
+            },
         );
-        let clear_stop = stopped
+        let fallback_stop = stopped
             .iter()
             .find(|d| d.widget_id == "media_art")
-            .expect("media_art clear delta on stop");
-        assert_eq!(clear_stop.img_hash16, Some(CLEAR_IMG_HASH16));
+            .expect("media_art fallback delta on stop");
+        assert_eq!(fallback_stop.img_hash16, Some(fallback_music));
+        let stop_prog = stopped
+            .iter()
+            .find(|d| d.widget_id == "media_prog")
+            .expect("media_prog delta on stop");
+        assert_eq!(stop_prog.value, Some(0));
+        assert_eq!(stop_prog.active, Some(false));
+        let stop_play = stopped
+            .iter()
+            .find(|d| d.widget_id == "btn_play_pause")
+            .expect("btn_play_pause delta on stop");
+        assert_eq!(stop_play.active, Some(false));
     }
 }

@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod error;
+pub mod lucide;
 pub mod lvgl;
 pub mod transcode;
 
@@ -12,6 +13,12 @@ pub use cache::{
     hash_source_bytes,
 };
 pub use error::AssetError;
+pub use lucide::{
+    DEFAULT_ICON_SIZE_PX, DEFAULT_STROKE_WIDTH_X10, IconSearchItem, IconSearchResult, IconSpec,
+    MAX_ICON_NAME_LEN, MAX_ICON_SEARCH_LIMIT, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10,
+    MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, lucide_categories, lucide_exists, lucide_version,
+    normalize_icon_name, render_lucide_svg, search_icons, transcode_lucide_icon,
+};
 pub use lvgl::{
     DEFAULT_STRIDE_ALIGN, LVGL_COLOR_FORMAT_RGB565, LVGL_COLOR_FORMAT_RGB565A8,
     LVGL_IMAGE_HEADER_MAGIC, LVGL_IMAGE_HEADER_SIZE, LvglColorFormat, LvglImageHeader,

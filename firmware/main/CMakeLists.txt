@@ -13,6 +13,7 @@ idf_component_register(
         "../boards"
     REQUIRES
         cyd_protocol
+        esp_adc
         esp_driver_i2c
         esp_driver_gpio
         esp_driver_usb_serial_jtag

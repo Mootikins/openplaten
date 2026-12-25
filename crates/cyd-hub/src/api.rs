@@ -17,13 +17,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
+use cyd_assets::{
+    AssetError, DEFAULT_ICON_SIZE_PX, DEFAULT_STROKE_WIDTH_X10, IconSearchResult, IconSpec,
+    MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, lucide_exists,
+    normalize_icon_name, render_lucide_svg, search_icons,
+};
 use cyd_protocol::{
     MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, ProvisionNet,
 };
@@ -137,6 +142,9 @@ pub fn build_router_with_options(
         )
         .route("/api/v1/toast", post(handle_toast))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
+        .route("/api/v1/icons", get(handle_search_icons))
+        .route("/api/v1/icons/render", post(handle_render_icon))
+        .route("/api/v1/icons/{name}", get(handle_get_icon_svg))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
 
     let asset_api = Router::new()
@@ -1170,6 +1178,190 @@ async fn handle_provision_net(
 
 async fn handle_hub_pairing(State(state): State<Arc<HubState>>) -> Json<HubPairingInfo> {
     Json(state.pairing_info())
+}
+
+const fn default_icon_search_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IconSearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default = "default_icon_search_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+async fn handle_search_icons(Query(query): Query<IconSearchQuery>) -> Json<IconSearchResult> {
+    Json(search_icons(
+        query.q.as_deref(),
+        query.category.as_deref(),
+        query.limit,
+        query.offset,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IconSvgQuery {
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+}
+
+fn parse_hex_color_param(raw: &str) -> Result<u32, &'static str> {
+    let trimmed = raw.trim();
+    let hex_str = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex_str.len() != 6 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("color query parameter must be 6 hex digits (RRGGBB)");
+    }
+    u32::from_str_radix(hex_str, 16)
+        .map_err(|_| "color query parameter must be 6 hex digits (RRGGBB)")
+}
+
+async fn handle_get_icon_svg(
+    AxumPath(raw_name): AxumPath<String>,
+    Query(query): Query<IconSvgQuery>,
+) -> Response {
+    let stripped = raw_name.strip_suffix(".svg").unwrap_or(&raw_name);
+    let Some(norm) = normalize_icon_name(stripped) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_icon_name",
+            "icon name must be 1..=64 ASCII [a-z0-9-] (with optional .svg suffix)",
+        );
+    };
+
+    let color_rgb = match query.color.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match parse_hex_color_param(raw) {
+            Ok(rgb) => Some(rgb),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_color", msg),
+        },
+        _ => None,
+    };
+
+    let stroke_width_x10 = match query.stroke_width {
+        Some(sw) => {
+            if !sw.is_finite() || !(1.0..=3.0).contains(&sw) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_stroke_width",
+                    "stroke_width must be a finite number in 1.0..=3.0",
+                );
+            }
+            Some(((sw * 10.0).round() as u8).clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10))
+        }
+        None => None,
+    };
+
+    match render_lucide_svg(norm, color_rgb, stroke_width_x10) {
+        Ok(svg) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .header(header::CACHE_CONTROL, "private, max-age=86400, immutable")
+            .header("content-security-policy", "default-src 'none'; sandbox")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(svg))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(AssetError::UnknownIcon(name)) => json_error(
+            StatusCode::NOT_FOUND,
+            "unknown_icon",
+            format!("unknown Lucide icon `{name}`"),
+        ),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "icon_render_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenderIconRequest {
+    pub name: String,
+    #[serde(default)]
+    pub color_rgb: Option<u32>,
+    #[serde(default)]
+    pub size_px: Option<u16>,
+    #[serde(default)]
+    pub stroke_width_x10: Option<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RenderIconResponse {
+    pub hash16_hex: String,
+    pub width: u16,
+    pub height: u16,
+    pub format: String,
+    pub byte_len: usize,
+    pub icon: IconSpec,
+}
+
+async fn handle_render_icon(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<RenderIconRequest>,
+) -> Response {
+    let Some(norm) = normalize_icon_name(&body.name) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_icon_name",
+            "icon name must be 1..=64 ASCII [a-z0-9-]",
+        );
+    };
+    if !lucide_exists(norm) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "unknown_icon",
+            format!("unknown Lucide icon `{norm}`"),
+        );
+    }
+
+    let color_rgb = body.color_rgb.unwrap_or(0x00F1_F5F9) & crate::scene::MAX_RGB_COLOR;
+    let size_px = body
+        .size_px
+        .unwrap_or(DEFAULT_ICON_SIZE_PX)
+        .clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+    let stroke_width_x10 = body
+        .stroke_width_x10
+        .unwrap_or(DEFAULT_STROKE_WIDTH_X10)
+        .clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10);
+
+    match state
+        .resolve_icon_async(norm, color_rgb, size_px, stroke_width_x10)
+        .await
+    {
+        Ok(meta) => (
+            StatusCode::OK,
+            Json(RenderIconResponse {
+                hash16_hex: meta.hash16_hex,
+                width: meta.width,
+                height: meta.height,
+                format: meta.format,
+                byte_len: meta.byte_len,
+                icon: IconSpec {
+                    name: norm.to_owned(),
+                    color_rgb: Some(color_rgb),
+                    size_px: Some(size_px),
+                    stroke_width_x10: Some(stroke_width_x10),
+                },
+            }),
+        )
+            .into_response(),
+        Err(HubAssetError::Transcode(AssetError::UnknownIcon(name))) => json_error(
+            StatusCode::NOT_FOUND,
+            "unknown_icon",
+            format!("unknown Lucide icon `{name}`"),
+        ),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "icon_render_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

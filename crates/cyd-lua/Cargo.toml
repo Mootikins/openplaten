@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cyd-agent = { path = "../cyd-agent" }
+cyd-assets = { path = "../cyd-assets" }
 cyd-protocol = { path = "../cyd-protocol", default-features = false }
 # IMPORTANT: Do NOT enable mlua's `send` feature — Lua VMs run on a dedicated OS thread
 # with tokio current_thread + LocalSet (docs/ARCHITECTURE.md §6.2).

@@ -4,6 +4,7 @@
 //! or holds raw OS serial handles.
 
 mod hub_client;
+mod icons;
 mod studio;
 mod ui;
 
@@ -17,11 +18,12 @@ use gpui::{
 };
 
 use crate::hub_client::{BearerToken, DEFAULT_HUB_URL, HubClient, LoopbackHubUrl};
+use crate::icons::HubIconAssetSource;
 use crate::ui::ControlConsole;
 
-/// Default native window dimensions (`1260x780`).
-const DEFAULT_WINDOW_WIDTH: f32 = 1260.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 780.0;
+/// Default native window dimensions (`1360x820` pro-desktop studio console).
+const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
 
 #[derive(Parser)]
 #[command(
@@ -64,35 +66,38 @@ fn main() -> ExitCode {
     };
 
     let client = HubClient::new(base_url, token);
+    let asset_source = HubIconAssetSource::new(client.clone());
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(
-            None,
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            cx,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("cyd-deck Control Console")),
-                ..TitlebarOptions::default()
-            }),
-            ..WindowOptions::default()
-        };
+    gpui_platform::application()
+        .with_assets(asset_source.clone())
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("cyd-deck Control Console")),
+                    ..TitlebarOptions::default()
+                }),
+                ..WindowOptions::default()
+            };
 
-        let open_task = cx.open_window(options, move |_, cx| {
-            cx.new(|cx| ControlConsole::new(client, cx))
+            let open_task = cx.open_window(options, move |_, cx| {
+                cx.new(|cx| ControlConsole::new(client, asset_source, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = open_task.await {
+                    eprintln!("error: failed to open GPUI window: {err}");
+                    cx.update(|app| app.quit());
+                }
+            })
+            .detach();
+
+            cx.activate(true);
         });
-        cx.spawn(async move |cx| {
-            if let Err(err) = open_task.await {
-                eprintln!("error: failed to open GPUI window: {err}");
-                cx.update(|app| app.quit());
-            }
-        })
-        .detach();
-
-        cx.activate(true);
-    });
 
     ExitCode::SUCCESS
 }

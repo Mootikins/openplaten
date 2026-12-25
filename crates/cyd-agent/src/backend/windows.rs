@@ -51,7 +51,7 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK,
     OpenInputDesktop, UOI_NAME,
 };
-use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -90,6 +90,9 @@ const TYPE_TEXT_BATCH_INPUTS: usize = 64;
 /// Shared overall wait budget across all `WinRT` SMTC async operations in a single poll so
 /// slow album artwork never exceeds the Hub's 2 s deadline or loses track title/artist.
 const SMTC_TOTAL_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// Number of Windows 100-nanosecond ticks per millisecond.
+const TICKS_PER_MS: i64 = 10_000;
 
 /// Native Windows interactive user-session backend.
 #[derive(Debug)]
@@ -687,6 +690,54 @@ fn read_smtc_thumbnail(
     }
 }
 
+/// Returns the current UTC system time in 100-nanosecond ticks since 1601-01-01, matching
+/// `WinRT` `Windows.Foundation.DateTime::UniversalTime`.
+fn current_system_filetime_100ns() -> i64 {
+    // SAFETY: `GetSystemTimeAsFileTime` is a pure Win32 system clock read with no preconditions.
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    (i64::from(ft.dwHighDateTime) << 32) | i64::from(ft.dwLowDateTime)
+}
+
+/// Computes `(position_ms, duration_ms)` from `WinRT` SMTC timeline properties (100ns ticks).
+///
+/// Windows media apps only update `Position` on play/pause/seek/track-change, so while playing we
+/// extrapolate forward from `last_updated_100ns` using `now_filetime_100ns` and clamp within
+/// `[0, duration]`.
+fn compute_smtc_timeline_ms(
+    start_100ns: i64,
+    end_100ns: i64,
+    pos_100ns: i64,
+    last_updated_100ns: i64,
+    now_filetime_100ns: i64,
+    is_playing: bool,
+) -> (Option<u64>, Option<u64>) {
+    let duration_100ns = end_100ns.saturating_sub(start_100ns);
+    if duration_100ns <= 0 {
+        return (None, None);
+    }
+
+    let mut live_pos_100ns = pos_100ns;
+    if is_playing && last_updated_100ns > 0 && now_filetime_100ns > last_updated_100ns {
+        let elapsed = now_filetime_100ns.saturating_sub(last_updated_100ns);
+        live_pos_100ns = live_pos_100ns.saturating_add(elapsed);
+    }
+
+    let rel_100ns = live_pos_100ns
+        .saturating_sub(start_100ns)
+        .clamp(0, duration_100ns);
+
+    let Ok(dur_ms) = u64::try_from(duration_100ns / TICKS_PER_MS) else {
+        return (None, None);
+    };
+    if dur_ms == 0 {
+        return (None, None);
+    }
+    let Ok(rel_ms) = u64::try_from(rel_100ns / TICKS_PER_MS) else {
+        return (None, None);
+    };
+    (Some(rel_ms), Some(dur_ms))
+}
+
 fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
     run_in_mta(|| {
         // Share one overall budget across all WinRT SMTC steps so slow artwork
@@ -740,12 +791,34 @@ fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
             .ok()
             .and_then(|thumb_ref| read_smtc_thumbnail(&thumb_ref, deadline));
 
+        let (position_ms, duration_ms) = session
+            .GetTimelineProperties()
+            .ok()
+            .and_then(|timeline| {
+                let start = timeline.StartTime().ok()?.Duration;
+                let end = timeline.EndTime().ok()?.Duration;
+                let pos = timeline.Position().ok()?.Duration;
+                let last_updated = timeline.LastUpdatedTime().map_or(0, |dt| dt.UniversalTime);
+                let now_ft = current_system_filetime_100ns();
+                Some(compute_smtc_timeline_ms(
+                    start,
+                    end,
+                    pos,
+                    last_updated,
+                    now_ft,
+                    is_playing,
+                ))
+            })
+            .unwrap_or((None, None));
+
         Ok(Some(NowPlayingInfo {
             title,
             artist,
             album,
             is_playing,
             thumbnail_bytes,
+            position_ms,
+            duration_ms,
         }))
     })
 }
@@ -1000,6 +1073,9 @@ mod tests {
     use super::*;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
+    const SEC: i64 = 10_000_000;
+    const BASE_FILETIME: i64 = 134_000_000_000_000_000;
+
     #[test]
     fn run_in_mta_offloads_cleanly_when_called_from_sta_thread() {
         let handle = thread::spawn(|| {
@@ -1015,5 +1091,137 @@ mod tests {
             );
         });
         handle.join().expect("STA test thread must not panic");
+    }
+
+    #[test]
+    fn smtc_timeline_playing_extrapolates_position() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            0,
+            240 * SEC,
+            30 * SEC,
+            BASE_FILETIME,
+            BASE_FILETIME + 12 * SEC + 500 * TICKS_PER_MS,
+            true,
+        );
+        assert_eq!(pos, Some(42_500));
+        assert_eq!(dur, Some(240_000));
+    }
+
+    #[test]
+    fn smtc_timeline_paused_does_not_extrapolate() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            0,
+            240 * SEC,
+            30 * SEC,
+            BASE_FILETIME,
+            BASE_FILETIME + 60 * SEC,
+            false,
+        );
+        assert_eq!(pos, Some(30_000));
+        assert_eq!(dur, Some(240_000));
+    }
+
+    #[test]
+    fn smtc_timeline_clamps_past_end_time() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            0,
+            180 * SEC,
+            170 * SEC,
+            BASE_FILETIME,
+            BASE_FILETIME + 45 * SEC,
+            true,
+        );
+        assert_eq!(pos, Some(180_000));
+        assert_eq!(dur, Some(180_000));
+    }
+
+    #[test]
+    fn smtc_timeline_clamps_below_start_time() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            10 * SEC,
+            130 * SEC,
+            4 * SEC,
+            BASE_FILETIME,
+            BASE_FILETIME,
+            false,
+        );
+        assert_eq!(pos, Some(0));
+        assert_eq!(dur, Some(120_000));
+    }
+
+    #[test]
+    fn smtc_timeline_handles_nonzero_start_time_offset() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            100 * SEC,
+            300 * SEC,
+            125 * SEC,
+            BASE_FILETIME,
+            BASE_FILETIME + 5 * SEC,
+            true,
+        );
+        assert_eq!(pos, Some(30_000));
+        assert_eq!(dur, Some(200_000));
+    }
+
+    #[test]
+    fn smtc_timeline_returns_none_for_zero_negative_or_sub_ms_duration() {
+        assert_eq!(
+            compute_smtc_timeline_ms(0, 0, 0, BASE_FILETIME, BASE_FILETIME + SEC, true),
+            (None, None)
+        );
+        assert_eq!(
+            compute_smtc_timeline_ms(
+                50 * SEC,
+                20 * SEC,
+                30 * SEC,
+                BASE_FILETIME,
+                BASE_FILETIME,
+                true
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            compute_smtc_timeline_ms(0, TICKS_PER_MS - 1, 0, BASE_FILETIME, BASE_FILETIME, false),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn smtc_timeline_does_not_extrapolate_when_last_updated_zero_or_negative() {
+        let (pos_zero, dur_zero) =
+            compute_smtc_timeline_ms(0, 120 * SEC, 15 * SEC, 0, BASE_FILETIME, true);
+        assert_eq!(pos_zero, Some(15_000));
+        assert_eq!(dur_zero, Some(120_000));
+
+        let (pos_neg, dur_neg) =
+            compute_smtc_timeline_ms(0, 120 * SEC, 15 * SEC, -500, BASE_FILETIME, true);
+        assert_eq!(pos_neg, Some(15_000));
+        assert_eq!(dur_neg, Some(120_000));
+    }
+
+    #[test]
+    fn smtc_timeline_handles_clock_skew_now_before_last_updated() {
+        let (pos, dur) = compute_smtc_timeline_ms(
+            0,
+            200 * SEC,
+            45 * SEC,
+            BASE_FILETIME + 10 * SEC,
+            BASE_FILETIME,
+            true,
+        );
+        assert_eq!(pos, Some(45_000));
+        assert_eq!(dur, Some(200_000));
+    }
+
+    #[test]
+    fn smtc_timeline_saturates_extreme_tick_values_without_panic() {
+        let (pos, dur) = compute_smtc_timeline_ms(0, 60 * SEC, 10 * SEC, 1, i64::MAX, true);
+        assert_eq!(pos, Some(60_000));
+        assert_eq!(dur, Some(60_000));
+    }
+
+    #[test]
+    fn current_system_filetime_is_positive() {
+        assert!(current_system_filetime_100ns() > 0);
     }
 }

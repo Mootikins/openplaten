@@ -2228,3 +2228,145 @@ async fn define_widget_ui_sandbox_rejects_excess_nodes_depth_dag_metatables_and_
 
     sup.shutdown().await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ui_builder_and_patch_accept_lucide_icon_specs_and_reject_invalid_names() {
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    // 1. Valid define_widget with string shorthand, lucide: prefix, Lua-friendly table keys, canonical keys,
+    //    and declarative active-state fields (`active_icon`, `active_label`, `active_bg`, `active_fg`)
+    let script = r#"
+        deck:define_widget("icon_demo", { name = "Icon Demo", col_span = 2, row_span = 1 }, function()
+            return ui.row({ gap_px = 6 }, {
+                ui.button({
+                    id = "b1",
+                    icon = "play",
+                    active_icon = "pause",
+                    active_label = "Pause",
+                    active_bg = 0x2563EB,
+                    active_fg = 0xF8FAFC,
+                }),
+                ui.button({
+                    id = "b2",
+                    icon = "lucide:pause",
+                    active_icon = { name = "lucide:play", color = 0x22C55E, size = 26, stroke_width = 2.2 },
+                    active_bg_rgb = 0x991B1B,
+                    active_fg_rgb = 0xFFFFFF,
+                }),
+                ui.button({
+                    id = "b3",
+                    icon = { name = "lucide:volume-2", color = 0x38BDF8, size = 28, stroke_width = 1.8 }
+                }),
+                ui.image({
+                    id = "img1",
+                    icon = { name = "cpu", color_rgb = 0xA855F7, size_px = 20, stroke_width_x10 = 25 }
+                }),
+            })
+        end)
+
+        deck:on("swap_icon", function(ctx)
+            local ok1, err1 = ctx:ui():patch("b1", { icon = "lucide:pause" })
+            assert(ok1 and not err1)
+            local ok2, err2 = ctx:ui():patch("b3", {
+                icon = { name = "volume-x", color = 0xEF4444, size = 22, stroke_width = 2.0 }
+            })
+            assert(ok2 and not err2)
+            local ok3, err3 = ctx:ui():patch("b1", { icon = "INVALID_NAME!" })
+            assert(not ok3 and err3 and err3.code == "script_error")
+            return true
+        end)
+    "#;
+
+    let report = sup
+        .load_or_reload_script("icon_script", script)
+        .await
+        .expect("load icon_script");
+    assert_eq!(report.widget_templates.len(), 1);
+    let nodes = &report.widget_templates[0].nodes;
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[1].icon, Some(cyd_lua::IconSpec::new("play")));
+    assert_eq!(nodes[1].active_icon, Some(cyd_lua::IconSpec::new("pause")));
+    assert_eq!(nodes[1].active_label.as_deref(), Some("Pause"));
+    assert_eq!(nodes[1].active_bg_rgb, Some(0x0025_63EB));
+    assert_eq!(nodes[1].active_fg_rgb, Some(0x00F8_FAFC));
+    assert_eq!(nodes[2].icon, Some(cyd_lua::IconSpec::new("pause")));
+    assert_eq!(
+        nodes[2].active_icon,
+        Some(cyd_lua::IconSpec {
+            name: "play".to_owned(),
+            color_rgb: Some(0x0022_C55E),
+            size_px: Some(26),
+            stroke_width_x10: Some(22),
+        })
+    );
+    assert_eq!(nodes[2].active_bg_rgb, Some(0x0099_1B1B));
+    assert_eq!(nodes[2].active_fg_rgb, Some(0x00FF_FFFF));
+    assert_eq!(
+        nodes[3].icon,
+        Some(cyd_lua::IconSpec {
+            name: "volume-2".to_owned(),
+            color_rgb: Some(0x0038_BDF8),
+            size_px: Some(28),
+            stroke_width_x10: Some(18),
+        })
+    );
+    assert_eq!(
+        nodes[4].icon,
+        Some(cyd_lua::IconSpec {
+            name: "cpu".to_owned(),
+            color_rgb: Some(0x00A8_55F7),
+            size_px: Some(20),
+            stroke_width_x10: Some(25),
+        })
+    );
+
+    // 2. Runtime ctx:ui():patch with string & table icons canonicalizes into IconSpec JSON
+    let out = sup
+        .invoke_widget_event(
+            "icon_script",
+            "swap_icon",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke swap_icon");
+    assert!(out.is_ok(), "swap_icon failed: {:?}", out.error);
+
+    let patches = bridge.ui_patches();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0].widget_id, "b1");
+    assert_eq!(patches[0].patch["icon"]["name"], "pause");
+    assert_eq!(patches[1].widget_id, "b3");
+    assert_eq!(patches[1].patch["icon"]["name"], "volume-x");
+    assert_eq!(patches[1].patch["icon"]["color_rgb"], 0x00EF_4444);
+    assert_eq!(patches[1].patch["icon"]["size_px"], 22);
+    assert_eq!(patches[1].patch["icon"]["stroke_width_x10"], 20);
+
+    // 3. Invalid icon names/options rejected during define_widget
+    let bad_scripts = [
+        r#"deck:define_widget("x", function() return ui.button({ icon = "" }) end)"#,
+        r#"deck:define_widget("x", function() return ui.button({ icon = "Bad_Case" }) end)"#,
+        r#"deck:define_widget("x", function() return ui.button({ icon = { name = "play", size = 200 } }) end)"#,
+        r#"deck:define_widget("x", function() return ui.button({ icon = { name = "play", stroke_width = 5.0 } }) end)"#,
+        r#"deck:define_widget("x", function() return ui.button({ icon = { name = "play", color = 0x01000000 } }) end)"#,
+        r#"deck:define_widget("x", function() local t = setmetatable({ name = "play" }, {}); return ui.button({ icon = t }) end)"#,
+    ];
+    for (idx, bad) in bad_scripts.iter().enumerate() {
+        assert!(
+            matches!(
+                sup.load_or_reload_script(&format!("bad_icon_{idx}"), *bad)
+                    .await,
+                Err(LuaRuntimeError::InitError { .. })
+            ),
+            "expected bad icon script #{idx} to fail"
+        );
+    }
+
+    sup.shutdown().await;
+}

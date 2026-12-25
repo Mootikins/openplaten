@@ -35,6 +35,7 @@ pub use bridge::{
     HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse, InteractionMeta, LuaHostBridge,
     StateStore, StateStoreConfig,
 };
+pub use cyd_assets::IconSpec;
 pub use error::{LuaErrorCode, LuaErrorObj, LuaHostErr, LuaRuntimeError, extract_lua_line};
 pub use runtime::{
     ConcurrencyPolicy, DEFAULT_ASYNC_TIMEOUT, DEFAULT_COMMAND_QUEUE_CAPACITY,

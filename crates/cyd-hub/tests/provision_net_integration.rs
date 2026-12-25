@@ -15,10 +15,10 @@ use cyd_hub::{
     run_deck_session, serve_wss_hub_listener,
 };
 use cyd_protocol::{
-    ActiveTransport, AuthResponse, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope,
-    HandshakeTranscript, Hello, HelloAck, PROTOCOL_VERSION, Payload, ProvisionNetAck, Psk,
-    SceneApplied, UsbCobsCodec, compute_transcript_mac, decode_envelope, encode_envelope,
-    verify_transcript_mac,
+    ActiveTransport, AssetAck, AuthResponse, CreditGrant, DOMAIN_DEVICE_TRANSCRIPT,
+    DOMAIN_HUB_TRANSCRIPT, Envelope, HandshakeTranscript, Hello, HelloAck, Lane, PROTOCOL_VERSION,
+    Payload, ProvisionNetAck, Psk, SceneApplied, UsbCobsCodec, compute_transcript_mac,
+    decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
@@ -173,6 +173,7 @@ impl MockUsbPeer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn authenticate_and_apply_scene(&mut self, device_id: &str, psk: &[u8]) -> HelloAck {
         let nonce = [0x42u8; 32];
         let boot_id = 7001u64;
@@ -230,17 +231,54 @@ impl MockUsbPeer {
         assert!(ack.authenticated);
 
         loop {
-            if let Payload::SceneCommit(commit) = self.recv_envelope().await.payload {
-                self.send_payload(
-                    None,
-                    Payload::SceneApplied(SceneApplied {
-                        rev: commit.rev,
-                        ok: true,
-                        err: None,
-                    }),
-                )
-                .await;
-                break;
+            let env = self.recv_envelope().await;
+            let seq = env.seq;
+            match env.payload {
+                Payload::AssetPutStart(start) => {
+                    self.send_payload(
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: start.hash16,
+                            next_offset: start.total_len,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                    self.send_payload(
+                        None,
+                        Payload::CreditGrant(CreditGrant {
+                            lane: Lane::Bulk,
+                            credits: 2,
+                        }),
+                    )
+                    .await;
+                }
+                Payload::AssetPutCommit(commit) => {
+                    self.send_payload(
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: commit.hash16,
+                            next_offset: 0,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                }
+                Payload::SceneCommit(commit) => {
+                    self.send_payload(
+                        None,
+                        Payload::SceneApplied(SceneApplied {
+                            rev: commit.rev,
+                            ok: true,
+                            err: None,
+                        }),
+                    )
+                    .await;
+                    break;
+                }
+                _ => {}
             }
         }
         ack

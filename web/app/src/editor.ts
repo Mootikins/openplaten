@@ -1,14 +1,28 @@
 import {
+  buildIconAndStateSection,
+  validateIconSpecClient,
+  type IconService,
+} from "./iconPicker.ts";
+import {
   DEFAULT_BG_RGB,
   DEFAULT_FG_RGB,
   DISPLAY_PROFILES,
+  DND_MIME_META_TEMPLATE,
+  DND_MIME_WIDGET_KIND,
   findOverlappingWidgetIds,
   hexToRgbU32,
+  isGridRectFree,
   renderDeckCanvas,
   rgbU32ToHex,
+  setActiveDeckDrag,
   updateDeckChromeTelemetry,
 } from "./scenePreview.ts";
-import { instantiateMetaWidgetForScene, validateCompositeNodesClient } from "./studio.ts";
+import { createSplitHandle } from "./splitter.ts";
+import {
+  findFirstFreeRect,
+  instantiateMetaWidgetForScene,
+  validateCompositeNodesClient,
+} from "./studio.ts";
 import {
   DEFAULT_LONG_PRESS_MS,
   MAX_CLIENT_ASSET_BYTES,
@@ -198,6 +212,27 @@ export function validateSceneClient(scene: SceneDocument): string[] {
       }
       if (w.img_hash16 && !/^[0-9a-fA-F]{32}$/.test(w.img_hash16)) {
         errors.push(`Widget "${w.id}" img_hash16 must be 32 hex characters.`);
+      }
+      errors.push(...validateIconSpecClient(w.icon, `Widget "${w.id}" icon`));
+      errors.push(...validateIconSpecClient(w.active_icon, `Widget "${w.id}" active_icon`));
+      if (typeof w.active_label === "string") {
+        if (utf8ByteLen(w.active_label) > MAX_LABEL_LEN || containsNul(w.active_label)) {
+          errors.push(
+            `Widget "${w.id}" active_label exceeds ${MAX_LABEL_LEN} UTF-8 bytes or contains NUL.`
+          );
+        }
+      }
+      if (
+        typeof w.active_bg_rgb === "number" &&
+        (w.active_bg_rgb < 0 || w.active_bg_rgb > MAX_RGB_COLOR)
+      ) {
+        errors.push(`Widget "${w.id}" active_bg_rgb out of 24-bit RGB range.`);
+      }
+      if (
+        typeof w.active_fg_rgb === "number" &&
+        (w.active_fg_rgb < 0 || w.active_fg_rgb > MAX_RGB_COLOR)
+      ) {
+        errors.push(`Widget "${w.id}" active_fg_rgb out of 24-bit RGB range.`);
       }
       if (
         w.template_id !== undefined &&
@@ -626,6 +661,43 @@ export interface DeckEditorCallbacks {
   readonly onEditCompositeInStudio: (widget: WidgetDef) => void;
 }
 
+const TAB_GRID_PRESETS: ReadonlyArray<readonly [number, number, string]> = [
+  [4, 3, "4×3"],
+  [5, 3, "5×3"],
+  [6, 4, "6×4"],
+  [8, 4, "8×4"],
+  [8, 6, "8×6"],
+];
+
+const WIDGET_SPAN_PRESETS: ReadonlyArray<readonly [number, number, string]> = [
+  [1, 1, "1×1"],
+  [1, 2, "1×2"],
+  [1, 3, "1×3"],
+  [2, 1, "2×1"],
+  [2, 2, "2×2"],
+  [2, 3, "2×3"],
+  [3, 1, "3×1"],
+  [3, 2, "3×2"],
+  [3, 3, "3×3"],
+  [4, 2, "4×2"],
+];
+
+interface QuickWidgetSpec {
+  readonly kind: WidgetKind;
+  readonly label: string;
+  readonly badge: string;
+  readonly colSpan: number;
+  readonly rowSpan: number;
+}
+
+const QUICK_WIDGET_PALETTE: readonly QuickWidgetSpec[] = [
+  { kind: "button", label: "Button", badge: "BTN", colSpan: 1, rowSpan: 1 },
+  { kind: "slider", label: "Slider", badge: "SLD", colSpan: 1, rowSpan: 2 },
+  { kind: "gauge", label: "Gauge", badge: "GAG", colSpan: 2, rowSpan: 1 },
+  { kind: "clock", label: "Clock", badge: "CLK", colSpan: 1, rowSpan: 1 },
+  { kind: "media_card", label: "Media Card", badge: "MED", colSpan: 2, rowSpan: 1 },
+];
+
 export interface DeckEditorProps {
   readonly savedScene: SceneDocument;
   readonly draftScene: SceneDocument;
@@ -642,6 +714,7 @@ export interface DeckEditorProps {
   readonly editorError: string | null;
   readonly resyncDeviceId: string;
   readonly resyncBusy: boolean;
+  readonly iconService: IconService;
   readonly onDraftMutated: () => void;
   readonly onSelectTab: (tabId: string) => void;
   readonly onSelectWidget: (widgetId: string | null) => void;
@@ -654,7 +727,14 @@ export class DeckEditorView {
   private readonly callbacks: DeckEditorCallbacks;
   private props: DeckEditorProps;
 
+  // Resizable 3-pane split widths (px)
+  private leftSidebarW = 224;
+  private rightInspectorW = 360;
+  private previewActiveState = false;
+
   // Persistent sub-containers so typing in inputs never tears down inspector focus
+  private readonly workspaceEl: HTMLDivElement;
+  private readonly leftSidebarMount: HTMLElement;
   private readonly toolbarMount: HTMLDivElement;
   private readonly errorMount: HTMLDivElement;
   private readonly tabBarMount: HTMLDivElement;
@@ -695,17 +775,75 @@ export class DeckEditorView {
     this.tabBarMount = el("div", "editor-tab-strip");
 
     const workspace = el("div", "scene-workspace");
+    this.workspaceEl = workspace;
+
+    const applyWorkspaceColumns = (): void => {
+      workspace.style.setProperty("--deck-left-w", `${this.leftSidebarW}px`);
+      workspace.style.setProperty("--deck-right-w", `${this.rightInspectorW}px`);
+    };
+    applyWorkspaceColumns();
+
+    this.leftSidebarMount = el("aside", "deck-left-sidebar studio-scroll-pane");
+    this.leftSidebarMount.setAttribute("aria-label", "Widget Palette and Meta-Widget Library");
+
     const stage = el("div", "deck-stage");
     this.canvasHeaderMount = el("div", "canvas-subbar");
     this.canvasMount = el("div", "canvas-bezel-mount");
     stage.append(this.canvasHeaderMount, this.canvasMount);
 
-    this.inspectorMount = el("aside", "widget-inspector");
+    this.inspectorMount = el("aside", "widget-inspector studio-scroll-pane");
     this.inspectorMount.setAttribute("aria-label", "Widget Inspector and Action Editor");
 
-    workspace.append(stage, this.inspectorMount);
+    const leftSplit = createSplitHandle({
+      orientation: "vertical",
+      direction: 1,
+      minPx: 176,
+      maxPx: () => Math.max(176, this.workspaceEl.clientWidth - this.rightInspectorW - 360 - 16),
+      defaultPx: 224,
+      getSize: () => this.leftSidebarW,
+      setSize: (px) => {
+        this.leftSidebarW = px;
+        applyWorkspaceColumns();
+      },
+      ariaLabel: "Resize Deck Left Sidebar",
+    });
+
+    const rightSplit = createSplitHandle({
+      orientation: "vertical",
+      direction: -1,
+      minPx: 280,
+      maxPx: () => Math.max(280, this.workspaceEl.clientWidth - this.leftSidebarW - 360 - 16),
+      defaultPx: 360,
+      getSize: () => this.rightInspectorW,
+      setSize: (px) => {
+        this.rightInspectorW = px;
+        applyWorkspaceColumns();
+      },
+      ariaLabel: "Resize Deck Right Inspector",
+    });
+
+    workspace.append(this.leftSidebarMount, leftSplit, stage, rightSplit, this.inspectorMount);
     root.append(this.toolbarMount, this.errorMount, this.tabBarMount, workspace);
     container.replaceChildren(root);
+
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        const w = this.workspaceEl.clientWidth;
+        if (w <= 0) {
+          return;
+        }
+        const maxLeft = Math.max(176, w - this.rightInspectorW - 360 - 16);
+        if (this.leftSidebarW > maxLeft) {
+          this.leftSidebarW = maxLeft;
+        }
+        const maxRight = Math.max(280, w - this.leftSidebarW - 360 - 16);
+        if (this.rightInspectorW > maxRight) {
+          this.rightInspectorW = maxRight;
+        }
+        applyWorkspaceColumns();
+      });
+      ro.observe(this.workspaceEl);
+    }
 
     this.renderAll();
   }
@@ -786,9 +924,197 @@ export class DeckEditorView {
     this.renderToolbar();
     this.renderErrorBanner();
     this.renderTabBar();
+    this.renderLeftSidebar();
     this.renderCanvasHeader();
     this.renderCanvasOnly();
     this.renderInspector();
+  }
+
+  private createWidgetOfKind(
+    kind: WidgetKind,
+    col: number,
+    row: number,
+    colSpan: number,
+    rowSpan: number
+  ): WidgetDef {
+    const prefix =
+      kind === "slider"
+        ? "slider"
+        : kind === "gauge"
+          ? "gauge"
+          : kind === "clock"
+            ? "clock"
+            : kind === "media_card"
+              ? "media"
+              : "btn_custom";
+    const id = generateUniqueWidgetId(this.props.draftScene, prefix);
+    const label =
+      kind === "slider"
+        ? "Slider"
+        : kind === "gauge"
+          ? "Gauge"
+          : kind === "clock"
+            ? "UTC"
+            : kind === "media_card"
+              ? "Now Playing"
+              : "New Button";
+    return {
+      id,
+      kind,
+      label,
+      sublabel: kind === "slider" || kind === "gauge" ? "50%" : null,
+      row,
+      col,
+      row_span: rowSpan,
+      col_span: colSpan,
+      bg_rgb: kind === "button" ? 0x001e_293b : 0x000f_172a,
+      fg_rgb: kind === "slider" ? 0x0038_bdf8 : kind === "gauge" ? 0x0022_c55e : 0x00f8_fafc,
+      min_value: kind === "slider" || kind === "gauge" ? 0 : null,
+      max_value: kind === "slider" || kind === "gauge" ? 1000 : null,
+      value: kind === "slider" || kind === "gauge" ? 500 : null,
+      long_press_ms: kind === "button" ? DEFAULT_LONG_PRESS_MS : null,
+    };
+  }
+
+  private renderLeftSidebar(): void {
+    this.leftSidebarMount.replaceChildren();
+    const activeTab = this.getActiveTab();
+    const atCap = activeTab.widgets.length >= MAX_WIDGETS_PER_TAB;
+
+    // Section 1: Draggable Quick-Add Widgets
+    const quickBox = el("section", "deck-sidebar-card");
+    const quickHead = el("div", "studio-card-head");
+    quickHead.append(
+      el("span", "inspector-section-title", "Widgets"),
+      el("span", "studio-hint-pill", "Drag / Click")
+    );
+    const quickGrid = el("div", "deck-quick-palette");
+
+    QUICK_WIDGET_PALETTE.forEach((spec) => {
+      const btn = el("button", "studio-palette-item deck-quick-item");
+      btn.type = "button";
+      btn.disabled = atCap;
+      btn.draggable = !atCap;
+      btn.title = atCap
+        ? `Maximum ${MAX_WIDGETS_PER_TAB} widgets reached`
+        : `Drag onto grid or click to add ${spec.label} (${spec.colSpan}×${spec.rowSpan})`;
+
+      btn.append(
+        el("span", "studio-prim-badge", spec.badge),
+        el("span", "studio-prim-name", spec.label)
+      );
+
+      if (!atCap) {
+        btn.addEventListener("dragstart", (evt) => {
+          setActiveDeckDrag({
+            type: "widget-kind",
+            kind: spec.kind,
+            colSpan: Math.min(activeTab.cols, spec.colSpan),
+            rowSpan: Math.min(activeTab.rows, spec.rowSpan),
+            label: spec.label,
+          });
+          if (evt.dataTransfer) {
+            evt.dataTransfer.effectAllowed = "copy";
+            evt.dataTransfer.setData(DND_MIME_WIDGET_KIND, spec.kind);
+          }
+          btn.classList.add("dragging");
+        });
+        btn.addEventListener("dragend", () => {
+          setActiveDeckDrag(null);
+          btn.classList.remove("dragging");
+        });
+        btn.addEventListener("click", () => {
+          if (activeTab.widgets.length >= MAX_WIDGETS_PER_TAB) return;
+          const desiredColSpan = Math.max(1, Math.min(activeTab.cols, spec.colSpan));
+          const desiredRowSpan = Math.max(1, Math.min(activeTab.rows, spec.rowSpan));
+          const cell = findFirstFreeRect(activeTab, desiredRowSpan, desiredColSpan);
+          const colSpan = Math.max(1, Math.min(activeTab.cols - cell.col, desiredColSpan));
+          const rowSpan = Math.max(1, Math.min(activeTab.rows - cell.row, desiredRowSpan));
+          const widget = this.createWidgetOfKind(spec.kind, cell.col, cell.row, colSpan, rowSpan);
+          activeTab.widgets.push(widget);
+          this.props.onDraftMutated();
+          this.props.onSelectWidget(widget.id);
+        });
+      }
+
+      quickGrid.appendChild(btn);
+    });
+
+    quickBox.append(quickHead, quickGrid);
+
+    // Section 2: Draggable Meta-Widget Library
+    const metaBox = el("section", "deck-sidebar-card");
+    const metaHead = el("div", "studio-card-head");
+    metaHead.append(
+      el("span", "inspector-section-title", "Meta-Widgets"),
+      el("span", "studio-hint-pill", "Drop on Grid")
+    );
+    const metaList = el("div", "deck-meta-library-list");
+
+    if (this.props.metaWidgets.length === 0) {
+      metaList.appendChild(el("div", "inspector-empty", "No meta-widgets loaded."));
+    } else {
+      this.props.metaWidgets.forEach((tpl) => {
+        const card = el("button", "deck-meta-drag-card");
+        card.type = "button";
+        card.disabled = atCap;
+        card.draggable = !atCap;
+        card.title = atCap
+          ? `Maximum ${MAX_WIDGETS_PER_TAB} widgets per tab reached`
+          : `Drag "${tpl.name}" (${tpl.default_col_span}×${tpl.default_row_span}) onto any empty grid cell, or click to place`;
+
+        const top = el("div", "meta-picker-item-top");
+        top.appendChild(el("span", "meta-picker-item-name", tpl.name));
+        const badges = el("div", "meta-picker-item-badges");
+        const srcCls = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
+        const srcTxt = tpl.source === "builtin" ? "BI" : tpl.source === "lua" ? "LUA" : "USR";
+        badges.append(
+          el("span", `tag ${srcCls}`, srcTxt),
+          el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
+        );
+        top.appendChild(badges);
+
+        const sub = el("div", "meta-picker-item-sub", tpl.description || `${tpl.nodes.length} nodes`);
+        card.append(top, sub);
+
+        if (!atCap) {
+          card.addEventListener("dragstart", (evt) => {
+            setActiveDeckDrag({
+              type: "template",
+              templateId: tpl.id,
+              colSpan: Math.min(activeTab.cols, tpl.default_col_span),
+              rowSpan: Math.min(activeTab.rows, tpl.default_row_span),
+              label: tpl.name,
+            });
+            if (evt.dataTransfer) {
+              evt.dataTransfer.effectAllowed = "copy";
+              evt.dataTransfer.setData(DND_MIME_META_TEMPLATE, tpl.id);
+            }
+            card.classList.add("dragging");
+          });
+          card.addEventListener("dragend", () => {
+            setActiveDeckDrag(null);
+            card.classList.remove("dragging");
+          });
+          card.addEventListener("click", () => {
+            const result = instantiateMetaWidgetForScene(this.props.draftScene, activeTab, tpl);
+            if (!result.ok) {
+              this.props.onSetEditorError(result.error);
+              this.renderErrorBanner();
+              return;
+            }
+            this.props.onSetEditorError(null);
+            this.props.onDraftMutated();
+            this.props.onSelectWidget(result.widget.id);
+          });
+        }
+
+        metaList.appendChild(card);
+      });
+    }
+
+    metaBox.append(metaHead, metaList);
+    this.leftSidebarMount.append(quickBox, metaBox);
   }
 
   private notifyLightMutation(): void {
@@ -1095,37 +1421,79 @@ export class DeckEditorView {
     });
     scopeField.appendChild(scopeSelect);
 
-    const colsField = el("label", "inline-field");
-    colsField.appendChild(el("span", "inline-field-label", "Cols"));
-    const colsInput = el("input", "num-input-xs");
-    colsInput.type = "number";
-    colsInput.min = "1";
-    colsInput.max = String(MAX_COLS_PER_TAB);
-    colsInput.value = String(activeTab.cols);
-    colsInput.addEventListener("input", () => {
-      const parsed = Number.parseInt(colsInput.value, 10);
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_COLS_PER_TAB) {
-        activeTab.cols = parsed;
-        this.notifyLightMutation();
-      }
-    });
-    colsField.appendChild(colsInput);
+    // Granular Tab Cols (2..=12, up to MAX_COLS_PER_TAB=16) & Rows (2..=8, up to MAX_ROWS_PER_TAB=12) + Quick Presets
+    const makeTabDimStepper = (
+      lbl: string,
+      val: number,
+      minVal: number,
+      maxVal: number,
+      onApply: (n: number) => void
+    ): HTMLElement => {
+      const wrap = el("div", "inline-field");
+      wrap.appendChild(el("span", "inline-field-label", lbl));
+      const st = el("div", "num-stepper num-stepper-xs");
+      const minus = el("button", "stepper-btn", "−");
+      minus.type = "button";
+      minus.disabled = val <= minVal;
+      const inp = el("input", "stepper-input");
+      inp.type = "number";
+      inp.min = String(minVal);
+      inp.max = String(maxVal);
+      inp.value = String(val);
+      const plus = el("button", "stepper-btn", "+");
+      plus.type = "button";
+      plus.disabled = val >= maxVal;
 
-    const rowsField = el("label", "inline-field");
-    rowsField.appendChild(el("span", "inline-field-label", "Rows"));
-    const rowsInput = el("input", "num-input-xs");
-    rowsInput.type = "number";
-    rowsInput.min = "1";
-    rowsInput.max = String(MAX_ROWS_PER_TAB);
-    rowsInput.value = String(activeTab.rows);
-    rowsInput.addEventListener("input", () => {
-      const parsed = Number.parseInt(rowsInput.value, 10);
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_ROWS_PER_TAB) {
-        activeTab.rows = parsed;
-        this.notifyLightMutation();
-      }
+      const readCurrent = (): number => {
+        const parsed = Number.parseInt(inp.value, 10);
+        return Number.isInteger(parsed) ? parsed : val;
+      };
+      minus.addEventListener("click", () => onApply(Math.max(minVal, readCurrent() - 1)));
+      plus.addEventListener("click", () => onApply(Math.min(maxVal, readCurrent() + 1)));
+      inp.addEventListener("input", () => {
+        const parsed = Number.parseInt(inp.value, 10);
+        if (Number.isInteger(parsed) && parsed >= minVal && parsed <= maxVal) {
+          minus.disabled = parsed <= minVal;
+          plus.disabled = parsed >= maxVal;
+          if (lbl === "Cols") activeTab.cols = parsed;
+          else activeTab.rows = parsed;
+          this.notifyLightMutation();
+        }
+      });
+
+      st.append(minus, inp, plus);
+      wrap.appendChild(st);
+      return wrap;
+    };
+
+    const colsField = makeTabDimStepper("Cols", activeTab.cols, 2, MAX_COLS_PER_TAB, (n) => {
+      activeTab.cols = n;
+      this.props.onDraftMutated();
+      this.renderAll();
     });
-    rowsField.appendChild(rowsInput);
+
+    const rowsField = makeTabDimStepper("Rows", activeTab.rows, 2, MAX_ROWS_PER_TAB, (n) => {
+      activeTab.rows = n;
+      this.props.onDraftMutated();
+      this.renderAll();
+    });
+
+    const gridPresetChips = el("div", "preset-chips");
+    gridPresetChips.setAttribute("role", "group");
+    gridPresetChips.setAttribute("aria-label", "Quick tab grid presets");
+    TAB_GRID_PRESETS.forEach(([c, r, lbl]) => {
+      const isMatch = activeTab.cols === c && activeTab.rows === r;
+      const chip = el("button", `preset-chip${isMatch ? " active" : ""}`, lbl);
+      chip.type = "button";
+      chip.title = `Set tab grid to ${c} columns × ${r} rows`;
+      chip.addEventListener("click", () => {
+        activeTab.cols = c;
+        activeTab.rows = r;
+        this.props.onDraftMutated();
+        this.renderAll();
+      });
+      gridPresetChips.appendChild(chip);
+    });
 
     const tabActions = el("div", "tab-props-actions");
 
@@ -1186,7 +1554,7 @@ export class DeckEditorView {
     });
 
     tabActions.append(setDefaultBtn, delTabBtn);
-    tabPropsRow.append(titleField, scopeField, colsField, rowsField, tabActions);
+    tabPropsRow.append(titleField, scopeField, colsField, rowsField, gridPresetChips, tabActions);
 
     this.tabBarMount.append(pillsRow, tabPropsRow);
   }
@@ -1203,6 +1571,21 @@ export class DeckEditorView {
     );
 
     const actionRow = el("div", "canvas-subbar-actions");
+
+    const activeStateToggle = el(
+      "button",
+      `btn btn-sm btn-ghost active-state-toggle${this.previewActiveState ? " active" : ""}`,
+      this.previewActiveState ? "Active State: ON" : "Preview Active State"
+    );
+    activeStateToggle.type = "button";
+    activeStateToggle.setAttribute("aria-pressed", this.previewActiveState ? "true" : "false");
+    activeStateToggle.title = "Toggle live preview of Active icons, labels, and colors on the deck grid";
+    activeStateToggle.addEventListener("click", () => {
+      this.previewActiveState = !this.previewActiveState;
+      this.renderCanvasHeader();
+      this.renderCanvasOnly();
+    });
+    actionRow.appendChild(activeStateToggle);
 
     // "Insert Meta-Widget ▾" toolbar picker
     const metaPickerWrap = el("div", "meta-picker-wrap");
@@ -1312,8 +1695,66 @@ export class DeckEditorView {
       activeTarget: this.props.activeTarget,
       devices: this.props.devices,
       selectedDeviceId: this.props.resyncDeviceId,
+      iconService: this.props.iconService,
+      previewActiveState: this.previewActiveState,
       onSelectTab: (tabId) => this.props.onSelectTab(tabId),
       onSelectWidget: (widgetId) => this.props.onSelectWidget(widgetId),
+      onMoveWidget: (widgetId, col, row) => {
+        const w = activeTab.widgets.find((item) => item.id === widgetId);
+        if (!w) return;
+        if (!isGridRectFree(activeTab, col, row, w.col_span, w.row_span, w.id)) {
+          return;
+        }
+        w.col = col;
+        w.row = row;
+        this.props.onDraftMutated();
+        this.props.onSelectWidget(w.id);
+      },
+      onResizeWidget: (widgetId, colSpan, rowSpan) => {
+        const w = activeTab.widgets.find((item) => item.id === widgetId);
+        if (!w) return;
+        if (!isGridRectFree(activeTab, w.col, w.row, colSpan, rowSpan, w.id)) {
+          return;
+        }
+        w.col_span = colSpan;
+        w.row_span = rowSpan;
+        this.props.onDraftMutated();
+        this.renderAll();
+      },
+      onDropMetaTemplate: (templateId, col, row) => {
+        const tpl = this.props.metaWidgets.find((t) => t.id === templateId);
+        if (!tpl) return;
+        const result = instantiateMetaWidgetForScene(this.props.draftScene, activeTab, tpl, {
+          col,
+          row,
+        });
+        if (!result.ok) {
+          this.props.onSetEditorError(result.error);
+          this.renderErrorBanner();
+          return;
+        }
+        this.props.onSetEditorError(null);
+        this.props.onDraftMutated();
+        this.props.onSelectWidget(result.widget.id);
+      },
+      onDropWidgetKind: (kind, col, row) => {
+        if (activeTab.widgets.length >= MAX_WIDGETS_PER_TAB) {
+          this.props.onSetEditorError(`Maximum ${MAX_WIDGETS_PER_TAB} widgets per tab reached.`);
+          this.renderErrorBanner();
+          return;
+        }
+        const spec = QUICK_WIDGET_PALETTE.find((s) => s.kind === kind);
+        const colSpan = Math.max(1, Math.min(activeTab.cols - col, spec?.colSpan ?? 1));
+        const rowSpan = Math.max(1, Math.min(activeTab.rows - row, spec?.rowSpan ?? 1));
+        if (!isGridRectFree(activeTab, col, row, colSpan, rowSpan)) {
+          return;
+        }
+        const widget = this.createWidgetOfKind(kind, col, row, colSpan, rowSpan);
+        activeTab.widgets.push(widget);
+        this.props.onSetEditorError(null);
+        this.props.onDraftMutated();
+        this.props.onSelectWidget(widget.id);
+      },
     });
   }
 
@@ -1571,48 +2012,139 @@ export class DeckEditorView {
     rowLabels.append(labelField, sublabelField);
     formGrid.appendChild(rowLabels);
 
-    // Grid position & spans (row, col, row_span, col_span)
-    const gridCoords = el("div", "field-quad");
+    // Grid position & spans (col, row, col_span, row_span) with granular -/+ steppers
+    const gridCoords = el("div", "field-pair");
 
-    const addNumField = (
+    const addCoordStepper = (
       lbl: string,
       value: number,
       min: number,
       max: number,
-      onChange: (n: number) => void
+      onChange: (n: number) => void,
+      rebuildOnStep: boolean
     ): void => {
       const f = el("div", "field");
       f.appendChild(el("label", undefined, lbl));
-      const inp = el("input");
+      const st = el("div", "num-stepper");
+      const minus = el("button", "stepper-btn", "−");
+      minus.type = "button";
+      minus.disabled = value <= min;
+      const inp = el("input", "stepper-input");
       inp.type = "number";
       inp.min = String(min);
       inp.max = String(max);
       inp.value = String(value);
+      const plus = el("button", "stepper-btn", "+");
+      plus.type = "button";
+      plus.disabled = value >= max;
+
+      const applyStep = (next: number): void => {
+        const clamped = Math.max(min, Math.min(max, next));
+        onChange(clamped);
+        if (rebuildOnStep) {
+          this.props.onDraftMutated();
+          this.renderAll();
+        } else {
+          inp.value = String(clamped);
+          this.syncWidgetPickerOptions(activeTab);
+          this.notifyLightMutation();
+        }
+      };
+
+      const readCurrent = (): number => {
+        const parsed = Number.parseInt(inp.value, 10);
+        return Number.isInteger(parsed) ? parsed : value;
+      };
+      minus.addEventListener("click", () => applyStep(readCurrent() - 1));
+      plus.addEventListener("click", () => applyStep(readCurrent() + 1));
       inp.addEventListener("input", () => {
         const parsed = Number.parseInt(inp.value, 10);
         if (Number.isInteger(parsed)) {
-          onChange(parsed);
+          const clamped = Math.max(min, Math.min(max, parsed));
+          minus.disabled = clamped <= min;
+          plus.disabled = clamped >= max;
+          onChange(clamped);
           this.syncWidgetPickerOptions(activeTab);
           this.notifyLightMutation();
         }
       });
-      f.appendChild(inp);
+
+      st.append(minus, inp, plus);
+      f.appendChild(st);
       gridCoords.appendChild(f);
     };
 
-    addNumField("Col", widget.col, 0, Math.max(0, activeTab.cols - 1), (n) => {
-      widget.col = Math.max(0, n);
-    });
-    addNumField("Row", widget.row, 0, Math.max(0, activeTab.rows - 1), (n) => {
-      widget.row = Math.max(0, n);
-    });
-    addNumField("Col Span", widget.col_span, 1, activeTab.cols, (n) => {
-      widget.col_span = Math.max(1, n);
-    });
-    addNumField("Row Span", widget.row_span, 1, activeTab.rows, (n) => {
-      widget.row_span = Math.max(1, n);
-    });
+    addCoordStepper(
+      "Col",
+      widget.col,
+      0,
+      Math.max(0, activeTab.cols - 1),
+      (n) => {
+        widget.col = Math.max(0, n);
+      },
+      true
+    );
+    addCoordStepper(
+      "Row",
+      widget.row,
+      0,
+      Math.max(0, activeTab.rows - 1),
+      (n) => {
+        widget.row = Math.max(0, n);
+      },
+      true
+    );
+    addCoordStepper(
+      `Col Span (1..${activeTab.cols})`,
+      widget.col_span,
+      1,
+      activeTab.cols,
+      (n) => {
+        widget.col_span = Math.max(1, n);
+      },
+      true
+    );
+    addCoordStepper(
+      `Row Span (1..${activeTab.rows})`,
+      widget.row_span,
+      1,
+      activeTab.rows,
+      (n) => {
+        widget.row_span = Math.max(1, n);
+      },
+      true
+    );
     formGrid.appendChild(gridCoords);
+
+    // Quick Span Presets (1x1..4x2, including 2x3)
+    const spanPresetsWrap = el("div", "field");
+    spanPresetsWrap.appendChild(el("label", undefined, "Quick Span Presets"));
+    const spanPresetsRow = el("div", "preset-chips");
+    WIDGET_SPAN_PRESETS.forEach(([cs, rs, lbl]) => {
+      const fitsTab = cs <= activeTab.cols && rs <= activeTab.rows;
+      const isActive = widget.col_span === cs && widget.row_span === rs;
+      const chip = el("button", `preset-chip${isActive ? " active" : ""}`, lbl);
+      chip.type = "button";
+      chip.disabled = !fitsTab;
+      chip.title = fitsTab
+        ? `Set widget span to ${cs}×${rs}`
+        : `Requires at least ${cs}×${rs} tab grid`;
+      chip.addEventListener("click", () => {
+        widget.col_span = cs;
+        widget.row_span = rs;
+        if (widget.col + cs > activeTab.cols) {
+          widget.col = Math.max(0, activeTab.cols - cs);
+        }
+        if (widget.row + rs > activeTab.rows) {
+          widget.row = Math.max(0, activeTab.rows - rs);
+        }
+        this.props.onDraftMutated();
+        this.renderAll();
+      });
+      spanPresetsRow.appendChild(chip);
+    });
+    spanPresetsWrap.appendChild(spanPresetsRow);
+    formGrid.appendChild(spanPresetsWrap);
 
     // Colors: bg_rgb & fg_rgb (color picker + hex readout)
     const colorRow = el("div", "field-pair");
@@ -1734,8 +2266,23 @@ export class DeckEditorView {
 
       this.inspectorMount.appendChild(compBox);
     } else {
-      // --- Section 2: LVGL Icon Asset Upload & Picker ---
-      this.inspectorMount.appendChild(this.buildIconSection(activeTab.id, widget));
+      // --- Section 2: Lucide Icon Picker + Custom LVGL Asset Upload + Active State Overrides ---
+      this.inspectorMount.appendChild(
+        buildIconAndStateSection({
+          target: widget,
+          defaultFgRgb: widget.fg_rgb ?? DEFAULT_FG_RGB,
+          defaultBgRgb: widget.bg_rgb ?? DEFAULT_BG_RGB,
+          iconService: this.props.iconService,
+          connected: this.props.connected,
+          customAssetTabContent: this.buildIconSection(activeTab.id, widget),
+          hasCustomAsset: Boolean(widget.img_hash16),
+          onLightChange: () => this.notifyLightMutation(),
+          onStructuralChange: () => {
+            this.props.onDraftMutated();
+            this.renderAll();
+          },
+        })
+      );
 
       // --- Section 3: Hub-Side Action Binding Editor ---
       this.inspectorMount.appendChild(this.buildActionSection(getOwnedActionKey));
@@ -1786,11 +2333,11 @@ export class DeckEditorView {
   }
 
   private buildIconSection(tabId: string, widget: WidgetDef): HTMLElement {
-    const box = el("div", "inspector-section");
+    const box = el("div", "custom-asset-pane");
     const head = el("div", "inspector-section-head");
-    head.appendChild(el("span", "inspector-section-title", "LVGL Icon Asset (img_hash16)"));
+    head.appendChild(el("span", "active-state-title", "Custom LVGL Asset (img_hash16)"));
     if (widget.img_hash16) {
-      const clearBtn = el("button", "btn btn-ghost btn-xs", "Clear Icon");
+      const clearBtn = el("button", "btn btn-ghost btn-xs", "Clear Asset");
       clearBtn.type = "button";
       clearBtn.addEventListener("click", () => {
         delete widget.img_hash16;

@@ -36,7 +36,7 @@ use crate::sandbox::{
 };
 use crate::ui_builder::{
     LuaWidgetTemplateDef, MAX_WIDGET_TEMPLATES_PER_SCRIPT, UiNode, install_ui_builder_global,
-    parse_widget_meta_opts,
+    normalize_patch_icon_field, parse_widget_meta_opts,
 };
 
 /// Default asynchronous handler execution timeout (15 seconds).
@@ -1957,10 +1957,18 @@ impl UserData for UiHandle {
                             ),
                         );
                     }
-                    let patch_json = match validate_ui_object_payload(patch_res, "ui:patch") {
+                    let mut patch_json = match validate_ui_object_payload(patch_res, "ui:patch") {
                         Ok(v) => v,
                         Err(err) => return lua_err_pair(&lua, err),
                     };
+                    if let Some(obj) = patch_json.as_object_mut()
+                        && let Err(msg) = normalize_patch_icon_field(obj)
+                    {
+                        return lua_err_pair(
+                            &lua,
+                            LuaErrorObj::new(LuaErrorCode::ScriptError, msg),
+                        );
+                    }
                     if let Err(err) = limiter.borrow_mut().check_and_record() {
                         return lua_err_pair(&lua, err.into_error_obj());
                     }

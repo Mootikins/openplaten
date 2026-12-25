@@ -17,13 +17,19 @@ use cyd_agent::{
     AgentCommand, HotkeyMode, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, Modifier,
     NamedLogicalKey, PhysicalKey, VolumeTarget,
 };
+use cyd_assets::{
+    DEFAULT_ICON_SIZE_PX, DEFAULT_STROKE_WIDTH_X10, IconSpec, MAX_ICON_SIZE_PX,
+    MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, lucide_exists,
+    normalize_icon_name,
+};
 use cyd_lua::{
     BoxFuture, HostActionCmd, HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport,
     LuaHostBridge, LuaHostErr, LuaSupervisor,
 };
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, WidgetDelta};
 
-use crate::scene::MAX_RGB_COLOR;
+use crate::assets::parse_hash16_hex;
+use crate::scene::{CompositeNodeKind, MAX_RGB_COLOR};
 use crate::session::{DEFAULT_ACTION_DEADLINE, HubState};
 
 /// [`LuaHostBridge`] implementation wired directly into [`HubState`].
@@ -37,6 +43,51 @@ impl HubLuaBridge {
     #[must_use]
     pub const fn new(state: Arc<HubState>) -> Self {
         Self { state }
+    }
+
+    fn resolve_widget_icon_defaults(
+        &self,
+        widget_id: &str,
+        patch_fg_rgb: Option<u32>,
+    ) -> (u32, u16) {
+        const FALLBACK_FG: u32 = 0x00F1_F5F9;
+        let scene = self.state.scene_snapshot();
+        for tab in &scene.tabs {
+            for w in &tab.widgets {
+                if w.id == widget_id {
+                    let color = patch_fg_rgb
+                        .or(w.icon.as_ref().and_then(|i| i.color_rgb))
+                        .or(w.fg_rgb)
+                        .unwrap_or(FALLBACK_FG);
+                    let size = w
+                        .icon
+                        .as_ref()
+                        .and_then(|i| i.size_px)
+                        .unwrap_or(DEFAULT_ICON_SIZE_PX);
+                    return (color, size);
+                }
+                for n in &w.nodes {
+                    if n.id.as_deref() == Some(widget_id) {
+                        let color = patch_fg_rgb
+                            .or(n.icon.as_ref().and_then(|i| i.color_rgb))
+                            .or(n.fg_rgb)
+                            .or(w.fg_rgb)
+                            .unwrap_or(FALLBACK_FG);
+                        let fallback_size = match n.kind {
+                            CompositeNodeKind::Image => 32,
+                            _ => 24,
+                        };
+                        let size = n
+                            .icon
+                            .as_ref()
+                            .and_then(|i| i.size_px)
+                            .unwrap_or(fallback_size);
+                        return (color, size);
+                    }
+                }
+            }
+        }
+        (patch_fg_rgb.unwrap_or(FALLBACK_FG), DEFAULT_ICON_SIZE_PX)
     }
 }
 
@@ -101,7 +152,28 @@ impl LuaHostBridge for HubLuaBridge {
         patch_json: serde_json::Value,
     ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            let delta = parse_widget_delta(widget_id, &patch_json)?;
+            let (mut delta, icon_spec) = parse_widget_delta(widget_id, &patch_json)?;
+            if let Some(spec) = icon_spec {
+                let (default_color, default_size) =
+                    self.resolve_widget_icon_defaults(widget_id, delta.fg_rgb);
+                let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(default_size);
+                let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
+                let meta = self
+                    .state
+                    .resolve_icon_async(&spec.name, color, size, stroke)
+                    .await
+                    .map_err(|err| {
+                        LuaHostErr::script_error(format!(
+                            "failed to resolve icon `{}`: {err}",
+                            spec.name
+                        ))
+                    })?;
+                let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
+                    LuaHostErr::script_error(format!("invalid resolved icon hash: {err}"))
+                })?;
+                delta.img_hash16 = Some(hash16);
+            }
             let _ = self.state.broadcast_widget_patch(&[delta]);
             Ok(())
         })
@@ -410,10 +482,132 @@ const fn ascii_alnum_to_physical(ch: char) -> Option<PhysicalKey> {
     }
 }
 
+fn parse_patch_icon(val: &serde_json::Value) -> Result<Option<IconSpec>, LuaHostErr> {
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => {
+            let norm = normalize_icon_name(s).ok_or_else(|| {
+                LuaHostErr::script_error(format!("invalid Lucide icon name `{s}`"))
+            })?;
+            if !lucide_exists(norm) {
+                return Err(LuaHostErr::script_error(format!(
+                    "unknown Lucide icon `{norm}`"
+                )));
+            }
+            Ok(Some(IconSpec::new(norm)))
+        }
+        serde_json::Value::Object(map) => {
+            let raw_name = map
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    LuaHostErr::script_error("`icon` object must contain a `name` string")
+                })?;
+            let norm = normalize_icon_name(raw_name).ok_or_else(|| {
+                LuaHostErr::script_error(format!("invalid Lucide icon name `{raw_name}`"))
+            })?;
+            if !lucide_exists(norm) {
+                return Err(LuaHostErr::script_error(format!(
+                    "unknown Lucide icon `{norm}`"
+                )));
+            }
+
+            let parse_rgb = |key: &str| -> Result<Option<u32>, LuaHostErr> {
+                match map.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(v) => {
+                        let raw = v.as_u64().ok_or_else(|| {
+                            LuaHostErr::script_error(format!("`icon.{key}` must be an RGB int"))
+                        })?;
+                        if raw > u64::from(MAX_RGB_COLOR) {
+                            return Err(LuaHostErr::script_error(format!(
+                                "`icon.{key}` exceeds 0x00FFFFFF"
+                            )));
+                        }
+                        Ok(Some(raw as u32))
+                    }
+                }
+            };
+            let parse_size = |key: &str| -> Result<Option<u16>, LuaHostErr> {
+                match map.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(v) => {
+                        let raw = v
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .ok_or_else(|| {
+                                LuaHostErr::script_error(format!(
+                                    "`icon.{key}` must be an integer in {MIN_ICON_SIZE_PX}..={MAX_ICON_SIZE_PX}"
+                                ))
+                            })?;
+                        if !(MIN_ICON_SIZE_PX..=MAX_ICON_SIZE_PX).contains(&raw) {
+                            return Err(LuaHostErr::script_error(format!(
+                                "`icon.{key}` ({raw}) must be in {MIN_ICON_SIZE_PX}..={MAX_ICON_SIZE_PX}"
+                            )));
+                        }
+                        Ok(Some(raw))
+                    }
+                }
+            };
+            let color_rgb = parse_rgb("color_rgb")?.or(parse_rgb("color")?);
+            let size_px = parse_size("size_px")?.or(parse_size("size")?);
+            let stroke_width_x10 = parse_patch_icon_stroke_width(map)?;
+
+            Ok(Some(IconSpec {
+                name: norm.to_owned(),
+                color_rgb,
+                size_px,
+                stroke_width_x10,
+            }))
+        }
+        _ => Err(LuaHostErr::script_error(
+            "`icon` must be a string or object",
+        )),
+    }
+}
+
+fn parse_patch_icon_stroke_width(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<u8>, LuaHostErr> {
+    if let Some(v) = map.get("stroke_width_x10")
+        && !v.is_null()
+    {
+        let raw = v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| {
+                LuaHostErr::script_error("`icon.stroke_width_x10` must be an integer in 10..=30")
+            })?;
+        if !(MIN_STROKE_WIDTH_X10..=MAX_STROKE_WIDTH_X10).contains(&raw) {
+            return Err(LuaHostErr::script_error(
+                "`icon.stroke_width_x10` must be in 10..=30",
+            ));
+        }
+        return Ok(Some(raw));
+    }
+    match map.get("stroke_width") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let f = v.as_f64().ok_or_else(|| {
+                LuaHostErr::script_error("`icon.stroke_width` must be in 1.0..=3.0")
+            })?;
+            if !f.is_finite() || !(1.0..=3.0).contains(&f) {
+                return Err(LuaHostErr::script_error(
+                    "`icon.stroke_width` must be in 1.0..=3.0",
+                ));
+            }
+            let scaled = (f * 10.0).round() as u8;
+            Ok(Some(
+                scaled.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10),
+            ))
+        }
+    }
+}
+
 fn parse_widget_delta(
     widget_id: &str,
     patch_json: &serde_json::Value,
-) -> Result<WidgetDelta, LuaHostErr> {
+) -> Result<(WidgetDelta, Option<IconSpec>), LuaHostErr> {
     if widget_id.is_empty() || widget_id.len() > MAX_WIDGET_ID_LEN {
         return Err(LuaHostErr::script_error("widget_id length out of bounds"));
     }
@@ -478,17 +672,25 @@ fn parse_widget_delta(
         }
     };
 
-    Ok(WidgetDelta {
-        widget_id: widget_id.to_owned(),
-        label: parse_opt_str("label")?,
-        sublabel: parse_opt_str("sublabel")?,
-        bg_rgb: parse_opt_rgb("bg_rgb")?,
-        fg_rgb: parse_opt_rgb("fg_rgb")?,
-        value: parse_opt_i32("value")?,
-        sparkline_push: parse_opt_i32("sparkline_push")?,
-        img_hash16: None,
-        active: parse_opt_bool("active")?,
-        visible: parse_opt_bool("visible")?,
-        enabled: parse_opt_bool("enabled")?,
-    })
+    let icon_spec = match obj.get("icon") {
+        None => None,
+        Some(v) => parse_patch_icon(v)?,
+    };
+
+    Ok((
+        WidgetDelta {
+            widget_id: widget_id.to_owned(),
+            label: parse_opt_str("label")?,
+            sublabel: parse_opt_str("sublabel")?,
+            bg_rgb: parse_opt_rgb("bg_rgb")?,
+            fg_rgb: parse_opt_rgb("fg_rgb")?,
+            value: parse_opt_i32("value")?,
+            sparkline_push: parse_opt_i32("sparkline_push")?,
+            img_hash16: None,
+            active: parse_opt_bool("active")?,
+            visible: parse_opt_bool("visible")?,
+            enabled: parse_opt_bool("enabled")?,
+        },
+        icon_spec,
+    ))
 }

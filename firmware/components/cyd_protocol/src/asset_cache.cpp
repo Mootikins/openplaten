@@ -292,7 +292,7 @@ std::optional<uint32_t> RefCountedAssetCache::find_contiguous_gap(
         }
     }
 
-    // Insertion sort (<= 32 items, zero allocation)
+    // Insertion sort (<= kMaxCachedAssets items, zero allocation)
     for (size_t i = 1; i < count; ++i) {
         const Region key = used[i];
         size_t j = i;

@@ -1044,6 +1044,12 @@ pub struct NowPlayingInfo {
         with = "opt_bytes_base64"
     )]
     pub thumbnail_bytes: Option<Vec<u8>>,
+    /// Current playback position in milliseconds (if reported by the media session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
+    /// Total track duration in milliseconds (if reported and > 0; `None` for live streams).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Typed result payload returned by [`crate::AgentExecutor::execute`].

@@ -15,26 +15,37 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, SharedString, Task, Window,
-    div, px, rgb, rgba,
+    Context, CursorStyle, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Point, ScrollHandle, SharedString, Task, Window, div, px, rgb, rgba,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::hub_client::{
     ActiveTransport, CompositeNodeKind, DeviceSnapshot, HealthResponse, HubClient, HubClientError,
-    HubPairingInfo, LatencyStats, MAX_HUB_WSS_URL_LEN, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR,
-    MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MetaWidgetSource, MetaWidgetTemplate, PowerTelemetry,
-    ProvisionNetRequest, SceneDocument, TabDef, TargetInfo, WidgetDef, WidgetKind,
-    generate_lua_preview, summarize_action, validate_hub_wss_url, validate_provision_net_request,
+    HubPairingInfo, IconSpec, LatencyStats, MAX_HUB_WSS_URL_LEN, MAX_NODE_GROW,
+    MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MetaWidgetSource,
+    MetaWidgetTemplate, PowerTelemetry, ProvisionNetRequest, SceneDocument, TabDef, TargetInfo,
+    WidgetDef, WidgetKind, generate_lua_preview, summarize_action, validate_hub_wss_url,
+    validate_provision_net_request,
+};
+use crate::icons::{
+    HubIconAssetSource, ICON_DEFAULT_SIZE_PX, ICON_DEFAULT_STROKE_X10, ICON_FETCH_BATCH_SIZE,
+    ICON_MAX_SIZE_PX, ICON_MIN_SIZE_PX, ICON_PICKER_CATEGORIES, ICON_PICKER_PAGE_STEP,
+    ICON_STROKE_PRESETS, ICON_TINT_SWATCHES, IconPickerState, IconSlot,
+    collect_referenced_icon_names, render_lucide_icon,
 };
 use crate::studio::{
-    ActionPreset, FONT_SIZE_PRESETS, GROW_PRESETS, SIZE_PX_PRESETS, SPACING_PRESETS, SPAN_PRESETS,
-    STUDIO_BG_SWATCHES, STUDIO_FG_SWATCHES, StudioState, TEMPLATE_NAME_PRESETS,
-    allocate_unique_template_id, compute_node_depths, delete_node_subtree, ensure_node_id,
-    insert_node, instantiate_meta_widget_into_scene, is_builtin_id, label_id_presets_for_kind,
-    move_node_sibling, render_composite_tree_interactive, render_composite_tree_readonly,
-    render_scrollbar_rail, set_node_gap, set_node_grow, set_node_h_px, set_node_pad, set_node_w_px,
-    step_node_value,
+    ActionPreset, DeckWidgetDrag, DragGhost, FONT_SIZE_PRESETS, GROW_PRESETS, PaletteKindDrag,
+    SIZE_PX_PRESETS, SPACING_PRESETS, SPAN_PRESETS, STUDIO_BG_SWATCHES, STUDIO_FG_SWATCHES,
+    ScrollbarDragState, StudioCanvasCallbacks, StudioNodeDrag, StudioState, TEMPLATE_NAME_PRESETS,
+    TemplateToDeckDrag, TreeDropMode, allocate_unique_template_id, compute_node_depths,
+    compute_scroll_offset_from_drag, delete_node_subtree, ensure_node_id, insert_node,
+    insert_node_at, instantiate_meta_widget_at, instantiate_meta_widget_into_scene, is_builtin_id,
+    is_grid_rect_open, label_id_presets_for_kind, move_node_sibling,
+    render_composite_tree_interactive, render_composite_tree_readonly,
+    render_draggable_scrollbar_rail, reparent_or_reorder_node, set_node_gap, set_node_grow,
+    set_node_h_px, set_node_pad, set_node_w_px, step_node_gap_px, step_node_h_px, step_node_pad_px,
+    step_node_value, step_node_w_px,
 };
 
 /// Background polling cadence (2 seconds, non-blocking via GPUI background executor).
@@ -43,16 +54,250 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Default lease TTL in seconds for `Release COM` (5 minutes, matching `cyd-hub`).
 const RELEASE_SERIAL_TTL_SECS: u64 = 300;
 
-/// Exact `1024:600` aspect-ratio deck canvas dimensions (`640 / 375 == 1024 / 600`).
+/// Exact `1024:600` aspect-ratio deck canvas baseline dimensions (`640 / 375 == 1024 / 600`).
 const DECK_CANVAS_W: f32 = 640.0;
 const DECK_CANVAS_H: f32 = 375.0;
-const DECK_CHROME_H: f32 = 28.0;
-const DECK_PADDING: f32 = 12.0;
-const DECK_GRID_GAP: f32 = 6.0;
+const DECK_CHROME_H: f32 = 24.0;
+const DECK_PADDING: f32 = 8.0;
+const DECK_GRID_GAP: f32 = 5.0;
 
-/// Grid dimension upper bounds matching `crates/cyd-hub/src/scene.rs` (`protocol/schema.cddl`).
+/// Grid dimension protocol upper bounds matching `crates/cyd-hub/src/scene.rs` (`protocol/schema.cddl`).
 const MAX_COLS_PER_TAB: u8 = 16;
 const MAX_ROWS_PER_TAB: u8 = 12;
+
+/// Interactive UI grid dimension bounds (supports up to `12×8` dense pro layouts).
+pub const MIN_UI_COLS_PER_TAB: u8 = 2;
+pub const MAX_UI_COLS_PER_TAB: u8 = 12;
+pub const MIN_UI_ROWS_PER_TAB: u8 = 2;
+pub const MAX_UI_ROWS_PER_TAB: u8 = 8;
+
+/// Quick tab grid dimension presets (`(cols, rows)`).
+pub const DECK_GRID_PRESETS: [(u8, u8); 5] = [(4, 3), (5, 3), (6, 4), (8, 4), (8, 6)];
+
+/// Maximum byte length for a widget or node `active_label` text override.
+const MAX_ACTIVE_LABEL_LEN: usize = 64;
+
+/// Resizable pane split axes across Deck Console and Meta-Widget Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSplitAxis {
+    DeckLeft,
+    DeckRight,
+    DeckBottom,
+    StudioLeft,
+    StudioRight,
+    StudioCanvas,
+    StudioLua,
+    StudioPalette,
+}
+
+/// Persisted-in-view resizable split pane dimensions with strict pro-desktop min/max clamps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneLayout {
+    pub deck_left_w: f32,
+    pub deck_right_w: f32,
+    pub deck_bottom_h: f32,
+    pub studio_left_w: f32,
+    pub studio_right_w: f32,
+    pub studio_canvas_h: f32,
+    pub studio_lua_h: f32,
+    pub studio_palette_h: f32,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            deck_left_w: 204.0,
+            deck_right_w: 356.0,
+            deck_bottom_h: 128.0,
+            studio_left_w: 224.0,
+            studio_right_w: 332.0,
+            studio_canvas_h: 224.0,
+            studio_lua_h: 184.0,
+            studio_palette_h: 176.0,
+        }
+    }
+}
+
+impl PaneLayout {
+    /// Current dimension for `axis`.
+    #[must_use]
+    pub const fn value(&self, axis: PaneSplitAxis) -> f32 {
+        match axis {
+            PaneSplitAxis::DeckLeft => self.deck_left_w,
+            PaneSplitAxis::DeckRight => self.deck_right_w,
+            PaneSplitAxis::DeckBottom => self.deck_bottom_h,
+            PaneSplitAxis::StudioLeft => self.studio_left_w,
+            PaneSplitAxis::StudioRight => self.studio_right_w,
+            PaneSplitAxis::StudioCanvas => self.studio_canvas_h,
+            PaneSplitAxis::StudioLua => self.studio_lua_h,
+            PaneSplitAxis::StudioPalette => self.studio_palette_h,
+        }
+    }
+
+    /// `(min_px, max_px)` clamp bounds for `axis`.
+    #[must_use]
+    pub const fn bounds(axis: PaneSplitAxis) -> (f32, f32) {
+        match axis {
+            PaneSplitAxis::DeckLeft => (160.0, 340.0),
+            PaneSplitAxis::DeckRight => (270.0, 520.0),
+            PaneSplitAxis::DeckBottom => (84.0, 280.0),
+            PaneSplitAxis::StudioLeft => (176.0, 360.0),
+            PaneSplitAxis::StudioRight => (264.0, 520.0),
+            PaneSplitAxis::StudioCanvas => (136.0, 440.0),
+            PaneSplitAxis::StudioLua => (110.0, 380.0),
+            PaneSplitAxis::StudioPalette => (124.0, 320.0),
+        }
+    }
+
+    /// Apply a pointer delta (in pixels, already signed for direction) from `start_val` and clamp.
+    pub fn apply_delta(&mut self, axis: PaneSplitAxis, start_val: f32, delta_px: f32) {
+        let (min_v, max_v) = Self::bounds(axis);
+        let next = (start_val + delta_px).clamp(min_v, max_v);
+        match axis {
+            PaneSplitAxis::DeckLeft => self.deck_left_w = next,
+            PaneSplitAxis::DeckRight => self.deck_right_w = next,
+            PaneSplitAxis::DeckBottom => self.deck_bottom_h = next,
+            PaneSplitAxis::StudioLeft => self.studio_left_w = next,
+            PaneSplitAxis::StudioRight => self.studio_right_w = next,
+            PaneSplitAxis::StudioCanvas => self.studio_canvas_h = next,
+            PaneSplitAxis::StudioLua => self.studio_lua_h = next,
+            PaneSplitAxis::StudioPalette => self.studio_palette_h = next,
+        }
+    }
+
+    /// Return a viewport-clamped copy of `self` so `left_w + right_w` always leaves at least
+    /// `300px` for the center column and vertical splits never exceed `vp_h - chrome - sibling_min_h`.
+    #[must_use]
+    pub fn clamped_for_viewport(self, vp_w: f32, vp_h: f32) -> Self {
+        const MIN_CENTER_W: f32 = 300.0;
+        const HORIZ_CHROME_PX: f32 = 28.0; // outer padding + two 6px splitters
+        const VERT_CHROME_PX: f32 = 88.0; // header + banner + padding + splitter
+
+        fn clamp_pair(
+            left: f32,
+            right: f32,
+            left_axis: PaneSplitAxis,
+            right_axis: PaneSplitAxis,
+            avail_side_w: f32,
+        ) -> (f32, f32) {
+            let (l_min, l_max) = PaneLayout::bounds(left_axis);
+            let (r_min, r_max) = PaneLayout::bounds(right_axis);
+            let mut l = left.clamp(l_min, l_max);
+            let mut r = right.clamp(r_min, r_max);
+            let budget = avail_side_w.max(0.0);
+            if l + r > budget {
+                let total = (l + r).max(1.0);
+                let scale = budget / total;
+                l = (l * scale).floor().max(0.0);
+                r = (budget - l).max(0.0);
+            }
+            (l, r)
+        }
+
+        fn clamp_vertical(
+            value: f32,
+            axis: PaneSplitAxis,
+            body_h: f32,
+            sibling_reserve: f32,
+            floor_cap: f32,
+        ) -> f32 {
+            let (min_h, max_h) = PaneLayout::bounds(axis);
+            let cap = (body_h - sibling_reserve).max(floor_cap).min(max_h);
+            value.clamp(min_h.min(cap), cap)
+        }
+
+        let avail_side_w = (vp_w - HORIZ_CHROME_PX - MIN_CENTER_W).max(0.0);
+        let (deck_left_w, deck_right_w) = clamp_pair(
+            self.deck_left_w,
+            self.deck_right_w,
+            PaneSplitAxis::DeckLeft,
+            PaneSplitAxis::DeckRight,
+            avail_side_w,
+        );
+        let (studio_left_w, studio_right_w) = clamp_pair(
+            self.studio_left_w,
+            self.studio_right_w,
+            PaneSplitAxis::StudioLeft,
+            PaneSplitAxis::StudioRight,
+            avail_side_w,
+        );
+
+        let body_h = (vp_h - VERT_CHROME_PX).max(160.0);
+        let deck_bottom_h = clamp_vertical(
+            self.deck_bottom_h,
+            PaneSplitAxis::DeckBottom,
+            body_h,
+            180.0,
+            60.0,
+        );
+        // Reserve ~76px for studio toolbar + 120px minimum for Node Tree
+        let studio_canvas_h = clamp_vertical(
+            self.studio_canvas_h,
+            PaneSplitAxis::StudioCanvas,
+            body_h,
+            196.0,
+            80.0,
+        );
+        // Reserve 160px minimum for Primitive Inspector
+        let studio_lua_h = clamp_vertical(
+            self.studio_lua_h,
+            PaneSplitAxis::StudioLua,
+            body_h,
+            160.0,
+            80.0,
+        );
+        // Reserve 120px minimum for Library list
+        let studio_palette_h = clamp_vertical(
+            self.studio_palette_h,
+            PaneSplitAxis::StudioPalette,
+            body_h,
+            120.0,
+            80.0,
+        );
+
+        Self {
+            deck_left_w,
+            deck_right_w,
+            deck_bottom_h,
+            studio_left_w,
+            studio_right_w,
+            studio_canvas_h,
+            studio_lua_h,
+            studio_palette_h,
+        }
+    }
+}
+
+/// Active pointer-capture state for dragging a pane splitter bar.
+#[derive(Debug, Clone, Copy)]
+struct SplitterDragState {
+    axis: PaneSplitAxis,
+    start_x: f32,
+    start_y: f32,
+    start_val: f32,
+}
+
+/// Active pointer-capture state for resizing a widget directly via its bottom-right grid handle.
+#[derive(Debug, Clone)]
+struct DeckWidgetResizeState {
+    widget_id: String,
+    start_col_span: u8,
+    start_row_span: u8,
+    start_x: f32,
+    start_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    gap: f32,
+    max_col_span: u8,
+    max_row_span: u8,
+}
+
+/// Unified window-wide pointer capture state (splitters, scrollbars, and Deck widget resize handle).
+enum PointerDrag {
+    Splitter(SplitterDragState),
+    Scrollbar(ScrollbarDragState),
+    DeckWidgetResize(DeckWidgetResizeState),
+}
 
 // --- Dark-Studio Palette (matching web/app/src/styles.css) ---
 const BG_APP: u32 = 0x07_0b_11;
@@ -267,6 +512,7 @@ impl ProvisionFormState {
 /// Root GPUI view entity for the `cyd-deck` native Control Console.
 pub struct ControlConsole {
     client: HubClient,
+    asset_source: HubIconAssetSource,
     active_page: ActivePage,
     status: ConnectionStatus,
     health: Option<HealthResponse>,
@@ -279,9 +525,18 @@ pub struct ControlConsole {
     scene_edit_gen: u64,
     poll_epoch: u64,
     pairing: Option<HubPairingInfo>,
+    pairing_expanded: bool,
     provision: ProvisionFormState,
     active_tab_id: Option<String>,
     selected_widget_id: Option<String>,
+    preview_active: bool,
+    icon_picker: IconPickerState,
+    active_label_focus: FocusHandle,
+    pane_layout: PaneLayout,
+    pointer_drag: Option<PointerDrag>,
+    deck_sidebar_scroll: ScrollHandle,
+    deck_inspector_scroll: ScrollHandle,
+    deck_devices_scroll: ScrollHandle,
     studio: StudioState,
     studio_edit_gen: u64,
     banner: Option<(BannerTone, String)>,
@@ -291,7 +546,11 @@ pub struct ControlConsole {
 
 impl ControlConsole {
     /// Construct a new [`ControlConsole`] entity and start its non-blocking 2s background poller.
-    pub fn new(client: HubClient, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        client: HubClient,
+        asset_source: HubIconAssetSource,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_banner = format!(
             "Connecting to loopback Hub Control API on port {}...",
             client.base_url().port()
@@ -320,7 +579,7 @@ impl ControlConsole {
 
                     let keep_running = this
                         .update(cx, |view, cx| {
-                            view.apply_poll_snapshot(snapshot, started_epoch, false);
+                            view.apply_poll_snapshot(snapshot, started_epoch, false, cx);
                             cx.notify();
                         })
                         .is_ok();
@@ -334,8 +593,12 @@ impl ControlConsole {
             }
         });
 
+        let icon_picker = IconPickerState::new(cx);
+        let active_label_focus = cx.focus_handle();
+
         Self {
             client,
+            asset_source,
             active_page: ActivePage::DeckConsole,
             status: ConnectionStatus::Connecting,
             health: None,
@@ -348,9 +611,18 @@ impl ControlConsole {
             scene_edit_gen: 0,
             poll_epoch: 0,
             pairing: None,
+            pairing_expanded: false,
             provision: ProvisionFormState::new(cx),
             active_tab_id: None,
             selected_widget_id: None,
+            preview_active: false,
+            icon_picker,
+            active_label_focus,
+            pane_layout: PaneLayout::default(),
+            pointer_drag: None,
+            deck_sidebar_scroll: ScrollHandle::new(),
+            deck_inspector_scroll: ScrollHandle::new(),
+            deck_devices_scroll: ScrollHandle::new(),
             studio: StudioState::new(),
             studio_edit_gen: 0,
             banner: Some((BannerTone::Info, initial_banner)),
@@ -359,7 +631,13 @@ impl ControlConsole {
         }
     }
 
-    fn apply_poll_snapshot(&mut self, snapshot: PollSnapshot, started_epoch: u64, is_manual: bool) {
+    fn apply_poll_snapshot(
+        &mut self,
+        snapshot: PollSnapshot,
+        started_epoch: u64,
+        is_manual: bool,
+        cx: &mut Context<Self>,
+    ) {
         if is_manual {
             self.in_flight.manual_refresh = false;
         } else {
@@ -370,6 +648,9 @@ impl ControlConsole {
             Ok(health) => {
                 let was_disconnected = self.status != ConnectionStatus::Connected;
                 self.status = ConnectionStatus::Connected;
+                if was_disconnected || is_manual {
+                    self.asset_source.clear_failed();
+                }
                 if is_current_epoch {
                     self.active_target.clone_from(&health.active_target);
                 }
@@ -403,6 +684,11 @@ impl ControlConsole {
                     self.provision.sync_from_pairing(self.pairing.as_ref());
                 }
 
+                if !self.icon_picker.catalog_loaded && !self.icon_picker.catalog_fetching {
+                    self.fetch_icon_catalog(cx);
+                }
+                self.prefetch_visible_icons(cx);
+
                 if is_manual {
                     self.set_banner(BannerTone::Success, "Refreshed state from cyd-hub");
                 } else if was_disconnected {
@@ -421,6 +707,201 @@ impl ControlConsole {
                 self.set_banner(BannerTone::Error, err.to_string());
             }
         }
+    }
+
+    fn fetch_icon_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.icon_picker.catalog_fetching {
+            return;
+        }
+        self.icon_picker.catalog_fetching = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.list_icons(None, None, Some(2500), Some(0)) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(resp) => {
+                        view.icon_picker.apply_catalog(resp.items);
+                        view.prefetch_visible_icons(cx);
+                    }
+                    Err(_) => {
+                        view.icon_picker.catalog_fetching = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Queue a non-blocking background batch fetch for any uncached Lucide SVGs referenced by
+    /// the active Scene, Studio draft, or visible Icon Picker page, triggering `cx.notify()` as
+    /// soon as SVGs arrive so GPUI rasterizes them onto the GPU sprite atlas.
+    fn prefetch_visible_icons(&mut self, cx: &mut Context<Self>) {
+        if self.status != ConnectionStatus::Connected {
+            return;
+        }
+        let mut wanted = collect_referenced_icon_names(self.scene.as_ref(), &self.studio.draft);
+        wanted.extend(self.icon_picker.visible_icon_names());
+        let batch = self
+            .asset_source
+            .take_missing_for_fetch(&wanted, ICON_FETCH_BATCH_SIZE);
+        if batch.is_empty() {
+            return;
+        }
+        let source = self.asset_source.clone();
+        cx.spawn(async move |this, cx| {
+            let added = cx
+                .background_executor()
+                .spawn(async move { source.fetch_batch_blocking(&batch) })
+                .await;
+            if added > 0 {
+                let _ = this.update(cx, |view, cx| {
+                    // Continue fetching remaining visible icons in small non-blocking batches
+                    view.prefetch_visible_icons(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // --- Window-Wide Pointer Capture (Splitters, Draggable Scrollbars, Deck Widget Resize) ---
+
+    fn start_splitter_drag(
+        &mut self,
+        axis: PaneSplitAxis,
+        ev: &gpui::MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let clamped = self
+            .pane_layout
+            .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+        self.pointer_drag = Some(PointerDrag::Splitter(SplitterDragState {
+            axis,
+            start_x: f32::from(ev.position.x),
+            start_y: f32::from(ev.position.y),
+            start_val: clamped.value(axis),
+        }));
+        cx.notify();
+    }
+
+    fn start_scrollbar_drag(&mut self, drag: ScrollbarDragState, cx: &mut Context<Self>) {
+        self.pointer_drag = Some(PointerDrag::Scrollbar(drag));
+        cx.notify();
+    }
+
+    fn start_deck_widget_resize(&mut self, drag: DeckWidgetResizeState, cx: &mut Context<Self>) {
+        self.pointer_drag = Some(PointerDrag::DeckWidgetResize(drag));
+        cx.notify();
+    }
+
+    fn handle_root_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pointer_drag.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.pointer_drag = None;
+            cx.notify();
+            return;
+        }
+        let Some(ref drag) = self.pointer_drag else {
+            return;
+        };
+        let px_x = f32::from(ev.position.x);
+        let px_y = f32::from(ev.position.y);
+
+        match drag {
+            PointerDrag::Splitter(sp) => {
+                let delta = match sp.axis {
+                    PaneSplitAxis::DeckLeft | PaneSplitAxis::StudioLeft => px_x - sp.start_x,
+                    PaneSplitAxis::DeckRight | PaneSplitAxis::StudioRight => sp.start_x - px_x,
+                    PaneSplitAxis::StudioCanvas | PaneSplitAxis::StudioPalette => px_y - sp.start_y,
+                    PaneSplitAxis::DeckBottom | PaneSplitAxis::StudioLua => sp.start_y - px_y,
+                };
+                self.pane_layout.apply_delta(sp.axis, sp.start_val, delta);
+                let vp = window.viewport_size();
+                self.pane_layout = self
+                    .pane_layout
+                    .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+                cx.notify();
+            }
+            PointerDrag::Scrollbar(sb) => {
+                let max_y = f32::from(sb.handle.max_offset().y).max(0.0);
+                let next_y = compute_scroll_offset_from_drag(
+                    px_y,
+                    sb.track_origin_y,
+                    sb.track_h,
+                    sb.grab_offset_px,
+                    sb.thumb_h_px,
+                    max_y,
+                );
+                let cur_x = sb.handle.offset().x;
+                sb.handle.set_offset(Point {
+                    x: cur_x,
+                    y: px(next_y),
+                });
+                cx.notify();
+            }
+            PointerDrag::DeckWidgetResize(rs) => {
+                let (target_col_span, target_row_span) = pointer_delta_to_span(
+                    rs.start_col_span,
+                    rs.start_row_span,
+                    px_x - rs.start_x,
+                    px_y - rs.start_y,
+                    rs.cell_w,
+                    rs.cell_h,
+                    rs.gap,
+                    rs.max_col_span,
+                    rs.max_row_span,
+                );
+                let wid = rs.widget_id.clone();
+                if let Some(tab) = self.active_tab_mut()
+                    && let Some(cur) = tab.widgets.iter().find(|w| w.id == wid)
+                    && (cur.col_span != target_col_span || cur.row_span != target_row_span)
+                    && resize_widget_span(tab, &wid, target_col_span, target_row_span).is_ok()
+                {
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn handle_root_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.pointer_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn is_scrollbar_dragging(&self, rail_id: &'static str) -> bool {
+        matches!(
+            self.pointer_drag,
+            Some(PointerDrag::Scrollbar(ref sb)) if sb.rail_id == rail_id
+        )
+    }
+
+    fn is_splitter_dragging(&self, axis: PaneSplitAxis) -> bool {
+        matches!(
+            self.pointer_drag,
+            Some(PointerDrag::Splitter(ref sp)) if sp.axis == axis
+        )
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut TabDef> {
+        let tab_id = self.active_tab_id.clone()?;
+        let scene = self.scene.as_mut()?;
+        scene.tabs.iter_mut().find(|t| t.id == tab_id)
     }
 
     fn reconcile_selection(&mut self) {
@@ -514,11 +995,510 @@ impl ControlConsole {
                 .spawn(async move { fetch_poll_snapshot(&client) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.apply_poll_snapshot(snapshot, started_epoch, true);
+                view.apply_poll_snapshot(snapshot, started_epoch, true, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn toggle_preview_active(&mut self, cx: &mut Context<Self>) {
+        self.preview_active = !self.preview_active;
+        cx.notify();
+    }
+
+    fn toggle_pairing_expanded(&mut self, cx: &mut Context<Self>) {
+        self.pairing_expanded = !self.pairing_expanded;
+        cx.notify();
+    }
+
+    // --- Deck Grid Dimensions, Drag-Move, Corner-Resize, & Template Drop ---
+
+    fn deck_resize_tab_grid(&mut self, new_cols: u8, new_rows: u8, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        match resize_tab_grid(tab, new_cols, new_rows) {
+            Ok(()) => {
+                self.scene_dirty = true;
+                self.bump_scene_edit_gen();
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("Tab grid updated to {new_cols}×{new_rows} — click Push Scene"),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    fn deck_step_tab_cols(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let next_cols = (i16::from(tab.cols) + i16::from(delta)).clamp(
+            i16::from(MIN_UI_COLS_PER_TAB),
+            i16::from(MAX_UI_COLS_PER_TAB),
+        ) as u8;
+        let rows = tab.rows;
+        self.deck_resize_tab_grid(next_cols, rows, cx);
+    }
+
+    fn deck_step_tab_rows(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let cols = tab.cols;
+        let next_rows = (i16::from(tab.rows) + i16::from(delta)).clamp(
+            i16::from(MIN_UI_ROWS_PER_TAB),
+            i16::from(MAX_UI_ROWS_PER_TAB),
+        ) as u8;
+        self.deck_resize_tab_grid(cols, next_rows, cx);
+    }
+
+    fn deck_move_widget(
+        &mut self,
+        widget_id: &str,
+        dest_col: u8,
+        dest_row: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let prev_pos = tab
+            .widgets
+            .iter()
+            .find(|w| w.id == widget_id)
+            .map(|w| (w.col, w.row));
+        match move_widget_to_cell(tab, widget_id, dest_col, dest_row) {
+            Ok((final_col, final_row)) => {
+                self.selected_widget_id = Some(widget_id.to_owned());
+                if prev_pos != Some((final_col, final_row)) {
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    self.set_banner(
+                        BannerTone::Info,
+                        format!(
+                            "Moved `{widget_id}` to ({final_col}, {final_row}) — Push Scene to save"
+                        ),
+                    );
+                }
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    fn deck_resize_selected_span(
+        &mut self,
+        new_col_span: u8,
+        new_row_span: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wid) = self.selected_widget_id.clone() else {
+            return;
+        };
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        match resize_widget_span(tab, &wid, new_col_span, new_row_span) {
+            Ok(()) => {
+                self.scene_dirty = true;
+                self.bump_scene_edit_gen();
+                self.set_banner(
+                    BannerTone::Info,
+                    format!(
+                        "Resized `{wid}` to {new_col_span}×{new_row_span} — Push Scene to save"
+                    ),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    fn deck_step_selected_span(&mut self, dcol: i8, drow: i8, cx: &mut Context<Self>) {
+        let Some((cols, rows, cur_col_span, cur_row_span)) = self
+            .active_tab()
+            .zip(self.selected_widget())
+            .map(|(t, w)| (t.cols, t.rows, w.col_span, w.row_span))
+        else {
+            return;
+        };
+        let next_col_span =
+            (i16::from(cur_col_span) + i16::from(dcol)).clamp(1, i16::from(cols.max(1))) as u8;
+        let next_row_span =
+            (i16::from(cur_row_span) + i16::from(drow)).clamp(1, i16::from(rows.max(1))) as u8;
+        self.deck_resize_selected_span(next_col_span, next_row_span, cx);
+    }
+
+    fn deck_drop_template_at_cell(
+        &mut self,
+        template_id: &str,
+        col: u8,
+        row: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tpl) = self
+            .studio
+            .library
+            .iter()
+            .find(|t| t.id == template_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match instantiate_meta_widget_at(scene, &tab_id, &tpl, col, row) {
+            Ok(wid) => {
+                self.selected_widget_id = Some(wid.clone());
+                self.scene_dirty = true;
+                self.bump_scene_edit_gen();
+                self.prefetch_visible_icons(cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!(
+                        "Dropped `{}` ({wid}) at ({col}, {row}) — Push Scene to deploy",
+                        tpl.name
+                    ),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn deck_add_template_auto(&mut self, template_id: &str, cx: &mut Context<Self>) {
+        let Some(tpl) = self
+            .studio
+            .library
+            .iter()
+            .find(|t| t.id == template_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match instantiate_meta_widget_into_scene(scene, &tab_id, &tpl) {
+            Ok(wid) => {
+                self.selected_widget_id = Some(wid.clone());
+                self.scene_dirty = true;
+                self.bump_scene_edit_gen();
+                self.prefetch_visible_icons(cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Added `{}` ({wid}) to tab `{tab_id}`", tpl.name),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    // --- State-Based Icons & Styles Editor + Searchable Lucide Icon Picker ---
+
+    fn set_icon_slot(&mut self, slot: IconSlot, cx: &mut Context<Self>) {
+        self.icon_picker.slot = slot;
+        cx.notify();
+    }
+
+    fn toggle_icon_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.icon_picker.open = !self.icon_picker.open;
+        if self.icon_picker.open {
+            if !self.icon_picker.catalog_loaded && !self.icon_picker.catalog_fetching {
+                self.fetch_icon_catalog(cx);
+            }
+            self.prefetch_visible_icons(cx);
+            window.focus(&self.icon_picker.search_focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_icon_picker_category(&mut self, cat: &'static str, cx: &mut Context<Self>) {
+        cat.clone_into(&mut self.icon_picker.category);
+        self.icon_picker.visible_limit = ICON_PICKER_PAGE_STEP;
+        self.prefetch_visible_icons(cx);
+        cx.notify();
+    }
+
+    fn icon_picker_show_more(&mut self, cx: &mut Context<Self>) {
+        self.icon_picker.visible_limit = self
+            .icon_picker
+            .visible_limit
+            .saturating_add(ICON_PICKER_PAGE_STEP);
+        self.prefetch_visible_icons(cx);
+        cx.notify();
+    }
+
+    fn handle_icon_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match classify_provision_key(event) {
+            ProvisionKeyAction::Insert(text) => {
+                cx.stop_propagation();
+                push_bounded_utf8(&mut self.icon_picker.query, &text, 48, true);
+                self.icon_picker.visible_limit = ICON_PICKER_PAGE_STEP;
+                self.prefetch_visible_icons(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Backspace => {
+                cx.stop_propagation();
+                self.icon_picker.query.pop();
+                self.icon_picker.visible_limit = ICON_PICKER_PAGE_STEP;
+                self.prefetch_visible_icons(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::ClearField => {
+                cx.stop_propagation();
+                self.icon_picker.query.clear();
+                self.icon_picker.visible_limit = ICON_PICKER_PAGE_STEP;
+                self.prefetch_visible_icons(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Paste => {
+                cx.stop_propagation();
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    push_bounded_utf8(&mut self.icon_picker.query, &text, 48, true);
+                    self.icon_picker.visible_limit = ICON_PICKER_PAGE_STEP;
+                    self.prefetch_visible_icons(cx);
+                    cx.notify();
+                }
+            }
+            ProvisionKeyAction::Escape => {
+                cx.stop_propagation();
+                window.blur(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Tab { .. }
+            | ProvisionKeyAction::Submit
+            | ProvisionKeyAction::Ignore => {}
+        }
+    }
+
+    fn handle_active_label_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match classify_provision_key(event) {
+            ProvisionKeyAction::Insert(text) => {
+                cx.stop_propagation();
+                self.mutate_target_active_label(cx, |s| {
+                    push_bounded_utf8(s, &text, MAX_ACTIVE_LABEL_LEN, false);
+                });
+            }
+            ProvisionKeyAction::Backspace => {
+                cx.stop_propagation();
+                self.mutate_target_active_label(cx, |s| {
+                    s.pop();
+                });
+            }
+            ProvisionKeyAction::ClearField => {
+                cx.stop_propagation();
+                self.clear_target_active_label(cx);
+            }
+            ProvisionKeyAction::Paste => {
+                cx.stop_propagation();
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    self.mutate_target_active_label(cx, |s| {
+                        push_bounded_utf8(s, &text, MAX_ACTIVE_LABEL_LEN, false);
+                    });
+                }
+            }
+            ProvisionKeyAction::Escape | ProvisionKeyAction::Submit => {
+                cx.stop_propagation();
+                window.blur(cx);
+                cx.notify();
+            }
+            ProvisionKeyAction::Tab { .. } | ProvisionKeyAction::Ignore => {}
+        }
+    }
+
+    fn mutate_target_active_label(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String),
+    ) {
+        match self.active_page {
+            ActivePage::DeckConsole => {
+                if let Some(w) = self.selected_widget_mut() {
+                    let mut buf = w.active_label.clone().unwrap_or_default();
+                    edit(&mut buf);
+                    w.active_label = if buf.is_empty() { None } else { Some(buf) };
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    cx.notify();
+                }
+            }
+            ActivePage::MetaWidgetStudio => {
+                self.studio_ensure_mutable();
+                let idx = self.studio.selected_node_idx;
+                if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
+                    let mut buf = n.active_label.clone().unwrap_or_default();
+                    edit(&mut buf);
+                    n.active_label = if buf.is_empty() { None } else { Some(buf) };
+                    self.mark_studio_dirty();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn clear_target_active_label(&mut self, cx: &mut Context<Self>) {
+        self.mutate_target_active_label(cx, String::clear);
+    }
+
+    fn mutate_target_icon_slot(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Option<IconSpec>),
+    ) {
+        let slot = self.icon_picker.slot;
+        let changed = match self.active_page {
+            ActivePage::DeckConsole => {
+                if let Some(w) = self.selected_widget_mut() {
+                    let target = match slot {
+                        IconSlot::Default => &mut w.icon,
+                        IconSlot::Active => &mut w.active_icon,
+                    };
+                    edit(target);
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    true
+                } else {
+                    false
+                }
+            }
+            ActivePage::MetaWidgetStudio => {
+                self.studio_ensure_mutable();
+                let idx = self.studio.selected_node_idx;
+                if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
+                    let target = match slot {
+                        IconSlot::Default => &mut n.icon,
+                        IconSlot::Active => &mut n.active_icon,
+                    };
+                    edit(target);
+                    self.mark_studio_dirty();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.prefetch_visible_icons(cx);
+            cx.notify();
+        }
+    }
+
+    fn apply_picked_icon_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        let owned = name.to_owned();
+        self.mutate_target_icon_slot(cx, |slot| {
+            if let Some(existing) = slot.as_mut() {
+                existing.name = owned;
+            } else {
+                *slot = Some(IconSpec::named(&owned));
+            }
+        });
+    }
+
+    fn clear_target_icon(&mut self, cx: &mut Context<Self>) {
+        self.mutate_target_icon_slot(cx, |slot| {
+            *slot = None;
+        });
+    }
+
+    fn set_target_icon_tint(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        self.mutate_target_icon_slot(cx, |slot| {
+            if let Some(spec) = slot.as_mut() {
+                spec.color_rgb = color.map(|c| c & MAX_RGB_COLOR);
+            }
+        });
+    }
+
+    fn step_target_icon_size(&mut self, delta: i16, cx: &mut Context<Self>) {
+        self.mutate_target_icon_slot(cx, |slot| {
+            if let Some(spec) = slot.as_mut() {
+                let cur = i32::from(spec.size_px.unwrap_or(ICON_DEFAULT_SIZE_PX));
+                let next = (cur + i32::from(delta))
+                    .clamp(i32::from(ICON_MIN_SIZE_PX), i32::from(ICON_MAX_SIZE_PX))
+                    as u16;
+                spec.size_px = Some(next);
+            }
+        });
+    }
+
+    fn set_target_icon_stroke(&mut self, sw_x10: u8, cx: &mut Context<Self>) {
+        self.mutate_target_icon_slot(cx, |slot| {
+            if let Some(spec) = slot.as_mut() {
+                spec.stroke_width_x10 = Some(sw_x10);
+            }
+        });
+    }
+
+    fn set_target_active_bg(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        let masked = color.map(|c| c & MAX_RGB_COLOR);
+        match self.active_page {
+            ActivePage::DeckConsole => {
+                if let Some(w) = self.selected_widget_mut() {
+                    w.active_bg_rgb = masked;
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    cx.notify();
+                }
+            }
+            ActivePage::MetaWidgetStudio => {
+                self.studio_ensure_mutable();
+                let idx = self.studio.selected_node_idx;
+                if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
+                    n.active_bg_rgb = masked;
+                    self.mark_studio_dirty();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn set_target_active_fg(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        let masked = color.map(|c| c & MAX_RGB_COLOR);
+        match self.active_page {
+            ActivePage::DeckConsole => {
+                if let Some(w) = self.selected_widget_mut() {
+                    w.active_fg_rgb = masked;
+                    self.scene_dirty = true;
+                    self.bump_scene_edit_gen();
+                    cx.notify();
+                }
+            }
+            ActivePage::MetaWidgetStudio => {
+                self.studio_ensure_mutable();
+                let idx = self.studio.selected_node_idx;
+                if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
+                    n.active_fg_rgb = masked;
+                    self.mark_studio_dirty();
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn select_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
@@ -630,6 +1610,7 @@ impl ControlConsole {
             self.scene_dirty = false;
             self.bump_scene_edit_gen();
             self.reconcile_selection();
+            self.prefetch_visible_icons(cx);
             self.set_banner(BannerTone::Info, "Discarded unsaved local scene edits");
             cx.notify();
         }
@@ -1117,6 +2098,7 @@ impl ControlConsole {
     }
 
     fn set_active_page(&mut self, page: ActivePage, cx: &mut Context<Self>) {
+        self.pointer_drag = None;
         self.active_page = page;
         cx.notify();
     }
@@ -1124,6 +2106,7 @@ impl ControlConsole {
     fn studio_select_template(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.studio.select_library_template(id) {
             self.bump_studio_edit_gen();
+            self.prefetch_visible_icons(cx);
             self.set_banner(
                 BannerTone::Info,
                 format!("Loaded template `{id}` in Meta-Widget Studio"),
@@ -1321,8 +2304,106 @@ impl ControlConsole {
         let idx = self.studio.selected_node_idx;
         if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
             let cur = i16::from(node.grow.unwrap_or(0));
-            let next = (cur + i16::from(delta)).clamp(0, 4) as u8;
+            let next = (cur + i16::from(delta)).clamp(0, i16::from(MAX_NODE_GROW)) as u8;
             set_node_grow(node, Some(next));
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_span(&mut self, dcol: i8, drow: i8, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let next_col_span = (i16::from(self.studio.draft.default_col_span) + i16::from(dcol))
+            .clamp(1, i16::from(MAX_UI_COLS_PER_TAB)) as u8;
+        let next_row_span = (i16::from(self.studio.draft.default_row_span) + i16::from(drow))
+            .clamp(1, i16::from(MAX_UI_ROWS_PER_TAB)) as u8;
+        self.studio.draft.default_col_span = next_col_span;
+        self.studio.draft.default_row_span = next_row_span;
+        self.mark_studio_dirty();
+        cx.notify();
+    }
+
+    fn studio_drop_palette_at(
+        &mut self,
+        target_idx: usize,
+        kind: CompositeNodeKind,
+        mode: TreeDropMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio_ensure_mutable();
+        match insert_node_at(&mut self.studio.draft.nodes, target_idx, kind, mode) {
+            Ok(new_idx) => {
+                self.studio.selected_node_idx = new_idx;
+                self.mark_studio_dirty();
+                self.studio.node_tree_scroll.scroll_to_item(new_idx);
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("Dropped {} primitive at #{new_idx}", kind.display_name()),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn studio_drop_node_at(
+        &mut self,
+        src_idx: usize,
+        target_idx: usize,
+        mode: TreeDropMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio_ensure_mutable();
+        match reparent_or_reorder_node(&mut self.studio.draft.nodes, src_idx, target_idx, mode) {
+            Ok(new_idx) => {
+                self.studio.selected_node_idx = new_idx;
+                self.mark_studio_dirty();
+                self.studio.node_tree_scroll.scroll_to_item(new_idx);
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("Moved node #{src_idx} -> #{new_idx}"),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn studio_step_node_w_px(&mut self, delta: i16, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            step_node_w_px(node, delta);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_node_h_px(&mut self, delta: i16, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            step_node_h_px(node, delta);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_node_gap_px(&mut self, delta: i16, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            step_node_gap_px(node, delta);
+            self.mark_studio_dirty();
+            cx.notify();
+        }
+    }
+
+    fn studio_step_node_pad_px(&mut self, delta: i16, cx: &mut Context<Self>) {
+        self.studio_ensure_mutable();
+        let idx = self.studio.selected_node_idx;
+        if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
+            step_node_pad_px(node, delta);
             self.mark_studio_dirty();
             cx.notify();
         }
@@ -1610,8 +2691,10 @@ impl ControlConsole {
         if let Some(ref tid) = widget.template_id
             && self.studio.select_library_template(tid)
         {
+            self.pointer_drag = None;
             self.bump_studio_edit_gen();
             self.active_page = ActivePage::MetaWidgetStudio;
+            self.prefetch_visible_icons(cx);
             self.set_banner(
                 BannerTone::Info,
                 format!("Opened template `{tid}` in Meta-Widget Studio"),
@@ -1637,27 +2720,932 @@ impl ControlConsole {
             lua_code: None,
         };
         self.studio.selected_node_idx = 0;
+        self.pointer_drag = None;
         self.mark_studio_dirty();
         self.active_page = ActivePage::MetaWidgetStudio;
+        self.prefetch_visible_icons(cx);
         cx.notify();
     }
 
-    // --- UI Rendering Helpers ---
+    // --- Shared Pro-Desktop UI Chrome, Splitters, State & Lucide Icon Picker ---
+
+    fn render_splitter_bar(
+        &self,
+        id: &'static str,
+        axis: PaneSplitAxis,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let dragging = self.is_splitter_dragging(axis);
+        let base = div()
+            .id(id)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(if dragging {
+                rgba(0x38bd_f830)
+            } else {
+                rgba(0x0000_0000)
+            })
+            .hover(|s| s.bg(rgba(0x38bd_f822)))
+            .cursor(if vertical {
+                CursorStyle::ResizeLeftRight
+            } else {
+                CursorStyle::ResizeUpDown
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.start_splitter_drag(axis, ev, window, cx);
+                }),
+            );
+
+        if vertical {
+            base.w(px(6.0))
+                .h_full()
+                .child(div().w(px(2.0)).h(px(32.0)).rounded_full().bg(if dragging {
+                    rgb(ACCENT)
+                } else {
+                    rgb(BORDER_STRONG)
+                }))
+        } else {
+            base.h(px(6.0))
+                .w_full()
+                .child(div().h(px(2.0)).w(px(36.0)).rounded_full().bg(if dragging {
+                    rgb(ACCENT)
+                } else {
+                    rgb(BORDER_STRONG)
+                }))
+        }
+    }
+
+    fn render_preview_active_pill(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let active = self.preview_active;
+        div()
+            .id(id)
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .border_1()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(if active {
+                rgba(0xf59e_0b2c)
+            } else {
+                rgb(BG_CARD)
+            })
+            .border_color(if active { rgb(WARN) } else { rgb(BORDER) })
+            .text_color(if active { rgb(WARN) } else { rgb(TEXT_MUTED) })
+            .hover(|s| s.border_color(rgb(WARN)).text_color(rgb(TEXT_PRIMARY)))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.toggle_preview_active(cx);
+            }))
+            .child(div().size(px(6.0)).rounded_full().bg(if active {
+                rgb(WARN)
+            } else {
+                rgb(TEXT_DIM)
+            }))
+            .child(if active {
+                "Preview: Active"
+            } else {
+                "Preview Active"
+            })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn render_state_and_icon_editor(
+        &self,
+        id_prefix: &'static str,
+        default_icon: Option<&IconSpec>,
+        active_icon: Option<&IconSpec>,
+        active_label: Option<&str>,
+        active_surface_rgb: Option<u32>,
+        active_text_rgb: Option<u32>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let slot = self.icon_picker.slot;
+        let current_icon = match slot {
+            IconSlot::Default => default_icon,
+            IconSlot::Active => active_icon,
+        };
+        let label_focused = self.active_label_focus.is_focused(window);
+        let active_label_text = active_label.unwrap_or("");
+
+        let current_size = current_icon
+            .and_then(|s| s.size_px)
+            .unwrap_or(ICON_DEFAULT_SIZE_PX);
+        let current_stroke = current_icon
+            .and_then(|s| s.stroke_width_x10)
+            .unwrap_or(ICON_DEFAULT_STROKE_X10);
+        let current_tint = current_icon.and_then(|s| s.color_rgb);
+
+        let tint_swatches: Vec<_> = ICON_TINT_SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(i, &(_name, color))| {
+                let is_sel = current_tint == Some(color);
+                div()
+                    .id((id_prefix, 100usize + i))
+                    .size(px(16.0))
+                    .rounded_sm()
+                    .bg(rgb(color))
+                    .border_1()
+                    .border_color(if is_sel {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(BORDER_STRONG)
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_target_icon_tint(Some(color), cx);
+                    }))
+            })
+            .collect();
+
+        let stroke_pills: Vec<_> = ICON_STROKE_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, &(label, sw_x10))| {
+                let is_sel = current_stroke == sw_x10;
+                div()
+                    .id((id_prefix, 200usize + i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .bg(if is_sel {
+                        rgb(ACCENT_STRONG)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_color(if is_sel { rgb(ACCENT) } else { rgb(BORDER) })
+                    .text_color(if is_sel {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_target_icon_stroke(sw_x10, cx);
+                    }))
+                    .child(label)
+            })
+            .collect();
+
+        let active_surface_swatches: Vec<_> = STUDIO_BG_SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, color))| {
+                let is_sel = active_surface_rgb == Some(color);
+                div()
+                    .id((id_prefix, 300usize + i))
+                    .size(px(16.0))
+                    .rounded_sm()
+                    .bg(rgb(color))
+                    .border_1()
+                    .border_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_STRONG)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_target_active_bg(Some(color), cx);
+                    }))
+            })
+            .collect();
+
+        let active_text_swatches: Vec<_> = STUDIO_FG_SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, color))| {
+                let is_sel = active_text_rgb == Some(color);
+                div()
+                    .id((id_prefix, 400usize + i))
+                    .size(px(16.0))
+                    .rounded_sm()
+                    .bg(rgb(color))
+                    .border_1()
+                    .border_color(if is_sel {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_STRONG)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_target_active_fg(Some(color), cx);
+                    }))
+            })
+            .collect();
+
+        div()
+            .p_2()
+            .rounded_lg()
+            .bg(rgb(BG_SUBTLE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            // Top bar: Icon & State Styling + Default/Active Slot Toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Lucide Icon & Active State"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id((id_prefix, 10usize))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if slot == IconSlot::Default {
+                                        rgb(ACCENT_STRONG)
+                                    } else {
+                                        rgb(BG_CARD)
+                                    })
+                                    .border_color(if slot == IconSlot::Default {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(BORDER)
+                                    })
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_icon_slot(IconSlot::Default, cx);
+                                    }))
+                                    .child(IconSlot::Default.label()),
+                            )
+                            .child(
+                                div()
+                                    .id((id_prefix, 11usize))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if slot == IconSlot::Active {
+                                        rgba(0xf59e_0b30)
+                                    } else {
+                                        rgb(BG_CARD)
+                                    })
+                                    .border_color(if slot == IconSlot::Active {
+                                        rgb(WARN)
+                                    } else {
+                                        rgb(BORDER)
+                                    })
+                                    .text_color(if slot == IconSlot::Active {
+                                        rgb(WARN)
+                                    } else {
+                                        rgb(TEXT_MUTED)
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_icon_slot(IconSlot::Active, cx);
+                                    }))
+                                    .child(IconSlot::Active.label()),
+                            ),
+                    ),
+            )
+            // Current Icon Preview Row + Pick / Clear buttons
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .p_1p5()
+                    .rounded_md()
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.0))
+                            .child(if let Some(spec) = current_icon {
+                                let thumb_spec = IconSpec {
+                                    name: spec.name.clone(),
+                                    color_rgb: spec.color_rgb,
+                                    size_px: Some(18),
+                                    stroke_width_x10: spec.stroke_width_x10,
+                                };
+                                div()
+                                    .size(px(24.0))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_lucide_icon(
+                                        &thumb_spec,
+                                        18.0,
+                                        1.0,
+                                        TEXT_PRIMARY,
+                                        &self.asset_source,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(24.0))
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("—")
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if current_icon.is_some() {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_DIM)
+                                    })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(current_icon.map_or_else(
+                                        || format!("No {} icon", slot.label().to_lowercase()),
+                                        |s| format!("lucide:{}", s.name),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id((id_prefix, 12usize))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.icon_picker.open {
+                                        rgb(ACCENT_STRONG)
+                                    } else {
+                                        rgb(BG_SUBTLE)
+                                    })
+                                    .border_color(rgb(ACCENT))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.toggle_icon_picker(window, cx);
+                                    }))
+                                    .child(if self.icon_picker.open {
+                                        "Hide Picker"
+                                    } else {
+                                        "Pick Icon"
+                                    }),
+                            )
+                            .when(current_icon.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id((id_prefix, 13usize))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(DANGER))
+                                        .bg(rgba(0xef44_441a))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(DANGER))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.clear_target_icon(cx);
+                                        }))
+                                        .child("Clear"),
+                                )
+                            }),
+                    ),
+            )
+            // Icon size, stroke & tint controls when an icon is assigned
+            .when(current_icon.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("Size:"),
+                                )
+                                .child(mini_step_btn((id_prefix, 20usize), "-4").on_click(
+                                    cx.listener(|v, _, _, cx| v.step_target_icon_size(-4, cx)),
+                                ))
+                                .child(mini_step_btn((id_prefix, 21usize), "-2").on_click(
+                                    cx.listener(|v, _, _, cx| v.step_target_icon_size(-2, cx)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(format!("{current_size}px")),
+                                )
+                                .child(mini_step_btn((id_prefix, 22usize), "+2").on_click(
+                                    cx.listener(|v, _, _, cx| v.step_target_icon_size(2, cx)),
+                                ))
+                                .child(mini_step_btn((id_prefix, 23usize), "+4").on_click(
+                                    cx.listener(|v, _, _, cx| v.step_target_icon_size(4, cx)),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("Stroke:"),
+                                )
+                                .children(stroke_pills),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_DIM))
+                                .child("Tint:"),
+                        )
+                        .children(tint_swatches)
+                        .child(
+                            div()
+                                .id((id_prefix, 24usize))
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(BG_CARD))
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(rgb(TEXT_DIM))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.set_target_icon_tint(None, cx);
+                                }))
+                                .child("Auto"),
+                        ),
+                )
+            })
+            // Searchable Lucide Icon Picker (inline expandable grid)
+            .when(self.icon_picker.open, |el| {
+                el.child(self.render_icon_picker_panel(id_prefix, window, cx))
+            })
+            // Active-state overrides (active_label, active_bg_rgb, active_fg_rgb)
+            .when(slot == IconSlot::Active, |el| {
+                el.child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("Active Label Override:"),
+                                )
+                                .when(!active_label_text.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .id((id_prefix, 30usize))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_CARD))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .cursor_pointer()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.clear_target_active_label(cx);
+                                            }))
+                                            .child("Clear"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id((id_prefix, 31usize))
+                                .track_focus(&self.active_label_focus)
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(BG_CARD))
+                                .border_1()
+                                .border_color(if label_focused {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER)
+                                })
+                                .cursor_text()
+                                .text_xs()
+                                .text_color(if active_label_text.is_empty() {
+                                    rgb(TEXT_DIM)
+                                } else {
+                                    rgb(TEXT_PRIMARY)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, window, cx| {
+                                        window.focus(&view.active_label_focus, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_key_down(cx.listener(|view, ev, window, cx| {
+                                    view.handle_active_label_key_down(ev, window, cx);
+                                }))
+                                .child(if active_label_text.is_empty() {
+                                    if label_focused {
+                                        "|".to_owned()
+                                    } else {
+                                        "Click to type active_label (e.g. Muted / Live)".to_owned()
+                                    }
+                                } else if label_focused {
+                                    format!("{active_label_text}|")
+                                } else {
+                                    active_label_text.to_owned()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_DIM))
+                                                .child("Act BG:"),
+                                        )
+                                        .children(active_surface_swatches),
+                                )
+                                .child(
+                                    div()
+                                        .id((id_prefix, 32usize))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_CARD))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.set_target_active_bg(None, cx);
+                                        }))
+                                        .child("Clr"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_DIM))
+                                                .child("Act FG:"),
+                                        )
+                                        .children(active_text_swatches),
+                                )
+                                .child(
+                                    div()
+                                        .id((id_prefix, 33usize))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_CARD))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(TEXT_DIM))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.set_target_active_fg(None, cx);
+                                        }))
+                                        .child("Clr"),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_icon_picker_panel(
+        &self,
+        id_prefix: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let search_focused = self.icon_picker.search_focus.is_focused(window);
+        let filtered = self.icon_picker.filtered_items();
+        let total_matches = filtered.len();
+        let shown = total_matches.min(self.icon_picker.visible_limit);
+
+        let category_chips: Vec<_> = ICON_PICKER_CATEGORIES
+            .iter()
+            .enumerate()
+            .map(|(i, &cat)| {
+                let active = self.icon_picker.category.eq_ignore_ascii_case(cat);
+                div()
+                    .id((id_prefix, 500usize + i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .bg(if active {
+                        rgb(ACCENT_STRONG)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_icon_picker_category(cat, cx);
+                    }))
+                    .child(cat)
+            })
+            .collect();
+
+        let icon_tiles: Vec<_> = filtered
+            .into_iter()
+            .take(shown)
+            .enumerate()
+            .map(|(i, item)| {
+                let name = item.name.clone();
+                let spec = IconSpec::named(&name);
+                let short_lbl: String = name.chars().take(10).collect();
+                div()
+                    .id((id_prefix, 1000usize + i))
+                    .w(px(58.0))
+                    .h(px(48.0))
+                    .p_1()
+                    .rounded_md()
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_0p5()
+                    .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x18_25_3d)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.apply_picked_icon_name(&name, cx);
+                    }))
+                    .child(render_lucide_icon(
+                        &spec,
+                        20.0,
+                        1.0,
+                        TEXT_PRIMARY,
+                        &self.asset_source,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(TEXT_MUTED))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(short_lbl),
+                    )
+            })
+            .collect();
+
+        let query_display = if self.icon_picker.query.is_empty() {
+            if search_focused {
+                "|".to_owned()
+            } else {
+                format!(
+                    "Search {} Lucide icons by name or tag...",
+                    self.icon_picker.catalog.len()
+                )
+            }
+        } else if search_focused {
+            format!("{}|", self.icon_picker.query)
+        } else {
+            self.icon_picker.query.clone()
+        };
+
+        div()
+            .p_1p5()
+            .rounded_md()
+            .bg(rgb(BG_APP))
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            // Search input + match counter
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id((id_prefix, 40usize))
+                            .track_focus(&self.icon_picker.search_focus)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(BG_CARD))
+                            .border_1()
+                            .border_color(if search_focused {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(BORDER)
+                            })
+                            .cursor_text()
+                            .text_xs()
+                            .text_color(if self.icon_picker.query.is_empty() {
+                                rgb(TEXT_DIM)
+                            } else {
+                                rgb(TEXT_PRIMARY)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, window, cx| {
+                                    window.focus(&view.icon_picker.search_focus, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_key_down(cx.listener(|view, ev, window, cx| {
+                                view.handle_icon_search_key_down(ev, window, cx);
+                            }))
+                            .child(query_display),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(rgb(TEXT_DIM))
+                            .child(format!(
+                                "{shown}/{total_matches} ({} gpu)",
+                                self.asset_source.cached_count()
+                            )),
+                    ),
+            )
+            // Category filter chips
+            .child(div().flex().flex_wrap().gap_1().children(category_chips))
+            // Scrollable GPU SVG tile grid + draggable scrollbar
+            .child(
+                div()
+                    .h(px(164.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id((id_prefix, 41usize))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.icon_picker.grid_scroll)
+                            .flex()
+                            .flex_wrap()
+                            .content_start()
+                            .gap_1()
+                            .pb_2()
+                            .children(icon_tiles)
+                            .when(shown < total_matches, |el| {
+                                el.child(
+                                    div()
+                                        .id((id_prefix, 42usize))
+                                        .w_full()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(BG_CARD))
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.icon_picker_show_more(cx);
+                                        }))
+                                        .child(format!(
+                                            "Show more ({} remaining)",
+                                            total_matches - shown
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(render_draggable_scrollbar_rail(
+                        "rail-icon-picker",
+                        self.icon_picker.grid_scroll.clone(),
+                        self.is_scrollbar_dragging("rail-icon-picker"),
+                        |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
+                        cx,
+                    )),
+            )
+    }
+
+    // --- Slim 38px High-Density Pro Chrome Header ---
 
     #[allow(clippy::too_many_lines)]
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let hub_meta = self.health.as_ref().map_or_else(
-            || format!("Hub: {}", self.client.base_url()),
-            |h| {
-                format!(
-                    "{} · {} · rev {}",
-                    h.hub_id,
-                    self.client.base_url(),
-                    h.scene_revision
-                )
-            },
-        );
-
         let is_console = self.active_page == ActivePage::DeckConsole;
         let is_studio = self.active_page == ActivePage::MetaWidgetStudio;
         let studio_badge = if self.studio.dirty {
@@ -1665,6 +3653,10 @@ impl ControlConsole {
         } else {
             self.studio.library.len().to_string()
         };
+        let rev_badge = self.health.as_ref().map_or_else(
+            || format!(":{}", self.client.base_url().port()),
+            |h| format!("r{}", h.scene_revision),
+        );
 
         let target_chips: Vec<_> = self
             .targets
@@ -1682,13 +3674,13 @@ impl ControlConsole {
                     .id(("target-chip", idx))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_1()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
                     .rounded_md()
                     .border_1()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(11.0))
                     .font_weight(if is_active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1709,240 +3701,545 @@ impl ControlConsole {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.set_active_target(target_id.clone(), cx);
                     }))
-                    .child(div().size(px(7.0)).rounded_full().bg(rgb(dot_color)))
+                    .child(div().size(px(6.0)).rounded_full().bg(rgb(dot_color)))
                     .child(target.target_id.clone())
             })
             .collect();
 
         div()
+            .h(px(38.0))
             .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_xl()
+            .px_2()
+            .rounded_lg()
             .bg(rgb(BG_SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
+                    .min_w(px(0.0))
                     .child(
                         div()
+                            .h(px(24.0))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(ACCENT_STRONG))
+                            .border_1()
+                            .border_color(rgb(ACCENT))
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_2p5()
+                            .gap_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("CYD")
                             .child(
                                 div()
-                                    .size(px(32.0))
-                                    .rounded_lg()
-                                    .bg(rgb(ACCENT_STRONG))
-                                    .border_1()
-                                    .border_color(rgb(ACCENT))
+                                    .text_size(px(9.5))
+                                    .text_color(rgba(0xeef2_f7aa))
+                                    .child(rev_badge),
+                            ),
+                    )
+                    // Navigation Switcher
+                    .child(
+                        div()
+                            .p_0p5()
+                            .rounded_md()
+                            .bg(rgb(BG_SUBTLE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("nav-deck-console")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if is_console {
+                                        rgb(ACCENT_STRONG)
+                                    } else {
+                                        rgb(BG_SUBTLE)
+                                    })
+                                    .text_color(if is_console {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_MUTED)
+                                    })
+                                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_active_page(ActivePage::DeckConsole, cx);
+                                    }))
+                                    .child("Deck Console"),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-meta-studio")
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("CYD"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                    .gap_1()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if is_studio {
+                                        rgb(ACCENT_STRONG)
+                                    } else {
+                                        rgb(BG_SUBTLE)
+                                    })
+                                    .text_color(if is_studio {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_MUTED)
+                                    })
+                                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_active_page(ActivePage::MetaWidgetStudio, cx);
+                                    }))
+                                    .child("Studio")
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child("cyd-deck Native Control Console"),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(rgb(TEXT_MUTED)).child(hub_meta),
+                                            .px_1()
+                                            .rounded_full()
+                                            .bg(rgba(0x070b_1166))
+                                            .text_size(px(9.5))
+                                            .text_color(if self.studio.dirty {
+                                                rgb(WARN)
+                                            } else {
+                                                rgb(ACCENT)
+                                            })
+                                            .child(studio_badge),
                                     ),
-                            )
-                            // Top Navigation Bar switching between Deck Console and Meta-Widget Studio
+                            ),
+                    )
+                    // Inline Active Targets bar on Deck Console
+                    .when(is_console, |el| {
+                        el.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(BORDER)))
                             .child(
                                 div()
-                                    .ml_2()
-                                    .p_0p5()
-                                    .rounded_lg()
-                                    .bg(rgb(BG_SUBTLE))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .child(
                                         div()
-                                            .id("nav-deck-console")
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(if is_console {
-                                                rgb(ACCENT_STRONG)
-                                            } else {
-                                                rgb(BG_SUBTLE)
-                                            })
-                                            .border_1()
-                                            .border_color(if is_console {
-                                                rgb(ACCENT)
-                                            } else {
-                                                rgb(BG_SUBTLE)
-                                            })
-                                            .text_color(if is_console {
-                                                rgb(TEXT_PRIMARY)
-                                            } else {
-                                                rgb(TEXT_MUTED)
-                                            })
-                                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.set_active_page(ActivePage::DeckConsole, cx);
-                                            }))
-                                            .child("Deck Console"),
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("TARGET"),
                                     )
-                                    .child(
-                                        div()
-                                            .id("nav-meta-studio")
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(if is_studio {
-                                                rgb(ACCENT_STRONG)
-                                            } else {
-                                                rgb(BG_SUBTLE)
-                                            })
-                                            .border_1()
-                                            .border_color(if is_studio {
-                                                rgb(ACCENT)
-                                            } else {
-                                                rgb(BG_SUBTLE)
-                                            })
-                                            .text_color(if is_studio {
-                                                rgb(TEXT_PRIMARY)
-                                            } else {
-                                                rgb(TEXT_MUTED)
-                                            })
-                                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.set_active_page(
-                                                    ActivePage::MetaWidgetStudio,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("Meta-Widget Studio")
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .rounded_full()
-                                                    .bg(rgba(0x070b_1166))
-                                                    .text_size(px(10.0))
-                                                    .text_color(if self.studio.dirty {
-                                                        rgb(WARN)
-                                                    } else {
-                                                        rgb(ACCENT)
-                                                    })
-                                                    .child(studio_badge),
-                                            ),
-                                    ),
+                                    .children(if target_chips.is_empty() {
+                                        vec![
+                                            div()
+                                                .id("no-targets-placeholder")
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(TEXT_DIM))
+                                                .child("none")
+                                                .into_any_element(),
+                                        ]
+                                    } else {
+                                        target_chips
+                                            .into_iter()
+                                            .map(IntoElement::into_any_element)
+                                            .collect()
+                                    }),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(rgba(self.status.pill_bg_rgba()))
+                            .border_1()
+                            .border_color(rgb(self.status.dot_color()))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(self.status.dot_color())),
+                            )
+                            .child(self.status.label()),
+                    )
+                    .child(
+                        action_button("btn-ping-toast", "Ping", true).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.send_ping_toast(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        action_button("btn-refresh", "Refresh", false).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.trigger_refresh(cx);
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    // --- Deck Console Left Sidebar (Tab Grid Controls + Draggable Meta-Widget Library) ---
+
+    #[allow(clippy::too_many_lines)]
+    fn render_deck_left_sidebar(
+        &self,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_tab = self.active_tab();
+        let (cols, rows) = active_tab.map_or((5, 4), |t| (t.cols, t.rows));
+
+        let grid_presets: Vec<_> = DECK_GRID_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, &(gc, gr))| {
+                let active = cols == gc && rows == gr;
+                div()
+                    .id(("deck-grid-preset", i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if active {
+                        rgb(ACCENT_STRONG)
+                    } else {
+                        rgb(BG_CARD)
+                    })
+                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_MUTED)
+                    })
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.deck_resize_tab_grid(gc, gr, cx);
+                    }))
+                    .child(format!("{gc}×{gr}"))
+            })
+            .collect();
+
+        let library_cards: Vec<_> = self
+            .studio
+            .library
+            .iter()
+            .enumerate()
+            .map(|(idx, tpl)| {
+                let tpl_id = tpl.id.clone();
+                let tpl_id_click = tpl.id.clone();
+                let tpl_name = tpl.name.clone();
+                let cs = tpl.default_col_span;
+                let rs = tpl.default_row_span;
+                let src_color = match tpl.source {
+                    MetaWidgetSource::Builtin => ACCENT,
+                    MetaWidgetSource::Lua => PURPLE,
+                    MetaWidgetSource::User => SUCCESS,
+                };
+
+                div()
+                    .id(("deck-sidebar-tpl", idx))
+                    .w_full()
+                    .p_1p5()
+                    .rounded_md()
+                    .bg(rgb(BG_CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_grab()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x18_25_3d)))
+                    .on_drag(
+                        TemplateToDeckDrag {
+                            template_id: tpl_id,
+                            name: tpl_name,
+                            col_span: cs,
+                            row_span: rs,
+                        },
+                        |payload, _, _, cx| {
+                            cx.new(|_| DragGhost {
+                                badge: format!("{}×{}", payload.col_span, payload.row_span),
+                                title: payload.name.clone(),
+                                accent_rgb: SUCCESS,
+                            })
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(tpl.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("deck-sidebar-tpl-add", idx))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_SUBTLE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .hover(|s| s.border_color(rgb(ACCENT)))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.deck_add_template_auto(&tpl_id_click, cx);
+                                    }))
+                                    .child("+"),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .justify_between()
+                            .text_size(px(9.5))
+                            .text_color(rgb(TEXT_DIM))
+                            .child(
+                                div()
+                                    .text_color(rgb(src_color))
+                                    .child(tpl.source.badge_label()),
+                            )
+                            .child(format!("{cs}×{rs} · {}n", tpl.nodes.len())),
+                    )
+            })
+            .collect();
+
+        div()
+            .w(px(layout.deck_left_w))
+            .flex_shrink_0()
+            .h_full()
+            .min_h(px(0.0))
+            .p_2()
+            .rounded_lg()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_hidden()
+            // Tab Grid Dimension Steppers & Presets
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p_1p5()
+                    .rounded_md()
+                    .bg(rgb(BG_SUBTLE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Tab Grid"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(format!("{cols}×{rows}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(rgba(self.status.pill_bg_rgba()))
-                                    .border_1()
-                                    .border_color(rgb(self.status.dot_color()))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .size(px(7.0))
-                                            .rounded_full()
-                                            .bg(rgb(self.status.dot_color())),
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Cols"),
                                     )
-                                    .child(self.status.label()),
+                                    .child(mini_step_btn("grid-col-dec", "-").on_click(
+                                        cx.listener(|v, _, _, cx| v.deck_step_tab_cols(-1, cx)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(18.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(cols.to_string()),
+                                    )
+                                    .child(mini_step_btn("grid-col-inc", "+").on_click(
+                                        cx.listener(|v, _, _, cx| v.deck_step_tab_cols(1, cx)),
+                                    )),
                             )
                             .child(
-                                action_button("btn-ping-toast", "Send Ping Toast", true).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        view.send_ping_toast(cx);
-                                    }),
-                                ),
-                            )
-                            .child(action_button("btn-refresh", "Refresh", false).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.trigger_refresh(cx);
-                                }),
-                            )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("Rows"),
+                                    )
+                                    .child(mini_step_btn("grid-row-dec", "-").on_click(
+                                        cx.listener(|v, _, _, cx| v.deck_step_tab_rows(-1, cx)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(rows.to_string()),
+                                    )
+                                    .child(mini_step_btn("grid-row-inc", "+").on_click(
+                                        cx.listener(|v, _, _, cx| v.deck_step_tab_rows(1, cx)),
+                                    )),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(grid_presets)),
+            )
+            // Draggable Meta-Widget Library Header
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Meta-Widgets ({})", self.studio.library.len())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(TEXT_DIM))
+                            .child("drag -> grid"),
                     ),
             )
-            .when(is_console, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_DIM))
-                                .child("ACTIVE TARGET:"),
-                        )
-                        .children(if target_chips.is_empty() {
-                            vec![
-                                div()
-                                    .id("no-targets-placeholder")
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_DIM))
-                                    .child("No registered target agents")
-                                    .into_any_element(),
-                            ]
-                        } else {
-                            target_chips
-                                .into_iter()
-                                .map(IntoElement::into_any_element)
-                                .collect()
-                        }),
-                )
-            })
+            // Scrollable Draggable Library List + Interactive Scrollbar
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("deck-sidebar-scroll")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.deck_sidebar_scroll)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pb_2()
+                            .children(if library_cards.is_empty() {
+                                vec![
+                                    div()
+                                        .id("deck-lib-empty")
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(BG_CARD))
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_DIM))
+                                        .child("No meta-widgets loaded")
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                library_cards
+                                    .into_iter()
+                                    .map(IntoElement::into_any_element)
+                                    .collect()
+                            }),
+                    )
+                    .child(render_draggable_scrollbar_rail(
+                        "rail-deck-sidebar",
+                        self.deck_sidebar_scroll.clone(),
+                        self.is_scrollbar_dragging("rail-deck-sidebar"),
+                        |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
+                        cx,
+                    )),
+            )
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_deck_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_deck_preview(
+        &self,
+        layout: PaneLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(ref scene) = self.scene else {
             return div()
                 .flex_1()
-                .p_4()
-                .rounded_xl()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .p_2()
+                .rounded_lg()
                 .bg(rgb(BG_SURFACE))
                 .border_1()
                 .border_color(rgb(BORDER))
@@ -1950,7 +4247,6 @@ impl ControlConsole {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .min_h(px(DECK_CANVAS_H + 60.0))
                 .child(
                     div()
                         .text_sm()
@@ -1961,6 +4257,21 @@ impl ControlConsole {
 
         let active_tab = self.active_tab();
         let active_tab_id = active_tab.map(|t| t.id.as_str());
+        let is_dragging = cx.has_active_drag();
+
+        // Compute responsive 1024:600 canvas size filling center pane cleanly without overflowing
+        let vp = window.viewport_size();
+        let avail_w =
+            (f32::from(vp.width) - layout.deck_left_w - layout.deck_right_w - 46.0).max(160.0);
+        let avail_h = (f32::from(vp.height) - layout.deck_bottom_h - 138.0).max(120.0);
+        let aspect = DECK_CANVAS_W / DECK_CANVAS_H;
+        let (canvas_w, canvas_h) = if avail_w / avail_h > aspect {
+            let h = avail_h.min(620.0);
+            (h * aspect, h)
+        } else {
+            let w = avail_w.min(1060.0);
+            (w, w / aspect)
+        };
 
         let tab_pills: Vec<_> = scene
             .tabs
@@ -1973,13 +4284,13 @@ impl ControlConsole {
                     .id(("tab-pill", idx))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_1()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
                     .rounded_md()
                     .border_1()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if is_active {
                         rgb(ACCENT_STRONG)
@@ -2002,15 +4313,60 @@ impl ControlConsole {
                             .px_1()
                             .rounded_sm()
                             .bg(rgba(0x070b_1155))
+                            .text_size(px(9.5))
                             .text_color(rgb(TEXT_MUTED))
                             .child(tab.scope.badge_label()),
                     )
             })
             .collect();
 
-        let grid_w = DECK_CANVAS_W - (DECK_PADDING * 2.0);
-        let grid_h = DECK_CANVAS_H - DECK_CHROME_H - (DECK_PADDING * 2.0);
+        let grid_w = (canvas_w - (DECK_PADDING * 2.0)).max(64.0);
+        let grid_h = (canvas_h - DECK_CHROME_H - (DECK_PADDING * 2.0)).max(64.0);
 
+        let (tab_cols, tab_rows) = active_tab.map_or((5, 4), |t| {
+            (
+                t.cols.clamp(1, MAX_COLS_PER_TAB),
+                t.rows.clamp(1, MAX_ROWS_PER_TAB),
+            )
+        });
+        let cell_w =
+            ((grid_w - DECK_GRID_GAP * (f32::from(tab_cols) - 1.0)) / f32::from(tab_cols)).max(8.0);
+        let cell_h =
+            ((grid_h - DECK_GRID_GAP * (f32::from(tab_rows) - 1.0)) / f32::from(tab_rows)).max(8.0);
+
+        // Background grid cell guide tiles
+        let mut guide_cells: Vec<Div> =
+            Vec::with_capacity(usize::from(tab_cols) * usize::from(tab_rows));
+        for r in 0..tab_rows {
+            for c in 0..tab_cols {
+                let (gx, gy, gw, gh) = compute_widget_rect(
+                    c,
+                    r,
+                    1,
+                    1,
+                    tab_cols,
+                    tab_rows,
+                    grid_w,
+                    grid_h,
+                    DECK_GRID_GAP,
+                );
+                guide_cells.push(
+                    div()
+                        .absolute()
+                        .left(px(gx))
+                        .top(px(gy))
+                        .w(px(gw))
+                        .h(px(gh))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgba(0x2230_4755))
+                        .bg(rgba(0x0e15_2244)),
+                );
+            }
+        }
+
+        // Interactive widget tiles with drag-to-move and corner resize handle on selected card
+        let scale = canvas_w / 1024.0;
         let widget_elements: Vec<_> = active_tab.map_or_else(Vec::new, |tab| {
             tab.widgets
                 .iter()
@@ -2029,22 +4385,154 @@ impl ControlConsole {
                         grid_h,
                         DECK_GRID_GAP,
                     );
-                    let widget_id = widget.id.clone();
-                    render_widget_tile(idx, widget, x, y, w, h, is_selected).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.select_widget(widget_id.clone(), cx);
+                    let widget_id_click = widget.id.clone();
+                    let widget_id_drag = widget.id.clone();
+                    let widget_label = widget.label.clone();
+                    let w_col = widget.col;
+                    let w_row = widget.row;
+                    let start_col_span = widget.col_span;
+                    let start_row_span = widget.row_span;
+                    let max_col_span = tab.cols.saturating_sub(w_col).max(1);
+                    let max_row_span = tab.rows.saturating_sub(w_row).max(1);
+                    let widget_id_resize = widget.id.clone();
+
+                    render_widget_tile(
+                        idx,
+                        widget,
+                        x,
+                        y,
+                        w,
+                        h,
+                        scale,
+                        is_selected,
+                        self.preview_active,
+                        &self.asset_source,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_widget(widget_id_click.clone(), cx);
+                    }))
+                    .on_drag(
+                        DeckWidgetDrag {
+                            widget_id: widget_id_drag,
+                            label: widget_label,
+                            col_span: start_col_span,
+                            row_span: start_row_span,
                         },
-                    ))
+                        |payload, _, _, cx| {
+                            cx.new(|_| DragGhost {
+                                badge: format!("{}×{}", payload.col_span, payload.row_span),
+                                title: payload.label.clone(),
+                                accent_rgb: ACCENT,
+                            })
+                        },
+                    )
+                    .when(is_selected, |tile| {
+                        // Bottom-right corner drag-resize handle
+                        tile.child(
+                            div()
+                                .id(("deck-widget-resize-handle", idx))
+                                .absolute()
+                                .right(px(0.0))
+                                .bottom(px(0.0))
+                                .size(px(14.0))
+                                .rounded_tl_sm()
+                                .bg(rgba(0x38bd_f8cc))
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(TEXT_PRIMARY))
+                                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(8.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(BG_APP))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        view.start_deck_widget_resize(
+                                            DeckWidgetResizeState {
+                                                widget_id: widget_id_resize.clone(),
+                                                start_col_span,
+                                                start_row_span,
+                                                start_x: f32::from(ev.position.x),
+                                                start_y: f32::from(ev.position.y),
+                                                cell_w,
+                                                cell_h,
+                                                gap: DECK_GRID_GAP,
+                                                max_col_span,
+                                                max_row_span,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("◢"),
+                        )
+                    })
                 })
                 .collect()
         });
 
+        // Active-drag drop-cell overlay: sits on top ONLY while a drag is active so dragging a
+        // multi-span widget 1 cell over onto its own former footprint hits the exact cell cleanly!
+        let mut drop_cells: Vec<gpui::Stateful<Div>> = Vec::new();
+        if is_dragging {
+            for r in 0..tab_rows {
+                for c in 0..tab_cols {
+                    let cell_idx = usize::from(r) * usize::from(tab_cols) + usize::from(c);
+                    let (gx, gy, gw, gh) = compute_widget_rect(
+                        c,
+                        r,
+                        1,
+                        1,
+                        tab_cols,
+                        tab_rows,
+                        grid_w,
+                        grid_h,
+                        DECK_GRID_GAP,
+                    );
+                    drop_cells.push(
+                        div()
+                            .id(("deck-drop-cell", cell_idx))
+                            .absolute()
+                            .left(px(gx))
+                            .top(px(gy))
+                            .w(px(gw))
+                            .h(px(gh))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgba(0x38bd_f830))
+                            .drag_over::<DeckWidgetDrag>(|s, _, _, _| {
+                                s.border_2().border_color(rgb(ACCENT)).bg(rgba(0x38bd_f832))
+                            })
+                            .drag_over::<TemplateToDeckDrag>(|s, _, _, _| {
+                                s.border_2()
+                                    .border_color(rgb(SUCCESS))
+                                    .bg(rgba(0x22c5_5e32))
+                            })
+                            .on_drop(cx.listener(move |view, payload: &DeckWidgetDrag, _, cx| {
+                                view.deck_move_widget(&payload.widget_id, c, r, cx);
+                            }))
+                            .on_drop(cx.listener(
+                                move |view, payload: &TemplateToDeckDrag, _, cx| {
+                                    view.deck_drop_template_at_cell(&payload.template_id, c, r, cx);
+                                },
+                            )),
+                    );
+                }
+            }
+        }
+
         let chrome_right = format!(
-            "{}×{} · rev {}{}",
+            "{}×{} · {}×{} · r{}{}",
             scene.screen_w,
             scene.screen_h,
+            tab_cols,
+            tab_rows,
             scene.revision,
-            if self.scene_dirty { " (modified)" } else { "" }
+            if self.scene_dirty { "*" } else { "" }
         );
         let active_power = self
             .devices
@@ -2057,185 +4545,219 @@ impl ControlConsole {
 
         div()
             .flex_1()
-            .p_3p5()
-            .rounded_xl()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .p_2()
+            .rounded_lg()
             .bg(rgb(BG_SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_1p5()
+            .overflow_hidden()
+            // Slim Deck Canvas Toolbar
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(div().flex().items_center().gap_1().children(tab_pills))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Interactive Deck Preview"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
+                                    .text_size(px(10.0))
                                     .text_color(rgb(TEXT_DIM))
-                                    .child("1024×600 aspect · click widget to inspect"),
-                            ),
-                    )
-                    .child(div().flex().items_center().gap_1p5().children(tab_pills)),
+                                    .child("Drag card to move · ◢ corner to resize"),
+                            )
+                            .child(self.render_preview_active_pill("deck-preview-active", cx)),
+                    ),
             )
+            // Centered Responsive Hardware Bezel Frame (exact 1024:600 proportion)
             .child(
-                // Hardware Bezel Frame (exact 1024:600 proportion)
                 div()
-                    .w(px(DECK_CANVAS_W))
-                    .h(px(DECK_CANVAS_H))
-                    .rounded_xl()
-                    .bg(rgb(BG_SUBTLE))
-                    .border_2()
-                    .border_color(rgb(BORDER_STRONG))
-                    .overflow_hidden()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
                     .child(
-                        // Top Deck Chrome Bar
                         div()
-                            .h(px(DECK_CHROME_H))
-                            .px_3()
-                            .bg(rgb(0x0b_12_20))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
+                            .w(px(canvas_w))
+                            .h(px(canvas_h))
+                            .rounded_lg()
+                            .bg(rgb(BG_SUBTLE))
+                            .border_2()
+                            .border_color(if self.preview_active {
+                                rgb(WARN)
+                            } else {
+                                rgb(BORDER_STRONG)
+                            })
+                            .overflow_hidden()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
+                            .flex_col()
                             .child(
+                                // Top Deck Chrome Bar
                                 div()
+                                    .h(px(DECK_CHROME_H))
+                                    .px_2p5()
+                                    .bg(rgb(0x0b_12_20))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .justify_between()
+                                    .text_size(px(10.5))
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ACCENT))
-                                            .child(scene.name.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(ACCENT))
+                                                    .child(scene.name.clone()),
+                                            )
+                                            .child(div().text_color(rgb(TEXT_MUTED)).child(
+                                                active_tab.map_or("—".to_owned(), |t| {
+                                                    format!("/ {}", t.title)
+                                                }),
+                                            )),
                                     )
                                     .child(
-                                        div().text_color(rgb(TEXT_MUTED)).child(
-                                            active_tab.map_or("—".to_owned(), |t| {
-                                                format!("/ {}", t.title)
-                                            }),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_color(if self.scene_dirty {
+                                                        rgb(WARN)
+                                                    } else {
+                                                        rgb(TEXT_DIM)
+                                                    })
+                                                    .child(chrome_right),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    .bg(rgba(power_pill.bg_rgba))
+                                                    .border_1()
+                                                    .border_color(rgb(power_pill.border_rgb))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(power_pill.fg_rgb))
+                                                    .child(power_pill.label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .child(clock_text),
+                                            ),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_color(if self.scene_dirty {
-                                                rgb(WARN)
-                                            } else {
-                                                rgb(TEXT_DIM)
-                                            })
-                                            .child(chrome_right),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(rgba(power_pill.bg_rgba))
-                                            .border_1()
-                                            .border_color(rgb(power_pill.border_rgb))
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(power_pill.fg_rgb))
-                                            .child(power_pill.label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child(clock_text),
-                                    ),
+                                // Proportional Absolute-Positioned Widget Grid + Drop Overlay
+                                div().flex_1().p(px(DECK_PADDING)).child(
+                                    div()
+                                        .relative()
+                                        .w(px(grid_w))
+                                        .h(px(grid_h))
+                                        .children(guide_cells)
+                                        .children(widget_elements)
+                                        .children(drop_cells),
+                                ),
                             ),
-                    )
-                    .child(
-                        // Proportional Absolute-Positioned Widget Grid
-                        div().flex_1().p(px(DECK_PADDING)).child(
-                            div()
-                                .relative()
-                                .w(px(grid_w))
-                                .h(px(grid_h))
-                                .children(widget_elements),
-                        ),
                     ),
             )
     }
 
     fn render_inspector_and_pairing(
         &self,
+        layout: PaneLayout,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
-            .w(px(390.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.render_widget_inspector(cx))
-            .child(self.render_pairing_card(window, cx))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_widget_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = div()
-            .p_3p5()
-            .rounded_xl()
+            .w(px(layout.deck_right_w))
+            .flex_shrink_0()
+            .h_full()
+            .min_h(px(0.0))
+            .p_2()
+            .rounded_lg()
             .bg(rgb(BG_SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
-            .flex_col()
-            .gap_2p5()
+            .flex_row()
+            .gap_1()
+            .overflow_hidden()
             .child(
                 div()
+                    .id("deck-inspector-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.deck_inspector_scroll)
+                    .pr_0p5()
+                    .pb_2()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
+                    .flex_col()
+                    .gap_2()
+                    .child(self.render_widget_inspector(window, cx))
+                    .child(self.render_pairing_card(window, cx)),
+            )
+            .child(render_draggable_scrollbar_rail(
+                "rail-deck-inspector",
+                self.deck_inspector_scroll.clone(),
+                self.is_scrollbar_dragging("rail-deck-inspector"),
+                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_widget_inspector(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .child("Widget Inspector"),
+                )
+                .when(self.scene_dirty, |el| {
+                    el.child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Widget Inspector"),
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(rgba(0xf59e_0b24))
+                            .border_1()
+                            .border_color(rgb(WARN))
+                            .text_size(px(10.0))
+                            .text_color(rgb(WARN))
+                            .child("Unsaved"),
                     )
-                    .when(self.scene_dirty, |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(rgba(0xf59e_0b24))
-                                .border_1()
-                                .border_color(rgb(WARN))
-                                .text_xs()
-                                .text_color(rgb(WARN))
-                                .child("Unsaved edits"),
-                        )
-                    }),
-            );
+                }),
+        );
 
         if let (Some(scene), Some(widget)) = (self.scene.as_ref(), self.selected_widget()) {
             let bg_val = widget.bg_rgb.unwrap_or(0x001E_293B) & MAX_RGB_COLOR;
@@ -2263,7 +4785,7 @@ impl ControlConsole {
                         .gap_1()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_md()
+                        .rounded_sm()
                         .cursor_pointer()
                         .bg(rgb(BG_CARD))
                         .border_1()
@@ -2272,22 +4794,59 @@ impl ControlConsole {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.apply_preset_to_selected(color_val, cx);
                         }))
-                        .child(div().size(px(11.0)).rounded_sm().bg(rgb(color_val)))
-                        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(*name))
+                        .child(div().size(px(10.0)).rounded_sm().bg(rgb(color_val)))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(*name),
+                        )
+                })
+                .collect();
+
+            let span_pills: Vec<_> = SPAN_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, &(cs, rs))| {
+                    let is_cur = widget.col_span == cs && widget.row_span == rs;
+                    div()
+                        .id(("deck-span-preset", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .bg(if is_cur {
+                            rgb(ACCENT_STRONG)
+                        } else {
+                            rgb(BG_CARD)
+                        })
+                        .border_color(if is_cur { rgb(ACCENT) } else { rgb(BORDER) })
+                        .text_color(if is_cur {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_MUTED)
+                        })
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.deck_resize_selected_span(cs, rs, cx);
+                        }))
+                        .child(format!("{cs}×{rs}"))
                 })
                 .collect();
 
             card = card
                 .child(
                     div()
-                        .p_2p5()
-                        .rounded_lg()
+                        .p_2()
+                        .rounded_md()
                         .bg(rgb(BG_CARD))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
@@ -2295,25 +4854,25 @@ impl ControlConsole {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(TEXT_PRIMARY))
                                         .child(widget.label.clone()),
                                 )
                                 .child(
                                     div()
-                                        .px_2()
+                                        .px_1p5()
                                         .py_0p5()
-                                        .rounded_md()
+                                        .rounded_sm()
                                         .bg(rgba(0x38bd_f820))
-                                        .text_xs()
+                                        .text_size(px(10.0))
                                         .text_color(rgb(ACCENT))
                                         .child(widget.kind.display_name()),
                                 ),
                         )
-                        .child(kv_row("Widget ID", widget.id.clone()))
+                        .child(kv_row("ID", widget.id.clone()))
                         .child(kv_row(
-                            "Grid / Span",
+                            "Position",
                             format!(
                                 "col {}, row {} ({}×{})",
                                 widget.col, widget.row, widget.col_span, widget.row_span
@@ -2330,7 +4889,7 @@ impl ControlConsole {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .child(color_chip("BG", bg_val))
                                         .child(color_chip("FG", fg_val)),
                                 ),
@@ -2353,34 +4912,118 @@ impl ControlConsole {
                                 .unwrap_or_else(|| "custom".to_owned());
                             el.child(kv_row(
                                 "Composite",
-                                format!("{tpl_label} · {} nodes", widget.nodes.len()),
+                                format!("{tpl_label} · {}n", widget.nodes.len()),
                             ))
                         })
-                        .child(kv_row("Bound Action", action_summary)),
+                        .child(kv_row("Action", action_summary)),
                 )
+                // Granular Span Steppers + Expanded Presets (including 2×3)
+                .child(
+                    div()
+                        .p_1p5()
+                        .rounded_md()
+                        .bg(rgb(BG_SUBTLE))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_DIM))
+                                                .child("W:"),
+                                        )
+                                        .child(mini_step_btn("w-cspan-dec", "-").on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.deck_step_selected_span(-1, 0, cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(widget.col_span.to_string()),
+                                        )
+                                        .child(mini_step_btn("w-cspan-inc", "+").on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.deck_step_selected_span(1, 0, cx);
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_DIM))
+                                                .child("H:"),
+                                        )
+                                        .child(mini_step_btn("w-rspan-dec", "-").on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.deck_step_selected_span(0, -1, cx);
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(widget.row_span.to_string()),
+                                        )
+                                        .child(mini_step_btn("w-rspan-inc", "+").on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.deck_step_selected_span(0, 1, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(span_pills)),
+                )
+                // State-Based Lucide Icon Picker & Active Overrides
+                .child(self.render_state_and_icon_editor(
+                    "deck-icon",
+                    widget.icon.as_ref(),
+                    widget.active_icon.as_ref(),
+                    widget.active_label.as_deref(),
+                    widget.active_bg_rgb,
+                    widget.active_fg_rgb,
+                    window,
+                    cx,
+                ))
+                // Default Background / Accent Swatches
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_DIM))
-                                .child(if supports_value {
-                                    "Accent Color Preset:"
-                                } else {
-                                    "Background Color Preset:"
-                                }),
-                        )
-                        .child(div().flex().flex_wrap().gap_1p5().children(preset_swatches)),
+                        .gap_1()
+                        .child(div().text_size(px(10.0)).text_color(rgb(TEXT_DIM)).child(
+                            if supports_value {
+                                "Accent Color:"
+                            } else {
+                                "Default BG Color:"
+                            },
+                        ))
+                        .child(div().flex().flex_wrap().gap_1().children(preset_swatches)),
                 )
                 .when(supports_value, |el| {
                     el.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(div().text_xs().text_color(rgb(TEXT_DIM)).child("Value:"))
                             .child(action_button("btn-val-dec", "-10%", false).on_click(
                                 cx.listener(|view, _, _, cx| {
@@ -2397,9 +5040,9 @@ impl ControlConsole {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
-                        .pt_1()
+                        .gap_1p5()
                         .child(
                             action_button("btn-push-scene", "Push Scene", true).on_click(
                                 cx.listener(|view, _, _, cx| {
@@ -2416,13 +5059,11 @@ impl ControlConsole {
                                 ),
                             )
                         })
-                        .child(
-                            action_button("btn-resync-all", "Resync Deck", false).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.resync_all_connected(cx);
-                                }),
-                            ),
-                        )
+                        .child(action_button("btn-resync-all", "Resync", false).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.resync_all_connected(cx);
+                            }),
+                        ))
                         .when(widget.kind == WidgetKind::Composite, |el| {
                             el.child(
                                 action_button("btn-edit-in-studio", "Edit in Studio", false)
@@ -2460,68 +5101,81 @@ impl ControlConsole {
             );
 
         div()
-            .p_3p5()
-            .rounded_xl()
-            .bg(rgb(BG_SURFACE))
+            .p_2()
+            .rounded_md()
+            .bg(rgb(BG_SUBTLE))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .child(
                 div()
+                    .id("toggle-pairing-card")
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_pairing_expanded(cx);
+                    }))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Hub wss:// Pairing"),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Hub wss:// Pairing & USB Wi-Fi"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child(if self.pairing_expanded { "▾" } else { "▸" }),
+                            ),
                     )
                     .child(
                         div()
-                            .px_2()
+                            .px_1p5()
                             .py_0p5()
-                            .rounded_md()
+                            .rounded_sm()
                             .bg(rgba(0xa855_f722))
-                            .text_xs()
+                            .text_size(px(9.5))
                             .text_color(rgb(PURPLE))
-                            .child("ECDSA P-256"),
+                            .child("P-256"),
                     ),
             )
-            .child(kv_row("WSS Port", port_text))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+            .when(self.pairing_expanded, |el| {
+                el.child(kv_row("WSS Port", port_text))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_DIM))
-                            .child("SHA-256 Leaf Cert Fingerprint:"),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child("SHA-256 Leaf Cert Fingerprint:"),
+                            )
+                            .child(
+                                div()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_CARD))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(ACCENT))
+                                    .child(fingerprint_text),
+                            ),
                     )
-                    .child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(BG_SUBTLE))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_xs()
-                            .text_color(rgb(ACCENT))
-                            .child(fingerprint_text),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_DIM))
-                    .child("Public TLS pinning info only — PSKs & API tokens are never displayed."),
-            )
-            .child(self.render_provision_net_section(window, cx))
+                    .child(self.render_provision_net_section(window, cx))
+            })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2882,7 +5536,7 @@ impl ControlConsole {
             )
     }
 
-    fn render_devices_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_devices_strip(&self, layout: PaneLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let cards: Vec<_> = self
             .devices
             .iter()
@@ -2891,55 +5545,84 @@ impl ControlConsole {
             .collect();
 
         div()
-            .p_3p5()
-            .rounded_xl()
+            .h(px(layout.deck_bottom_h))
+            .flex_shrink_0()
+            .p_2()
+            .rounded_lg()
             .bg(rgb(BG_SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_1p5()
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!(
-                                "Paired Devices & Live Telemetry ({})",
-                                self.devices.len()
-                            )),
+                            .child(format!("Paired Devices ({})", self.devices.len())),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.0))
                             .text_color(rgb(TEXT_DIM))
-                            .child("Polled every 2s over authenticated loopback API"),
+                            .child("Polled every 2s over loopback API"),
                     ),
             )
-            .child(if cards.is_empty() {
+            .child(
                 div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(BG_CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("No paired decks reported by cyd-hub yet.")
-                    .into_any_element()
-            } else {
-                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
                     .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .children(cards)
-                    .into_any_element()
-            })
+                    .flex_row()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("deck-devices-scroll")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.deck_devices_scroll)
+                            .pr_0p5()
+                            .pb_1()
+                            .child(if cards.is_empty() {
+                                div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG_CARD))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("No paired decks reported by cyd-hub yet.")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .children(cards)
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(render_draggable_scrollbar_rail(
+                        "rail-deck-devices",
+                        self.deck_devices_scroll.clone(),
+                        self.is_scrollbar_dragging("rail-deck-devices"),
+                        |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
+                        cx,
+                    )),
+            )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3133,21 +5816,26 @@ impl ControlConsole {
         Some(
             div()
                 .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .rounded_lg()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
                 .bg(rgba(bg_rgba))
                 .border_1()
                 .border_color(rgb(border_c))
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(rgb(text_c))
                 .child(msg.clone()),
         )
     }
 
-    // --- Dedicated Meta-Widget Studio Page ---
+    // --- Dedicated Meta-Widget Studio Page (Resizable Split Panes + Full Drag-and-Drop) ---
 
-    fn render_studio_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_studio_page(
+        &self,
+        layout: PaneLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex_1()
             .min_h(px(0.0))
@@ -3155,15 +5843,31 @@ impl ControlConsole {
             .w_full()
             .flex()
             .flex_row()
-            .gap_2p5()
+            .gap_0p5()
             .overflow_hidden()
-            .child(self.render_studio_left_column(cx))
-            .child(self.render_studio_center_column(cx))
-            .child(self.render_studio_right_column(cx))
+            .child(self.render_studio_left_column(layout, cx))
+            .child(self.render_splitter_bar(
+                "split-studio-left",
+                PaneSplitAxis::StudioLeft,
+                true,
+                cx,
+            ))
+            .child(self.render_studio_center_column(layout, cx))
+            .child(self.render_splitter_bar(
+                "split-studio-right",
+                PaneSplitAxis::StudioRight,
+                true,
+                cx,
+            ))
+            .child(self.render_studio_right_column(layout, window, cx))
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_studio_left_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_studio_left_column(
+        &self,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let target_hint = self
             .studio
             .draft
@@ -3192,7 +5896,7 @@ impl ControlConsole {
             .chunks(2)
             .enumerate()
             .map(|(row_idx, pair)| {
-                let mut row = div().flex().flex_row().gap_1p5().w_full();
+                let mut row = div().flex().flex_row().gap_1().w_full();
                 for (col_idx, &kind) in pair.iter().enumerate() {
                     let accent_c = studio_node_kind_color(kind);
                     row = row.child(
@@ -3200,13 +5904,13 @@ impl ControlConsole {
                             .id(("studio-palette-btn", row_idx * 2 + col_idx))
                             .flex_1()
                             .min_w(px(0.0))
-                            .px_2()
-                            .py_1p5()
+                            .px_1p5()
+                            .py_1()
                             .rounded_md()
                             .bg(rgb(BG_CARD))
                             .border_1()
                             .border_color(rgb(BORDER))
-                            .cursor_pointer()
+                            .cursor_grab()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -3215,9 +5919,16 @@ impl ControlConsole {
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.studio_add_primitive(kind, cx);
                             }))
+                            .on_drag(PaletteKindDrag { kind }, move |payload, _, _, cx| {
+                                cx.new(|_| DragGhost {
+                                    badge: payload.kind.short_tag().to_owned(),
+                                    title: format!("+ {}", payload.kind.display_name()),
+                                    accent_rgb: accent_c,
+                                })
+                            })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .child(format!("+ {}", kind.display_name())),
@@ -3227,7 +5938,7 @@ impl ControlConsole {
                                     .px_1()
                                     .rounded_sm()
                                     .bg(rgb(BG_SUBTLE))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(accent_c))
                                     .child(kind.short_tag()),
@@ -3259,8 +5970,8 @@ impl ControlConsole {
                 div()
                     .id(("studio-lib-item", idx))
                     .w_full()
-                    .p_2()
-                    .rounded_lg()
+                    .p_1p5()
+                    .rounded_md()
                     .bg(if is_selected {
                         rgba(0x38bd_f81e)
                     } else {
@@ -3275,7 +5986,7 @@ impl ControlConsole {
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .hover(|s| s.border_color(rgb(ACCENT)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.studio_select_template(&tpl_id, cx);
@@ -3298,13 +6009,12 @@ impl ControlConsole {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
+                                    .px_1()
                                     .rounded_sm()
                                     .bg(rgb(BG_SUBTLE))
                                     .border_1()
                                     .border_color(rgb(src_color))
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(src_color))
                                     .child(tpl.source.badge_label()),
@@ -3315,7 +6025,7 @@ impl ControlConsole {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(px(10.5))
+                            .text_size(px(10.0))
                             .text_color(rgb(TEXT_DIM))
                             .child(tpl.id.clone())
                             .child(format!(
@@ -3329,28 +6039,28 @@ impl ControlConsole {
             .collect();
 
         div()
-            .w(px(220.0))
+            .w(px(layout.studio_left_w))
             .min_w(px(0.0))
-            .flex_shrink_1()
+            .flex_shrink_0()
             .h_full()
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_0p5()
             .overflow_hidden()
-            // Primitive Palette Card (with scrollable container + rail)
+            // Primitive Palette Card (draggable primitives + draggable scrollbar)
             .child(
                 div()
-                    .h(px(196.0))
+                    .h(px(layout.studio_palette_h))
                     .flex_shrink_0()
-                    .p_3()
-                    .rounded_xl()
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
                     .child(
                         div()
@@ -3363,11 +6073,11 @@ impl ControlConsole {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Primitive Palette"),
+                                    .child("Palette (click/drag)"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(rgb(ACCENT))
                                     .child(target_hint),
                             ),
@@ -3379,7 +6089,7 @@ impl ControlConsole {
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -3390,32 +6100,40 @@ impl ControlConsole {
                                     .overflow_y_scroll()
                                     .track_scroll(&self.studio.palette_scroll)
                                     .pr_0p5()
-                                    .pb_2()
+                                    .pb_1()
                                     .flex()
                                     .flex_col()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .children(palette_rows),
                             )
-                            .child(render_scrollbar_rail(
+                            .child(render_draggable_scrollbar_rail(
                                 "rail-palette",
                                 self.studio.palette_scroll.clone(),
+                                self.is_scrollbar_dragging("rail-palette"),
+                                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
                                 cx,
                             )),
                     ),
             )
-            // Meta-Widget Library Card (with scrollable container + rail)
+            .child(self.render_splitter_bar(
+                "split-studio-palette",
+                PaneSplitAxis::StudioPalette,
+                false,
+                cx,
+            ))
+            // Meta-Widget Library Card (draggable scrollbar)
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(160.0))
-                    .p_3()
-                    .rounded_xl()
+                    .min_h(px(120.0))
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
                     .child(
                         div()
@@ -3428,10 +6146,7 @@ impl ControlConsole {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child(format!(
-                                        "Meta-Widget Library ({})",
-                                        self.studio.library.len()
-                                    )),
+                                    .child(format!("Library ({})", self.studio.library.len())),
                             ),
                     )
                     .child(
@@ -3439,26 +6154,23 @@ impl ControlConsole {
                             .flex_shrink_0()
                             .flex()
                             .flex_wrap()
-                            .gap_1p5()
-                            .child(
-                                action_button("studio-btn-new", "+ New Custom", true).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        view.studio_new_custom(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                action_button("studio-btn-clone", "Clone Built-in", false)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.studio_clone_selected(cx);
-                                    })),
-                            )
+                            .gap_1()
+                            .child(action_button("studio-btn-new", "+ New", true).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.studio_new_custom(cx);
+                                }),
+                            ))
+                            .child(action_button("studio-btn-clone", "Clone", false).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.studio_clone_selected(cx);
+                                }),
+                            ))
                             .when(can_delete, |el| {
                                 el.child(
                                     div()
                                         .id("studio-btn-delete-tpl")
-                                        .px_2p5()
-                                        .py_1()
+                                        .px_2()
+                                        .py_0p5()
                                         .rounded_md()
                                         .border_1()
                                         .border_color(rgb(DANGER))
@@ -3471,7 +6183,7 @@ impl ControlConsole {
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.studio_delete_meta_widget(cx);
                                         }))
-                                        .child("Delete"),
+                                        .child("Del"),
                                 )
                             }),
                     )
@@ -3482,7 +6194,7 @@ impl ControlConsole {
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -3493,10 +6205,10 @@ impl ControlConsole {
                                     .overflow_y_scroll()
                                     .track_scroll(&self.studio.library_scroll)
                                     .pr_0p5()
-                                    .pb_3()
+                                    .pb_2()
                                     .flex()
                                     .flex_col()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .children(if library_rows.is_empty() {
                                         vec![
                                             div()
@@ -3516,9 +6228,11 @@ impl ControlConsole {
                                             .collect()
                                     }),
                             )
-                            .child(render_scrollbar_rail(
+                            .child(render_draggable_scrollbar_rail(
                                 "rail-library",
                                 self.studio.library_scroll.clone(),
+                                self.is_scrollbar_dragging("rail-library"),
+                                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
                                 cx,
                             )),
                     ),
@@ -3526,7 +6240,11 @@ impl ControlConsole {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_studio_center_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_studio_center_column(
+        &self,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let draft = &self.studio.draft;
         let node_count = draft.nodes.len();
         let near_limit = node_count >= 20;
@@ -3538,12 +6256,12 @@ impl ControlConsole {
                 let active = draft.default_col_span == cs && draft.default_row_span == rs;
                 div()
                     .id(("studio-span-pill", idx))
-                    .px_2()
+                    .px_1p5()
                     .py_0p5()
-                    .rounded_md()
+                    .rounded_sm()
                     .border_1()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(if active {
                         rgb(ACCENT_STRONG)
@@ -3573,10 +6291,10 @@ impl ControlConsole {
                     .id(("studio-name-preset", idx))
                     .px_1p5()
                     .py_0p5()
-                    .rounded_md()
+                    .rounded_sm()
                     .border_1()
                     .cursor_pointer()
-                    .text_size(px(10.5))
+                    .text_size(px(10.0))
                     .bg(if active {
                         rgba(0x38bd_f824)
                     } else {
@@ -3596,17 +6314,16 @@ impl ControlConsole {
             })
             .collect();
 
-        // Compute scaled Live Flexbox Preview box proportional to (col_span, row_span)
-        // Logical cell on 1024×600 (5×4 grid) ≈ 194×132 px.
+        // Compute scaled Live Flexbox Preview box dynamically inside `studio_canvas_h`
         let logical_w = f32::from(draft.default_col_span.max(1)) * 194.0;
         let logical_h = f32::from(draft.default_row_span.max(1)) * 132.0;
-        let max_preview_w = 340.0f32;
-        let max_preview_h = 162.0f32;
+        let max_preview_w = 520.0f32;
+        let max_preview_h = (layout.studio_canvas_h - 42.0).max(60.0);
         let preview_scale = (max_preview_w / logical_w)
             .min(max_preview_h / logical_h)
-            .clamp(0.35, 1.0);
-        let preview_w = (logical_w * preview_scale).max(88.0);
-        let preview_h = (logical_h * preview_scale).max(64.0);
+            .clamp(0.28, 1.1);
+        let preview_w = (logical_w * preview_scale).max(80.0);
+        let preview_h = (logical_h * preview_scale).max(60.0);
         let surface_background = draft.bg_rgb.unwrap_or(0x000F_172A) & MAX_RGB_COLOR;
         let default_foreground = draft.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
 
@@ -3615,11 +6332,21 @@ impl ControlConsole {
             preview_scale,
             default_foreground,
             self.studio.selected_node_idx,
-            |idx, view: &mut Self, cx| view.studio_select_node(idx, cx),
+            self.preview_active,
+            &self.asset_source,
+            StudioCanvasCallbacks {
+                select: |idx, view: &mut Self, cx| view.studio_select_node(idx, cx),
+                drop_palette: |target_idx, kind, view: &mut Self, cx| {
+                    view.studio_drop_palette_at(target_idx, kind, TreeDropMode::Into, cx);
+                },
+                drop_node: |src_idx, target_idx, view: &mut Self, cx| {
+                    view.studio_drop_node_at(src_idx, target_idx, TreeDropMode::Into, cx);
+                },
+            },
             cx,
         );
 
-        // Build indented scrollable Node Tree rows (all up to 24 nodes cleanly scrollable)
+        // Build indented scrollable Node Tree rows with full drag-reorder & drag-reparent + palette drop
         let depths = compute_node_depths(&draft.nodes);
         let tree_rows: Vec<_> = draft
             .nodes
@@ -3633,9 +6360,12 @@ impl ControlConsole {
                     .id
                     .as_deref()
                     .is_some_and(|id| draft.default_actions.contains_key(id));
+                let has_icon = node.icon.is_some() || node.active_icon.is_some();
                 let summary = format_node_tree_summary(node);
+                let drag_label = summary.clone();
+                let drag_kind = node.kind;
 
-                div()
+                let mut row = div()
                     .id(("studio-tree-row", idx))
                     .w_full()
                     .px_2()
@@ -3652,148 +6382,199 @@ impl ControlConsole {
                     } else {
                         rgb(BORDER)
                     })
-                    .cursor_pointer()
+                    .cursor(if idx == 0 {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .hover(|s| s.border_color(rgb(ACCENT)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.studio_select_node(idx, cx);
                     }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .pl(px(depth as f32 * 14.0))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_DIM))
-                                    .child(format!("#{idx}")),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_SUBTLE))
-                                    .border_1()
-                                    .border_color(rgb(kind_color))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(kind_color))
-                                    .child(node.kind.short_tag()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if is_selected {
-                                        rgb(TEXT_PRIMARY)
-                                    } else {
-                                        rgb(TEXT_MUTED)
-                                    })
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(summary),
-                            )
-                            .when(has_action, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(rgba(0x22c5_5e24))
-                                        .text_size(px(9.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(SUCCESS))
-                                        .child("ACT"),
-                                )
-                            }),
-                    )
-                    .child(if idx == 0 {
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .text_color(rgb(TEXT_DIM))
-                            .child("ROOT")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id(("studio-node-up", idx))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_SUBTLE))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .hover(|s| {
-                                        s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.studio_move_node(idx, false, cx);
-                                    }))
-                                    .child("↑"),
-                            )
-                            .child(
-                                div()
-                                    .id(("studio-node-down", idx))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_SUBTLE))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .hover(|s| {
-                                        s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.studio_move_node(idx, true, cx);
-                                    }))
-                                    .child("↓"),
-                            )
-                            .child(
-                                div()
-                                    .id(("studio-node-del", idx))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgba(0xef44_441c))
-                                    .border_1()
-                                    .border_color(rgb(DANGER))
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(DANGER))
-                                    .hover(|s| s.bg(rgba(0xef44_443a)))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.studio_delete_node(idx, cx);
-                                    }))
-                                    .child("×"),
-                            )
-                            .into_any_element()
+                    .drag_over::<PaletteKindDrag>(|s, _, _, _| {
+                        s.border_2()
+                            .border_color(rgb(SUCCESS))
+                            .bg(rgba(0x22c5_5e24))
                     })
+                    .drag_over::<StudioNodeDrag>(move |s, payload, _, _| {
+                        if payload.node_idx == idx {
+                            s
+                        } else {
+                            s.border_2().border_color(rgb(ACCENT)).bg(rgba(0x38bd_f82c))
+                        }
+                    })
+                    .on_drop(cx.listener(move |view, payload: &PaletteKindDrag, _, cx| {
+                        view.studio_drop_palette_at(idx, payload.kind, TreeDropMode::Into, cx);
+                    }))
+                    .on_drop(cx.listener(move |view, payload: &StudioNodeDrag, _, cx| {
+                        if payload.node_idx != idx {
+                            view.studio_drop_node_at(payload.node_idx, idx, TreeDropMode::Into, cx);
+                        }
+                    }));
+
+                if idx > 0 {
+                    row = row.on_drag(
+                        StudioNodeDrag {
+                            node_idx: idx,
+                            label: drag_label,
+                            kind: drag_kind,
+                        },
+                        move |payload, _, _, cx| {
+                            cx.new(|_| DragGhost {
+                                badge: payload.kind.short_tag().to_owned(),
+                                title: format!("#{} {}", payload.node_idx, payload.label),
+                                accent_rgb: kind_color,
+                            })
+                        },
+                    );
+                }
+
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .pl(px(depth as f32 * 12.0))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(9.5))
+                                .text_color(rgb(TEXT_DIM))
+                                .child(format!("#{idx}")),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(BG_SUBTLE))
+                                .border_1()
+                                .border_color(rgb(kind_color))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(kind_color))
+                                .child(node.kind.short_tag()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_selected {
+                                    rgb(TEXT_PRIMARY)
+                                } else {
+                                    rgb(TEXT_MUTED)
+                                })
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(summary),
+                        )
+                        .when(has_icon, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgba(0x38bd_f822))
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child("SVG"),
+                            )
+                        })
+                        .when(has_action, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgba(0x22c5_5e24))
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(SUCCESS))
+                                    .child("ACT"),
+                            )
+                        }),
+                )
+                .child(if idx == 0 {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
+                        .text_color(rgb(TEXT_DIM))
+                        .child("ROOT")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("studio-node-up", idx))
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(BG_SUBTLE))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .hover(|s| {
+                                    s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.studio_move_node(idx, false, cx);
+                                }))
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id(("studio-node-down", idx))
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(BG_SUBTLE))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .hover(|s| {
+                                    s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.studio_move_node(idx, true, cx);
+                                }))
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .id(("studio-node-del", idx))
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgba(0xef44_441c))
+                                .border_1()
+                                .border_color(rgb(DANGER))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(DANGER))
+                                .hover(|s| s.bg(rgba(0xef44_443a)))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.studio_delete_node(idx, cx);
+                                }))
+                                .child("×"),
+                        )
+                        .into_any_element()
+                })
             })
             .collect();
 
@@ -3804,37 +6585,37 @@ impl ControlConsole {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_0p5()
             .overflow_hidden()
-            // Top Studio Toolbar Card
+            // Slim Studio Toolbar Card
             .child(
                 div()
                     .flex_shrink_0()
-                    .p_3()
-                    .rounded_xl()
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .overflow_hidden()
@@ -3843,18 +6624,16 @@ impl ControlConsole {
                                     )
                                     .child(
                                         div()
-                                            .px_1p5()
-                                            .py_0p5()
+                                            .px_1()
                                             .rounded_sm()
                                             .bg(rgb(BG_SUBTLE))
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(rgb(TEXT_MUTED))
                                             .child(draft.id.clone()),
                                     )
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py_0p5()
+                                            .px_1p5()
                                             .rounded_full()
                                             .bg(if near_limit {
                                                 rgba(0xf59e_0b24)
@@ -3867,7 +6646,7 @@ impl ControlConsole {
                                             } else {
                                                 rgb(ACCENT)
                                             })
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if near_limit {
                                                 rgb(WARN)
@@ -3875,7 +6654,7 @@ impl ControlConsole {
                                                 rgb(ACCENT)
                                             })
                                             .child(format!(
-                                                "{node_count} / {MAX_NODES_PER_COMPOSITE}"
+                                                "{node_count}/{MAX_NODES_PER_COMPOSITE}"
                                             )),
                                     ),
                             )
@@ -3884,24 +6663,23 @@ impl ControlConsole {
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .child(
-                                        action_button("studio-btn-save", "Save Meta-Widget", true)
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.studio_save_meta_widget(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        action_button(
-                                            "studio-btn-add-deck",
-                                            "Add to Active Deck",
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.studio_add_to_active_deck(cx);
-                                            }),
+                                        self.render_preview_active_pill(
+                                            "studio-preview-active",
+                                            cx,
                                         ),
+                                    )
+                                    .child(action_button("studio-btn-save", "Save", true).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.studio_save_meta_widget(cx);
+                                        }),
+                                    ))
+                                    .child(
+                                        action_button("studio-btn-add-deck", "+ Deck", false)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.studio_add_to_active_deck(cx);
+                                            })),
                                     ),
                             ),
                     )
@@ -3910,19 +6688,32 @@ impl ControlConsole {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1p5()
                             .flex_wrap()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(rgb(TEXT_DIM))
                                             .child("Span:"),
                                     )
+                                    .child(mini_step_btn("st-cs-dec", "W-").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_span(-1, 0, cx)),
+                                    ))
+                                    .child(mini_step_btn("st-cs-inc", "W+").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_span(1, 0, cx)),
+                                    ))
+                                    .child(mini_step_btn("st-rs-dec", "H-").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_span(0, -1, cx)),
+                                    ))
+                                    .child(mini_step_btn("st-rs-inc", "H+").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_span(0, 1, cx)),
+                                    ))
                                     .children(span_pills),
                             )
                             .child(
@@ -3935,19 +6726,19 @@ impl ControlConsole {
                             ),
                     ),
             )
-            // Live Scaled Flexbox Preview Card
+            // Resizable Live Scaled Flexbox Preview Card
             .child(
                 div()
-                    .h(px(214.0))
+                    .h(px(layout.studio_canvas_h))
                     .flex_shrink_0()
-                    .p_3()
-                    .rounded_xl()
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex_shrink_0()
@@ -3959,11 +6750,11 @@ impl ControlConsole {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Live Scaled Flexbox Preview"),
+                                    .child("Live Scaled Canvas"),
                             )
-                            .child(div().text_size(px(10.5)).text_color(rgb(TEXT_DIM)).child(
+                            .child(div().text_size(px(10.0)).text_color(rgb(TEXT_DIM)).child(
                                 format!(
-                                    "{}×{} cells · click any sub-node to select",
+                                    "{}×{} · click select · drag nodes or drop primitives",
                                     draft.default_col_span, draft.default_row_span
                                 ),
                             )),
@@ -3973,7 +6764,7 @@ impl ControlConsole {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .rounded_lg()
+                            .rounded_md()
                             .bg(rgb(BG_SUBTLE))
                             .border_1()
                             .border_color(rgb(BORDER))
@@ -3984,28 +6775,38 @@ impl ControlConsole {
                                 div()
                                     .w(px(preview_w))
                                     .h(px(preview_h))
-                                    .rounded_lg()
+                                    .rounded_md()
                                     .bg(rgb(surface_background))
                                     .border_2()
-                                    .border_color(rgb(BORDER_STRONG))
+                                    .border_color(if self.preview_active {
+                                        rgb(WARN)
+                                    } else {
+                                        rgb(BORDER_STRONG)
+                                    })
                                     .overflow_hidden()
                                     .child(preview_tree),
                             ),
                     ),
             )
-            // Scrollable Node Tree Card (ZERO clipped rows!)
+            .child(self.render_splitter_bar(
+                "split-studio-canvas",
+                PaneSplitAxis::StudioCanvas,
+                false,
+                cx,
+            ))
+            // Scrollable Draggable Node Tree Card
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(160.0))
-                    .p_3()
-                    .rounded_xl()
+                    .min_h(px(120.0))
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
                     .child(
                         div()
@@ -4019,14 +6820,14 @@ impl ControlConsole {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .child(format!(
-                                        "Node Tree ({node_count} / {MAX_NODES_PER_COMPOSITE})"
+                                        "Node Tree ({node_count}/{MAX_NODES_PER_COMPOSITE})"
                                     )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(rgb(TEXT_DIM))
-                                    .child("Click to select · ↑/↓ move · × delete subtree"),
+                                    .child("Drag to reorder/reparent · ↑/↓ · × delete"),
                             ),
                     )
                     .child(
@@ -4036,7 +6837,7 @@ impl ControlConsole {
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -4047,15 +6848,17 @@ impl ControlConsole {
                                     .overflow_y_scroll()
                                     .track_scroll(&self.studio.node_tree_scroll)
                                     .pr_0p5()
-                                    .pb_3()
+                                    .pb_2()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
                                     .children(tree_rows),
                             )
-                            .child(render_scrollbar_rail(
+                            .child(render_draggable_scrollbar_rail(
                                 "rail-node-tree",
                                 self.studio.node_tree_scroll.clone(),
+                                self.is_scrollbar_dragging("rail-node-tree"),
+                                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
                                 cx,
                             )),
                     ),
@@ -4063,7 +6866,12 @@ impl ControlConsole {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_studio_right_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_studio_right_column(
+        &self,
+        layout: PaneLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let draft = &self.studio.draft;
         let sel_idx = self.studio.selected_node_idx;
         let sel_node = draft.nodes.get(sel_idx);
@@ -4530,7 +7338,7 @@ impl ControlConsole {
                             .child(div().flex().flex_wrap().gap_1().children(label_id_chips)),
                     )
                 })
-                // Flex Grow Control (`0..=4` + step buttons)
+                // Flex Grow Control (`0..=16` + step buttons)
                 .child(
                     div()
                         .flex()
@@ -4538,9 +7346,13 @@ impl ControlConsole {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(10.0))
                                 .text_color(rgb(TEXT_DIM))
-                                .child("Flex Grow (0..4):"),
+                                .child(format!(
+                                    "Flex Grow (0..16): {}",
+                                    node.grow
+                                        .map_or_else(|| "None".to_owned(), |g| g.to_string())
+                                )),
                         )
                         .child(
                             div()
@@ -4659,7 +7471,7 @@ impl ControlConsole {
                             }),
                     )
                 })
-                // Container gap_px / pad_px controls
+                // Container gap_px / pad_px granular steppers + presets (`0..=64`)
                 .when(is_container, |el| {
                     el.child(
                         div()
@@ -4670,33 +7482,81 @@ impl ControlConsole {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_1()
                                     .child(
                                         div()
                                             .w(px(34.0))
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(rgb(TEXT_DIM))
                                             .child("Gap:"),
                                     )
+                                    .child(mini_step_btn("st-gap-m4", "-4").on_click(cx.listener(
+                                        |v, _, _, cx| {
+                                            v.studio_step_node_gap_px(-4, cx);
+                                        },
+                                    )))
+                                    .child(mini_step_btn("st-gap-m1", "-1").on_click(cx.listener(
+                                        |v, _, _, cx| {
+                                            v.studio_step_node_gap_px(-1, cx);
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT))
+                                            .child(format!("{}px", node.gap_px.unwrap_or(0))),
+                                    )
+                                    .child(mini_step_btn("st-gap-p1", "+1").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_node_gap_px(1, cx)),
+                                    ))
+                                    .child(mini_step_btn("st-gap-p4", "+4").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_node_gap_px(4, cx)),
+                                    ))
                                     .children(gap_pills),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_1()
                                     .child(
                                         div()
                                             .w(px(34.0))
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(rgb(TEXT_DIM))
                                             .child("Pad:"),
                                     )
+                                    .child(mini_step_btn("st-pad-m4", "-4").on_click(cx.listener(
+                                        |v, _, _, cx| {
+                                            v.studio_step_node_pad_px(-4, cx);
+                                        },
+                                    )))
+                                    .child(mini_step_btn("st-pad-m1", "-1").on_click(cx.listener(
+                                        |v, _, _, cx| {
+                                            v.studio_step_node_pad_px(-1, cx);
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ACCENT))
+                                            .child(format!("{}px", node.pad_px.unwrap_or(0))),
+                                    )
+                                    .child(mini_step_btn("st-pad-p1", "+1").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_node_pad_px(1, cx)),
+                                    ))
+                                    .child(mini_step_btn("st-pad-p4", "+4").on_click(
+                                        cx.listener(|v, _, _, cx| v.studio_step_node_pad_px(4, cx)),
+                                    ))
                                     .children(pad_pills),
                             ),
                     )
                 })
-                // Explicit Width / Height quick pills
+                // Granular Explicit Width (`0..=1024`) / Height (`0..=600`) steppers + presets
                 .child(
                     div()
                         .flex()
@@ -4711,10 +7571,40 @@ impl ControlConsole {
                                 .child(
                                     div()
                                         .w(px(34.0))
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.0))
                                         .text_color(rgb(TEXT_DIM))
                                         .child("w_px:"),
                                 )
+                                .child(mini_step_btn("st-w-m10", "-10").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(-10, cx)),
+                                ))
+                                .child(mini_step_btn("st-w-m4", "-4").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(-4, cx)),
+                                ))
+                                .child(mini_step_btn("st-w-m1", "-1").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(-1, cx)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(
+                                            node.w_px.map_or_else(
+                                                || "Auto".to_owned(),
+                                                |v| format!("{v}"),
+                                            ),
+                                        ),
+                                )
+                                .child(mini_step_btn("st-w-p1", "+1").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(1, cx)),
+                                ))
+                                .child(mini_step_btn("st-w-p4", "+4").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(4, cx)),
+                                ))
+                                .child(mini_step_btn("st-w-p10", "+10").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_w_px(10, cx)),
+                                ))
                                 .children(w_pills),
                         )
                         .child(
@@ -4726,13 +7616,54 @@ impl ControlConsole {
                                 .child(
                                     div()
                                         .w(px(34.0))
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.0))
                                         .text_color(rgb(TEXT_DIM))
                                         .child("h_px:"),
                                 )
+                                .child(mini_step_btn("st-h-m10", "-10").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(-10, cx)),
+                                ))
+                                .child(mini_step_btn("st-h-m4", "-4").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(-4, cx)),
+                                ))
+                                .child(mini_step_btn("st-h-m1", "-1").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(-1, cx)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(
+                                            node.h_px.map_or_else(
+                                                || "Auto".to_owned(),
+                                                |v| format!("{v}"),
+                                            ),
+                                        ),
+                                )
+                                .child(mini_step_btn("st-h-p1", "+1").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(1, cx)),
+                                ))
+                                .child(mini_step_btn("st-h-p4", "+4").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(4, cx)),
+                                ))
+                                .child(mini_step_btn("st-h-p10", "+10").on_click(
+                                    cx.listener(|v, _, _, cx| v.studio_step_node_h_px(10, cx)),
+                                ))
                                 .children(h_pills),
                         ),
                 )
+                // State-Based Lucide Icon Picker & Active Overrides for Studio Node
+                .child(self.render_state_and_icon_editor(
+                    "studio-icon",
+                    node.icon.as_ref(),
+                    node.active_icon.as_ref(),
+                    node.active_label.as_deref(),
+                    node.active_bg_rgb,
+                    node.active_fg_rgb,
+                    window,
+                    cx,
+                ))
                 // Dark-Studio bg_rgb Swatches
                 .child(
                     div()
@@ -4892,28 +7823,28 @@ impl ControlConsole {
         let lua_line_count = lua_lines.len();
 
         div()
-            .w(px(300.0))
+            .w(px(layout.studio_right_w))
             .min_w(px(0.0))
-            .flex_shrink_1()
+            .flex_shrink_0()
             .h_full()
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_0p5()
             .overflow_hidden()
-            // Scrollable Primitive Inspector Card (ZERO clipped rows!)
+            // Scrollable Primitive Inspector Card
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(220.0))
-                    .p_3()
-                    .rounded_xl()
+                    .min_h(px(160.0))
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
                     .child(
                         div()
@@ -4949,7 +7880,7 @@ impl ControlConsole {
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -4959,30 +7890,38 @@ impl ControlConsole {
                                     .h_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.studio.inspector_scroll)
-                                    .pr_1()
-                                    .pb_3()
+                                    .pr_0p5()
+                                    .pb_2()
                                     .child(inspector_content),
                             )
-                            .child(render_scrollbar_rail(
+                            .child(render_draggable_scrollbar_rail(
                                 "rail-inspector",
                                 self.studio.inspector_scroll.clone(),
+                                self.is_scrollbar_dragging("rail-inspector"),
+                                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
                                 cx,
                             )),
                     ),
             )
-            // Scrollable Generated Lua 5.4 Code Card (ZERO clipped rows!)
+            .child(self.render_splitter_bar(
+                "split-studio-lua",
+                PaneSplitAxis::StudioLua,
+                false,
+                cx,
+            ))
+            // Resizable Scrollable Generated Lua 5.4 Code Card
             .child(
                 div()
-                    .h(px(220.0))
+                    .h(px(layout.studio_lua_h))
                     .flex_shrink_0()
-                    .p_3()
-                    .rounded_xl()
+                    .p_2()
+                    .rounded_lg()
                     .bg(rgb(BG_SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
                     .child(
                         div()
@@ -5013,14 +7952,14 @@ impl ControlConsole {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .rounded_lg()
+                            .rounded_md()
                             .bg(rgb(BG_SUBTLE))
                             .border_1()
                             .border_color(rgb(BORDER))
-                            .p_2()
+                            .p_1p5()
                             .flex()
                             .flex_row()
-                            .gap_1p5()
+                            .gap_1()
                             .overflow_hidden()
                             .child(
                                 div()
@@ -5030,16 +7969,18 @@ impl ControlConsole {
                                     .h_full()
                                     .overflow_scroll()
                                     .track_scroll(&self.studio.lua_scroll)
-                                    .pr_1()
-                                    .pb_3()
+                                    .pr_0p5()
+                                    .pb_2()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
                                     .children(lua_lines),
                             )
-                            .child(render_scrollbar_rail(
+                            .child(render_draggable_scrollbar_rail(
                                 "rail-lua",
                                 self.studio.lua_scroll.clone(),
+                                self.is_scrollbar_dragging("rail-lua"),
+                                |drag, view: &mut Self, cx| view.start_scrollbar_drag(drag, cx),
                                 cx,
                             )),
                     ),
@@ -5049,45 +7990,90 @@ impl ControlConsole {
 
 impl Render for ControlConsole {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.active_page {
+        let vp = window.viewport_size();
+        let layout = self
+            .pane_layout
+            .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+
+        let body = match self.active_page {
             ActivePage::DeckConsole => div()
-                .id("cyd-gpui-root")
-                .size_full()
-                .overflow_y_scroll()
-                .bg(rgb(BG_APP))
-                .text_color(rgb(TEXT_PRIMARY))
-                .p_4()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap_3p5()
-                .child(self.render_header(cx))
-                .children(self.render_banner())
+                .flex_row()
+                .gap_0p5()
+                .overflow_hidden()
+                .child(self.render_deck_left_sidebar(layout, cx))
+                .child(self.render_splitter_bar(
+                    "split-deck-left",
+                    PaneSplitAxis::DeckLeft,
+                    true,
+                    cx,
+                ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .h_full()
                         .flex()
-                        .items_start()
-                        .gap_3p5()
-                        .child(self.render_deck_preview(cx))
-                        .child(self.render_inspector_and_pairing(window, cx)),
+                        .flex_col()
+                        .gap_0p5()
+                        .overflow_hidden()
+                        .child(self.render_deck_preview(layout, window, cx))
+                        .child(self.render_splitter_bar(
+                            "split-deck-bottom",
+                            PaneSplitAxis::DeckBottom,
+                            false,
+                            cx,
+                        ))
+                        .child(self.render_devices_strip(layout, cx)),
                 )
-                .child(self.render_devices_strip(cx))
+                .child(self.render_splitter_bar(
+                    "split-deck-right",
+                    PaneSplitAxis::DeckRight,
+                    true,
+                    cx,
+                ))
+                .child(self.render_inspector_and_pairing(layout, window, cx))
                 .into_any_element(),
-            ActivePage::MetaWidgetStudio => div()
-                .id("cyd-gpui-studio-root")
-                .size_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .bg(rgb(BG_APP))
-                .text_color(rgb(TEXT_PRIMARY))
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(self.render_header(cx))
-                .children(self.render_banner())
-                .child(self.render_studio_page(cx))
+            ActivePage::MetaWidgetStudio => self
+                .render_studio_page(layout, window, cx)
                 .into_any_element(),
-        }
+        };
+
+        div()
+            .id("cyd-gpui-root")
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .bg(rgb(BG_APP))
+            .text_color(rgb(TEXT_PRIMARY))
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, window, cx| {
+                view.handle_root_mouse_move(ev, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                    view.handle_root_mouse_up(ev, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, ev: &MouseUpEvent, _, cx| {
+                    view.handle_root_mouse_up(ev, cx);
+                }),
+            )
+            .child(self.render_header(cx))
+            .children(self.render_banner())
+            .child(body)
     }
 }
 
@@ -5165,12 +8151,12 @@ fn action_button(
 ) -> gpui::Stateful<Div> {
     div()
         .id(id)
-        .px_2p5()
-        .py_1()
+        .px_2()
+        .py_0p5()
         .rounded_md()
         .border_1()
         .cursor_pointer()
-        .text_xs()
+        .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .bg(if primary {
             rgb(ACCENT_STRONG)
@@ -5186,6 +8172,26 @@ fn action_button(
                 rgb(0x18_25_3d)
             })
         })
+        .child(label.into())
+}
+
+fn mini_step_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(BG_CARD))
+        .cursor_pointer()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_MUTED))
+        .hover(|s| s.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY)))
         .child(label.into())
 }
 
@@ -5226,7 +8232,7 @@ fn color_chip(prefix: &'static str, rgb_val: u32) -> Div {
         )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_widget_tile(
     idx: usize,
     widget: &WidgetDef,
@@ -5234,10 +8240,37 @@ fn render_widget_tile(
     y: f32,
     w: f32,
     h: f32,
+    scale: f32,
     selected: bool,
+    preview_active: bool,
+    asset_source: &HubIconAssetSource,
 ) -> gpui::Stateful<Div> {
-    let bg_color = widget.bg_rgb.unwrap_or(0x001E_293B) & MAX_RGB_COLOR;
-    let fg_color = widget.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
+    let surface_rgb = if preview_active {
+        widget.active_bg_rgb.or(widget.bg_rgb)
+    } else {
+        widget.bg_rgb
+    };
+    let ink_rgb = if preview_active {
+        widget.active_fg_rgb.or(widget.fg_rgb)
+    } else {
+        widget.fg_rgb
+    };
+    let eff_label = if preview_active {
+        widget
+            .active_label
+            .clone()
+            .unwrap_or_else(|| widget.label.clone())
+    } else {
+        widget.label.clone()
+    };
+    let eff_icon = if preview_active {
+        widget.active_icon.as_ref().or(widget.icon.as_ref())
+    } else {
+        widget.icon.as_ref()
+    };
+
+    let bg_color = surface_rgb.unwrap_or(0x001E_293B) & MAX_RGB_COLOR;
+    let fg_color = ink_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
     let fill_ratio = compute_value_ratio(widget);
 
     let is_composite = widget.kind == WidgetKind::Composite;
@@ -5248,7 +8281,7 @@ fn render_widget_tile(
         .top(px(y))
         .w(px(w))
         .h(px(h))
-        .when(!is_composite, gpui::Styled::p_2)
+        .when(!is_composite, gpui::Styled::p_1p5)
         .rounded_lg()
         .bg(rgb(bg_color))
         .border_2()
@@ -5257,7 +8290,7 @@ fn render_widget_tile(
         } else {
             rgb(0x2a_3a_54)
         })
-        .cursor_pointer()
+        .cursor_grab()
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -5268,18 +8301,27 @@ fn render_widget_tile(
             tile = tile
                 .items_center()
                 .justify_center()
-                .gap_0p5()
+                .gap_1()
+                .when_some(eff_icon, |el, spec| {
+                    el.child(render_lucide_icon(
+                        spec,
+                        28.0,
+                        scale,
+                        fg_color,
+                        asset_source,
+                    ))
+                })
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(fg_color))
-                        .child(widget.label.clone()),
+                        .child(eff_label),
                 )
                 .when_some(widget.sublabel.as_ref(), |el, sub| {
                     el.child(
                         div()
-                            .text_xs()
+                            .text_size(px(10.0))
                             .text_color(rgb(TEXT_MUTED))
                             .child(sub.clone()),
                     )
@@ -5293,12 +8335,28 @@ fn render_widget_tile(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_1()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(widget.label.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(eff_icon, |el, spec| {
+                                    el.child(render_lucide_icon(
+                                        spec,
+                                        18.0,
+                                        scale,
+                                        fg_color,
+                                        asset_source,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(eff_label),
+                                ),
                         )
                         .when_some(widget.sublabel.as_ref(), |el, sub| {
                             el.child(
@@ -5311,7 +8369,7 @@ fn render_widget_tile(
                         }),
                 )
                 .child(if is_vertical {
-                    let track_h = (h - 44.0).max(24.0);
+                    let track_h = (h - 38.0).max(20.0);
                     let fill_h = (track_h * fill_ratio).clamp(4.0, track_h);
                     div()
                         .flex_1()
@@ -5321,7 +8379,7 @@ fn render_widget_tile(
                         .pt_1()
                         .child(
                             div()
-                                .w(px(18.0))
+                                .w(px(16.0))
                                 .h(px(track_h))
                                 .rounded_full()
                                 .bg(rgb(BG_CARD))
@@ -5334,7 +8392,7 @@ fn render_widget_tile(
                                 .child(div().w_full().h(px(fill_h)).bg(rgb(fg_color))),
                         )
                 } else {
-                    let track_w = (w - 20.0).max(24.0);
+                    let track_w = (w - 16.0).max(20.0);
                     let fill_w = (track_w * fill_ratio).clamp(4.0, track_w);
                     div()
                         .w(px(track_w))
@@ -5346,7 +8404,7 @@ fn render_widget_tile(
                 });
         }
         WidgetKind::Gauge => {
-            let track_w = (w - 20.0).max(24.0);
+            let track_w = (w - 16.0).max(20.0);
             let fill_w = (track_w * fill_ratio).clamp(2.0, track_w);
             tile = tile
                 .child(
@@ -5354,12 +8412,28 @@ fn render_widget_tile(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_1()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(widget.label.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(eff_icon, |el, spec| {
+                                    el.child(render_lucide_icon(
+                                        spec,
+                                        18.0,
+                                        scale,
+                                        fg_color,
+                                        asset_source,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(eff_label),
+                                ),
                         )
                         .child(
                             div()
@@ -5385,6 +8459,16 @@ fn render_widget_tile(
             tile = tile
                 .items_center()
                 .justify_center()
+                .gap_0p5()
+                .when_some(eff_icon, |el, spec| {
+                    el.child(render_lucide_icon(
+                        spec,
+                        22.0,
+                        scale,
+                        fg_color,
+                        asset_source,
+                    ))
+                })
                 .child(
                     div()
                         .text_sm()
@@ -5392,28 +8476,32 @@ fn render_widget_tile(
                         .text_color(rgb(fg_color))
                         .child(widget.sublabel.clone().unwrap_or_else(|| "RTC".to_owned())),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(widget.label.clone()),
-                );
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(eff_label));
         }
         WidgetKind::MediaCard => {
             tile = tile
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(ACCENT))
-                        .child("MEDIA"),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(eff_icon, |el, spec| {
+                            el.child(render_lucide_icon(spec, 20.0, scale, ACCENT, asset_source))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(ACCENT))
+                                .child("MEDIA"),
+                        ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(fg_color))
-                        .child(widget.label.clone()),
+                        .child(eff_label),
                 )
                 .when_some(widget.sublabel.as_ref(), |el, sub| {
                     el.child(
@@ -5425,16 +8513,131 @@ fn render_widget_tile(
                 });
         }
         WidgetKind::Composite => {
-            let scale = DECK_CANVAS_W / 1024.0;
             tile = tile.child(render_composite_tree_readonly(
                 &widget.nodes,
                 scale,
                 fg_color,
+                preview_active,
+                asset_source,
             ));
         }
     }
 
     tile
+}
+
+/// Move `widget_id` to `(dest_col, dest_row)` inside `tab`, clamping the anchor inside grid bounds
+/// when dragging near the right/bottom edge and rejecting overlapping drops cleanly.
+/// Returns the final resolved `(col, row)` coordinates.
+pub fn move_widget_to_cell(
+    tab: &mut TabDef,
+    widget_id: &str,
+    dest_col: u8,
+    dest_row: u8,
+) -> Result<(u8, u8), &'static str> {
+    let idx = tab
+        .widgets
+        .iter()
+        .position(|w| w.id == widget_id)
+        .ok_or("widget not found on active tab")?;
+    let cols = tab.cols.clamp(1, MAX_COLS_PER_TAB);
+    let rows = tab.rows.clamp(1, MAX_ROWS_PER_TAB);
+    let cs = tab.widgets[idx].col_span.clamp(1, cols);
+    let rs = tab.widgets[idx].row_span.clamp(1, rows);
+
+    let clamped_col = dest_col.min(cols.saturating_sub(cs));
+    let clamped_row = dest_row.min(rows.saturating_sub(rs));
+
+    let (final_col, final_row) =
+        if is_grid_rect_open(tab, Some(widget_id), dest_col, dest_row, cs, rs) {
+            (dest_col, dest_row)
+        } else if is_grid_rect_open(tab, Some(widget_id), clamped_col, clamped_row, cs, rs) {
+            (clamped_col, clamped_row)
+        } else {
+            return Err("cannot move widget: target cells overlap another widget");
+        };
+
+    tab.widgets[idx].col = final_col;
+    tab.widgets[idx].row = final_row;
+    Ok((final_col, final_row))
+}
+
+/// Resize `widget_id` to `(new_col_span, new_row_span)` within `tab`, checking bounds & overlap.
+pub fn resize_widget_span(
+    tab: &mut TabDef,
+    widget_id: &str,
+    new_col_span: u8,
+    new_row_span: u8,
+) -> Result<(), &'static str> {
+    let idx = tab
+        .widgets
+        .iter()
+        .position(|w| w.id == widget_id)
+        .ok_or("widget not found on active tab")?;
+    let cols = tab.cols.clamp(1, MAX_COLS_PER_TAB);
+    let rows = tab.rows.clamp(1, MAX_ROWS_PER_TAB);
+    let col = tab.widgets[idx].col;
+    let row = tab.widgets[idx].row;
+
+    if new_col_span == 0 || new_row_span == 0 {
+        return Err("widget span must be at least 1×1");
+    }
+    if usize::from(col) + usize::from(new_col_span) > usize::from(cols)
+        || usize::from(row) + usize::from(new_row_span) > usize::from(rows)
+    {
+        return Err("widget span exceeds tab grid bounds");
+    }
+    if !is_grid_rect_open(tab, Some(widget_id), col, row, new_col_span, new_row_span) {
+        return Err("cannot resize widget: span overlaps another widget");
+    }
+
+    tab.widgets[idx].col_span = new_col_span;
+    tab.widgets[idx].row_span = new_row_span;
+    Ok(())
+}
+
+/// Resize a tab's grid dimensions (`2..=12` cols, `2..=8` rows), refusing to clip existing widgets.
+pub fn resize_tab_grid(tab: &mut TabDef, new_cols: u8, new_rows: u8) -> Result<(), &'static str> {
+    if !(MIN_UI_COLS_PER_TAB..=MAX_UI_COLS_PER_TAB).contains(&new_cols)
+        || !(MIN_UI_ROWS_PER_TAB..=MAX_UI_ROWS_PER_TAB).contains(&new_rows)
+    {
+        return Err("tab grid dimensions must be 2..=12 cols by 2..=8 rows");
+    }
+    for w in &tab.widgets {
+        let right = usize::from(w.col) + usize::from(w.col_span.max(1));
+        let bottom = usize::from(w.row) + usize::from(w.row_span.max(1));
+        if right > usize::from(new_cols) || bottom > usize::from(new_rows) {
+            return Err("move or shrink widgets before reducing tab grid size");
+        }
+    }
+    tab.cols = new_cols;
+    tab.rows = new_rows;
+    Ok(())
+}
+
+/// Convert a bottom-right corner handle drag delta `(dx, dy)` into clamped `(col_span, row_span)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pointer_delta_to_span(
+    start_col_span: u8,
+    start_row_span: u8,
+    dx: f32,
+    dy: f32,
+    cell_w: f32,
+    cell_h: f32,
+    gap: f32,
+    max_col_span: u8,
+    max_row_span: u8,
+) -> (u8, u8) {
+    let step_x = (cell_w + gap).max(1.0);
+    let step_y = (cell_h + gap).max(1.0);
+    let dcols = (dx / step_x).round() as i32;
+    let drows = (dy / step_y).round() as i32;
+    let max_c = i32::from(max_col_span.max(1));
+    let max_r = i32::from(max_row_span.max(1));
+    let cs = (i32::from(start_col_span) + dcols).clamp(1, max_c) as u8;
+    let rs = (i32::from(start_row_span) + drows).clamp(1, max_r) as u8;
+    (cs, rs)
 }
 
 /// Compute proportional `(x, y, width, height)` in pixels for a widget placed on a
@@ -5969,6 +9172,11 @@ mod tests {
             value: Some(950),
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         };
@@ -6022,6 +9230,11 @@ mod tests {
             value: None,
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         };
@@ -6053,6 +9266,11 @@ mod tests {
             value: Some(0),
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         };
@@ -6400,5 +9618,170 @@ mod tests {
         assert_eq!(bytes[2], b':');
         assert!(bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit());
         assert!(bytes[3].is_ascii_digit() && bytes[4].is_ascii_digit());
+    }
+
+    fn sample_widget(id: &str, col: u8, row: u8, col_span: u8, row_span: u8) -> WidgetDef {
+        WidgetDef {
+            id: id.to_owned(),
+            kind: WidgetKind::Button,
+            label: id.to_owned(),
+            sublabel: None,
+            row,
+            col,
+            row_span,
+            col_span,
+            bg_rgb: None,
+            fg_rgb: None,
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+            img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
+            nodes: Vec::new(),
+            template_id: None,
+        }
+    }
+
+    #[test]
+    fn deck_grid_move_and_resize_enforce_bounds_and_collision() {
+        let mut tab = TabDef {
+            id: "main".to_owned(),
+            title: "Main".to_owned(),
+            scope: crate::hub_client::TabScope::Global,
+            cols: 6,
+            rows: 4,
+            widgets: vec![
+                sample_widget("w_media", 0, 0, 2, 2),
+                sample_widget("w_btn", 2, 0, 1, 1),
+            ],
+        };
+
+        // Resize media card to 2×3 (vertical expansion into empty row 2) succeeds
+        resize_widget_span(&mut tab, "w_media", 2, 3).expect("resize 2x3");
+        assert_eq!(tab.widgets[0].col_span, 2);
+        assert_eq!(tab.widgets[0].row_span, 3);
+
+        // Expanding horizontally into (2,0) occupied by w_btn is rejected
+        assert!(resize_widget_span(&mut tab, "w_media", 3, 3).is_err());
+
+        // Expanding past bottom edge (rows=4) is rejected
+        assert!(resize_widget_span(&mut tab, "w_media", 2, 5).is_err());
+
+        // Moving w_media to (3, 1) succeeds (fits 3..5, 1..4)
+        move_widget_to_cell(&mut tab, "w_media", 3, 1).expect("move to 3,1");
+        assert_eq!((tab.widgets[0].col, tab.widgets[0].row), (3, 1));
+
+        // Moving w_btn onto (3, 1) occupied by w_media fails
+        assert!(move_widget_to_cell(&mut tab, "w_btn", 3, 1).is_err());
+
+        // Moving w_media 1 cell right onto (4, 1) (overlapping its own old footprint!) succeeds
+        move_widget_to_cell(&mut tab, "w_media", 4, 1).expect("self-overlap move");
+        assert_eq!((tab.widgets[0].col, tab.widgets[0].row), (4, 1));
+    }
+
+    #[test]
+    fn tab_grid_resize_supports_up_to_12x8_and_protects_widgets_from_clipping() {
+        let mut tab = TabDef {
+            id: "main".to_owned(),
+            title: "Main".to_owned(),
+            scope: crate::hub_client::TabScope::Global,
+            cols: 6,
+            rows: 4,
+            widgets: vec![sample_widget("w_edge", 4, 2, 2, 2)],
+        };
+
+        // Expanding to 12×8 succeeds
+        resize_tab_grid(&mut tab, 12, 8).expect("expand to 12x8");
+        assert_eq!((tab.cols, tab.rows), (12, 8));
+
+        // Out-of-range grid dimensions rejected
+        assert!(resize_tab_grid(&mut tab, 1, 4).is_err());
+        assert!(resize_tab_grid(&mut tab, 13, 4).is_err());
+        assert!(resize_tab_grid(&mut tab, 6, 9).is_err());
+
+        // Shrinking below widget bounding box (col 4+2=6, row 2+2=4) rejected
+        assert!(resize_tab_grid(&mut tab, 5, 4).is_err());
+        assert!(resize_tab_grid(&mut tab, 6, 3).is_err());
+
+        // Exact fit 6×4 allowed
+        resize_tab_grid(&mut tab, 6, 4).expect("shrink to exact fit");
+        assert_eq!((tab.cols, tab.rows), (6, 4));
+    }
+
+    #[test]
+    fn pointer_delta_to_span_quantizes_and_clamps() {
+        // Cell 100x80 + gap 5 -> step 105x85
+        assert_eq!(
+            pointer_delta_to_span(1, 1, 110.0, 170.0, 100.0, 80.0, 5.0, 4, 4),
+            (2, 3)
+        );
+        // Clamps to minimum 1×1 and maximum bounds
+        assert_eq!(
+            pointer_delta_to_span(2, 2, -500.0, -500.0, 100.0, 80.0, 5.0, 4, 4),
+            (1, 1)
+        );
+        assert_eq!(
+            pointer_delta_to_span(2, 2, 900.0, 900.0, 100.0, 80.0, 5.0, 3, 2),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn pane_layout_clamps_all_split_axes_within_safe_bounds() {
+        let mut layout = PaneLayout::default();
+        let all_axes = [
+            PaneSplitAxis::DeckLeft,
+            PaneSplitAxis::DeckRight,
+            PaneSplitAxis::DeckBottom,
+            PaneSplitAxis::StudioLeft,
+            PaneSplitAxis::StudioRight,
+            PaneSplitAxis::StudioCanvas,
+            PaneSplitAxis::StudioLua,
+            PaneSplitAxis::StudioPalette,
+        ];
+
+        for axis in all_axes {
+            let (min_v, max_v) = PaneLayout::bounds(axis);
+            let start = layout.value(axis);
+            layout.apply_delta(axis, start, -10_000.0);
+            assert!(
+                (layout.value(axis) - min_v).abs() < 1e-4,
+                "axis {axis:?} did not clamp to min {min_v}"
+            );
+            layout.apply_delta(axis, start, 10_000.0);
+            assert!(
+                (layout.value(axis) - max_v).abs() < 1e-4,
+                "axis {axis:?} did not clamp to max {max_v}"
+            );
+        }
+
+        // Viewport-aware clamping always preserves >= 300px center width & sibling minimums
+        let huge = PaneLayout {
+            deck_left_w: 340.0,
+            deck_right_w: 520.0,
+            deck_bottom_h: 280.0,
+            studio_left_w: 360.0,
+            studio_right_w: 520.0,
+            studio_canvas_h: 440.0,
+            studio_lua_h: 380.0,
+            studio_palette_h: 320.0,
+        };
+        let narrow = huge.clamped_for_viewport(800.0, 560.0);
+        assert!(narrow.deck_left_w + narrow.deck_right_w <= 800.0 - 300.0 - 28.0 + 1e-3);
+        assert!(narrow.studio_left_w + narrow.studio_right_w <= 800.0 - 300.0 - 28.0 + 1e-3);
+        assert!(narrow.deck_bottom_h <= 560.0 - 88.0 - 180.0 + 1e-3);
+        assert!(narrow.studio_canvas_h <= 560.0 - 88.0 - 196.0 + 1e-3);
+        assert!(narrow.studio_lua_h <= 560.0 - 88.0 - 160.0 + 1e-3);
+        assert!(narrow.studio_palette_h <= 560.0 - 88.0 - 120.0 + 1e-3);
+
+        // Multi-word active_label preserves spaces while stripping control chars
+        let mut label = String::new();
+        push_bounded_utf8(&mut label, "Mic Off\r\n", MAX_ACTIVE_LABEL_LEN, false);
+        assert_eq!(label, "Mic Off");
     }
 }

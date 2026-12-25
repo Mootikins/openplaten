@@ -1742,6 +1742,49 @@ void test_asset_cache() noexcept {
         const auto bytes = aligned_cache.slot_bytes(*slot);
         CHECK((reinterpret_cast<uintptr_t>(bytes.data()) % cyd::kAssetBufferAlign) == 0u);
     }
+
+    // Verify full kMaxCachedAssets (64) concurrent slots fit without premature eviction!
+    {
+        CHECK(cyd::kMaxCachedAssets == 64u);
+        static std::array<uint8_t, cyd::kMaxCachedAssets * 32u> multi_pool{};
+        cyd::RefCountedAssetCache multi_cache{multi_pool};
+        cyd::AssetReceiver multi_rx{multi_cache};
+        std::array<std::array<uint8_t, 16>, cyd::kMaxCachedAssets> hashes{};
+
+        for (size_t idx = 0; idx < cyd::kMaxCachedAssets; ++idx) {
+            // 2x2 Rgb565 = 12B header + 8B pixels = 20B (aligned to 20B <= 32B/slot)
+            std::array<uint8_t, 20> icon{};
+            icon[0]  = cyd::kLvglImageMagic;
+            icon[1]  = cyd::kLvglCfRgb565;
+            icon[4]  = 2u;  // w = 2
+            icon[6]  = 2u;  // h = 2
+            icon[8]  = 4u;  // stride = 4
+            icon[12] = static_cast<uint8_t>(idx);
+            icon[13] = static_cast<uint8_t>(idx ^ 0xA5u);
+
+            const auto sha = cyd::sha256(icon);
+            std::memcpy(hashes[idx].data(), sha.data(), 16u);
+            cyd::AssetPutStart st{hashes[idx], cyd::AssetFormat::Rgb565, 2u, 2u,
+                                  static_cast<uint32_t>(icon.size()),
+                                  cyd::AssetTarget::Psram, sha};
+            uint32_t next_off = 0u;
+            CHECK(multi_rx.on_put_start(st, next_off) == cyd::AssetError::Ok);
+            static cyd::AssetPutChunk ch{};
+            ch.reset();
+            ch.hash16 = hashes[idx];
+            ch.offset = 0u;
+            CHECK(ch.data.assign(icon));
+            CHECK(multi_rx.on_put_chunk(ch, next_off) == cyd::AssetError::Ok);
+            uint32_t committed = 0u;
+            CHECK(multi_rx.on_put_commit(cyd::AssetPutCommit{hashes[idx]}, committed) ==
+                  cyd::AssetError::Ok);
+            CHECK(committed == icon.size());
+        }
+        CHECK(multi_cache.valid_count() == cyd::kMaxCachedAssets);
+        for (size_t idx = 0; idx < cyd::kMaxCachedAssets; ++idx) {
+            CHECK(multi_cache.find(hashes[idx]).has_value());
+        }
+    }
 }
 
 // ============================================================================

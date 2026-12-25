@@ -22,9 +22,10 @@ use cyd_hub::{
 };
 use cyd_lua::{InteractionMeta, LuaRuntimeConfig, LuaSupervisor};
 use cyd_protocol::{
-    ActiveTransport, AuthResponse, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT, Envelope,
-    HandshakeTranscript, Hello, HelloAck, PROTOCOL_VERSION, Payload, Psk, SceneApplied,
-    UsbCobsCodec, compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
+    ActiveTransport, AssetAck, AuthResponse, CreditGrant, DOMAIN_DEVICE_TRANSCRIPT,
+    DOMAIN_HUB_TRANSCRIPT, Envelope, HandshakeTranscript, Hello, HelloAck, Lane, PROTOCOL_VERSION,
+    Payload, Psk, SceneApplied, UsbCobsCodec, compute_transcript_mac, decode_envelope,
+    encode_envelope, verify_transcript_mac,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::DuplexStream;
@@ -85,6 +86,7 @@ impl MockDeck {
         decode_envelope(&raw).expect("valid CBOR")
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn authenticate_and_drain_scene(&mut self, nonce: [u8; 32]) -> HelloAck {
         let boot_id = 7001u64;
         let caps = 0x0007u64;
@@ -140,8 +142,48 @@ impl MockDeck {
         assert!(ack.authenticated);
 
         let committed_rev = loop {
-            if let Payload::SceneCommit(commit) = self.recv_envelope().await.payload {
-                break commit.rev;
+            let env = self.recv_envelope().await;
+            let seq = env.seq;
+            match env.payload {
+                Payload::AssetPutStart(start) => {
+                    let ack_seq = self.next_seq;
+                    self.next_seq += 1;
+                    let cbor = encode_envelope(&Envelope::new(
+                        ack_seq,
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: start.hash16,
+                            next_offset: start.total_len,
+                            ok: true,
+                            err: None,
+                        }),
+                    ))
+                    .expect("encode");
+                    self.framed.send(Bytes::from(cbor)).await.expect("send");
+                    self.send_payload(Payload::CreditGrant(CreditGrant {
+                        lane: Lane::Bulk,
+                        credits: 2,
+                    }))
+                    .await;
+                }
+                Payload::AssetPutCommit(commit) => {
+                    let ack_seq = self.next_seq;
+                    self.next_seq += 1;
+                    let cbor = encode_envelope(&Envelope::new(
+                        ack_seq,
+                        Some(seq),
+                        Payload::AssetAck(AssetAck {
+                            hash16: commit.hash16,
+                            next_offset: 0,
+                            ok: true,
+                            err: None,
+                        }),
+                    ))
+                    .expect("encode");
+                    self.framed.send(Bytes::from(cbor)).await.expect("send");
+                }
+                Payload::SceneCommit(commit) => break commit.rev,
+                _ => {}
             }
         };
         self.send_payload(Payload::SceneApplied(SceneApplied {
@@ -513,6 +555,8 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
             album: String::new(),
             is_playing: true,
             thumbnail_bytes: None,
+            position_ms: None,
+            duration_ms: None,
         }));
     targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
 
@@ -535,6 +579,11 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
             value: Some(0),
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         },
@@ -554,6 +603,11 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
             value: Some(0),
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         },
@@ -573,6 +627,11 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
             value: None,
             long_press_ms: None,
             img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
             nodes: Vec::new(),
             template_id: None,
         },

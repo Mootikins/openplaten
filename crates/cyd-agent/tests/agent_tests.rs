@@ -1807,6 +1807,8 @@ async fn get_now_playing_respects_policy_caps_thumbnail_and_is_stubbed_on_non_wi
         album: "Hurry Up, We're Dreaming".to_owned(),
         is_playing: true,
         thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
+        position_ms: Some(42_500),
+        duration_ms: Some(243_000),
     };
     backend.set_now_playing(Some(sample.clone()));
 
@@ -1862,6 +1864,8 @@ async fn get_now_playing_respects_policy_caps_thumbnail_and_is_stubbed_on_non_wi
             album: String::new(),
             is_playing: false,
             thumbnail_bytes: Some(vec![0xAA; cyd_agent::MAX_NOW_PLAYING_THUMBNAIL_BYTES + 1]),
+            position_ms: None,
+            duration_ms: None,
         }));
     let resp_capped = executor
         .execute(&ctx, AgentCommand::GetNowPlaying)
@@ -1904,6 +1908,8 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
         album: "Hurry Up, We're Dreaming".to_owned(),
         is_playing: true,
         thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
+        position_ms: Some(12_345),
+        duration_ms: Some(243_000),
     };
 
     let cmd_json = serde_json::to_string(&AgentCommand::GetNowPlaying).expect("serialize cmd");
@@ -1915,6 +1921,10 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
     assert!(
         resp_json.contains("\"thumbnail_bytes\":\"iVBORw==\""),
         "expected base64-encoded thumbnail_bytes, got: {resp_json}"
+    );
+    assert!(
+        resp_json.contains("\"position_ms\":12345") && resp_json.contains("\"duration_ms\":243000"),
+        "expected timeline fields in JSON, got: {resp_json}"
     );
     let decoded_resp: AgentResponse = serde_json::from_str(&resp_json).expect("de resp");
     assert_eq!(decoded_resp, AgentResponse::NowPlaying(Some(sample)));
@@ -1928,11 +1938,28 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
             album: String::new(),
             is_playing: true,
             thumbnail_bytes: Some(bytes.clone()),
+            position_ms: None,
+            duration_ms: None,
         };
         let encoded = serde_json::to_string(&info).expect("encode");
+        assert!(
+            !encoded.contains("position_ms") && !encoded.contains("duration_ms"),
+            "None timeline fields should be omitted from JSON, got: {encoded}"
+        );
         let decoded: cyd_agent::NowPlayingInfo = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded.thumbnail_bytes.as_deref(), Some(bytes.as_slice()));
+        assert_eq!(decoded.position_ms, None);
+        assert_eq!(decoded.duration_ms, None);
     }
+
+    // Backwards compatibility: legacy JSON without position_ms / duration_ms deserializes to None.
+    let legacy_json = r#"{"title":"Legacy","artist":"Artist","album":"Album","is_playing":false}"#;
+    let legacy: cyd_agent::NowPlayingInfo =
+        serde_json::from_str(legacy_json).expect("legacy NowPlayingInfo must deserialize");
+    assert_eq!(legacy.title, "Legacy");
+    assert_eq!(legacy.position_ms, None);
+    assert_eq!(legacy.duration_ms, None);
+    assert_eq!(legacy.thumbnail_bytes, None);
 
     // Malformed base64 rejected cleanly.
     let bad_b64 =

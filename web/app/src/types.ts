@@ -262,6 +262,35 @@ export type CompositeNodeKind =
   | "bar"
   | "spacer";
 
+export interface IconSpec {
+  name: string;
+  color_rgb?: number;
+  size_px?: number;
+  stroke_width_x10?: number;
+}
+
+export interface IconCatalogItem {
+  readonly name: string;
+  readonly tags: readonly string[];
+  readonly categories: readonly string[];
+}
+
+export interface IconCatalogResponse {
+  readonly version: string;
+  readonly total: number;
+  readonly categories: readonly string[];
+  readonly items: readonly IconCatalogItem[];
+}
+
+export interface IconRenderResponse {
+  readonly hash16_hex: string;
+  readonly width: number;
+  readonly height: number;
+  readonly format: string;
+  readonly byte_len: number;
+  readonly icon: IconSpec;
+}
+
 export interface CompositeNode {
   kind: CompositeNodeKind;
   parent_idx?: number | null;
@@ -280,6 +309,11 @@ export interface CompositeNode {
   min_value?: number | null;
   max_value?: number | null;
   img_hash16?: string | null;
+  icon?: IconSpec;
+  active_icon?: IconSpec;
+  active_label?: string;
+  active_bg_rgb?: number;
+  active_fg_rgb?: number;
 }
 
 export type MetaWidgetSource = "builtin" | "user" | "lua";
@@ -329,6 +363,11 @@ export interface WidgetDef {
   value: number | null;
   long_press_ms: number | null;
   img_hash16?: string | null;
+  icon?: IconSpec;
+  active_icon?: IconSpec;
+  active_label?: string;
+  active_bg_rgb?: number;
+  active_fg_rgb?: number;
   nodes?: CompositeNode[];
   template_id?: string | null;
 }
