@@ -398,6 +398,10 @@ pub struct TabDef {
     pub title: String,
     /// Global or target-bound scope.
     pub scope: TabScope,
+    /// Optional target computer ID bound to this tab when `scope == TabScope::TargetBound`
+    /// (`1..=64` ASCII alnum/`_`/`-`; JSON-only, never transmitted on wire CBOR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
     /// Number of grid columns (`1..=16`).
     pub cols: u8,
     /// Number of grid rows (`1..=12`).
@@ -431,6 +435,9 @@ pub enum ButtonAction {
     CycleTarget,
     /// Switch the active UI tab on the deck.
     SwitchTab { tab_id: String },
+    /// Focus the next waiting/actionable Rex terminal agent pane via `rex focus`.
+    #[serde(rename = "focus_rex_waiting")]
+    FocusRexWaiting,
 }
 
 /// Complete declarative scene document plus Hub-side widget action bindings.
@@ -763,6 +770,12 @@ impl SceneDocument {
             DataBinding::HostActiveTarget => base == "active_target" || base == "lbl_target",
             DataBinding::DeckBatteryPct => base == "deck_battery" || base == "lbl_battery",
             DataBinding::DeckWifiRssi => base == "deck_wifi" || base == "lbl_wifi",
+            DataBinding::RexWaitingCount => base == "rex_waiting_count",
+            DataBinding::RexWaitingLabel => base == "rex_waiting_label",
+            DataBinding::RexWaitingActive => {
+                base == "rex_waiting_active" || base == "btn_rex_waiting"
+            }
+            DataBinding::RexSummary => base == "rex_summary",
             DataBinding::LuaState(_) => false,
         }
     }
@@ -1082,6 +1095,17 @@ fn validate_tab<'a>(
     }
     if tab.title.is_empty() || tab.title.len() > MAX_WIDGET_ID_LEN || tab.title.contains('\0') {
         return Err(SceneError::Validation("tab title invalid or out of bounds"));
+    }
+    if let Some(ref tid) = tab.target_id
+        && (tid.is_empty()
+            || tid.len() > MAX_WIDGET_ID_LEN
+            || !tid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    {
+        return Err(SceneError::Validation(
+            "tab target_id must be 1..=64 ASCII alphanumeric, `_`, or `-` characters",
+        ));
     }
     if tab.cols == 0 || tab.cols > MAX_COLS_PER_TAB {
         return Err(SceneError::Validation("tab cols must be in 1..=16"));
@@ -1888,6 +1912,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 6,
                 rows: 4,
                 widgets: main_widgets,
@@ -1896,6 +1921,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
                 id: "utilities".to_owned(),
                 title: "Utilities".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 6,
                 rows: 4,
                 widgets: utilities_widgets,
@@ -2129,6 +2155,7 @@ mod tests {
                 id: format!("tab_{i}"),
                 title: format!("Tab {i}"),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 2,
                 rows: 2,
                 widgets: Vec::new(),

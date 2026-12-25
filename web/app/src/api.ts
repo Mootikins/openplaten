@@ -3,6 +3,7 @@ import type {
   AssetMetadata,
   AssetsListResponse,
   DevicesResponse,
+  EvalLuaResponse,
   HealthResponse,
   HubPairingInfo,
   IconCatalogResponse,
@@ -481,6 +482,88 @@ export class HubApiClient {
       "DELETE",
       `/api/v1/meta-widgets/${encodedId}`
     );
+  }
+
+  /**
+   * Evaluates Lua 5.4 meta-widget code via `POST /api/v1/meta-widgets/eval-lua`.
+   * Cleanly parses both `200 OK` (`{ ok: true, template }`) and `400 Bad Request` (`{ ok: false, error }`).
+   */
+  async evalMetaWidgetLua(luaCode: string): Promise<EvalLuaResponse> {
+    if (!this.token) {
+      throw new HubApiError(
+        401,
+        "missing_token",
+        "Enter the Hub Bearer token to evaluate Lua scripts."
+      );
+    }
+
+    const targetUrl = this.resolveRequestUrl("/api/v1/meta-widgets/eval-lua");
+    let response: Response;
+    try {
+      response = await fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        cache: "no-store",
+        body: JSON.stringify({ lua_code: luaCode }),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Network request failed";
+      throw new HubApiError(
+        0,
+        "network_error",
+        `Cannot reach cyd-hub at ${this.baseUrl} (${detail}).`
+      );
+    }
+
+    const contentType = response.headers.get("content-type") ?? "";
+    const parsedJson: unknown = contentType.includes("application/json")
+      ? await response.json().catch(() => null)
+      : null;
+
+    if (response.status === 200 || response.status === 400) {
+      if (isRecord(parsedJson) && typeof parsedJson["ok"] === "boolean") {
+        const ok = parsedJson["ok"];
+        const template = isRecord(parsedJson["template"])
+          ? (parsedJson["template"] as unknown as MetaWidgetTemplate)
+          : undefined;
+        const error =
+          typeof parsedJson["error"] === "string"
+            ? parsedJson["error"]
+            : typeof parsedJson["message"] === "string"
+              ? parsedJson["message"]
+              : undefined;
+        return {
+          ok,
+          ...(template ? { template } : {}),
+          ...(error ? { error } : {}),
+        };
+      }
+      if (response.status === 400) {
+        const apiErr = parseApiErrorBody(parsedJson);
+        return {
+          ok: false,
+          error: apiErr ? apiErr.message : "Invalid Lua meta-widget script.",
+        };
+      }
+    }
+
+    if (!response.ok) {
+      const apiErr = parseApiErrorBody(parsedJson);
+      if (apiErr) {
+        throw new HubApiError(response.status, apiErr.error, apiErr.message);
+      }
+      throw new HubApiError(
+        response.status,
+        `http_${response.status}`,
+        response.statusText || `Hub returned HTTP ${response.status}.`
+      );
+    }
+
+    return { ok: false, error: "Hub returned an unexpected response for eval-lua." };
   }
 
   getLiveState(): Promise<LiveStateSnapshot> {

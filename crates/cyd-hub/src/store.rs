@@ -430,14 +430,8 @@ impl HubStore {
                     continue;
                 }
             };
-            if is_builtin_meta_widget_id(&tpl.id) {
-                tracing::warn!(
-                    id = %tpl.id,
-                    "skipping persisted meta-widget template conflicting with built-in id"
-                );
-                continue;
-            }
             tpl.source = MetaWidgetSource::User;
+            tpl.has_builtin_default = is_builtin_meta_widget_id(&tpl.id);
             if let Err(err) = validate_meta_widget_template(&tpl) {
                 tracing::warn!(
                     id = %tpl.id,
@@ -470,14 +464,9 @@ impl HubStore {
         let mut seen = std::collections::HashSet::with_capacity(templates.len());
         let mut normalized = Vec::with_capacity(templates.len());
         for tpl in templates {
-            if is_builtin_meta_widget_id(&tpl.id) {
-                return Err(StoreError::InvalidMetaWidget(format!(
-                    "cannot persist built-in template `{}`",
-                    tpl.id
-                )));
-            }
             let mut copy = tpl.clone();
             copy.source = MetaWidgetSource::User;
+            copy.has_builtin_default = is_builtin_meta_widget_id(&copy.id);
             validate_meta_widget_template(&copy)
                 .map_err(|err| StoreError::InvalidMetaWidget(err.to_string()))?;
             if !seen.insert(copy.id.clone()) {
@@ -873,22 +862,24 @@ mod tests {
         custom.id = "my_custom_dash".to_owned();
         custom.name = "My Custom Dash".to_owned();
         custom.source = MetaWidgetSource::User;
+        custom.has_builtin_default = false;
 
+        // Starter overrides (e.g. edited `media_player`) persist cleanly alongside custom templates!
+        let mut starter_override = crate::meta_widgets::builtin_media_player_template();
+        starter_override.name = "My Media Player".to_owned();
+        starter_override.source = MetaWidgetSource::User;
+        starter_override.has_builtin_default = true;
+        starter_override.revision = 2;
+
+        let pair = vec![custom, starter_override];
         store
-            .save_meta_widgets(std::slice::from_ref(&custom))
+            .save_meta_widgets(&pair)
             .expect("save meta_widgets.json");
         let loaded = store
             .load_meta_widgets()
             .expect("load meta_widgets.json")
             .expect("present");
-        assert_eq!(loaded, vec![custom]);
-
-        // Rejects persisting a built-in template ID
-        let builtin = crate::meta_widgets::builtin_media_player_template();
-        assert!(matches!(
-            store.save_meta_widgets(&[builtin]),
-            Err(StoreError::InvalidMetaWidget(_))
-        ));
+        assert_eq!(loaded, pair);
 
         let _ = fs::remove_dir_all(&dir);
     }

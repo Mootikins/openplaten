@@ -10,18 +10,20 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, FocusHandle, Focusable as _, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    Point, ScrollHandle, Subscription, Task, Window, div, px, rgb,
+    ClipboardItem, Context, FocusHandle, Focusable as _, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task, Window, div, px, rgb,
 };
 use gpui_component::input::InputEvent;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::action_builder::{ActionDraft, ActionKindChoice};
 use crate::deck_ops::{
-    MAX_GRID_COLS, MAX_GRID_ROWS, MIN_GRID_COLS, MIN_GRID_ROWS, add_basic_widget_to_tab, add_tab,
-    collect_all_scene_ids, delete_tab, delete_widget_from_tab, duplicate_widget_in_tab,
-    find_grid_shrink_blockers, is_valid_identifier, move_or_swap_widget_to_cell, rename_tab,
-    set_default_tab, toggle_tab_scope,
+    MAX_GRID_COLS, MAX_GRID_ROWS, MIN_GRID_COLS, MIN_GRID_ROWS, WidgetStyleClipboard,
+    add_basic_widget_at_cell, add_basic_widget_to_tab, add_tab, collect_all_scene_ids,
+    copy_widget_style, delete_tab, delete_widget_from_tab, duplicate_widget_in_tab,
+    find_grid_shrink_blockers, is_valid_identifier, move_or_swap_widget_to_cell,
+    move_widget_to_tab, paste_widget_style, rename_tab, reset_widget_colors, set_default_tab,
+    set_tab_target_id, toggle_tab_scope,
 };
 use crate::history::UndoHistory;
 use crate::hub_client::{
@@ -44,8 +46,8 @@ use crate::studio::{
     compute_scroll_offset_from_drag, delete_node_subtree, duplicate_node_subtree, ensure_node_id,
     flip_container_direction, insert_node, insert_node_at, instantiate_meta_widget_at,
     instantiate_meta_widget_into_scene, is_builtin_id, is_grid_rect_open, move_node_sibling,
-    reparent_or_reorder_node, set_node_gap, set_node_grow, set_node_h_px, set_node_pad,
-    set_node_w_px, step_node_value, unwrap_container_node, wrap_node_in_container,
+    reparent_or_reorder_node, reset_node_styling, set_node_gap, set_node_grow, set_node_h_px,
+    set_node_pad, set_node_w_px, step_node_value, unwrap_container_node, wrap_node_in_container,
 };
 use crate::theme::{
     ACCENT, BG_VOID, BORDER_SUBTLE, SEMANTIC_DANGER, SEMANTIC_LUA, SEMANTIC_SUCCESS, SEMANTIC_WARN,
@@ -304,6 +306,67 @@ pub(crate) struct DeckWidgetResizeState {
     pub pre_resize_snapshot: Option<SceneDocument>,
 }
 
+/// Progressive-disclosure panel & accordion visibility defaults.
+///
+/// Follows Operate-mode discipline: 80–90% essentials stay visible by default, while advanced
+/// controls, bottom telemetry/USB provisioning drawer, grid-size popover, and Lua code drawer
+/// start cleanly collapsed so the canvas has maximum breathing room.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceUiState {
+    // Workspace sidebars & drawers
+    pub(crate) deck_sidebar_open: bool,
+    pub(crate) deck_inspector_open: bool,
+    pub(crate) devices_drawer_open: bool,
+    pub(crate) grid_popover_open: bool,
+    pub(crate) studio_sidebar_open: bool,
+    pub(crate) studio_inspector_open: bool,
+    pub(crate) studio_lua_open: bool,
+
+    // Deck Inspector collapsible accordions (advanced sections collapsed by default)
+    pub(crate) deck_live_state_open: bool,
+    pub(crate) deck_advanced_open: bool,
+
+    // Studio Inspector collapsible accordions (advanced sections collapsed by default)
+    pub(crate) studio_appearance_open: bool,
+    pub(crate) studio_active_state_open: bool,
+    pub(crate) studio_technical_open: bool,
+}
+
+impl Default for WorkspaceUiState {
+    fn default() -> Self {
+        Self {
+            deck_sidebar_open: true,
+            deck_inspector_open: true,
+            devices_drawer_open: false,
+            grid_popover_open: false,
+            studio_sidebar_open: true,
+            studio_inspector_open: true,
+            studio_lua_open: false,
+            deck_live_state_open: false,
+            deck_advanced_open: false,
+            studio_appearance_open: false,
+            studio_active_state_open: false,
+            studio_technical_open: false,
+        }
+    }
+}
+
+/// Target surface that triggered a floating right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContextMenuTarget {
+    DeckWidget { widget_id: String },
+    DeckEmptyCell { col: u8, row: u8 },
+    StudioNode { node_idx: usize },
+}
+
+/// Active viewport-clamped floating context menu rendered at the root layer of [`ControlConsole`].
+#[derive(Debug, Clone)]
+pub(crate) struct ContextMenuState {
+    pub(crate) pos: Point<Pixels>,
+    pub(crate) target: ContextMenuTarget,
+}
+
 /// Unified window-wide pointer capture state (splitters, scrollbars, and Deck widget resize handle).
 enum PointerDrag {
     Splitter(SplitterDragState),
@@ -506,6 +569,12 @@ pub struct ControlConsole {
     pub(crate) deck_devices_scroll: ScrollHandle,
     pub(crate) studio: StudioState,
     studio_edit_gen: u64,
+    pub(crate) workspace_ui: WorkspaceUiState,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) style_clipboard: Option<WidgetStyleClipboard>,
+    lua_sync_needed: bool,
+    lua_force_sync_needed: bool,
+    lua_eval_task: Option<Task<()>>,
     pub(crate) banner: Option<(BannerTone, String)>,
     pub(crate) in_flight: RequestState,
     _poll_task: Task<()>,
@@ -617,6 +686,12 @@ impl ControlConsole {
             deck_devices_scroll: ScrollHandle::new(),
             studio: StudioState::new(),
             studio_edit_gen: 0,
+            workspace_ui: WorkspaceUiState::default(),
+            context_menu: None,
+            style_clipboard: None,
+            lua_sync_needed: true,
+            lua_force_sync_needed: false,
+            lua_eval_task: None,
             banner: Some((BannerTone::Info, initial_banner)),
             in_flight: RequestState::default(),
             _poll_task: poll_task,
@@ -879,7 +954,6 @@ impl ControlConsole {
                     let val = state.read(cx).value().to_string();
                     if view.studio.draft.name != val {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         view.studio.draft.name = val;
                         view.mark_studio_dirty();
                         cx.notify();
@@ -898,20 +972,19 @@ impl ControlConsole {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     let raw = state.read(cx).value().trim().to_owned();
                     if raw != view.studio.draft.id {
-                        if !is_valid_identifier(&raw) || is_builtin_id(&raw) {
+                        if is_valid_identifier(&raw) {
+                            view.record_studio_undo();
+                            view.studio.draft.id = raw;
+                            view.mark_studio_dirty();
+                        } else {
                             view.set_banner(
                                 BannerTone::Error,
-                                "Template ID must be 1..=64 ASCII letters/digits/`_`/`-` and cannot overwrite a built-in ID",
+                                "Template ID must be 1..=64 ASCII letters, digits, `_`, or `-`",
                             );
                             view.syncing_inputs = true;
                             view.inputs
                                 .sync_template(&view.studio.draft, true, window, cx);
                             view.syncing_inputs = false;
-                        } else {
-                            view.record_studio_undo();
-                            view.studio_ensure_mutable();
-                            view.studio.draft.id = raw;
-                            view.mark_studio_dirty();
                         }
                         cx.notify();
                     }
@@ -932,7 +1005,6 @@ impl ControlConsole {
                     let val = state.read(cx).value().to_string();
                     if view.studio.draft.description != val {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         view.studio.draft.description = val;
                         view.mark_studio_dirty();
                         cx.notify();
@@ -967,7 +1039,6 @@ impl ControlConsole {
                         .is_some_and(|n| n.text.as_deref().unwrap_or("") != raw.as_str())
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.text = next;
                             view.mark_studio_dirty();
@@ -1015,7 +1086,6 @@ impl ControlConsole {
                         n.active_label.as_deref().unwrap_or("") != clamped.as_str()
                     }) {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.active_label = next;
                             view.mark_studio_dirty();
@@ -1063,7 +1133,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.w_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             set_node_w_px(n, val);
                             view.mark_studio_dirty();
@@ -1110,7 +1179,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.h_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             set_node_h_px(n, val);
                             view.mark_studio_dirty();
@@ -1151,7 +1219,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.grow != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             set_node_grow(n, val);
                             view.mark_studio_dirty();
@@ -1194,7 +1261,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.gap_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             set_node_gap(n, val);
                             view.mark_studio_dirty();
@@ -1237,7 +1303,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.pad_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             set_node_pad(n, val);
                             view.mark_studio_dirty();
@@ -1278,7 +1343,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.pad_x_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.pad_x_px = val;
                             view.mark_studio_dirty();
@@ -1319,7 +1383,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.pad_y_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.pad_y_px = val;
                             view.mark_studio_dirty();
@@ -1360,7 +1423,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.radius_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.radius_px = val;
                             view.mark_studio_dirty();
@@ -1401,7 +1463,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.border_px != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.border_px = val;
                             view.mark_studio_dirty();
@@ -1442,7 +1503,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.min_value != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.min_value = val;
                             view.mark_studio_dirty();
@@ -1483,7 +1543,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.max_value != val)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.max_value = val;
                             view.mark_studio_dirty();
@@ -1524,7 +1583,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.bg_rgb != next)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.bg_rgb = next;
                             view.mark_studio_dirty();
@@ -1565,7 +1623,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.fg_rgb != next)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.fg_rgb = next;
                             view.mark_studio_dirty();
@@ -1606,7 +1663,6 @@ impl ControlConsole {
                             .is_some_and(|n| n.border_rgb != next)
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.border_rgb = next;
                             view.mark_studio_dirty();
@@ -1642,7 +1698,6 @@ impl ControlConsole {
                         .is_some_and(|n| n.bind.as_deref().unwrap_or("") != raw.as_str())
                     {
                         view.record_studio_undo();
-                        view.studio_ensure_mutable();
                         if let Some(n) = view.studio.draft.nodes.get_mut(idx) {
                             n.bind = next;
                             view.mark_studio_dirty();
@@ -1774,6 +1829,23 @@ impl ControlConsole {
             },
         ));
 
+        // --- Studio Lua 5.4 Interactive Code Editor ---
+        subs.push(cx.subscribe_in(
+            &inputs.lua_editor,
+            window,
+            |view, state, ev: &InputEvent, window, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change)
+                    && state.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let code = state.read(cx).value().to_string();
+                    view.on_lua_editor_changed(code, cx);
+                }
+            },
+        ));
+
         subs
     }
 
@@ -1836,6 +1908,24 @@ impl ControlConsole {
                 });
             }
         }
+        if !self.studio.lua_user_edited || self.lua_force_sync_needed {
+            self.lua_sync_needed = false;
+            self.lua_force_sync_needed = false;
+            let lua_src = generate_lua_preview(&self.studio.draft);
+            self.inputs.sync_lua_editor(lua_src, force, window, cx);
+        }
+        self.syncing_inputs = false;
+    }
+
+    fn sync_lua_editor_now(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.lua_sync_needed = false;
+        self.lua_force_sync_needed = false;
+        if self.studio.lua_user_edited && !force {
+            return;
+        }
+        self.syncing_inputs = true;
+        let lua_src = generate_lua_preview(&self.studio.draft);
+        self.inputs.sync_lua_editor(lua_src, force, window, cx);
         self.syncing_inputs = false;
     }
 
@@ -1915,6 +2005,9 @@ impl ControlConsole {
                         self.studio.sync_library(templates);
                         if !self.studio.dirty && self.studio.draft != prev_draft {
                             self.inputs_sync_needed = true;
+                            if !self.studio.lua_user_edited {
+                                self.lua_sync_needed = true;
+                            }
                         }
                     }
                 }
@@ -2141,7 +2234,13 @@ impl ControlConsole {
                 }
                 "escape" => {
                     cx.stop_propagation();
-                    if self.icon_picker.open {
+                    if self.context_menu.is_some() {
+                        self.context_menu = None;
+                        cx.notify();
+                    } else if self.workspace_ui.grid_popover_open {
+                        self.workspace_ui.grid_popover_open = false;
+                        cx.notify();
+                    } else if self.icon_picker.open {
                         self.icon_picker.open = false;
                         cx.notify();
                     } else if self.studio.pending_template_switch.is_some() {
@@ -2465,20 +2564,13 @@ impl ControlConsole {
     fn mark_studio_dirty(&mut self) {
         self.studio.dirty = true;
         self.studio_edit_gen = self.studio_edit_gen.wrapping_add(1);
+        if !self.studio.lua_user_edited {
+            self.lua_sync_needed = true;
+        }
     }
 
     fn bump_studio_edit_gen(&mut self) {
         self.studio_edit_gen = self.studio_edit_gen.wrapping_add(1);
-    }
-
-    fn studio_ensure_mutable(&mut self) {
-        if let Some(new_id) = self.studio.ensure_editable_user_draft() {
-            self.inputs_sync_needed = true;
-            self.set_banner(
-                BannerTone::Info,
-                format!("Forked protected template into editable user copy `{new_id}`"),
-            );
-        }
     }
 
     // --- Header & Global Toggles ---
@@ -2487,11 +2579,16 @@ impl ControlConsole {
         if self.active_page != page {
             self.active_page = page;
             self.pointer_drag = None;
+            self.context_menu = None;
+            self.workspace_ui.grid_popover_open = false;
             self.deck_hover_cell = None;
             self.icon_picker.open = false;
             self.action_builder_open = false;
             self.binding_picker_open = false;
             self.inputs_sync_needed = true;
+            if page == ActivePage::MetaWidgetStudio && !self.studio.lua_user_edited {
+                self.lua_sync_needed = true;
+            }
             self.prefetch_visible_icons(cx);
             cx.notify();
         }
@@ -2624,7 +2721,11 @@ impl ControlConsole {
         cx.notify();
     }
 
-    fn deck_duplicate_selected_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn deck_duplicate_selected_widget(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
             return;
         };
@@ -2646,11 +2747,365 @@ impl ControlConsole {
                 self.prefetch_visible_icons(cx);
                 self.set_banner(
                     BannerTone::Success,
-                    format!("Duplicated `{wid}` -> `{dup_id}` — click Push Scene to deploy"),
+                    format!("Duplicated `{wid}` -> `{dup_id}` — click Push to Deck to deploy"),
                 );
             }
             Err(msg) => self.set_banner(BannerTone::Error, msg),
         }
+        cx.notify();
+    }
+
+    // --- Floating Context Menu & Quick Operations ---
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenuState { pos, target });
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_open_widget_context_menu(
+        &mut self,
+        widget_id: String,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_widget_id.as_deref() != Some(widget_id.as_str()) {
+            self.selected_widget_id = Some(widget_id.clone());
+            self.sync_all_inputs_now(true, window, cx);
+        }
+        self.open_context_menu(pos, ContextMenuTarget::DeckWidget { widget_id }, cx);
+    }
+
+    pub(crate) fn deck_add_basic_widget_at(
+        &mut self,
+        kind: WidgetKind,
+        col: u8,
+        row: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match add_basic_widget_at_cell(scene, &tab_id, kind, col, row) {
+            Ok(wid) => {
+                self.deck_history.push_snapshot(before);
+                self.selected_widget_id = Some(wid.clone());
+                self.mark_scene_dirty();
+                self.sync_all_inputs_now(true, window, cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Added {} at ({col}, {row})", kind.display_name()),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn deck_copy_widget_style(&mut self, widget_id: &str, cx: &mut Context<Self>) {
+        let copied = self
+            .active_tab()
+            .and_then(|t| t.widgets.iter().find(|w| w.id == widget_id))
+            .map(|w| (copy_widget_style(w), w.label.clone()));
+        if let Some((style, label)) = copied {
+            self.style_clipboard = Some(style);
+            self.set_banner(BannerTone::Info, format!("Copied style from \"{label}\""));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_paste_widget_style(
+        &mut self,
+        widget_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(style) = self.style_clipboard else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let mut applied_label = None;
+        if let Some(ref mut scene) = self.scene
+            && let Some(tab) = scene.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(w) = tab.widgets.iter_mut().find(|w| w.id == widget_id)
+        {
+            paste_widget_style(w, style);
+            applied_label = Some(w.label.clone());
+        }
+        if let Some(lbl) = applied_label {
+            self.deck_history.push_snapshot(before);
+            self.mark_scene_dirty();
+            self.sync_all_inputs_now(true, window, cx);
+            self.set_banner(BannerTone::Success, format!("Pasted style onto \"{lbl}\""));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_reset_widget_colors(
+        &mut self,
+        widget_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let mut reset_label = None;
+        if let Some(ref mut scene) = self.scene
+            && let Some(tab) = scene.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(w) = tab.widgets.iter_mut().find(|w| w.id == widget_id)
+        {
+            reset_widget_colors(w);
+            reset_label = Some(w.label.clone());
+        }
+        if let Some(lbl) = reset_label {
+            self.deck_history.push_snapshot(before);
+            self.mark_scene_dirty();
+            self.sync_all_inputs_now(true, window, cx);
+            self.set_banner(BannerTone::Info, format!("Reset colors on \"{lbl}\""));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_move_widget_to_tab(
+        &mut self,
+        widget_id: &str,
+        dest_tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from_tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        let dest_title = scene
+            .tabs
+            .iter()
+            .find(|t| t.id == dest_tab_id)
+            .map_or_else(|| dest_tab_id.to_owned(), |t| t.title.clone());
+        match move_widget_to_tab(scene, &from_tab_id, dest_tab_id, widget_id) {
+            Ok((c, r)) => {
+                self.deck_history.push_snapshot(before);
+                self.active_tab_id = Some(dest_tab_id.to_owned());
+                self.selected_widget_id = Some(widget_id.to_owned());
+                self.mark_scene_dirty();
+                self.sync_all_inputs_now(true, window, cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Moved widget to tab \"{dest_title}\" ({c}, {r})"),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn studio_open_node_context_menu(
+        &mut self,
+        node_idx: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if node_idx < self.studio.draft.nodes.len() {
+            if self.studio.selected_node_idx != node_idx {
+                self.studio.selected_node_idx = node_idx;
+                self.inputs_force_sync_needed = true;
+            }
+            self.open_context_menu(pos, ContextMenuTarget::StudioNode { node_idx }, cx);
+        }
+    }
+
+    pub(crate) fn studio_reset_node_styling(
+        &mut self,
+        node_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if node_idx >= self.studio.draft.nodes.len() {
+            return;
+        }
+        self.record_studio_undo();
+        reset_node_styling(&mut self.studio.draft.nodes[node_idx]);
+        self.mark_studio_dirty();
+        self.sync_all_inputs_now(true, window, cx);
+        self.set_banner(
+            BannerTone::Info,
+            format!("Reset styling on node #{node_idx}"),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn studio_insert_child_or_after(
+        &mut self,
+        node_idx: usize,
+        kind: CompositeNodeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if self
+            .studio
+            .draft
+            .nodes
+            .get(node_idx)
+            .is_some_and(|n| n.kind.is_container())
+        {
+            TreeDropMode::Into
+        } else {
+            TreeDropMode::After
+        };
+        let before = self.studio.draft.clone();
+        match insert_node_at(&mut self.studio.draft.nodes, node_idx, kind, mode) {
+            Ok(new_idx) => {
+                self.studio_history.push_snapshot(before);
+                self.studio.selected_node_idx = new_idx;
+                self.mark_studio_dirty();
+                self.sync_all_inputs_now(true, window, cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Added {} (#{new_idx})", kind.display_name()),
+                );
+            }
+            Err(err) => self.set_banner(BannerTone::Error, err.to_string()),
+        }
+        cx.notify();
+    }
+
+    // --- Interactive Lua 5.4 Script Editor & Debounced Live Preview ---
+
+    fn on_lua_editor_changed(&mut self, code: String, cx: &mut Context<Self>) {
+        self.studio.lua_user_edited = true;
+        self.studio.lua_eval_gen = self.studio.lua_eval_gen.wrapping_add(1);
+        let eval_gen = self.studio.lua_eval_gen;
+        self.lua_eval_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.run_eval_lua(eval_gen, code, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn studio_apply_lua_now(&mut self, cx: &mut Context<Self>) {
+        let code = self.inputs.lua_editor.read(cx).value().to_string();
+        self.studio.lua_user_edited = true;
+        self.studio.lua_eval_gen = self.studio.lua_eval_gen.wrapping_add(1);
+        let eval_gen = self.studio.lua_eval_gen;
+        self.lua_eval_task = None;
+        self.run_eval_lua(eval_gen, code, cx);
+    }
+
+    fn run_eval_lua(&mut self, eval_gen: u64, lua_code: String, cx: &mut Context<Self>) {
+        if eval_gen != self.studio.lua_eval_gen {
+            return;
+        }
+        self.studio.lua_evaluating = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.eval_meta_widget_lua(&lua_code) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if eval_gen != view.studio.lua_eval_gen {
+                    return;
+                }
+                view.studio.lua_evaluating = false;
+                match res {
+                    Ok(resp) if resp.ok => {
+                        if let Some(mut evaluated) = resp.template {
+                            if evaluated.id.is_empty() {
+                                evaluated.id.clone_from(&view.studio.draft.id);
+                            }
+                            if evaluated.id == view.studio.draft.id {
+                                evaluated.has_builtin_default = evaluated.has_builtin_default
+                                    || view.studio.draft.has_builtin_default;
+                            } else if is_builtin_id(&evaluated.id) {
+                                evaluated.has_builtin_default = true;
+                            }
+                            view.record_studio_undo();
+                            view.studio.draft = evaluated;
+                            view.studio.clamp_selected_node();
+                            view.studio.dirty = true;
+                            view.studio_edit_gen = view.studio_edit_gen.wrapping_add(1);
+                            view.studio.lua_error = None;
+                            view.inputs_sync_needed = true;
+                            view.prefetch_visible_icons(cx);
+                        }
+                    }
+                    Ok(resp) => {
+                        view.studio.lua_error = Some(
+                            resp.error
+                                .unwrap_or_else(|| "Lua script evaluation failed".to_owned()),
+                        );
+                    }
+                    Err(err) => {
+                        view.studio.lua_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn studio_copy_lua_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let raw = self.inputs.lua_editor.read(cx).value().to_string();
+        let text = if raw.trim().is_empty() {
+            generate_lua_preview(&self.studio.draft)
+        } else {
+            raw
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_banner(BannerTone::Success, "Copied Lua to clipboard");
+        cx.notify();
+    }
+
+    pub(crate) fn studio_reset_lua_from_visual(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio.lua_user_edited = false;
+        self.studio.lua_error = None;
+        self.studio.lua_evaluating = false;
+        self.studio.lua_eval_gen = self.studio.lua_eval_gen.wrapping_add(1);
+        self.lua_eval_task = None;
+        self.sync_lua_editor_now(true, window, cx);
+        self.set_banner(BannerTone::Info, "Reset Lua script from visual layout");
         cx.notify();
     }
 
@@ -2777,6 +3232,31 @@ impl ControlConsole {
                 BannerTone::Info,
                 format!("Tab `{tab_id}` scope set to {}", scope.badge_label()),
             );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_set_active_tab_target_id(
+        &mut self,
+        target_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        if let Some(ref mut scene) = self.scene
+            && set_tab_target_id(scene, &tab_id, target_id.map(ToOwned::to_owned))
+        {
+            self.deck_history.push_snapshot(before);
+            self.mark_scene_dirty();
+            let msg = match target_id {
+                Some(tid) => format!("Bound tab `{tab_id}` to target `{tid}`"),
+                None => format!("Cleared target binding on tab `{tab_id}`"),
+            };
+            self.set_banner(BannerTone::Info, msg);
             cx.notify();
         }
     }
@@ -3137,7 +3617,6 @@ impl ControlConsole {
                     .is_some_and(|n| n.bind != bind)
                 {
                     self.record_studio_undo();
-                    self.studio_ensure_mutable();
                     if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
                         n.bind.clone_from(&bind);
                         self.mark_studio_dirty();
@@ -3220,7 +3699,6 @@ impl ControlConsole {
                     return;
                 }
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 if let Some(val) = encoded {
                     if let Some(nid) = ensure_node_id(&mut self.studio.draft.nodes, idx) {
                         self.studio_history.push_snapshot(before);
@@ -3250,11 +3728,6 @@ impl ControlConsole {
     }
 
     // --- State-Based Icons & Searchable Lucide Icon Picker ---
-
-    pub(crate) fn set_icon_slot(&mut self, slot: IconSlot, cx: &mut Context<Self>) {
-        self.icon_picker.slot = slot;
-        cx.notify();
-    }
 
     pub(crate) fn toggle_icon_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.icon_picker.open = !self.icon_picker.open;
@@ -3328,7 +3801,6 @@ impl ControlConsole {
                     false
                 } else {
                     self.record_studio_undo();
-                    self.studio_ensure_mutable();
                     if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
                         match slot {
                             IconSlot::Default => n.icon = next_slot,
@@ -3419,7 +3891,6 @@ impl ControlConsole {
                     .is_some_and(|n| n.active_bg_rgb != masked)
                 {
                     self.record_studio_undo();
-                    self.studio_ensure_mutable();
                     if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
                         n.active_bg_rgb = masked;
                         self.mark_studio_dirty();
@@ -3456,7 +3927,6 @@ impl ControlConsole {
                     .is_some_and(|n| n.active_fg_rgb != masked)
                 {
                     self.record_studio_undo();
-                    self.studio_ensure_mutable();
                     if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
                         n.active_fg_rgb = masked;
                         self.mark_studio_dirty();
@@ -3989,7 +4459,7 @@ impl ControlConsole {
 
     pub(crate) fn studio_save_and_switch(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.studio.pending_template_switch.take();
-        self.studio_save_meta_widget_impl(pending, cx);
+        self.studio_save_meta_widget_impl(pending, false, cx);
     }
 
     pub(crate) fn studio_new_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4050,7 +4520,6 @@ impl ControlConsole {
         match insert_node(&mut candidate_nodes, self.studio.selected_node_idx, kind) {
             Ok(new_idx) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio_history.push_snapshot(before);
                 self.studio.selected_node_idx = new_idx;
@@ -4078,7 +4547,6 @@ impl ControlConsole {
             && candidate_nodes != self.studio.draft.nodes
         {
             let before = self.studio.draft.clone();
-            self.studio_ensure_mutable();
             self.studio.draft.nodes = candidate_nodes;
             self.studio_history.push_snapshot(before);
             self.studio.selected_node_idx = new_idx;
@@ -4100,7 +4568,6 @@ impl ControlConsole {
         match delete_node_subtree(&mut candidate_nodes, &mut candidate_actions, idx) {
             Ok(next_sel) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio.draft.default_actions = candidate_actions;
                 self.studio_history.push_snapshot(before);
@@ -4131,7 +4598,6 @@ impl ControlConsole {
         match wrap_node_in_container(&mut candidate_nodes, idx, kind) {
             Ok(wrap_idx) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio_history.push_snapshot(before);
                 self.studio.selected_node_idx = wrap_idx;
@@ -4152,7 +4618,6 @@ impl ControlConsole {
         let mut candidate_nodes = self.studio.draft.nodes.clone();
         if flip_container_direction(&mut candidate_nodes, idx) {
             let before = self.studio.draft.clone();
-            self.studio_ensure_mutable();
             self.studio.draft.nodes = candidate_nodes;
             self.studio_history.push_snapshot(before);
             self.mark_studio_dirty();
@@ -4167,7 +4632,6 @@ impl ControlConsole {
         match unwrap_container_node(&mut candidate_nodes, &mut candidate_actions, idx) {
             Ok(next_idx) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio.draft.default_actions = candidate_actions;
                 self.studio_history.push_snapshot(before);
@@ -4192,7 +4656,6 @@ impl ControlConsole {
         match duplicate_node_subtree(&mut candidate_nodes, &mut candidate_actions, idx) {
             Ok(dup_idx) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio.draft.default_actions = candidate_actions;
                 self.studio_history.push_snapshot(before);
@@ -4231,7 +4694,6 @@ impl ControlConsole {
             return;
         }
         self.record_studio_undo();
-        self.studio_ensure_mutable();
         if let Some(n) = self.studio.draft.nodes.get_mut(idx) {
             n.id = None;
             self.mark_studio_dirty();
@@ -4274,7 +4736,6 @@ impl ControlConsole {
             return;
         }
         self.record_studio_undo();
-        self.studio_ensure_mutable();
         let collision = self
             .studio
             .draft
@@ -4309,7 +4770,6 @@ impl ControlConsole {
             return;
         }
         self.record_studio_undo();
-        self.studio_ensure_mutable();
         self.studio.draft.default_col_span = col_span;
         self.studio.draft.default_row_span = row_span;
         self.mark_studio_dirty();
@@ -4335,7 +4795,6 @@ impl ControlConsole {
         match insert_node_at(&mut candidate_nodes, target_idx, kind, mode) {
             Ok(new_idx) => {
                 let before = self.studio.draft.clone();
-                self.studio_ensure_mutable();
                 self.studio.draft.nodes = candidate_nodes;
                 self.studio_history.push_snapshot(before);
                 self.studio.selected_node_idx = new_idx;
@@ -4364,7 +4823,6 @@ impl ControlConsole {
             Ok(new_idx) => {
                 if candidate_nodes != self.studio.draft.nodes {
                     let before = self.studio.draft.clone();
-                    self.studio_ensure_mutable();
                     self.studio.draft.nodes = candidate_nodes;
                     self.studio_history.push_snapshot(before);
                     self.studio.selected_node_idx = new_idx;
@@ -4392,7 +4850,6 @@ impl ControlConsole {
             return false;
         }
         self.record_studio_undo();
-        self.studio_ensure_mutable();
         if let Some(node) = self.studio.draft.nodes.get_mut(idx) {
             *node = candidate;
             self.mark_studio_dirty();
@@ -4574,22 +5031,36 @@ impl ControlConsole {
     }
 
     pub(crate) fn studio_save_meta_widget(&mut self, cx: &mut Context<Self>) {
-        self.studio_save_meta_widget_impl(None, cx);
+        self.studio_save_meta_widget_impl(None, false, cx);
     }
 
+    pub(crate) fn studio_save_and_apply_to_deck(&mut self, cx: &mut Context<Self>) {
+        self.studio_save_meta_widget_impl(None, true, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn studio_save_meta_widget_impl(
         &mut self,
         switch_after_save: Option<String>,
+        sync_instances_after: bool,
         cx: &mut Context<Self>,
     ) {
         if self.in_flight.mutation {
             return;
         }
-        self.studio_ensure_mutable();
         let pushed_gen = self.studio_edit_gen;
         let mut tpl = self.studio.draft.clone();
         tpl.source = MetaWidgetSource::User;
-        tpl.lua_code = Some(generate_lua_preview(&tpl));
+        if self.studio.lua_user_edited && self.studio.lua_error.is_none() {
+            let editor_src = self.inputs.lua_editor.read(cx).value().to_string();
+            tpl.lua_code = Some(if editor_src.trim().is_empty() {
+                generate_lua_preview(&tpl)
+            } else {
+                editor_src
+            });
+        } else {
+            tpl.lua_code = Some(generate_lua_preview(&tpl));
+        }
         let save_id = tpl.id.clone();
 
         self.in_flight.mutation = true;
@@ -4600,13 +5071,25 @@ impl ControlConsole {
                 .spawn(async move {
                     let saved = client.put_meta_widget(&save_id, &tpl)?;
                     let refreshed = client.list_meta_widgets().ok().map(|r| r.templates);
-                    Ok::<_, HubClientError>((saved.template, refreshed))
+                    let synced = if sync_instances_after {
+                        let req = SyncInstancesRequest {
+                            widget_ids: None,
+                            preserve_span: Some(true),
+                            preserve_custom_actions: Some(true),
+                        };
+                        client
+                            .sync_meta_widget_instances(&saved.template.id, &req)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    Ok::<_, HubClientError>((saved.template, refreshed, synced))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.in_flight.mutation = false;
                 match res {
-                    Ok((saved, maybe_list)) => {
+                    Ok((saved, maybe_list, maybe_synced)) => {
                         view.bump_poll_epoch();
                         if let Some(list) = maybe_list {
                             view.studio.library = list;
@@ -4618,33 +5101,48 @@ impl ControlConsole {
                             view.studio.library.push(saved.clone());
                         }
                         view.studio.last_saved_template_id = Some(saved.id.clone());
+                        if let Some(sync_resp) = maybe_synced {
+                            view.server_scene = Some(sync_resp.scene.clone());
+                            view.scene = Some(sync_resp.scene);
+                            view.scene_dirty = false;
+                            view.reconcile_selection();
+                        }
                         if let Some(target_id) = switch_after_save
                             && view.studio.select_library_template(&target_id)
                         {
                             view.studio_history.clear();
                             view.bump_studio_edit_gen();
                             view.inputs_force_sync_needed = true;
+                            view.lua_force_sync_needed = true;
                             view.prefetch_visible_icons(cx);
                             view.set_banner(
                                 BannerTone::Success,
-                                format!("Saved `{}` and switched to `{target_id}`", saved.id),
+                                format!("Saved \"{}\" and switched templates", saved.name),
                             );
                         } else if view.studio_edit_gen == pushed_gen {
                             view.studio.selected_template_id = Some(saved.id.clone());
                             view.studio.draft = saved.clone();
                             view.studio.dirty = false;
+                            view.studio.lua_user_edited = false;
+                            view.studio.lua_error = None;
                             view.studio.clamp_selected_node();
                             view.inputs_force_sync_needed = true;
-                            view.set_banner(
-                                BannerTone::Success,
-                                format!("Saved user meta-widget `{}` to cyd-hub", saved.id),
-                            );
+                            view.lua_force_sync_needed = true;
+                            let msg = if sync_instances_after {
+                                format!(
+                                    "Saved \"{}\" and updated placed widgets on your deck",
+                                    saved.name
+                                )
+                            } else {
+                                format!("Saved \"{}\"", saved.name)
+                            };
+                            view.set_banner(BannerTone::Success, msg);
                         } else {
                             view.set_banner(
                                 BannerTone::Info,
                                 format!(
-                                    "Saved `{}` to cyd-hub; newer local Studio edits remain unsaved",
-                                    saved.id
+                                    "Saved \"{}\"; newer local Studio edits remain unsaved",
+                                    saved.name
                                 ),
                             );
                         }
@@ -4707,7 +5205,9 @@ impl ControlConsole {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.in_flight.mutation || !self.studio.can_delete_selected() {
+        let can_reset = self.studio.can_reset_selected_to_default();
+        let can_delete = self.studio.can_delete_selected();
+        if self.in_flight.mutation || (!can_reset && !can_delete) {
             return;
         }
         let Some(del_id) = self.studio.selected_template_id.clone() else {
@@ -4732,24 +5232,63 @@ impl ControlConsole {
                         view.bump_poll_epoch();
                         if let Some(list) = maybe_list {
                             view.studio.library = list;
+                        } else if let Some(ref restored) = resp.template {
+                            if let Some(slot) =
+                                view.studio.library.iter_mut().find(|t| t.id == restored.id)
+                            {
+                                *slot = restored.clone();
+                            } else {
+                                view.studio.library.push(restored.clone());
+                            }
                         } else {
                             view.studio.library.retain(|t| t.id != resp.id);
                         }
-                        if let Some(first) = view.studio.library.first().cloned() {
-                            view.studio.selected_template_id = Some(first.id.clone());
-                            view.studio.draft = first;
-                            view.studio.selected_node_idx = 0;
-                            view.studio.dirty = false;
-                            view.bump_studio_edit_gen();
+
+                        if resp.reset_to_default {
+                            let restored = resp.template.or_else(|| {
+                                view.studio
+                                    .library
+                                    .iter()
+                                    .find(|t| t.id == resp.id)
+                                    .cloned()
+                            });
+                            if let Some(factory) = restored {
+                                view.studio.selected_template_id = Some(factory.id.clone());
+                                view.studio.draft = factory;
+                                view.studio.selected_node_idx = 0;
+                                view.studio.dirty = false;
+                                view.studio.lua_user_edited = false;
+                                view.studio.lua_error = None;
+                                view.studio_history.clear();
+                                view.bump_studio_edit_gen();
+                            }
+                            view.inputs_force_sync_needed = true;
+                            view.lua_force_sync_needed = true;
+                            view.set_banner(
+                                BannerTone::Success,
+                                format!("Reset `{}` back to factory starter default", resp.id),
+                            );
                         } else {
-                            view.studio.create_new_custom();
-                            view.bump_studio_edit_gen();
+                            if let Some(first) = view.studio.library.first().cloned() {
+                                view.studio.selected_template_id = Some(first.id.clone());
+                                view.studio.draft = first;
+                                view.studio.selected_node_idx = 0;
+                                view.studio.dirty = false;
+                                view.studio.lua_user_edited = false;
+                                view.studio.lua_error = None;
+                                view.studio_history.clear();
+                                view.bump_studio_edit_gen();
+                            } else {
+                                view.studio.create_new_custom();
+                                view.bump_studio_edit_gen();
+                            }
+                            view.inputs_force_sync_needed = true;
+                            view.lua_force_sync_needed = true;
+                            view.set_banner(
+                                BannerTone::Success,
+                                format!("Deleted template `{}`", resp.id),
+                            );
                         }
-                        view.inputs_sync_needed = true;
-                        view.set_banner(
-                            BannerTone::Success,
-                            format!("Deleted user meta-widget `{}`", resp.id),
-                        );
                     }
                     Err(err) => view.handle_mutation_error(&err),
                 }
@@ -4878,6 +5417,7 @@ impl ControlConsole {
             nodes: widget.nodes,
             default_actions: harvested_actions,
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 0,
             extra: BTreeMap::new(),
@@ -4894,6 +5434,7 @@ impl ControlConsole {
 }
 
 impl Render for ControlConsole {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_root_needed {
             self.focus_root_needed = false;
@@ -4905,6 +5446,11 @@ impl Render for ControlConsole {
             self.sync_all_inputs_now(false, window, cx);
         } else if self.prov_wss_url_sync_needed {
             self.sync_prov_wss_url_now(window, cx);
+        }
+        if self.lua_force_sync_needed {
+            self.sync_lua_editor_now(true, window, cx);
+        } else if self.lua_sync_needed {
+            self.sync_lua_editor_now(false, window, cx);
         }
 
         let vp = window.viewport_size();
@@ -4922,13 +5468,16 @@ impl Render for ControlConsole {
                 .flex_row()
                 .gap_0p5()
                 .overflow_hidden()
-                .child(self.render_deck_left_sidebar(layout, cx))
-                .child(self.render_splitter_bar(
-                    "split-deck-left",
-                    PaneSplitAxis::DeckLeft,
-                    true,
-                    cx,
-                ))
+                .when(self.workspace_ui.deck_sidebar_open, |el| {
+                    el.child(self.render_deck_left_sidebar(layout, cx)).child(
+                        self.render_splitter_bar(
+                            "split-deck-left",
+                            PaneSplitAxis::DeckLeft,
+                            true,
+                            cx,
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -4940,27 +5489,35 @@ impl Render for ControlConsole {
                         .gap_0p5()
                         .overflow_hidden()
                         .child(self.render_deck_preview(layout, window, cx))
-                        .child(self.render_splitter_bar(
-                            "split-deck-bottom",
-                            PaneSplitAxis::DeckBottom,
-                            false,
-                            cx,
-                        ))
-                        .child(self.render_devices_strip(layout, cx)),
+                        .when(self.workspace_ui.devices_drawer_open, |el| {
+                            el.child(self.render_splitter_bar(
+                                "split-deck-bottom",
+                                PaneSplitAxis::DeckBottom,
+                                false,
+                                cx,
+                            ))
+                            .child(self.render_devices_strip(layout, cx))
+                        })
+                        .when(!self.workspace_ui.devices_drawer_open, |el| {
+                            el.child(self.render_devices_footer_bar(cx))
+                        }),
                 )
-                .child(self.render_splitter_bar(
-                    "split-deck-right",
-                    PaneSplitAxis::DeckRight,
-                    true,
-                    cx,
-                ))
-                .child(self.render_inspector_and_pairing(layout, cx))
+                .when(self.workspace_ui.deck_inspector_open, |el| {
+                    el.child(self.render_splitter_bar(
+                        "split-deck-right",
+                        PaneSplitAxis::DeckRight,
+                        true,
+                        cx,
+                    ))
+                    .child(self.render_inspector_and_pairing(layout, cx))
+                })
                 .into_any_element(),
             ActivePage::MetaWidgetStudio => self.render_studio_page(layout, cx).into_any_element(),
         };
 
         div()
             .id("cyd-gpui-root")
+            .relative()
             .track_focus(&self.root_focus)
             .size_full()
             .min_w(px(0.0))
@@ -4993,6 +5550,7 @@ impl Render for ControlConsole {
             .child(self.render_header(cx))
             .children(self.render_banner())
             .child(body)
+            .children(self.render_context_menu_overlay(vp, cx))
     }
 }
 
@@ -6134,6 +6692,7 @@ mod tests {
             id: "main".to_owned(),
             title: "Main".to_owned(),
             scope: crate::hub_client::TabScope::Global,
+            target_id: None,
             cols: 6,
             rows: 4,
             widgets: vec![
@@ -6165,6 +6724,7 @@ mod tests {
             id: "main".to_owned(),
             title: "Main".to_owned(),
             scope: crate::hub_client::TabScope::Global,
+            target_id: None,
             cols: 6,
             rows: 4,
             widgets: vec![sample_widget("w_edge", 4, 2, 2, 2)],
@@ -6248,5 +6808,25 @@ mod tests {
         let mut label = String::new();
         push_bounded_utf8(&mut label, "Mic Off\r\n", MAX_ACTIVE_LABEL_LEN, false);
         assert_eq!(label, "Mic Off");
+    }
+
+    #[test]
+    fn workspace_ui_state_defaults_keep_advanced_and_drawers_collapsed() {
+        let ui = WorkspaceUiState::default();
+        // Primary workspace sidebars stay open for immediate discovery
+        assert!(ui.deck_sidebar_open);
+        assert!(ui.deck_inspector_open);
+        assert!(ui.studio_sidebar_open);
+        assert!(ui.studio_inspector_open);
+
+        // Power-user drawers, popovers, and inspector accordions start collapsed
+        assert!(!ui.devices_drawer_open);
+        assert!(!ui.grid_popover_open);
+        assert!(!ui.studio_lua_open);
+        assert!(!ui.deck_live_state_open);
+        assert!(!ui.deck_advanced_open);
+        assert!(!ui.studio_appearance_open);
+        assert!(!ui.studio_active_state_open);
+        assert!(!ui.studio_technical_open);
     }
 }

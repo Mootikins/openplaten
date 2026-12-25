@@ -74,7 +74,18 @@ export type UiIconName =
   | "unwrap"
   | "square"
   | "search"
-  | "link";
+  | "link"
+  | "panel-left"
+  | "panel-right"
+  | "code"
+  | "grid"
+  | "rotate-ccw"
+  | "clipboard"
+  | "paintbrush"
+  | "arrow-right"
+  | "wifi"
+  | "usb"
+  | "monitor";
 
 interface SvgGeom {
   readonly tag: "path" | "circle" | "rect" | "line" | "polyline";
@@ -242,6 +253,59 @@ const UI_ICON_PATHS: Readonly<Record<UiIconName, readonly SvgGeom[]>> = {
   link: [
     { tag: "path", attrs: { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" } },
     { tag: "path", attrs: { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" } },
+  ],
+  "panel-left": [
+    { tag: "rect", attrs: { x: "3", y: "3", width: "18", height: "18", rx: "2" } },
+    { tag: "line", attrs: { x1: "9", y1: "3", x2: "9", y2: "21" } },
+  ],
+  "panel-right": [
+    { tag: "rect", attrs: { x: "3", y: "3", width: "18", height: "18", rx: "2" } },
+    { tag: "line", attrs: { x1: "15", y1: "3", x2: "15", y2: "21" } },
+  ],
+  code: [
+    { tag: "polyline", attrs: { points: "16 18 22 12 16 6" } },
+    { tag: "polyline", attrs: { points: "8 6 2 12 8 18" } },
+  ],
+  grid: [
+    { tag: "rect", attrs: { x: "3", y: "3", width: "7", height: "7", rx: "1" } },
+    { tag: "rect", attrs: { x: "14", y: "3", width: "7", height: "7", rx: "1" } },
+    { tag: "rect", attrs: { x: "14", y: "14", width: "7", height: "7", rx: "1" } },
+    { tag: "rect", attrs: { x: "3", y: "14", width: "7", height: "7", rx: "1" } },
+  ],
+  "rotate-ccw": [
+    { tag: "path", attrs: { d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" } },
+    { tag: "path", attrs: { d: "M3 3v5h5" } },
+  ],
+  clipboard: [
+    { tag: "rect", attrs: { x: "8", y: "2", width: "8", height: "4", rx: "1", ry: "1" } },
+    { tag: "path", attrs: { d: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" } },
+  ],
+  paintbrush: [
+    { tag: "path", attrs: { d: "M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z" } },
+    { tag: "path", attrs: { d: "M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7" } },
+  ],
+  "arrow-right": [
+    { tag: "line", attrs: { x1: "5", y1: "12", x2: "19", y2: "12" } },
+    { tag: "polyline", attrs: { points: "12 5 19 12 12 19" } },
+  ],
+  wifi: [
+    { tag: "path", attrs: { d: "M5 12.55a11 11 0 0 1 14.08 0" } },
+    { tag: "path", attrs: { d: "M1.42 9a16 16 0 0 1 21.16 0" } },
+    { tag: "path", attrs: { d: "M8.53 16.11a6 6 0 0 1 6.95 0" } },
+    { tag: "line", attrs: { x1: "12", y1: "20", x2: "12.01", y2: "20" } },
+  ],
+  usb: [
+    { tag: "circle", attrs: { cx: "10", cy: "7", r: "1" } },
+    { tag: "circle", attrs: { cx: "4", cy: "20", r: "1" } },
+    { tag: "path", attrs: { d: "M4.7 19.3 19 5" } },
+    { tag: "path", attrs: { d: "m21 3-3 1 2 2Z" } },
+    { tag: "path", attrs: { d: "M9.26 7.68 5 12l2 5" } },
+    { tag: "path", attrs: { d: "m10 14 5 2 3.5-3.5" } },
+  ],
+  monitor: [
+    { tag: "rect", attrs: { x: "2", y: "3", width: "20", height: "14", rx: "2" } },
+    { tag: "line", attrs: { x1: "8", y1: "21", x2: "16", y2: "21" } },
+    { tag: "line", attrs: { x1: "12", y1: "17", x2: "12", y2: "21" } },
   ],
 };
 
@@ -419,7 +483,8 @@ export type ContextMenuItem =
       readonly shortcut?: string;
       readonly danger?: boolean;
       readonly disabled?: boolean;
-      readonly onSelect: () => void;
+      readonly submenu?: readonly ContextMenuItem[];
+      readonly onSelect?: () => void;
     };
 
 let activeOverlayDismiss: (() => void) | null = null;
@@ -448,56 +513,117 @@ export function openContextMenu(
 ): void {
   closeActiveOverlay();
 
-  const menu = el("div", "floating-menu");
-  menu.setAttribute("role", "menu");
+  const openMenus: HTMLDivElement[] = [];
 
-  for (const item of items) {
-    if (item.separator) {
-      menu.appendChild(el("div", "floating-menu-sep"));
-      continue;
+  const closeSubmenusFrom = (level: number): void => {
+    while (openMenus.length > level) {
+      const m = openMenus.pop();
+      m?.remove();
     }
-    const btn = el(
-      "button",
-      `floating-menu-item${item.danger ? " danger" : ""}`
-    );
-    btn.type = "button";
-    btn.setAttribute("role", "menuitem");
-    btn.disabled = item.disabled === true;
+  };
 
-    const left = el("span", "floating-menu-left");
-    if (item.icon) {
-      left.appendChild(createUiIcon(item.icon, 13));
-    }
-    left.appendChild(el("span", undefined, item.label));
-    btn.appendChild(left);
+  const buildMenuEl = (menuItems: readonly ContextMenuItem[], level: number): HTMLDivElement => {
+    const menu = el("div", `floating-menu${level > 0 ? " floating-submenu" : ""}`);
+    menu.setAttribute("role", "menu");
 
-    if (item.shortcut) {
-      btn.appendChild(el("span", "floating-menu-kbd mono-val", item.shortcut));
-    }
-
-    btn.addEventListener("click", (evt) => {
-      evt.stopPropagation();
-      closeActiveOverlay();
-      if (!item.disabled) {
-        item.onSelect();
+    for (const item of menuItems) {
+      if (item.separator) {
+        menu.appendChild(el("div", "floating-menu-sep"));
+        continue;
       }
-    });
-    menu.appendChild(btn);
-  }
+      const hasSub = Array.isArray(item.submenu) && item.submenu.length > 0;
+      const btn = el(
+        "button",
+        `floating-menu-item${item.danger ? " danger" : ""}${hasSub ? " has-submenu" : ""}`
+      );
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      if (hasSub) {
+        btn.setAttribute("aria-haspopup", "menu");
+      }
+      btn.disabled = item.disabled === true;
 
-  menu.style.visibility = "hidden";
-  document.body.appendChild(menu);
+      const left = el("span", "floating-menu-left");
+      if (item.icon) {
+        left.appendChild(createUiIcon(item.icon, 13));
+      }
+      left.appendChild(el("span", undefined, item.label));
+      btn.appendChild(left);
 
-  const rect = menu.getBoundingClientRect();
+      if (hasSub) {
+        const chev = el("span", "floating-menu-chev");
+        chev.appendChild(createUiIcon("chevron-right", 12));
+        btn.appendChild(chev);
+      } else if (item.shortcut) {
+        btn.appendChild(el("span", "floating-menu-kbd mono-val", item.shortcut));
+      }
+
+      const openSubmenu = (): void => {
+        if (!hasSub || item.disabled || !item.submenu) return;
+        closeSubmenusFrom(level + 1);
+        const sub = buildMenuEl(item.submenu, level + 1);
+        sub.style.visibility = "hidden";
+        document.body.appendChild(sub);
+        openMenus.push(sub);
+
+        const parentRect = btn.getBoundingClientRect();
+        const subRect = sub.getBoundingClientRect();
+        const pad = 8;
+        let sx = parentRect.right + 4;
+        if (sx + subRect.width > window.innerWidth - pad) {
+          sx = Math.max(pad, parentRect.left - subRect.width - 4);
+        }
+        const sy = Math.max(pad, Math.min(window.innerHeight - subRect.height - pad, parentRect.top - 4));
+        sub.style.left = `${sx}px`;
+        sub.style.top = `${sy}px`;
+        sub.style.visibility = "visible";
+      };
+
+      btn.addEventListener("pointerenter", () => {
+        if (hasSub && !item.disabled) {
+          openSubmenu();
+        } else {
+          closeSubmenusFrom(level + 1);
+        }
+      });
+
+      btn.addEventListener("click", (evt) => {
+        evt.stopPropagation();
+        if (hasSub) {
+          openSubmenu();
+          return;
+        }
+        closeActiveOverlay();
+        if (!item.disabled && item.onSelect) {
+          item.onSelect();
+        }
+      });
+      menu.appendChild(btn);
+    }
+
+    return menu;
+  };
+
+  const rootMenu = buildMenuEl(items, 0);
+  rootMenu.style.visibility = "hidden";
+  document.body.appendChild(rootMenu);
+  openMenus.push(rootMenu);
+
+  const rect = rootMenu.getBoundingClientRect();
   const pad = 8;
   const x = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, clientX));
   const y = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, clientY));
-  menu.style.left = `${x}px`;
-  menu.style.top = `${y}px`;
-  menu.style.visibility = "visible";
+  rootMenu.style.left = `${x}px`;
+  rootMenu.style.top = `${y}px`;
+  rootMenu.style.visibility = "visible";
+
+  const isInsideAnyMenu = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Node)) return false;
+    return openMenus.some((m) => m.contains(target));
+  };
 
   const onPointerDown = (evt: PointerEvent): void => {
-    if (evt.target instanceof Node && menu.contains(evt.target)) {
+    if (isInsideAnyMenu(evt.target)) {
       return;
     }
     closeActiveOverlay();
@@ -510,7 +636,7 @@ export function openContextMenu(
     }
   };
   const onScroll = (evt: Event): void => {
-    if (evt.target instanceof Node && menu.contains(evt.target)) {
+    if (isInsideAnyMenu(evt.target)) {
       return;
     }
     closeActiveOverlay();
@@ -527,7 +653,95 @@ export function openContextMenu(
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("scroll", onScroll, true);
     window.removeEventListener("resize", onResize);
-    menu.remove();
+    closeSubmenusFrom(0);
+  };
+}
+
+// ============================================================================
+// 3b. Collapsible Progressive-Disclosure Accordion Section
+// ============================================================================
+
+export interface CollapsibleSectionResult {
+  readonly section: HTMLDivElement;
+  readonly body: HTMLDivElement;
+  readonly setOpen: (open: boolean) => void;
+  readonly isOpen: () => boolean;
+  readonly setSummaryBadge: (text: string | null) => void;
+}
+
+export function createCollapsibleSection(
+  title: string,
+  defaultOpen: boolean,
+  summaryBadge?: string | null,
+  opts?: {
+    readonly stateKey?: string;
+    readonly openStateMap?: Map<string, boolean>;
+  }
+): CollapsibleSectionResult {
+  const initialOpen =
+    opts?.stateKey && opts.openStateMap && opts.openStateMap.has(opts.stateKey)
+      ? Boolean(opts.openStateMap.get(opts.stateKey))
+      : defaultOpen;
+
+  let open = initialOpen;
+  const section = el("div", `accordion-section${open ? " open" : ""}`);
+
+  const headBtn = el("button", "accordion-head");
+  headBtn.type = "button";
+  headBtn.setAttribute("aria-expanded", open ? "true" : "false");
+
+  const headLeft = el("span", "accordion-head-left");
+  const chevHost = el("span", "accordion-chev");
+  const titleSpan = el("span", "accordion-title", title);
+  headLeft.append(chevHost, titleSpan);
+
+  const badgeEl = el("span", "tag accordion-summary-pill");
+
+  const body = el("div", "accordion-body");
+
+  const syncVisual = (): void => {
+    section.classList.toggle("open", open);
+    headBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    chevHost.replaceChildren(createUiIcon(open ? "chevron-down" : "chevron-right", 13));
+    body.classList.toggle("view-hidden", !open);
+  };
+
+  const setSummaryBadge = (text: string | null): void => {
+    if (text && text.trim().length > 0) {
+      badgeEl.textContent = text;
+      badgeEl.classList.remove("view-hidden");
+    } else {
+      badgeEl.textContent = "";
+      badgeEl.classList.add("view-hidden");
+    }
+  };
+
+  setSummaryBadge(summaryBadge ?? null);
+  syncVisual();
+
+  headBtn.addEventListener("click", () => {
+    open = !open;
+    if (opts?.stateKey && opts.openStateMap) {
+      opts.openStateMap.set(opts.stateKey, open);
+    }
+    syncVisual();
+  });
+
+  headBtn.append(headLeft, badgeEl);
+  section.append(headBtn, body);
+
+  return {
+    section,
+    body,
+    setOpen: (nextOpen: boolean) => {
+      open = nextOpen;
+      if (opts?.stateKey && opts.openStateMap) {
+        opts.openStateMap.set(opts.stateKey, open);
+      }
+      syncVisual();
+    },
+    isOpen: () => open,
+    setSummaryBadge,
   };
 }
 
@@ -885,6 +1099,100 @@ export function buildColorFieldWithSwatches(opts: ColorFieldWithSwatchesOptions)
   return field;
 }
 
+export interface InlineColorSwatchesOptions {
+  readonly label: string;
+  readonly value: number | null | undefined;
+  readonly fallback: number;
+  readonly optional?: boolean;
+  readonly swatches?: ReadonlyArray<readonly [number, string]>;
+  readonly onChange: (rgb: number | null) => void;
+}
+
+const COMPACT_BG_SWATCHES: ReadonlyArray<readonly [number, string]> = [
+  [0x000f_172a, "Slate"],
+  [0x001e_293b, "Charcoal"],
+  [0x0025_63eb, "Cobalt"],
+  [0x000f_766e, "Teal"],
+  [0x0016_a34a, "Emerald"],
+  [0x00d9_7706, "Amber"],
+  [0x00dc_2626, "Crimson"],
+  [0x007c_3aed, "Violet"],
+];
+
+/**
+ * Compact zero-jargon inline swatch row + native picker for the open Basics/Element section.
+ * Raw hex inputs stay tucked away in the collapsed Advanced Style section.
+ */
+export function buildInlineColorSwatches(opts: InlineColorSwatchesOptions): HTMLElement {
+  const field = el("div", "field");
+  const head = el("div", "studio-color-head");
+  head.appendChild(el("label", undefined, opts.label));
+
+  let clearBtn: HTMLButtonElement | null = null;
+  if (opts.optional) {
+    clearBtn = el("button", "btn btn-ghost btn-xxs", "Auto");
+    clearBtn.type = "button";
+    clearBtn.title = "Use automatic default color";
+    clearBtn.disabled = opts.value == null;
+    head.appendChild(clearBtn);
+  }
+  field.appendChild(head);
+
+  const bar = el("div", "inline-swatch-bar");
+  const curRgb = opts.value ?? opts.fallback;
+  const swatchButtons: Array<{ readonly btn: HTMLButtonElement; readonly rgb: number }> = [];
+
+  const picker = el("input", "inline-swatch-picker");
+  picker.type = "color";
+  picker.title = `Custom ${opts.label.toLowerCase()}`;
+  picker.value = rgbToHexStr(curRgb);
+
+  const syncSelected = (nextRgb: number | null): void => {
+    const eff = nextRgb ?? opts.fallback;
+    picker.value = rgbToHexStr(eff);
+    if (clearBtn) clearBtn.disabled = nextRgb == null;
+    for (const s of swatchButtons) {
+      s.btn.classList.toggle("active", nextRgb !== null && s.rgb === nextRgb);
+    }
+  };
+
+  const palette = opts.swatches ?? COMPACT_BG_SWATCHES;
+  for (const [rgb, name] of palette) {
+    const sw = el("button", `inline-swatch-dot${opts.value === rgb ? " active" : ""}`);
+    sw.type = "button";
+    sw.style.backgroundColor = rgbToHexStr(rgb);
+    sw.title = name;
+    sw.setAttribute("aria-label", `${opts.label}: ${name}`);
+    sw.addEventListener("click", () => {
+      recordRecentColor(rgb);
+      syncSelected(rgb);
+      opts.onChange(rgb);
+    });
+    swatchButtons.push({ btn: sw, rgb });
+    bar.appendChild(sw);
+  }
+
+  picker.addEventListener("input", () => {
+    const rgb = hexStrToRgb(picker.value);
+    if (rgb !== null) {
+      recordRecentColor(rgb);
+      syncSelected(rgb);
+      opts.onChange(rgb);
+    }
+  });
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      syncSelected(null);
+      opts.onChange(null);
+    });
+  }
+
+  bar.appendChild(picker);
+  field.appendChild(bar);
+  return field;
+}
+
 // ============================================================================
 // 6. 1-Click Scene Theme Presets
 // ============================================================================
@@ -1049,7 +1357,7 @@ export function applySceneThemePreset(scene: SceneDocument, theme: SceneThemePre
 
 export interface BindingCatalogEntry {
   readonly key: string;
-  readonly group: "Media" | "Audio" | "System" | "Clock" | "Host & Deck";
+  readonly group: "Media" | "Audio" | "System" | "Clock" | "Host & Deck" | "Rex Agents";
   readonly label: string;
   readonly sample: string;
   readonly sampleNumeric?: number;
@@ -1057,29 +1365,42 @@ export interface BindingCatalogEntry {
 }
 
 export const BINDING_CATALOG: readonly BindingCatalogEntry[] = [
-  { key: "media.card", group: "Media", label: "Media Card (Full)", sample: "Now Playing" },
-  { key: "media.title", group: "Media", label: "Track Title", sample: "Midnight City" },
-  { key: "media.artist", group: "Media", label: "Track Artist", sample: "M83" },
-  { key: "media.album", group: "Media", label: "Album Name", sample: "Hurry Up, We're Dreaming" },
-  { key: "media.art", group: "Media", label: "Album Art Hash", sample: "ART" },
-  { key: "media.progress", group: "Media", label: "Track Progress (0..1000)", sample: "42%", sampleNumeric: 420 },
-  { key: "media.time_elapsed", group: "Media", label: "Elapsed Time", sample: "1:42" },
-  { key: "media.time_total", group: "Media", label: "Total Duration", sample: "4:03" },
-  { key: "media.is_playing", group: "Media", label: "Is Playing (Active State)", sample: "Playing", sampleBool: true },
-  { key: "audio.volume_pct", group: "Audio", label: "Volume % Text", sample: "68%" },
-  { key: "audio.volume_level", group: "Audio", label: "Volume Level (0..1000)", sample: "680", sampleNumeric: 680 },
-  { key: "audio.muted", group: "Audio", label: "Muted (Active State)", sample: "Unmuted", sampleBool: false },
-  { key: "sys.cpu_pct", group: "System", label: "CPU % Text", sample: "24%" },
-  { key: "sys.cpu_bar", group: "System", label: "CPU Bar (0..1000)", sample: "240", sampleNumeric: 240 },
-  { key: "sys.ram_pct", group: "System", label: "RAM % Text", sample: "58%" },
-  { key: "sys.ram_bar", group: "System", label: "RAM Bar (0..1000)", sample: "580", sampleNumeric: 580 },
-  { key: "sys.ram_used_gb", group: "System", label: "RAM Used (GB)", sample: "18.6 GB" },
-  { key: "clock.time", group: "Clock", label: "Local Time (HH:MM)", sample: "14:32" },
-  { key: "clock.date", group: "Clock", label: "Local Date", sample: "Thu, May 15" },
-  { key: "host.active_target", group: "Host & Deck", label: "Active Target Computer", sample: "workstation" },
-  { key: "deck.battery_pct", group: "Host & Deck", label: "Deck Battery %", sample: "84%", sampleNumeric: 840 },
-  { key: "deck.wifi_rssi", group: "Host & Deck", label: "Deck Wi-Fi RSSI", sample: "-56 dBm" },
+  { key: "media.card", group: "Media", label: "Now Playing · Full Card", sample: "Now Playing" },
+  { key: "media.title", group: "Media", label: "Now Playing · Song Title", sample: "Midnight City" },
+  { key: "media.artist", group: "Media", label: "Now Playing · Artist", sample: "M83" },
+  { key: "media.album", group: "Media", label: "Now Playing · Album", sample: "Hurry Up, We're Dreaming" },
+  { key: "media.art", group: "Media", label: "Now Playing · Album Cover", sample: "ART" },
+  { key: "media.progress", group: "Media", label: "Now Playing · Progress Bar", sample: "42%", sampleNumeric: 420 },
+  { key: "media.time_elapsed", group: "Media", label: "Now Playing · Elapsed Time", sample: "1:42" },
+  { key: "media.time_total", group: "Media", label: "Now Playing · Song Length", sample: "4:03" },
+  { key: "media.is_playing", group: "Media", label: "Now Playing · Playing Status", sample: "Playing", sampleBool: true },
+  { key: "audio.volume_pct", group: "Audio", label: "Audio · Volume Percentage", sample: "68%" },
+  { key: "audio.volume_level", group: "Audio", label: "Audio · Volume Level", sample: "680", sampleNumeric: 680 },
+  { key: "audio.muted", group: "Audio", label: "Audio · Mute Status", sample: "Unmuted", sampleBool: false },
+  { key: "sys.cpu_pct", group: "System", label: "System · CPU Percentage", sample: "24%" },
+  { key: "sys.cpu_bar", group: "System", label: "System · CPU Usage Bar", sample: "240", sampleNumeric: 240 },
+  { key: "sys.ram_pct", group: "System", label: "System · RAM Percentage", sample: "58%" },
+  { key: "sys.ram_bar", group: "System", label: "System · RAM Usage Bar", sample: "580", sampleNumeric: 580 },
+  { key: "sys.ram_used_gb", group: "System", label: "System · RAM Used (GB)", sample: "18.6 GB" },
+  { key: "clock.time", group: "Clock", label: "Clock · Local Time", sample: "14:32" },
+  { key: "clock.date", group: "Clock", label: "Clock · Today's Date", sample: "Thu, May 15" },
+  { key: "host.active_target", group: "Host & Deck", label: "Host · Active Computer", sample: "workstation" },
+  { key: "deck.battery_pct", group: "Host & Deck", label: "Deck · Battery Level", sample: "84%", sampleNumeric: 840 },
+  { key: "deck.wifi_rssi", group: "Host & Deck", label: "Deck · Wi-Fi Signal", sample: "-56 dBm" },
+  { key: "rex.waiting_count", group: "Rex Agents", label: "Rex · Waiting Count", sample: "2", sampleNumeric: 2 },
+  { key: "rex.waiting_label", group: "Rex Agents", label: "Rex · Waiting Status", sample: "2 waiting" },
+  { key: "rex.waiting_active", group: "Rex Agents", label: "Rex · Waiting Alert (Active)", sample: "Waiting", sampleBool: true },
+  { key: "rex.summary", group: "Rex Agents", label: "Rex · Agent Summary", sample: "2 waiting · 3 working" },
 ];
+
+export function describeBindingFriendly(bindKey: string | null | undefined): string {
+  if (!bindKey || bindKey.trim().length === 0) return "";
+  const key = bindKey.trim();
+  const match = BINDING_CATALOG.find((c) => c.key === key);
+  if (match) return match.label;
+  if (key.startsWith("lua:")) return `Lua · ${key.slice(4)}`;
+  return key;
+}
 
 export interface ResolvedBindingValue {
   readonly text?: string;
@@ -1245,6 +1566,41 @@ export function resolveLiveBinding(
       case "host.active_target":
         if (liveState.active_target) return { text: liveState.active_target, isLive: true };
         break;
+      case "rex.waiting_count":
+        if (liveState.rex) {
+          return {
+            numeric: liveState.rex.blocked_count,
+            text: String(liveState.rex.blocked_count),
+            isLive: true,
+          };
+        }
+        break;
+      case "rex.waiting_label":
+        if (liveState.rex) {
+          return {
+            text: liveState.rex.waiting_label,
+            isLive: true,
+          };
+        }
+        break;
+      case "rex.waiting_active":
+        if (liveState.rex) {
+          const active = liveState.rex.blocked_count > 0;
+          return {
+            active,
+            text: active ? liveState.rex.waiting_label || `${liveState.rex.blocked_count} waiting` : "Idle",
+            isLive: true,
+          };
+        }
+        break;
+      case "rex.summary":
+        if (liveState.rex) {
+          return {
+            text: liveState.rex.summary,
+            isLive: true,
+          };
+        }
+        break;
     }
   }
 
@@ -1296,7 +1652,7 @@ export function buildBindingPicker(opts: {
 }): HTMLElement {
   const wrap = el("div", "field");
   const head = el("div", "studio-color-head");
-  head.appendChild(el("label", undefined, "Live Data Binding (bind)"));
+  head.appendChild(el("label", undefined, "Live Data"));
   const curVal = opts.value ?? "";
   const resolved = curVal ? resolveLiveBinding(curVal, opts.liveState, false) : null;
   if (resolved) {
@@ -1313,7 +1669,7 @@ export function buildBindingPicker(opts: {
   const isKnown = BINDING_CATALOG.some((c) => c.key === curVal);
 
   const sel = el("select", "inspector-select");
-  const noneOpt = el("option", undefined, "— None (Static) —");
+  const noneOpt = el("option", undefined, "None (Static Text)");
   noneOpt.value = "";
   noneOpt.selected = curVal === "";
   sel.appendChild(noneOpt);
@@ -1324,6 +1680,7 @@ export function buildBindingPicker(opts: {
     "System",
     "Clock",
     "Host & Deck",
+    "Rex Agents",
   ];
   for (const grpName of groups) {
     const og = document.createElement("optgroup");
@@ -1332,15 +1689,16 @@ export function buildBindingPicker(opts: {
       if (item.group !== grpName) continue;
       const liveVal = resolveLiveBinding(item.key, opts.liveState, false);
       const preview = liveVal?.text ? ` — "${liveVal.text.slice(0, 22)}"` : "";
-      const opt = el("option", undefined, `${item.key}${preview}`);
+      const opt = el("option", undefined, `${item.label}${preview}`);
       opt.value = item.key;
+      opt.title = item.key;
       opt.selected = curVal === item.key;
       og.appendChild(opt);
     }
     sel.appendChild(og);
   }
 
-  const luaOpt = el("option", undefined, "lua:<key> (Custom Lua State…)");
+  const luaOpt = el("option", undefined, "Custom Lua Variable (lua:…)");
   luaOpt.value = "__lua__";
   luaOpt.selected = isLuaCustom || (curVal !== "" && !isKnown);
   sel.appendChild(luaOpt);
@@ -1402,6 +1760,7 @@ export type FullActionCategory =
   | "switch_target"
   | "cycle_target"
   | "switch_tab"
+  | "focus_rex_waiting"
   | "release_all"
   | "custom";
 
@@ -1533,6 +1892,8 @@ export function classifyFullAction(action: ButtonAction | undefined): FullAction
       return "cycle_target";
     case "switch_tab":
       return "switch_tab";
+    case "focus_rex_waiting":
+      return "focus_rex_waiting";
     case "agent":
       switch (action.type) {
         case "media":
@@ -1578,6 +1939,8 @@ export function actionCapabilityHint(action: ButtonAction | undefined): string {
       return "Hub routing action (affects new interactions only)";
     case "switch_tab":
       return "Hub / deck navigation action";
+    case "focus_rex_waiting":
+      return "Focuses the next Rex agent waiting for input";
     case "agent":
       switch (action.type) {
         case "media":
@@ -1670,6 +2033,8 @@ function defaultActionForFullCategory(
       return { action: "cycle_target" };
     case "switch_tab":
       return { action: "switch_tab", tab_id: sceneTabs[0]?.id ?? "main" };
+    case "focus_rex_waiting":
+      return { action: "focus_rex_waiting" };
     case "release_all":
       return { action: "agent", type: "release_all" };
     case "custom":
@@ -1678,7 +2043,8 @@ function defaultActionForFullCategory(
 }
 
 export interface SharedActionEditorOptions {
-  readonly title: string;
+  readonly title?: string;
+  readonly bare?: boolean;
   readonly keyBadgeText?: string;
   readonly currentAction: ButtonAction | undefined;
   readonly sceneTabs: readonly TabDef[];
@@ -1691,13 +2057,15 @@ export function buildSharedActionEditor(opts: SharedActionEditorOptions): HTMLEl
   const { currentAction } = opts;
   const category = classifyFullAction(currentAction);
 
-  const box = el("div", "inspector-section");
-  const head = el("div", "inspector-section-head");
-  head.appendChild(el("span", "inspector-section-title", opts.title));
-  if (opts.keyBadgeText) {
-    head.appendChild(el("span", "mono-val studio-act-key", opts.keyBadgeText));
+  const box = el("div", opts.bare ? "action-editor-bare" : "inspector-section");
+  if (!opts.bare && opts.title) {
+    const head = el("div", "inspector-section-head");
+    head.appendChild(el("span", "inspector-section-title", opts.title));
+    if (opts.keyBadgeText) {
+      head.appendChild(el("span", "mono-val studio-act-key", opts.keyBadgeText));
+    }
+    box.appendChild(head);
   }
-  box.appendChild(head);
 
   if (opts.warnMissingAction) {
     const warn = el("div", "inline-warn-pill");
@@ -1706,27 +2074,28 @@ export function buildSharedActionEditor(opts: SharedActionEditorOptions): HTMLEl
   }
 
   const catField = el("div", "field");
-  catField.appendChild(el("label", undefined, "Action Type"));
+  catField.appendChild(el("label", undefined, "When Pressed"));
   const catSel = el("select", "inspector-select");
 
   const catOptions: ReadonlyArray<readonly [FullActionCategory, string]> = [
-    ["none", "None (Visual / Display Only)"],
-    ["media", "Media Control (Play/Pause/Mute/Skip)"],
-    ["volume_slider", "Volume Slider (0..1000)"],
-    ["volume_step", "Volume Step (+/- Delta)"],
-    ["volume_set", "Volume Set (Absolute Level)"],
-    ["hotkey", "Hotkey (Record Key Combo)"],
-    ["named_hotkey", "Named Hotkey (Agent Allowlist)"],
-    ["hold_key", "Hold Key (Momentary Leased Key)"],
-    ["type_text", "Type Text String"],
-    ["launch_app", "Launch Approved App"],
-    ["run_process", "Run Process (Executable + Args)"],
+    ["none", "None (Display Only)"],
+    ["media", "Media Playback (Play / Pause / Next / Mute)"],
+    ["volume_slider", "Volume Slider"],
+    ["volume_step", "Volume Up / Down Step"],
+    ["volume_set", "Set Specific Volume"],
+    ["hotkey", "Keyboard Shortcut (Record Keys)"],
+    ["named_hotkey", "Named Shortcut (Agent Preset)"],
+    ["hold_key", "Hold Key (Push-to-Talk)"],
+    ["type_text", "Type Text Snippet"],
+    ["launch_app", "Launch App"],
+    ["run_process", "Run Program (Path + Args)"],
     ["run_shell", "Run Shell Command"],
-    ["telemetry", "Host Telemetry Query"],
-    ["switch_target", "Switch Target Computer"],
-    ["cycle_target", "Cycle Target Computer"],
+    ["telemetry", "Refresh Host Stats"],
+    ["switch_target", "Switch Computer"],
+    ["cycle_target", "Cycle Next Computer"],
     ["switch_tab", "Switch Deck Tab"],
-    ["release_all", "Emergency Release All Keys"],
+    ["focus_rex_waiting", "Rex: Focus Waiting Agent"],
+    ["release_all", "Release All Held Keys"],
   ];
 
   catOptions.forEach(([val, lbl]) => {
@@ -2373,7 +2742,11 @@ function populateFullActionDetails(
     return;
   }
 
-  if (action.action === "cycle_target" || (action.action === "agent" && action.type === "release_all")) {
+  if (
+    action.action === "cycle_target" ||
+    action.action === "focus_rex_waiting" ||
+    (action.action === "agent" && action.type === "release_all")
+  ) {
     return;
   }
 

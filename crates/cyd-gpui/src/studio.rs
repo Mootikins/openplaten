@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, Point, ScrollHandle, Window, div, px,
-    relative, rgb, rgba,
+    AnyElement, Context, Div, FontWeight, MouseButton, Pixels, Point, ScrollHandle, Window, div,
+    px, relative, rgb, rgba,
 };
 use thiserror::Error;
 
@@ -210,6 +210,7 @@ pub enum StudioTreeError {
 }
 
 /// Interactive state for the Meta-Widget Studio view.
+#[allow(clippy::struct_excessive_bools)]
 pub struct StudioState {
     pub library: Vec<MetaWidgetTemplate>,
     pub selected_template_id: Option<String>,
@@ -224,11 +225,19 @@ pub struct StudioState {
     pub pending_template_switch: Option<String>,
     /// Template ID that was just saved so the 1-click "Sync N Placed Instance(s)" CTA appears.
     pub last_saved_template_id: Option<String>,
+    /// True once the user edits raw Lua text manually; suppresses automatic visual->Lua overwrites
+    /// until "Reset from Visual" or switching templates.
+    pub lua_user_edited: bool,
+    /// Latest Lua evaluation error from `POST /api/v1/meta-widgets/eval-lua`, if any.
+    pub lua_error: Option<String>,
+    /// True while an async `eval-lua` request is in flight.
+    pub lua_evaluating: bool,
+    /// Monotonic counter used to debounce Lua evaluation and ignore stale responses.
+    pub lua_eval_gen: u64,
     pub palette_scroll: ScrollHandle,
     pub library_scroll: ScrollHandle,
     pub node_tree_scroll: ScrollHandle,
     pub inspector_scroll: ScrollHandle,
-    pub lua_scroll: ScrollHandle,
 }
 
 impl Default for StudioState {
@@ -254,11 +263,14 @@ impl StudioState {
             editing_instance_widget_id: None,
             pending_template_switch: None,
             last_saved_template_id: None,
+            lua_user_edited: false,
+            lua_error: None,
+            lua_evaluating: false,
+            lua_eval_gen: 0,
             palette_scroll: ScrollHandle::new(),
             library_scroll: ScrollHandle::new(),
             node_tree_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
-            lua_scroll: ScrollHandle::new(),
         }
     }
 
@@ -293,6 +305,9 @@ impl StudioState {
         self.pending_template_switch = None;
         self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
+        self.lua_user_edited = false;
+        self.lua_error = None;
+        self.lua_evaluating = false;
         true
     }
 
@@ -307,9 +322,12 @@ impl StudioState {
         self.pending_template_switch = None;
         self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
+        self.lua_user_edited = false;
+        self.lua_error = None;
+        self.lua_evaluating = false;
     }
 
-    /// Clone the current draft (or first built-in) into an editable User template.
+    /// Duplicate the current draft into a fresh independent User template with a new unique ID.
     pub fn clone_current_as_user(&mut self) -> String {
         let existing: Vec<String> = self.library.iter().map(|t| t.id.clone()).collect();
         let cloned = clone_template_as_user(&self.draft, &existing, &mut self.next_custom_seq);
@@ -321,27 +339,39 @@ impl StudioState {
         self.pending_template_switch = None;
         self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
+        self.lua_user_edited = false;
+        self.lua_error = None;
+        self.lua_evaluating = false;
         new_id
     }
 
-    /// Ensure the active draft is mutable (not a protected Built-in or Lua template).
-    /// Returns `Some(new_id)` if the draft was automatically forked into a User copy.
-    pub fn ensure_editable_user_draft(&mut self) -> Option<String> {
-        if self.draft.source == MetaWidgetSource::User && !is_builtin_id(&self.draft.id) {
-            return None;
-        }
-        Some(self.clone_current_as_user())
+    /// Returns `true` if the currently selected library template is a customized starter
+    /// that can be reset back to its factory default via `DELETE /api/v1/meta-widgets/{id}`.
+    #[must_use]
+    pub fn can_reset_selected_to_default(&self) -> bool {
+        let Some(ref sel_id) = self.selected_template_id else {
+            return false;
+        };
+        self.library.iter().any(|t| {
+            &t.id == sel_id
+                && t.source == MetaWidgetSource::User
+                && (t.has_builtin_default || is_builtin_id(&t.id))
+        })
     }
 
-    /// Returns `true` if the currently selected library template is a user template that can be deleted.
+    /// Returns `true` if the currently selected library template is a non-starter user template
+    /// that can be permanently deleted via `DELETE /api/v1/meta-widgets/{id}`.
     #[must_use]
     pub fn can_delete_selected(&self) -> bool {
         let Some(ref sel_id) = self.selected_template_id else {
             return false;
         };
-        self.library
-            .iter()
-            .any(|t| &t.id == sel_id && t.source == MetaWidgetSource::User && !is_builtin_id(&t.id))
+        self.library.iter().any(|t| {
+            &t.id == sel_id
+                && t.source == MetaWidgetSource::User
+                && !t.has_builtin_default
+                && !is_builtin_id(&t.id)
+        })
     }
 
     /// Clamp `selected_node_idx` within valid bounds.
@@ -413,6 +443,7 @@ pub fn new_custom_template(existing_ids: &[String], seq: &mut usize) -> MetaWidg
         nodes,
         default_actions: BTreeMap::new(),
         source: MetaWidgetSource::User,
+        has_builtin_default: false,
         lua_code: None,
         revision: 0,
         extra: BTreeMap::new(),
@@ -441,6 +472,7 @@ pub fn clone_template_as_user(
         format!("{} Copy", source.name)
     };
     cloned.source = MetaWidgetSource::User;
+    cloned.has_builtin_default = false;
     cloned.lua_code = None;
     cloned.revision = 0;
     cloned
@@ -1897,9 +1929,23 @@ fn render_node_readonly(
     el
 }
 
-/// Callback bundle for Studio Canvas interactive click + drag-and-drop operations.
+/// Reset custom visual styling overrides on `node` back to clean defaults.
+pub const fn reset_node_styling(node: &mut CompositeNode) {
+    node.bg_rgb = None;
+    node.fg_rgb = None;
+    node.border_rgb = None;
+    node.border_px = None;
+    node.radius_px = None;
+    node.active_bg_rgb = None;
+    node.active_fg_rgb = None;
+    node.pad_x_px = None;
+    node.pad_y_px = None;
+}
+
+/// Callback bundle for Studio Canvas interactive click, right-click context menu, and drag-and-drop operations.
 pub struct StudioCanvasCallbacks<V: 'static> {
     pub select: fn(usize, &mut V, &mut Context<V>),
+    pub context_menu: fn(usize, Point<Pixels>, &mut V, &mut Context<V>),
     pub drop_palette: fn(usize, CompositeNodeKind, &mut V, &mut Context<V>),
     pub drop_node: fn(usize, usize, &mut V, &mut Context<V>),
 }
@@ -2126,6 +2172,13 @@ fn render_node_interactive<V: 'static>(
             cx.stop_propagation();
             (callbacks.select)(idx, view, cx);
         }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                (callbacks.context_menu)(idx, ev.position, view, cx);
+            }),
+        )
         .drag_over::<PaletteKindDrag>(|s, _, _, _| {
             s.border_2()
                 .border_color(rgb(0x22_c5_5e))
@@ -3053,6 +3106,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 4,
                 rows: 2,
                 widgets: Vec::new(),
@@ -3090,6 +3144,7 @@ mod tests {
             ],
             default_actions: actions,
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 3,
             extra: BTreeMap::new(),
@@ -3159,6 +3214,7 @@ mod tests {
             nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::Builtin,
+            has_builtin_default: true,
             lua_code: None,
             revision: 1,
             extra: BTreeMap::new(),
@@ -3166,14 +3222,15 @@ mod tests {
         let existing = vec!["media_player".to_owned(), "media_player_copy".to_owned()];
         let cloned = clone_template_as_user(&builtin, &existing, &mut seq);
         assert_eq!(cloned.source, MetaWidgetSource::User);
+        assert!(!cloned.has_builtin_default);
         assert!(!is_builtin_id(&cloned.id));
         assert!(!existing.contains(&cloned.id));
     }
 
     #[test]
-    fn studio_state_first_clone_produces_clean_copy_suffix_not_copy_2() {
+    fn studio_state_starter_reset_and_first_clone_semantics() {
         let mut st = StudioState::new();
-        let builtin = MetaWidgetTemplate {
+        let starter = MetaWidgetTemplate {
             id: "media_player".to_owned(),
             name: "Media Player".to_owned(),
             description: String::new(),
@@ -3184,13 +3241,101 @@ mod tests {
             nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::Builtin,
+            has_builtin_default: true,
             lua_code: None,
             revision: 1,
             extra: BTreeMap::new(),
         };
-        st.sync_library(vec![builtin]);
+        let customized_starter = MetaWidgetTemplate {
+            id: "sys_monitor".to_owned(),
+            name: "My System Monitor".to_owned(),
+            description: String::new(),
+            default_col_span: 2,
+            default_row_span: 2,
+            bg_rgb: None,
+            fg_rgb: None,
+            nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            has_builtin_default: true,
+            lua_code: None,
+            revision: 2,
+            extra: BTreeMap::new(),
+        };
+        let custom_user = MetaWidgetTemplate {
+            id: "my_custom".to_owned(),
+            name: "My Custom".to_owned(),
+            description: String::new(),
+            default_col_span: 2,
+            default_row_span: 1,
+            bg_rgb: None,
+            fg_rgb: None,
+            nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::User,
+            has_builtin_default: false,
+            lua_code: None,
+            revision: 1,
+            extra: BTreeMap::new(),
+        };
+        st.sync_library(vec![starter, customized_starter, custom_user]);
+
+        // Unmodified starter: editable in place, neither resettable nor deletable
+        assert!(st.select_library_template("media_player"));
+        assert!(!st.can_reset_selected_to_default());
+        assert!(!st.can_delete_selected());
+        assert_eq!(st.draft.id, "media_player");
+
+        // Customized starter: resettable to factory default, NOT permanently deletable
+        assert!(st.select_library_template("sys_monitor"));
+        assert!(st.can_reset_selected_to_default());
+        assert!(!st.can_delete_selected());
+
+        // Independent custom user template: deletable, NOT resettable
+        assert!(st.select_library_template("my_custom"));
+        assert!(!st.can_reset_selected_to_default());
+        assert!(st.can_delete_selected());
+
+        // Explicit duplicate of starter produces clean `_copy` suffix without `has_builtin_default`
+        assert!(st.select_library_template("media_player"));
         let first_id = st.clone_current_as_user();
         assert_eq!(first_id, "media_player_copy");
+        assert!(!st.draft.has_builtin_default);
+    }
+
+    #[test]
+    fn context_menu_wrap_unwrap_and_reset_node_styling() {
+        let mut nodes = vec![
+            CompositeNode::new(CompositeNodeKind::Col, None),
+            CompositeNode {
+                id: Some("btn_1".to_owned()),
+                text: Some("Play".to_owned()),
+                bg_rgb: Some(0x0025_63EB),
+                fg_rgb: Some(0x00F8_FAFC),
+                border_px: Some(2),
+                border_rgb: Some(0x0038_BDF8),
+                radius_px: Some(12),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+        ];
+        let mut actions = BTreeMap::new();
+
+        // Reset styling clears visual overrides while preserving id and text
+        reset_node_styling(&mut nodes[1]);
+        assert_eq!(nodes[1].id.as_deref(), Some("btn_1"));
+        assert_eq!(nodes[1].text.as_deref(), Some("Play"));
+        assert_eq!(nodes[1].bg_rgb, None);
+        assert_eq!(nodes[1].fg_rgb, None);
+        assert_eq!(nodes[1].radius_px, None);
+        assert_eq!(nodes[1].border_px, None);
+
+        // Wrap btn_1 in Row, then unwrap it back into root Col
+        let row_idx = wrap_node_in_container(&mut nodes, 1, CompositeNodeKind::Row).expect("wrap");
+        assert_eq!(nodes[row_idx].kind, CompositeNodeKind::Row);
+        assert_eq!(nodes.len(), 3);
+        let promoted = unwrap_container_node(&mut nodes, &mut actions, row_idx).expect("unwrap");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[promoted].id.as_deref(), Some("btn_1"));
     }
 
     #[test]
@@ -3353,6 +3498,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 6,
                 rows: 4,
                 widgets: Vec::new(),
@@ -3373,6 +3519,7 @@ mod tests {
             nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 1,
             extra: BTreeMap::new(),

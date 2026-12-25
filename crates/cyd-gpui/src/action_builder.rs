@@ -23,13 +23,14 @@ pub enum ActionKindChoice {
     SwitchTab,
     CycleTarget,
     SwitchTarget,
+    FocusRexWaiting,
     GetStats,
     ReleaseAll,
 }
 
 impl ActionKindChoice {
     /// All supported action choices in UI display order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::None,
         Self::Media,
         Self::VolumeStep,
@@ -45,6 +46,7 @@ impl ActionKindChoice {
         Self::SwitchTab,
         Self::CycleTarget,
         Self::SwitchTarget,
+        Self::FocusRexWaiting,
         Self::GetStats,
         Self::ReleaseAll,
     ];
@@ -68,6 +70,7 @@ impl ActionKindChoice {
             Self::SwitchTab => "Switch Tab",
             Self::CycleTarget => "Cycle Target",
             Self::SwitchTarget => "Set Target",
+            Self::FocusRexWaiting => "Rex: Focus Waiting Agent",
             Self::GetStats => "Host Stats",
             Self::ReleaseAll => "Release All",
         }
@@ -212,6 +215,10 @@ impl ActionDraft {
                 kind: ActionKindChoice::CycleTarget,
                 ..Self::default()
             },
+            "focus_rex_waiting" => Self {
+                kind: ActionKindChoice::FocusRexWaiting,
+                ..Self::default()
+            },
             "switch_target" => Self {
                 kind: ActionKindChoice::SwitchTarget,
                 primary: obj
@@ -300,6 +307,7 @@ impl ActionDraft {
             },
             ActionKindChoice::VolumeSlider
             | ActionKindChoice::CycleTarget
+            | ActionKindChoice::FocusRexWaiting
             | ActionKindChoice::GetStats
             | ActionKindChoice::ReleaseAll => Self {
                 kind,
@@ -496,6 +504,9 @@ impl ActionDraft {
             ActionKindChoice::SwitchTarget => Some(json!({
                 "action": "switch_target",
                 "target_id": primary
+            })),
+            ActionKindChoice::FocusRexWaiting => Some(json!({
+                "action": "focus_rex_waiting"
             })),
             ActionKindChoice::GetStats => Some(json!({
                 "action": "agent",
@@ -858,6 +869,14 @@ mod tests {
         assert_eq!(
             ActionDraft::default_for_kind(ActionKindChoice::GetStats).to_json(),
             Some(json!({ "action": "agent", "type": "get_stats" }))
+        );
+        assert_eq!(
+            ActionDraft::default_for_kind(ActionKindChoice::FocusRexWaiting).to_json(),
+            Some(json!({ "action": "focus_rex_waiting" }))
+        );
+        assert_eq!(
+            ActionDraft::from_json(Some(&json!({ "action": "focus_rex_waiting" }))).kind,
+            ActionKindChoice::FocusRexWaiting
         );
         assert_eq!(
             ActionDraft::default_for_kind(ActionKindChoice::ReleaseAll).to_json(),

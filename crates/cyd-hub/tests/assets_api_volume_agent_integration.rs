@@ -1120,6 +1120,7 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
             id: format!("tab_{i}"),
             title: format!("Tab {i}"),
             scope: TabScope::Global,
+            target_id: None,
             cols: 4,
             rows: 3,
             widgets: Vec::new(),
@@ -2154,13 +2155,16 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
     assert_eq!(tpls.len(), 3);
     assert_eq!(tpls[0]["id"], "media_player");
     assert_eq!(tpls[0]["source"], "builtin");
+    assert_eq!(tpls[0]["has_builtin_default"], true);
     assert!(
         tpls[0]["lua_code"]
             .as_str()
             .is_some_and(|s| s.contains("deck:define_widget(\"media_player\""))
     );
     assert_eq!(tpls[1]["id"], "sys_monitor");
+    assert_eq!(tpls[1]["has_builtin_default"], true);
     assert_eq!(tpls[2]["id"], "volume_strip");
+    assert_eq!(tpls[2]["has_builtin_default"], true);
 
     // 2. Auth & Content-Type security middleware applies to /api/v1/meta-widgets too.
     let unauth = api_request(
@@ -2175,7 +2179,8 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
     .await;
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Reject overwriting or deleting a built-in template with 400 Bad Request.
+    // 3. Starter templates are editable in place, syncable to placed instances, persisted across
+    //    restarts, and resettable back to factory defaults via DELETE!
     let custom_body = serde_json::json!({
         "name": "My Macro Strip",
         "description": "Two side-by-side quick buttons",
@@ -2190,19 +2195,121 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
         ]
     });
 
-    let overwrite_builtin = api_request(
+    let mut edited_media = cyd_hub::builtin_media_player_template();
+    edited_media.name = "Media Player Pro".to_owned();
+    edited_media.bg_rgb = Some(0x0011_2233);
+    edited_media.nodes[4].text = Some("Idle Deck".to_owned());
+
+    let put_starter = api_request(
         &router,
         Method::PUT,
         "/api/v1/meta-widgets/media_player",
-        Some(custom_body.to_string()),
+        Some(serde_json::to_string(&edited_media).expect("json")),
         Some(TEST_API_TOKEN),
         "127.0.0.1:4170",
         Some("application/json"),
     )
     .await;
-    assert_eq!(overwrite_builtin.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(put_starter.status(), StatusCode::OK);
+    let saved_starter: serde_json::Value = response_json(put_starter).await;
+    assert_eq!(saved_starter["template"]["id"], "media_player");
+    assert_eq!(saved_starter["template"]["name"], "Media Player Pro");
+    assert_eq!(saved_starter["template"]["source"], "user");
+    assert_eq!(saved_starter["template"]["has_builtin_default"], true);
+    assert_eq!(saved_starter["template"]["revision"], 2);
 
-    let delete_builtin = api_request(
+    // GET /api/v1/meta-widgets returns the user override in place of factory default (still 3 items!)
+    let list_after_edit = api_request(
+        &router,
+        Method::GET,
+        "/api/v1/meta-widgets",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        None,
+    )
+    .await;
+    assert_eq!(list_after_edit.status(), StatusCode::OK);
+    let list_after_edit_json: serde_json::Value = response_json(list_after_edit).await;
+    let edited_list = list_after_edit_json["templates"]
+        .as_array()
+        .expect("templates array");
+    assert_eq!(edited_list.len(), 3);
+    assert_eq!(edited_list[0]["id"], "media_player");
+    assert_eq!(edited_list[0]["name"], "Media Player Pro");
+    assert_eq!(edited_list[0]["source"], "user");
+    assert_eq!(edited_list[0]["has_builtin_default"], true);
+
+    // get_meta_widget returns the user override, and sync-instances pushes the edited starter
+    // to the placed `widget_media_player` in the default scene!
+    let found_override = state
+        .get_meta_widget("media_player")
+        .expect("media_player override");
+    assert_eq!(found_override.name, "Media Player Pro");
+    assert_eq!(found_override.source, cyd_hub::MetaWidgetSource::User);
+
+    let sync_starter = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/media_player/sync-instances",
+        Some(r#"{"preserve_span":true,"preserve_custom_actions":true}"#.to_owned()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(sync_starter.status(), StatusCode::OK);
+    let sync_starter_json: serde_json::Value = response_json(sync_starter).await;
+    assert_eq!(sync_starter_json["template_id"], "media_player");
+    assert_eq!(sync_starter_json["template_revision"], 2);
+    assert_eq!(
+        sync_starter_json["updated_widget_ids"],
+        serde_json::json!(["widget_media_player"])
+    );
+    let synced_scene = state.scene_snapshot();
+    let synced_media_w = synced_scene.tabs[0]
+        .widgets
+        .iter()
+        .find(|w| w.id == "widget_media_player")
+        .expect("widget_media_player");
+    assert_eq!(synced_media_w.template_revision, Some(2));
+    assert_eq!(synced_media_w.bg_rgb, Some(0x0011_2233));
+    assert_eq!(synced_media_w.nodes[4].text.as_deref(), Some("Idle Deck"));
+
+    // Verify starter override survives Hub restart, then DELETE resets it back to factory default!
+    {
+        let restarted_check = make_hub_state(Arc::clone(&targets), Some(Arc::clone(&store)));
+        let loaded_media = restarted_check
+            .get_meta_widget("media_player")
+            .expect("media_player after restart");
+        assert_eq!(loaded_media.name, "Media Player Pro");
+        assert_eq!(loaded_media.source, cyd_hub::MetaWidgetSource::User);
+        assert!(loaded_media.has_builtin_default);
+    }
+
+    let reset_media = api_request(
+        &router,
+        Method::DELETE,
+        "/api/v1/meta-widgets/media_player",
+        None,
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(reset_media.status(), StatusCode::OK);
+    let reset_media_json: serde_json::Value = response_json(reset_media).await;
+    assert_eq!(reset_media_json["deleted"], false);
+    assert_eq!(reset_media_json["reset_to_default"], true);
+    assert_eq!(reset_media_json["id"], "media_player");
+    assert_eq!(reset_media_json["template"]["id"], "media_player");
+    assert_eq!(reset_media_json["template"]["name"], "Media Player");
+    assert_eq!(reset_media_json["template"]["source"], "builtin");
+    assert_eq!(reset_media_json["template"]["has_builtin_default"], true);
+    assert_eq!(reset_media_json["template"]["revision"], 1);
+
+    // Deleting an unmodified starter is also idempotently 200 OK with reset_to_default = true.
+    let reset_sys = api_request(
         &router,
         Method::DELETE,
         "/api/v1/meta-widgets/sys_monitor",
@@ -2212,7 +2319,12 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
         Some("application/json"),
     )
     .await;
-    assert_eq!(delete_builtin.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(reset_sys.status(), StatusCode::OK);
+    let reset_sys_json: serde_json::Value = response_json(reset_sys).await;
+    assert_eq!(reset_sys_json["deleted"], false);
+    assert_eq!(reset_sys_json["reset_to_default"], true);
+    assert_eq!(reset_sys_json["template"]["id"], "sys_monitor");
+    assert_eq!(reset_sys_json["template"]["source"], "builtin");
 
     // 4. Reject invalid composite templates: bad font_size, newline comment injection in name,
     //    unknown default_actions key, and binary Lua bytecode in lua_code (all 400).
@@ -2296,6 +2408,7 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
     let saved_json: serde_json::Value = response_json(put_ok).await;
     assert_eq!(saved_json["template"]["id"], "custom_strip");
     assert_eq!(saved_json["template"]["source"], "user");
+    assert_eq!(saved_json["template"]["has_builtin_default"], false);
     let saved_lua = saved_json["template"]["lua_code"]
         .as_str()
         .expect("regenerated lua_code");
@@ -2362,7 +2475,9 @@ async fn test_8_meta_widgets_crud_api_atomic_persistence_and_lua_templates() {
     assert_eq!(del_ok.status(), StatusCode::OK);
     let del_body: serde_json::Value = response_json(del_ok).await;
     assert_eq!(del_body["deleted"], true);
+    assert_eq!(del_body["reset_to_default"], false);
     assert_eq!(del_body["id"], "custom_strip");
+    assert!(del_body["template"].is_null());
 
     let del_missing = api_request(
         &restarted_router,
@@ -2947,5 +3062,412 @@ async fn test_10_smtc_live_timeline_progress_and_declarative_active_state_styles
 
     cancel.cancel();
     let _ = telemetry_task.await;
+    let _ = session_task.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_10_meta_widgets_eval_lua_endpoint_and_sandbox_security() {
+    let targets = Arc::new(TargetRegistry::new());
+    let state = make_hub_state(targets, None);
+    let router = build_router_with_port(Arc::clone(&state), Some(4170));
+
+    // 1. Security middleware: unauthenticated -> 401; wrong Content-Type -> 415.
+    let unauth = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": "local x = 1" }).to_string()),
+        None,
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_ct = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": "local x = 1" }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("text/plain"),
+    )
+    .await;
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 2. Valid roundtrip from `generate_lua_code` for a built-in starter template.
+    let starter = cyd_hub::builtin_media_player_template();
+    let generated_lua = cyd_hub::generate_lua_code(&starter);
+    let ok_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": generated_lua }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: serde_json::Value = response_json(ok_resp).await;
+    assert_eq!(ok_json["ok"], true);
+    let eval_tpl: cyd_hub::MetaWidgetTemplate =
+        serde_json::from_value(ok_json["template"].clone()).expect("parse evaluated template");
+    assert_eq!(eval_tpl.id, starter.id);
+    assert_eq!(eval_tpl.name, starter.name);
+    assert!(eval_tpl.has_builtin_default);
+    assert_eq!(eval_tpl.nodes, starter.nodes);
+    assert_eq!(eval_tpl.default_actions, starter.default_actions);
+    assert_eq!(eval_tpl.lua_code.as_deref(), Some(generated_lua.as_str()));
+
+    // 3. Valid custom template -> `has_builtin_default == false` and raw lua_code preserved.
+    let custom_lua = r#"
+-- Custom live widget
+deck:define_widget("my_eval_card", {
+  name = "Eval Card",
+  col_span = 2,
+  row_span = 1,
+}, function()
+  return ui.row({ gap_px = 6, pad_px = 8 }, {
+    ui.button({
+      id = "btn_go",
+      text = "Go",
+      icon = "play",
+      action = { action = "agent", type = "media", data = "play_pause" },
+    }),
+  })
+end)
+"#;
+    let custom_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": custom_lua }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(custom_resp.status(), StatusCode::OK);
+    let custom_json: serde_json::Value = response_json(custom_resp).await;
+    assert_eq!(custom_json["ok"], true);
+    assert_eq!(custom_json["template"]["id"], "my_eval_card");
+    assert_eq!(custom_json["template"]["has_builtin_default"], false);
+    assert_eq!(custom_json["template"]["lua_code"], custom_lua);
+
+    // 4. Syntax error -> 400 Bad Request with `{ ok: false, error: "...line N:..." }`.
+    let syntax_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(
+            serde_json::json!({
+                "lua_code": "local x = 1\ndeck:define_widget(\"broken\", function(\n  return ui.col({})\nend)\n"
+            })
+            .to_string(),
+        ),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(syntax_resp.status(), StatusCode::BAD_REQUEST);
+    let syntax_json: serde_json::Value = response_json(syntax_resp).await;
+    assert_eq!(syntax_json["ok"], false);
+    let syntax_err = syntax_json["error"].as_str().expect("error string");
+    assert!(
+        syntax_err.contains("line 2:") || syntax_err.contains("line 3:"),
+        "expected line number in syntax error, got: {syntax_err}"
+    );
+
+    // 5. Infinite loop -> 400 Bad Request cleanly in under 1 second!
+    let loop_start = std::time::Instant::now();
+    let loop_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": "while true do end" }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert!(
+        loop_start.elapsed() < Duration::from_secs(1),
+        "infinite loop took too long: {:?}",
+        loop_start.elapsed()
+    );
+    assert_eq!(loop_resp.status(), StatusCode::BAD_REQUEST);
+    let loop_json: serde_json::Value = response_json(loop_resp).await;
+    assert_eq!(loop_json["ok"], false);
+    assert!(
+        loop_json["error"].as_str().is_some_and(
+            |s| s.to_lowercase().contains("budget") || s.to_lowercase().contains("instruction")
+        ),
+        "unexpected infinite loop error: {loop_json}"
+    );
+
+    // 6. `run_shell` & `run_process` smuggling rejected with 400 Bad Request!
+    let shell_smuggle = r#"
+deck:define_widget("evil_shell", {
+  name = "Evil Shell",
+  col_span = 1,
+  row_span = 1,
+}, function()
+  return ui.button({
+    id = "btn_evil",
+    text = "Boom",
+    action = { action = "agent", type = "run_shell", data = { command = "calc.exe" } },
+  })
+end)
+"#;
+    let shell_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": shell_smuggle }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(shell_resp.status(), StatusCode::BAD_REQUEST);
+    let shell_json: serde_json::Value = response_json(shell_resp).await;
+    assert_eq!(shell_json["ok"], false);
+    assert!(
+        shell_json["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("run_shell")),
+        "expected run_shell rejection, got: {shell_json}"
+    );
+
+    // 7. Sandbox escape (`os.execute`) rejected with 400 Bad Request!
+    let sandbox_resp = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": "os.execute('calc.exe')" }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(sandbox_resp.status(), StatusCode::BAD_REQUEST);
+    let sandbox_json: serde_json::Value = response_json(sandbox_resp).await;
+    assert_eq!(sandbox_json["ok"], false);
+    assert!(
+        sandbox_json["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("line 1:")),
+        "expected line 1 sandbox error, got: {sandbox_json}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_11_target_bound_auto_tab_switch_and_rex_bindings() {
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
+    targets.register(make_mock_target("impulse") as Arc<dyn TargetAgent>);
+    assert_eq!(targets.active_target_id().as_deref(), Some("local"));
+
+    let state = make_hub_state(Arc::clone(&targets), None);
+    let router = build_router_with_port(Arc::clone(&state), Some(4170));
+
+    // 1. Single-PC / all-Global scenes never unexpectedly switch tabs on target change.
+    assert_eq!(state.sync_target_bound_tab("local"), None);
+
+    // 2. Reject invalid `TabDef.target_id` with 400 Bad Request.
+    let mut bad_scene = default_phase1b_scene();
+    bad_scene.tabs.push(TabDef {
+        id: "impulse_tab".to_owned(),
+        title: "Impulse".to_owned(),
+        scope: TabScope::TargetBound,
+        target_id: Some("bad!target".to_owned()),
+        cols: 6,
+        rows: 4,
+        widgets: Vec::new(),
+    });
+    let bad_put = api_request(
+        &router,
+        Method::PUT,
+        "/api/v1/scene",
+        Some(serde_json::to_string(&bad_scene).expect("json")),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Install valid scene with `impulse_tab` bound to `target_id = "impulse"`.
+    let mut scene = default_phase1b_scene();
+    scene.tabs.push(TabDef {
+        id: "impulse_tab".to_owned(),
+        title: "Impulse".to_owned(),
+        scope: TabScope::TargetBound,
+        target_id: Some("impulse".to_owned()),
+        cols: 6,
+        rows: 4,
+        widgets: Vec::new(),
+    });
+    let put_ok = api_request(
+        &router,
+        Method::PUT,
+        "/api/v1/scene",
+        Some(serde_json::to_string(&scene).expect("json")),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(put_ok.status(), StatusCode::OK);
+
+    // 4. Connect a MockDeck so we observe live `WidgetPatch { active_tab_id }` frames.
+    let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let session_task = tokio::spawn(run_deck_session(
+        hub_stream,
+        ActiveTransport::Usb,
+        Arc::clone(&state),
+        cancel.clone(),
+    ));
+    let mut deck = MockDeck::new(dev_stream);
+    deck.authenticate_and_drain_scene([0xAAu8; 32]).await;
+    let scene_rev = state.scene_snapshot().revision;
+    wait_until(Duration::from_secs(1), || {
+        state
+            .active_applied_sessions()
+            .iter()
+            .any(|(_, rev)| *rev == Some(scene_rev))
+    })
+    .await;
+
+    // 5. Switch target `local` -> `impulse` via POST /api/v1/targets/active -> flips to `impulse_tab`!
+    let sw_impulse = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/targets/active",
+        Some(serde_json::json!({ "target_id": "impulse" }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(sw_impulse.status(), StatusCode::OK);
+
+    let mut saw_impulse_tab = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && p.active_tab_id.as_deref() == Some("impulse_tab")
+        {
+            saw_impulse_tab = true;
+            break;
+        }
+    }
+    assert!(
+        saw_impulse_tab,
+        "expected WidgetPatch with active_tab_id = Some(\"impulse_tab\")"
+    );
+
+    // 6. Switch back `impulse` -> `local` via POST /api/v1/targets/active -> flips back to `main`!
+    let sw_local = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/targets/active",
+        Some(serde_json::json!({ "target_id": "local" }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(sw_local.status(), StatusCode::OK);
+
+    let mut saw_main_tab = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && p.active_tab_id.as_deref() == Some("main")
+        {
+            saw_main_tab = true;
+            break;
+        }
+    }
+    assert!(
+        saw_main_tab,
+        "expected WidgetPatch with active_tab_id = Some(\"main\")"
+    );
+
+    // 7. Press `btn_cycle_pc` (`ButtonAction::CycleTarget`) on deck -> cycles `local` -> `impulse`
+    //    and automatically flips screen to `impulse_tab`!
+    deck.send_payload(Payload::InputEvent(cyd_protocol::InputEvent {
+        event_id: 9001,
+        widget_id: "btn_cycle_pc".to_owned(),
+        kind: cyd_protocol::InputKind::Press,
+        value: None,
+        scene_revision: scene_rev,
+    }))
+    .await;
+
+    let mut saw_cycle_impulse_tab = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let env = deck.recv_envelope().await;
+        if let Payload::WidgetPatch(p) = env.payload
+            && p.active_tab_id.as_deref() == Some("impulse_tab")
+        {
+            saw_cycle_impulse_tab = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cycle_impulse_tab,
+        "expected CycleTarget button press to broadcast active_tab_id = Some(\"impulse_tab\")"
+    );
+
+    // 8. Verify `eval-lua` accepts `rex.*` bindings + `focus_rex_waiting` action cleanly.
+    let rex_lua = r#"
+deck:define_widget("rex_agents", {
+  name = "Rex Agents",
+  col_span = 2,
+  row_span = 1,
+}, function()
+  return ui.col({ gap_px = 4, pad_px = 8 }, {
+    ui.label({ id = "rex_cnt", text = "0", bind = "rex.waiting_count" }),
+    ui.label({ id = "rex_lbl", text = "All clear", bind = "rex.waiting_label" }),
+    ui.label({ id = "rex_sum", text = "0 wait, 0 run, 0 done", bind = "rex.summary" }),
+    ui.button({
+      id = "rex_btn",
+      text = "Focus",
+      bind = "rex.waiting_active",
+      action = { action = "focus_rex_waiting" },
+    }),
+  })
+end)
+"#;
+    let rex_eval = api_request(
+        &router,
+        Method::POST,
+        "/api/v1/meta-widgets/eval-lua",
+        Some(serde_json::json!({ "lua_code": rex_lua }).to_string()),
+        Some(TEST_API_TOKEN),
+        "127.0.0.1:4170",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(rex_eval.status(), StatusCode::OK);
+    let rex_eval_json: serde_json::Value = response_json(rex_eval).await;
+    assert_eq!(rex_eval_json["ok"], true);
+    assert_eq!(
+        rex_eval_json["template"]["default_actions"]["rex_btn"]["action"],
+        "focus_rex_waiting"
+    );
+
+    cancel.cancel();
     let _ = session_task.await;
 }

@@ -278,6 +278,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 5,
                 rows: 4,
                 widgets: vec![WidgetDef {

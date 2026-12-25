@@ -2544,3 +2544,430 @@ async fn define_widget_supports_layout_style_bind_and_default_actions() {
 
     sup.shutdown().await;
 }
+
+#[test]
+fn eval_meta_widget_lua_valid_roundtrip_and_phase2_fields() {
+    use cyd_lua::{DataBinding, FlexAlignCross, FlexAlignMain, IconPos, ImageFit, TextAlign};
+
+    let src = r#"
+-- Studio live widget
+deck:define_widget("studio_card", {
+  name = "Studio Card",
+  description = "Live evaluated composite widget",
+  col_span = 2,
+  row_span = 2,
+  bg_rgb = 0x0F172A,
+  fg_rgb = 0xF8FAFC,
+  default_actions = {
+    btn_next = { action = "agent", type = "media", data = "next" },
+  },
+}, function(props)
+  return ui.col({
+    gap_px = 8,
+    pad_x_px = 12,
+    pad_y_px = 10,
+    align_main = "space_between",
+    align_cross = "stretch",
+    radius_px = 14,
+    border_px = 2,
+    border_rgb = 0x334155,
+  }, {
+    ui.image({
+      id = "art",
+      w_px = 96,
+      h_px = 96,
+      image_fit = "cover",
+      square = true,
+      icon = { name = "eighth-notes", color_rgb = 0x64748B, size_px = 36 },
+      bind = "media.art",
+    }),
+    ui.label({
+      id = "title",
+      text = "Nothing Playing",
+      font_size = 20,
+      text_align = "center",
+      scroll_text = true,
+      max_lines = 2,
+      bind = "media.title",
+    }),
+    ui.row({ gap_px = 6, h_px = 44 }, {
+      ui.button({
+        id = "btn_play",
+        text = "Play",
+        grow = 2,
+        icon = "play",
+        active_icon = "pause",
+        active_label = "Pause",
+        active_bg_rgb = 0x1D4ED8,
+        active_fg_rgb = 0xFFFFFF,
+        icon_pos = "left",
+        bind = "media.is_playing",
+        action = { action = "agent", type = "media", data = "play_pause" },
+      }),
+      ui.button({
+        id = "btn_next",
+        text = "Next",
+        grow = 1,
+        icon = "skip-forward",
+      }),
+    }),
+  })
+end)
+"#;
+
+    let def = cyd_lua::eval_meta_widget_lua(src).expect("valid studio lua must evaluate");
+    assert_eq!(def.id, "studio_card");
+    assert_eq!(def.name, "Studio Card");
+    assert_eq!(def.description, "Live evaluated composite widget");
+    assert_eq!(def.col_span, 2);
+    assert_eq!(def.row_span, 2);
+    assert_eq!(def.bg_rgb, Some(0x000F_172A));
+    assert_eq!(def.fg_rgb, Some(0x00F8_FAFC));
+    assert_eq!(def.lua_code.as_deref(), Some(src));
+    assert_eq!(def.nodes.len(), 6);
+    assert_eq!(def.nodes[0].align_main, Some(FlexAlignMain::SpaceBetween));
+    assert_eq!(def.nodes[0].align_cross, Some(FlexAlignCross::Stretch));
+    assert_eq!(def.nodes[0].pad_x_px, Some(12));
+    assert_eq!(def.nodes[0].pad_y_px, Some(10));
+    assert_eq!(def.nodes[0].radius_px, Some(14));
+    assert_eq!(def.nodes[0].border_px, Some(2));
+    assert_eq!(def.nodes[0].border_rgb, Some(0x0033_4155));
+    assert_eq!(def.nodes[1].image_fit, Some(ImageFit::Cover));
+    assert_eq!(def.nodes[1].square, Some(true));
+    assert_eq!(def.nodes[1].bind, Some(DataBinding::MediaArt));
+    assert_eq!(def.nodes[2].text_align, Some(TextAlign::Center));
+    assert_eq!(def.nodes[2].scroll_text, Some(true));
+    assert_eq!(def.nodes[2].max_lines, Some(2));
+    assert_eq!(def.nodes[4].icon_pos, Some(IconPos::Left));
+    assert_eq!(def.nodes[4].active_label.as_deref(), Some("Pause"));
+    assert_eq!(def.nodes[4].active_bg_rgb, Some(0x001D_4ED8));
+    assert_eq!(def.default_actions.len(), 2);
+    assert_eq!(def.default_actions["btn_play"]["data"], "play_pause");
+    assert_eq!(def.default_actions["btn_next"]["data"], "next");
+}
+
+#[test]
+fn eval_meta_widget_lua_syntax_error_preserves_clean_line_number() {
+    let bad_src = "local a = 1\nlocal b = 2\ndeck:define_widget(\"x\", function(\n  return ui.col({})\nend)\n";
+    let err = cyd_lua::eval_meta_widget_lua(bad_src).expect_err("syntax error must fail");
+    assert!(
+        err.contains("line 3:") || err.contains("line 4:"),
+        "expected cleaned `line N:` prefix, got: {err}"
+    );
+    assert!(
+        !err.contains("[string \"studio\"]"),
+        "raw Lua chunk prefix should be cleaned: {err}"
+    );
+}
+
+#[test]
+fn eval_meta_widget_lua_infinite_loop_terminates_instantly() {
+    let start = Instant::now();
+    let err = cyd_lua::eval_meta_widget_lua("while true do end")
+        .expect_err("infinite loop must be terminated by instruction hook");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "infinite loop took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.to_lowercase().contains("budget") || err.to_lowercase().contains("instruction"),
+        "unexpected infinite loop error: {err}"
+    );
+
+    // Even wrapped in pcall loop, sticky budget terminates cleanly!
+    let pcall_start = Instant::now();
+    let pcall_err =
+        cyd_lua::eval_meta_widget_lua("while true do pcall(function() while true do end end) end")
+            .expect_err("pcall infinite loop must be terminated");
+    assert!(pcall_start.elapsed() < Duration::from_secs(1));
+    assert!(
+        pcall_err.to_lowercase().contains("budget")
+            || pcall_err.to_lowercase().contains("instruction"),
+        "unexpected pcall loop error: {pcall_err}"
+    );
+}
+
+#[test]
+fn eval_meta_widget_lua_rejects_malformed_inputs_bytecode_and_sandbox_escapes() {
+    // Empty / whitespace
+    assert!(cyd_lua::eval_meta_widget_lua("").is_err());
+    assert!(cyd_lua::eval_meta_widget_lua("   \n\t  ").is_err());
+
+    // > 16 KiB
+    let huge = " ".repeat(cyd_lua::MAX_META_WIDGET_EVAL_BYTES + 1);
+    assert!(cyd_lua::eval_meta_widget_lua(&huge).is_err());
+
+    // Embedded NUL
+    assert!(
+        cyd_lua::eval_meta_widget_lua(
+            "deck:define_widget(\"a\0b\", function() return ui.col({}) end)"
+        )
+        .is_err()
+    );
+
+    // Binary bytecode prefix 0x1B
+    let bytecode_err = cyd_lua::eval_meta_widget_lua("\x1bLua\x54\x00")
+        .expect_err("binary bytecode must be rejected");
+    assert!(
+        bytecode_err.to_lowercase().contains("bytecode"),
+        "unexpected bytecode error: {bytecode_err}"
+    );
+
+    // Sandbox escapes: os, io, package, debug, dofile, loadfile, load, require
+    let sandbox_probes = [
+        r#"os.execute("calc")"#,
+        r#"io.open("/etc/passwd", "r")"#,
+        "debug.sethook()",
+        r#"package.loadlib("x", "y")"#,
+        r#"dofile("foo.lua")"#,
+        r#"loadfile("foo.lua")"#,
+        r#"load("return 1")()"#,
+        r#"require("math")"#,
+    ];
+    for probe in sandbox_probes {
+        let err = cyd_lua::eval_meta_widget_lua(probe)
+            .expect_err(&format!("sandbox probe `{probe}` must fail"));
+        assert!(
+            err.contains("line 1:"),
+            "expected line 1 diagnostic for `{probe}`, got: {err}"
+        );
+    }
+
+    // 0 templates defined
+    let zero_err = cyd_lua::eval_meta_widget_lua("local x = 1 + 2")
+        .expect_err("0 templates must return error");
+    assert!(zero_err.contains("deck:define_widget"), "{zero_err}");
+
+    // > 1 templates defined
+    let multi_src = r#"
+        deck:define_widget("a", function() return ui.col({}) end)
+        deck:define_widget("b", function() return ui.col({}) end)
+    "#;
+    let multi_err =
+        cyd_lua::eval_meta_widget_lua(multi_src).expect_err(">1 templates must return error");
+    assert!(multi_err.contains("expected exactly 1"), "{multi_err}");
+
+    // Memory limit (2 MiB) enforcement
+    let oom_src = r#"
+        local t = {}
+        for i = 1, 10000 do
+            t[i] = string.rep("x", 1024)
+        end
+    "#;
+    let oom_err = cyd_lua::eval_meta_widget_lua(oom_src).expect_err("OOM script must fail");
+    assert!(
+        oom_err.to_lowercase().contains("memory")
+            || oom_err.to_lowercase().contains("budget")
+            || oom_err.to_lowercase().contains("limit"),
+        "unexpected OOM error: {oom_err}"
+    );
+}
+
+#[test]
+fn eval_meta_widget_lua_supports_rex_agent_monitor_bindings() {
+    use cyd_lua::DataBinding;
+
+    let src = r#"
+deck:define_widget("rex_monitor", {
+  name = "Rex Agents",
+  col_span = 2,
+  row_span = 1,
+}, function()
+  return ui.col({ gap_px = 4, pad_px = 8 }, {
+    ui.label({ id = "cnt", text = "0", bind = "rex.waiting_count" }),
+    ui.label({ id = "lbl", text = "All clear", bind = "rex.waiting_label" }),
+    ui.label({ id = "sum", text = "0 wait, 0 run, 0 done", bind = "rex.summary" }),
+    ui.button({
+      id = "btn_focus",
+      text = "Focus",
+      bind = "rex.waiting_active",
+      action = { action = "focus_rex_waiting" },
+    }),
+  })
+end)
+"#;
+
+    let def = cyd_lua::eval_meta_widget_lua(src).expect("rex monitor widget must evaluate");
+    assert_eq!(def.nodes[1].bind, Some(DataBinding::RexWaitingCount));
+    assert_eq!(def.nodes[2].bind, Some(DataBinding::RexWaitingLabel));
+    assert_eq!(def.nodes[3].bind, Some(DataBinding::RexSummary));
+    assert_eq!(def.nodes[4].bind, Some(DataBinding::RexWaitingActive));
+    assert_eq!(
+        def.default_actions["btn_focus"]["action"],
+        "focus_rex_waiting"
+    );
+}
+
+#[tokio::test]
+async fn table_sort_rejects_hostile_metatable_and_non_lua_comparator_instantly() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_sync_duration = Duration::from_millis(50);
+    cfg.sandbox.max_sync_instructions = 200_000;
+
+    let sup = LuaSupervisor::spawn(cfg, MockLuaHostBridge::new()).expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            test_sort = function()
+                -- 1. Hostile __len + C comparator `rawequal` must fail immediately (no C hang!).
+                local hostile = setmetatable({}, {
+                    __len = function() return 1000000000000 end,
+                })
+                local ok_hostile = pcall(table.sort, hostile, rawequal)
+                assert(not ok_hostile, "table.sort on metatable table must be rejected")
+
+                -- 2. Non-Lua C comparator on plain table must be rejected.
+                local ok_c_cmp = pcall(table.sort, { 3, 1, 2 }, rawequal)
+                assert(not ok_c_cmp, "table.sort with C comparator must be rejected")
+
+                -- 3. Safe plain-table default sort and Lua comparator still work cleanly.
+                local a = { 3, 1, 2 }
+                table.sort(a)
+                assert(a[1] == 1 and a[2] == 2 and a[3] == 3)
+
+                local b = { 1, 3, 2 }
+                table.sort(b, function(x, y) return x > y end)
+                assert(b[1] == 3 and b[2] == 2 and b[3] == 1)
+
+                return { ok = true }
+            end,
+        }
+    "#;
+    sup.load_or_reload_script("sort_guard", script)
+        .await
+        .expect("load sort_guard");
+
+    let start = Instant::now();
+    let out = sup
+        .invoke_widget_event(
+            "sort_guard",
+            "test_sort",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke test_sort");
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "table.sort test took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(out.is_ok(), "test_sort failed: {:?}", out.error);
+
+    // In ephemeral Studio evaluator, `table.sort` is completely stripped.
+    let eval_err = cyd_lua::eval_meta_widget_lua(
+        r#"
+        local t = { 3, 1, 2 }
+        table.sort(t)
+        deck:define_widget("x", function() return ui.col({}) end)
+        "#,
+    )
+    .expect_err("table.sort must be nil in eval_meta_widget_lua");
+    assert!(
+        eval_err.contains("line 3:") && eval_err.contains("nil"),
+        "expected nil call error on table.sort, got: {eval_err}"
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn coroutine_close_enforces_sticky_budget_on_close_finalizer() {
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.max_sync_duration = Duration::from_millis(50);
+    cfg.sandbox.max_sync_instructions = 100_000;
+    cfg.sandbox.max_total_instructions = 200_000;
+
+    let sup = LuaSupervisor::spawn(cfg, MockLuaHostBridge::new()).expect("spawn supervisor");
+
+    let script = r"
+        return {
+            close_spin = function()
+                local co = coroutine.create(function()
+                    local guard <close> = setmetatable({}, {
+                        __close = function()
+                            while true do end
+                        end,
+                    })
+                    coroutine.yield(guard)
+                end)
+                local ok = coroutine.resume(co)
+                assert(ok)
+                -- Closing the suspended coroutine executes `__close`, which MUST run under the
+                -- armed sticky instruction hook and terminate cleanly!
+                coroutine.close(co)
+                return { unreachable = true }
+            end,
+        }
+    ";
+    sup.load_or_reload_script("close_guard", script)
+        .await
+        .expect("load close_guard");
+
+    let start = Instant::now();
+    let out = sup
+        .invoke_widget_event(
+            "close_guard",
+            "close_spin",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke close_spin");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "coroutine.close infinite loop took too long: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::BudgetExceeded),
+        "expected BudgetExceeded on coroutine.close __close spin, got: {out:?}"
+    );
+
+    // In ephemeral Studio evaluator, `coroutine` global is completely stripped.
+    let eval_err = cyd_lua::eval_meta_widget_lua(
+        r#"
+        local co = coroutine.create(function() end)
+        deck:define_widget("x", function() return ui.col({}) end)
+        "#,
+    )
+    .expect_err("coroutine must be nil in eval_meta_widget_lua");
+    assert!(
+        eval_err.contains("line 2:") && eval_err.contains("nil"),
+        "expected nil index error on coroutine, got: {eval_err}"
+    );
+
+    sup.shutdown().await;
+}
+
+#[test]
+fn ui_builder_enforces_cumulative_rust_heap_budget() {
+    // Construct many `ui.button` nodes with ~1 KiB `action` payloads to exceed 64 KiB Rust heap
+    // budget well before hitting the 1024-node count limit.
+    let heap_bomb = r#"
+deck:define_widget("heap_bomb", { name = "Bomb" }, function()
+  local payload = string.rep("x", 100)
+  for i = 1, 300 do
+    ui.button({
+      id = "b_" .. tostring(i),
+      text = payload,
+      active_label = payload,
+      action = {
+        action = "agent",
+        type = "type_text",
+        data = { text = payload },
+      },
+    })
+  end
+  return ui.col({})
+end)
+"#;
+    let err = cyd_lua::eval_meta_widget_lua(heap_bomb)
+        .expect_err("cumulative Rust-heap > 64 KiB must be rejected");
+    assert!(
+        err.to_lowercase().contains("heap") || err.to_lowercase().contains("budget"),
+        "expected Rust heap budget error, got: {err}"
+    );
+}

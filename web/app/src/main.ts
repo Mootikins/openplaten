@@ -33,6 +33,7 @@ import {
   type HubPairingInfo,
   type LiveStateSnapshot,
   type MeasurementSource,
+  type MetaWidgetDeleteResponse,
   type MetaWidgetTemplate,
   type PowerTelemetry,
   type ProvisionNetRequest,
@@ -280,8 +281,14 @@ class HubConsoleApp {
   private clockTimer: number | null = null;
   private refreshInFlight = false;
   private authDrawerOpen = false;
+  private devicesDrawerOpen = false;
   private readonly authFormEl: HTMLFormElement;
   private readonly authToggleBtn: HTMLButtonElement;
+  private readonly statusFooterBarEl: HTMLDivElement;
+  private readonly statusFooterSummaryEl: HTMLDivElement;
+  private readonly statusFooterToggleBtn: HTMLButtonElement;
+  private readonly devicesDrawerEl: HTMLDivElement;
+  private readonly pairingPanelEl: HTMLElement;
 
   // Persistent DOM mounts (keeps form inputs focused across polls & updates)
   private readonly connBadge: HTMLSpanElement;
@@ -296,7 +303,6 @@ class HubConsoleApp {
   private readonly deckPageEl: HTMLDivElement;
   private readonly studioPageEl: HTMLDivElement;
   private readonly studioMount: HTMLDivElement;
-  private readonly metricsMount: HTMLElement;
   private readonly sceneMount: HTMLDivElement;
   private readonly devicesMount: HTMLDivElement;
   private readonly targetsMount: HTMLDivElement;
@@ -543,17 +549,39 @@ class HubConsoleApp {
     // --- 2. Deck Editor Page Container ---
     this.deckPageEl = el("div", "page-view");
 
-    // --- 3a. Overview Metrics Strip ---
-    this.metricsMount = el("section", "metrics-strip");
-    this.metricsMount.setAttribute("aria-label", "Hub Overview Metrics");
-
-    // --- 4. Interactive Deck Layout Editor Panel ---
+    // --- 3. Interactive Deck Layout Editor Panel (Hero Full-Height Workspace!) ---
     const scenePanel = el("section", "panel deck-editor-panel");
     this.sceneMount = el("div");
     scenePanel.appendChild(this.sceneMount);
 
-    // --- 5. Two-Column Operations Grid: Devices + Toast (left) | Targets + Hub WSS Pairing (right) ---
-    const dashGrid = el("div", "dashboard-grid");
+    // --- 4. Sleek Compact Status Footer Bar (Bottom Devices/Telemetry/Wi-Fi Panel COLLAPSED by default!) ---
+    this.statusFooterBarEl = el("div", "status-footer-bar");
+    this.statusFooterSummaryEl = el("div", "status-footer-summary");
+
+    const footerRight = el("div", "status-footer-actions");
+    const wifiQuickBtn = el("button", "btn btn-xs btn-ghost status-footer-btn");
+    wifiQuickBtn.type = "button";
+    wifiQuickBtn.append(createUiIcon("wifi", 12), el("span", undefined, "Wi-Fi Setup"));
+    wifiQuickBtn.title = "Open 1-click USB Wi-Fi & Hub TLS setup";
+    wifiQuickBtn.addEventListener("click", () => {
+      this.devicesDrawerOpen = true;
+      this.syncDevicesDrawer();
+      this.pairingPanelEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+
+    this.statusFooterToggleBtn = el("button", "btn btn-xs btn-ghost status-footer-btn");
+    this.statusFooterToggleBtn.type = "button";
+    this.statusFooterToggleBtn.addEventListener("click", () => {
+      this.devicesDrawerOpen = !this.devicesDrawerOpen;
+      this.syncDevicesDrawer();
+    });
+
+    footerRight.append(wifiQuickBtn, this.statusFooterToggleBtn);
+    this.statusFooterBarEl.append(this.statusFooterSummaryEl, footerRight);
+
+    // --- 5. Two-Column Operations Grid (Hidden by default inside collapsible drawer) ---
+    const dashGrid = el("div", "dashboard-grid devices-drawer view-hidden");
+    this.devicesDrawerEl = dashGrid;
 
     const leftCol = el("div", "col-stack");
     const rightCol = el("div", "col-stack");
@@ -658,6 +686,7 @@ class HubConsoleApp {
 
     // 5d. Hub Wi-Fi WSS Pairing Info Panel
     const pairingPanel = el("section", "panel");
+    this.pairingPanelEl = pairingPanel;
     const pairingHead = el("div", "panel-head");
     const pairingHeadText = el("div");
     pairingHeadText.append(
@@ -785,7 +814,8 @@ class HubConsoleApp {
 
     dashGrid.append(leftCol, rightCol);
 
-    this.deckPageEl.append(this.metricsMount, scenePanel, dashGrid);
+    this.deckPageEl.append(scenePanel, this.statusFooterBarEl, dashGrid);
+    this.syncDevicesDrawer();
 
     // --- 6. Dedicated Meta-Widget Studio Page Container ---
     this.studioPageEl = el("div", "page-view view-hidden");
@@ -821,6 +851,7 @@ class HubConsoleApp {
       {
         onSaveMetaWidget: (id, tpl) => this.handleSaveMetaWidget(id, tpl),
         onDeleteMetaWidget: (id) => this.handleDeleteMetaWidget(id),
+        onEvalLua: (luaCode) => this.api.evalMetaWidgetLua(luaCode),
         onAddToActiveDeckTab: (tpl) => this.handleAddStudioTemplateToDeck(tpl),
         onSyncInstances: (id, req) => this.handleSyncMetaWidgetInstances(id, req),
         onUploadAsset: (req) => this.handleUploadAsset(req),
@@ -867,6 +898,18 @@ class HubConsoleApp {
       createUiIcon(this.authDrawerOpen ? "chevron-up" : "chevron-down", 12)
     );
     this.authToggleBtn.setAttribute("aria-expanded", this.authDrawerOpen ? "true" : "false");
+  }
+
+  private syncDevicesDrawer(): void {
+    this.devicesDrawerEl.classList.toggle("view-hidden", !this.devicesDrawerOpen);
+    this.statusFooterBarEl.classList.toggle("expanded", this.devicesDrawerOpen);
+    const connectedCount = this.state.devices.filter((d) => d.connected).length;
+    const label = connectedCount > 0 ? `Devices (${connectedCount})` : "Devices";
+    this.statusFooterToggleBtn.replaceChildren(
+      el("span", undefined, label),
+      createUiIcon(this.devicesDrawerOpen ? "chevron-down" : "chevron-up", 12)
+    );
+    this.statusFooterToggleBtn.setAttribute("aria-expanded", this.devicesDrawerOpen ? "true" : "false");
   }
 
   private switchPage(page: AppPage): void {
@@ -929,11 +972,11 @@ class HubConsoleApp {
       widgetId: widget.id,
       templateId: widget.template_id ?? null,
     };
-    const existingUserTpl = widget.template_id
-      ? this.state.metaWidgets.find((t) => t.id === widget.template_id && t.source === "user")
+    const existingTpl = widget.template_id
+      ? this.state.metaWidgets.find((t) => t.id === widget.template_id)
       : undefined;
-    if (existingUserTpl) {
-      this.studioView.loadTemplateIntoDraft(existingUserTpl, true);
+    if (existingTpl) {
+      this.studioView.loadTemplateIntoDraft(existingTpl, true);
     } else {
       const existingIds = new Set(this.state.metaWidgets.map((t) => t.id));
       const tpl = templateFromCompositeWidget(widget, this.state.draftScene.actions, existingIds);
@@ -1019,24 +1062,36 @@ class HubConsoleApp {
     }
   }
 
-  private async handleDeleteMetaWidget(id: string): Promise<void> {
+  private async handleDeleteMetaWidget(id: string): Promise<MetaWidgetDeleteResponse | null> {
     this.state.studioDeleteBusyId = id;
     this.renderStudioProps();
     try {
-      await this.api.deleteMetaWidget(id);
-      const refreshed = await this.api.listMetaWidgets().catch(() =>
-        this.state.metaWidgets.filter((t) => t.id !== id)
-      );
-      this.state.metaWidgets = refreshed;
-      this.toasts.show({
-        variant: "ok",
-        text: `Deleted custom meta-widget "${id}" from cyd-hub.`,
+      const res = await this.api.deleteMetaWidget(id);
+      const refreshed = await this.api.listMetaWidgets().catch(() => {
+        if (res.reset_to_default && res.template) {
+          return this.state.metaWidgets.map((t) => (t.id === id ? res.template! : t));
+        }
+        return this.state.metaWidgets.filter((t) => t.id !== id);
       });
+      this.state.metaWidgets = refreshed;
+      if (res.reset_to_default) {
+        this.toasts.show({
+          variant: "ok",
+          text: `Reset "${id}" back to factory starter default.`,
+        });
+      } else {
+        this.toasts.show({
+          variant: "ok",
+          text: `Deleted custom template "${id}".`,
+        });
+      }
+      return res;
     } catch (err) {
       this.toasts.show({
         variant: "error",
-        text: `Delete meta-widget failed: ${formatErrorMessage(err)}`,
+        text: `Operation failed: ${formatErrorMessage(err)}`,
       });
+      return null;
     } finally {
       this.state.studioDeleteBusyId = null;
       this.renderTelemetryAndStatus();
@@ -1756,29 +1811,64 @@ class HubConsoleApp {
   }
 
   private renderMetrics(): void {
-    this.metricsMount.replaceChildren();
+    this.statusFooterSummaryEl.replaceChildren();
     const h = this.state.health;
     const dirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+    const connectedDevs = this.state.devices.filter((d) => d.connected);
+    const primaryDev = connectedDevs[0] ?? this.state.devices[0];
 
-    const revText = h
-      ? dirty
-        ? `rev ${h.scene_revision} (edited)`
-        : `rev ${h.scene_revision}`
-      : "—";
+    const dot = el(
+      "span",
+      `footer-status-dot${connectedDevs.length > 0 ? " online" : this.state.connectionState === "connected" ? " idle" : ""}`
+    );
+    dot.setAttribute("aria-hidden", "true");
 
-    const items: ReadonlyArray<readonly [string, string]> = [
-      ["Hub Identity", h ? h.hub_id : "—"],
-      ["Active Devices", h ? `${h.active_devices} / ${this.state.devices.length}` : "—"],
-      ["Targets", h ? String(h.target_count) : "—"],
-      ["Active Target", this.state.activeTarget ?? "None"],
-      ["Scene Revision", revText],
-    ];
+    let transportText = "No deck connected";
+    if (primaryDev && primaryDev.connected) {
+      if (primaryDev.transport === "Usb") {
+        transportText = primaryDev.port_name ? `USB ${primaryDev.port_name}` : "USB Connected";
+      } else if (primaryDev.transport === "Wifi") {
+        const rssi = primaryDev.latest_telemetry?.wifi_rssi_dbm;
+        transportText = rssi !== null && rssi !== undefined ? `Wi-Fi (${rssi} dBm)` : "Wi-Fi";
+      } else {
+        transportText = primaryDev.name;
+      }
+      if (connectedDevs.length > 1) {
+        transportText += ` +${connectedDevs.length - 1}`;
+      }
+    }
 
-    items.forEach(([label, value]) => {
-      const card = el("div", "metric-card");
-      card.append(el("span", "metric-label", label), el("span", "metric-value", value));
-      this.metricsMount.appendChild(card);
-    });
+    const primaryPill = el("span", "footer-status-primary mono-val");
+    primaryPill.append(dot, el("span", undefined, transportText));
+    this.statusFooterSummaryEl.appendChild(primaryPill);
+
+    const sep = (): HTMLSpanElement => el("span", "footer-sep", "·");
+
+    const screenW = primaryDev?.screen_w ?? this.state.draftScene.screen_w;
+    const screenH = primaryDev?.screen_h ?? this.state.draftScene.screen_h;
+    this.statusFooterSummaryEl.append(
+      sep(),
+      el("span", "footer-meta-item mono-val", `${screenW}×${screenH}`)
+    );
+
+    const revNum = h?.scene_revision ?? this.state.savedScene.revision;
+    this.statusFooterSummaryEl.append(
+      sep(),
+      el(
+        "span",
+        `footer-meta-item mono-val${dirty ? " warn-text" : ""}`,
+        dirty ? `rev ${revNum} (unsaved)` : `rev ${revNum}`
+      )
+    );
+
+    if (this.state.activeTarget) {
+      this.statusFooterSummaryEl.append(
+        sep(),
+        el("span", "footer-meta-item", `Target: ${this.state.activeTarget}`)
+      );
+    }
+
+    this.syncDevicesDrawer();
   }
 
   private syncToastControls(): void {

@@ -363,6 +363,7 @@ export interface MetaWidgetTemplate {
   nodes: CompositeNode[];
   default_actions?: Record<string, ButtonAction>;
   source: MetaWidgetSource;
+  has_builtin_default?: boolean;
   revision?: number;
   lua_code?: string | null;
 }
@@ -377,7 +378,15 @@ export interface MetaWidgetUpsertResponse {
 
 export interface MetaWidgetDeleteResponse {
   readonly deleted: boolean;
+  readonly reset_to_default: boolean;
   readonly id: string;
+  readonly template?: MetaWidgetTemplate | null;
+}
+
+export interface EvalLuaResponse {
+  readonly ok: boolean;
+  readonly template?: MetaWidgetTemplate;
+  readonly error?: string;
 }
 
 export interface SyncMetaWidgetInstancesRequest {
@@ -404,6 +413,15 @@ export interface LiveStateMedia {
   readonly art_hash16_hex: string | null;
 }
 
+export interface LiveStateRex {
+  readonly blocked_count: number;
+  readonly working_count: number;
+  readonly done_count: number;
+  readonly error_count: number;
+  readonly waiting_label: string;
+  readonly summary: string;
+}
+
 export interface LiveStateSnapshot {
   readonly clock_time: string;
   readonly clock_date: string;
@@ -414,6 +432,7 @@ export interface LiveStateSnapshot {
   readonly muted: boolean | null;
   readonly active_target: string | null;
   readonly media: LiveStateMedia;
+  readonly rex?: LiveStateRex | null;
   readonly bindings?: Readonly<Record<string, string | number | boolean | null>>;
   readonly lua?: Readonly<Record<string, string | number | boolean | null>>;
 }
@@ -455,6 +474,7 @@ export interface TabDef {
   id: string;
   title: string;
   scope: TabScope;
+  target_id?: string;
   cols: number;
   rows: number;
   widgets: WidgetDef[];
@@ -762,6 +782,9 @@ export type ButtonAction =
   | {
       action: "switch_tab";
       tab_id: string;
+    }
+  | {
+      action: "focus_rex_waiting";
     };
 
 export interface SceneDocument {

@@ -423,6 +423,7 @@ fn build_9x5_regression_scene() -> SceneDocument {
             id: "main".to_owned(),
             title: "Main".to_owned(),
             scope: TabScope::Global,
+            target_id: None,
             cols: 9,
             rows: 5,
             widgets: vec![
@@ -1220,6 +1221,7 @@ async fn sync_instances_updates_placed_widgets_remaps_ids_reconciles_actions_and
         ],
         default_actions: actions_v1,
         source: MetaWidgetSource::User,
+        has_builtin_default: false,
         revision: 0,
         lua_code: None,
     };
@@ -1290,6 +1292,7 @@ async fn sync_instances_updates_placed_widgets_remaps_ids_reconciles_actions_and
             id: "main".to_owned(),
             title: "Main".to_owned(),
             scope: TabScope::Global,
+            target_id: None,
             cols: 6,
             rows: 4,
             widgets: vec![inst_1, inst_2],
@@ -1347,6 +1350,7 @@ async fn sync_instances_updates_placed_widgets_remaps_ids_reconciles_actions_and
         ],
         default_actions: actions_v2,
         source: MetaWidgetSource::User,
+        has_builtin_default: false,
         revision: 0,
         lua_code: None,
     };
@@ -1498,6 +1502,7 @@ async fn sync_instances_prevents_id_stealing_overlap_and_cleans_unmapped_actions
         ],
         default_actions: BTreeMap::new(),
         source: MetaWidgetSource::User,
+        has_builtin_default: false,
         revision: 0,
         lua_code: None,
     };
@@ -1621,6 +1626,7 @@ async fn sync_instances_prevents_id_stealing_overlap_and_cleans_unmapped_actions
             id: "main".to_owned(),
             title: "Main".to_owned(),
             scope: TabScope::Global,
+            target_id: None,
             cols: 6,
             rows: 4,
             widgets: vec![inst_a, inst_b],
@@ -1668,6 +1674,7 @@ async fn sync_instances_prevents_id_stealing_overlap_and_cleans_unmapped_actions
         ],
         default_actions: actions_v2,
         source: MetaWidgetSource::User,
+        has_builtin_default: false,
         revision: 0,
         lua_code: None,
     };

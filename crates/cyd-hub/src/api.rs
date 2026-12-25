@@ -39,16 +39,18 @@ use crate::assets::{
     AssetMetadata, DEFAULT_ASSET_MAX_DIM, HubAssetError, IngestAssetOptions, parse_asset_format,
     parse_asset_target,
 };
-use crate::meta_widgets::{MetaWidgetError, MetaWidgetTemplate};
+use crate::meta_widgets::{
+    MetaWidgetError, MetaWidgetTemplate, from_lua_template, is_builtin_meta_widget_id,
+};
 use crate::router::TargetInfo;
 use crate::scene::SceneDocument;
 use crate::serial::{
     DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
 };
 use crate::session::{
-    DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot, MAX_TOAST_DURATION_MS,
-    MIN_TOAST_DURATION_MS, SceneUpdateError, SessionControlError, SyncInstancesError,
-    SyncInstancesRequest,
+    DeleteMetaWidgetOutcome, DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot,
+    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, SceneUpdateError, SessionControlError,
+    SyncInstancesError, SyncInstancesRequest,
 };
 
 /// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
@@ -138,6 +140,10 @@ pub fn build_router_with_options(
         .route("/api/v1/scene", get(handle_get_scene).put(handle_put_scene))
         .route("/api/v1/live-state", get(handle_get_live_state))
         .route("/api/v1/meta-widgets", get(handle_list_meta_widgets))
+        .route(
+            "/api/v1/meta-widgets/eval-lua",
+            post(handle_eval_meta_widget_lua),
+        )
         .route(
             "/api/v1/meta-widgets/{id}",
             put(handle_put_meta_widget).delete(handle_delete_meta_widget),
@@ -724,6 +730,7 @@ async fn handle_set_active_target(
     match state.targets().set_active_target(&body.target_id) {
         Ok(active_target) => {
             state.notify_active_target_changed();
+            let _ = state.sync_target_bound_tab(&active_target);
             (
                 StatusCode::OK,
                 Json(SetActiveTargetResponse { active_target }),
@@ -1390,7 +1397,26 @@ pub struct MetaWidgetUpsertResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MetaWidgetDeleteResponse {
     pub deleted: bool,
+    pub reset_to_default: bool,
     pub id: String,
+    pub template: Option<MetaWidgetTemplate>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EvalMetaWidgetLuaRequest {
+    pub lua_code: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EvalMetaWidgetLuaOkResponse {
+    pub ok: bool,
+    pub template: MetaWidgetTemplate,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EvalMetaWidgetLuaErrResponse {
+    pub ok: bool,
+    pub error: String,
 }
 
 async fn handle_list_meta_widgets(
@@ -1403,11 +1429,6 @@ async fn handle_list_meta_widgets(
 
 fn meta_widget_error_response(err: MetaWidgetError) -> Response {
     match err {
-        MetaWidgetError::CannotModifyBuiltin(tpl_id) => json_error(
-            StatusCode::BAD_REQUEST,
-            "builtin_immutable",
-            format!("cannot modify or delete built-in meta-widget template `{tpl_id}`"),
-        ),
         MetaWidgetError::Validation(msg) => {
             json_error(StatusCode::BAD_REQUEST, "invalid_meta_widget", msg)
         }
@@ -1452,17 +1473,103 @@ async fn handle_delete_meta_widget(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.delete_user_meta_widget(&id).await {
-        Ok(true) => (
+        Ok(DeleteMetaWidgetOutcome::Deleted) => (
             StatusCode::OK,
-            Json(MetaWidgetDeleteResponse { deleted: true, id }),
+            Json(MetaWidgetDeleteResponse {
+                deleted: true,
+                reset_to_default: false,
+                id,
+                template: None,
+            }),
         )
             .into_response(),
-        Ok(false) => json_error(
+        Ok(DeleteMetaWidgetOutcome::ResetToDefault(factory_default)) => (
+            StatusCode::OK,
+            Json(MetaWidgetDeleteResponse {
+                deleted: false,
+                reset_to_default: true,
+                id,
+                template: Some(factory_default),
+            }),
+        )
+            .into_response(),
+        Ok(DeleteMetaWidgetOutcome::NotFound) => json_error(
             StatusCode::NOT_FOUND,
             "meta_widget_not_found",
             format!("user meta-widget template `{id}` not found"),
         ),
         Err(err) => meta_widget_error_response(err),
+    }
+}
+
+async fn handle_eval_meta_widget_lua(
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<EvalMetaWidgetLuaRequest>,
+) -> Response {
+    let Ok(permit) = state.acquire_transcode_permit().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(EvalMetaWidgetLuaErrResponse {
+                ok: false,
+                error: "Lua evaluator temporarily unavailable".to_owned(),
+            }),
+        )
+            .into_response();
+    };
+
+    let source_for_eval = req.lua_code.clone();
+    let eval_join = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cyd_lua::eval_meta_widget_lua(&source_for_eval)
+    })
+    .await;
+
+    let def = match eval_join {
+        Ok(Ok(def)) => def,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(EvalMetaWidgetLuaErrResponse {
+                    ok: false,
+                    error: msg,
+                }),
+            )
+                .into_response();
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "ephemeral Lua evaluator task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(EvalMetaWidgetLuaErrResponse {
+                    ok: false,
+                    error: "Lua evaluator task failed".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    match from_lua_template(&def) {
+        Ok(mut tpl) => {
+            tpl.has_builtin_default = is_builtin_meta_widget_id(&tpl.id);
+            tpl.lua_code = Some(req.lua_code);
+            (
+                StatusCode::OK,
+                Json(EvalMetaWidgetLuaOkResponse {
+                    ok: true,
+                    template: tpl,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(EvalMetaWidgetLuaErrResponse {
+                ok: false,
+                error: err.to_string(),
+            }),
+        )
+            .into_response(),
     }
 }
 

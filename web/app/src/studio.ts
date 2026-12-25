@@ -1,5 +1,6 @@
 import {
-  buildIconAndStateSection,
+  buildActiveStateEditor,
+  buildDefaultIconField,
   normalizeIconSpec,
   validateIconSpecClient,
   type IconService,
@@ -27,7 +28,9 @@ import {
   buildBindingPicker,
   buildColorFieldWithSwatches,
   buildCustomAssetSection,
+  buildInlineColorSwatches,
   buildSharedActionEditor,
+  createCollapsibleSection,
   createContrastBadge,
   createUiIcon,
   isEditableElement,
@@ -64,10 +67,12 @@ import {
   type ButtonAction,
   type CompositeNode,
   type CompositeNodeKind,
+  type EvalLuaResponse,
   type IconPos,
   type IconSpec,
   type ImageFit,
   type LiveStateSnapshot,
+  type MetaWidgetDeleteResponse,
   type MetaWidgetTemplate,
   type SceneDocument,
   type SyncMetaWidgetInstancesRequest,
@@ -219,6 +224,10 @@ export function normalizeCompositeNode(node: CompositeNode, isRoot: boolean): Co
   return out;
 }
 
+export function hasBuiltinDefaultTemplate(tpl: MetaWidgetTemplate): boolean {
+  return tpl.has_builtin_default === true || isBuiltinMetaWidgetId(tpl.id);
+}
+
 export function prepareTemplateForPut(tpl: MetaWidgetTemplate): MetaWidgetTemplate {
   const normalizedNodes = tpl.nodes.map((n, idx) => normalizeCompositeNode(n, idx === 0));
   const validNodeIds = new Set<string>();
@@ -233,6 +242,7 @@ export function prepareTemplateForPut(tpl: MetaWidgetTemplate): MetaWidgetTempla
       }
     }
   }
+  const hasBuiltin = hasBuiltinDefaultTemplate(tpl);
   const out: MetaWidgetTemplate = {
     id: tpl.id.trim(),
     name: tpl.name.trim(),
@@ -244,6 +254,7 @@ export function prepareTemplateForPut(tpl: MetaWidgetTemplate): MetaWidgetTempla
     nodes: normalizedNodes,
     ...(Object.keys(cleanActions).length > 0 ? { default_actions: cleanActions } : {}),
     source: "user",
+    ...(hasBuiltin ? { has_builtin_default: true } : {}),
     ...(typeof tpl.revision === "number" ? { revision: tpl.revision } : {}),
   };
   out.lua_code = generateLuaCode(out);
@@ -580,6 +591,7 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    has_builtin_default: true,
     revision: 1,
     nodes: [
       { kind: "col", gap_px: 8, pad_px: 10 },
@@ -680,6 +692,7 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    has_builtin_default: true,
     revision: 1,
     nodes: [
       { kind: "row", gap_px: 12, pad_px: 10 },
@@ -777,6 +790,7 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    has_builtin_default: true,
     revision: 1,
     nodes: [
       { kind: "col", gap_px: 6, pad_px: 8, align_cross: "stretch" },
@@ -881,10 +895,10 @@ export function cloneTemplateAsCustom(
   existingIds: ReadonlySet<string>
 ): MetaWidgetTemplate {
   const base = sourceTpl.id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "custom";
-  let nextId = `${base}_custom`;
+  let nextId = `${base}_copy`;
   if (existingIds.has(nextId) || isBuiltinMetaWidgetId(nextId)) {
     for (let n = 2; n < 1000; n++) {
-      const cand = `${base}_custom_${n}`.slice(0, MAX_WIDGET_ID_LEN);
+      const cand = `${base}_copy_${n}`.slice(0, MAX_WIDGET_ID_LEN);
       if (!existingIds.has(cand) && !isBuiltinMetaWidgetId(cand)) {
         nextId = cand;
         break;
@@ -893,8 +907,9 @@ export function cloneTemplateAsCustom(
   }
   const cloned = cloneMetaWidgetTemplate(sourceTpl);
   cloned.id = nextId;
-  cloned.name = truncateUtf8Bytes(`${sanitizeLuaComment(sourceTpl.name)} (Custom)`, MAX_LABEL_LEN);
+  cloned.name = truncateUtf8Bytes(`${sanitizeLuaComment(sourceTpl.name)} (Copy)`, MAX_LABEL_LEN);
   cloned.source = "user";
+  delete cloned.has_builtin_default;
   delete cloned.revision;
   cloned.lua_code = generateLuaCode(cloned);
   return cloned;
@@ -906,12 +921,12 @@ export function templateFromCompositeWidget(
   existingIds: ReadonlySet<string>
 ): MetaWidgetTemplate {
   const baseRaw = (widget.template_id || widget.id || "composite_edit").replace(/[^A-Za-z0-9_-]/g, "_");
-  const isBuiltin = isBuiltinMetaWidgetId(baseRaw);
-  let targetId = isBuiltin ? `${baseRaw}_custom` : baseRaw;
-  if (isBuiltin && (existingIds.has(targetId) || isBuiltinMetaWidgetId(targetId))) {
+  const isStarter = isBuiltinMetaWidgetId(baseRaw);
+  let targetId = baseRaw;
+  if (!widget.template_id && existingIds.has(targetId) && !isStarter) {
     for (let n = 2; n < 1000; n++) {
-      const cand = `${baseRaw}_custom_${n}`.slice(0, MAX_WIDGET_ID_LEN);
-      if (!existingIds.has(cand) && !isBuiltinMetaWidgetId(cand)) {
+      const cand = `${baseRaw}_${n}`.slice(0, MAX_WIDGET_ID_LEN);
+      if (!existingIds.has(cand)) {
         targetId = cand;
         break;
       }
@@ -935,7 +950,7 @@ export function templateFromCompositeWidget(
   const tpl: MetaWidgetTemplate = {
     id: truncateUtf8Bytes(targetId, MAX_WIDGET_ID_LEN),
     name: truncateUtf8Bytes(sanitizeLuaComment(widget.label || targetId) || targetId, MAX_LABEL_LEN),
-    description: `Edited from deck widget "${widget.id}"`,
+    description: `Edited from deck tile "${widget.id}"`,
     default_col_span: Math.max(1, Math.min(MAX_COLS_PER_TAB, widget.col_span)),
     default_row_span: Math.max(1, Math.min(MAX_ROWS_PER_TAB, widget.row_span)),
     bg_rgb: widget.bg_rgb ?? 0x000f_172a,
@@ -943,6 +958,7 @@ export function templateFromCompositeWidget(
     nodes,
     default_actions: defaultActions,
     source: "user",
+    ...(isStarter ? { has_builtin_default: true } : {}),
   };
   tpl.lua_code = generateLuaCode(tpl);
   return tpl;
@@ -1335,14 +1351,14 @@ interface PaletteSpec {
 }
 
 const PRIMITIVE_PALETTE: readonly PaletteSpec[] = [
-  { kind: "row", label: "Row", badge: "ROW", category: "Container" },
-  { kind: "col", label: "Column", badge: "COL", category: "Container" },
+  { kind: "row", label: "Horizontal Row", badge: "ROW", category: "Container" },
+  { kind: "col", label: "Vertical Col", badge: "COL", category: "Container" },
   { kind: "button", label: "Button", badge: "BTN", category: "Interactive" },
   { kind: "slider", label: "Slider", badge: "SLD", category: "Interactive" },
-  { kind: "label", label: "Label", badge: "LBL", category: "Display" },
-  { kind: "image", label: "Image", badge: "IMG", category: "Display" },
+  { kind: "label", label: "Text Label", badge: "LBL", category: "Display" },
+  { kind: "image", label: "Image / Icon", badge: "IMG", category: "Display" },
   { kind: "bar", label: "Progress Bar", badge: "BAR", category: "Display" },
-  { kind: "spacer", label: "Spacer", badge: "SPC", category: "Layout" },
+  { kind: "spacer", label: "Flex Spacer", badge: "SPC", category: "Layout" },
 ];
 
 const SPAN_PRESETS: ReadonlyArray<readonly [number, number, string]> = [
@@ -1376,7 +1392,8 @@ export interface EditingDeckWidgetRef {
 
 export interface MetaWidgetStudioCallbacks {
   readonly onSaveMetaWidget: (id: string, template: MetaWidgetTemplate) => Promise<MetaWidgetTemplate>;
-  readonly onDeleteMetaWidget: (id: string) => Promise<void>;
+  readonly onDeleteMetaWidget: (id: string) => Promise<MetaWidgetDeleteResponse | null>;
+  readonly onEvalLua: (luaCode: string) => Promise<EvalLuaResponse>;
   readonly onAddToActiveDeckTab: (template: MetaWidgetTemplate) => void;
   readonly onSyncInstances: (id: string, req: SyncMetaWidgetInstancesRequest) => Promise<void>;
   readonly onUploadAsset: (req: UploadAssetRequest) => Promise<AssetMetadata>;
@@ -1424,15 +1441,29 @@ export class MetaWidgetStudioView {
   private copiedSubtree: CopiedSubtree | null = null;
   private readonly history: UndoStack<StudioSnapshot>;
 
-  // Split pane sizes (px)
+  // Split pane sizes (px) & Progressive-Disclosure Visibility
   private leftPaneW = 248;
   private rightPaneW = 368;
   private treePaneH = 205;
-  private luaPaneH = 180;
+  private luaPaneH = 250;
+  private leftVisible = true;
+  private inspectorVisible = true;
+  private luaDrawerOpen = false;
+  private readonly inspectorSectionStates = new Map<string, boolean>();
+
+  // Interactive Lua 5.4 editor state
+  private luaDebounceTimer: number | null = null;
+  private luaEvalSeq = 0;
+  private luaHasInvalidSyntax = false;
+  private luaEvalBusy = false;
 
   // Persistent DOM mounts
   private readonly layoutEl: HTMLDivElement;
   private readonly leftPane: HTMLElement;
+  private readonly rightPane: HTMLElement;
+  private readonly leftVSplitHandle: HTMLElement;
+  private readonly rightVSplitHandle: HTMLElement;
+  private readonly rightHSplitHandle: HTMLElement;
   private readonly paletteMount: HTMLDivElement;
   private readonly libraryMount: HTMLDivElement;
   private readonly topbarMount: HTMLDivElement;
@@ -1447,7 +1478,11 @@ export class MetaWidgetStudioView {
   private readonly treeMount: HTMLDivElement;
   private readonly inspectorMount: HTMLElement;
   private readonly luaCardEl: HTMLElement;
-  private readonly luaCodeEl: HTMLElement;
+  private readonly luaTextareaEl: HTMLTextAreaElement;
+  private readonly luaLineCountEl: HTMLSpanElement;
+  private readonly luaErrorBannerEl: HTMLDivElement;
+  private readonly luaApplyBtn: HTMLButtonElement;
+  private readonly luaResetBtn: HTMLButtonElement;
   private readonly luaCopyBtn: HTMLButtonElement;
 
   private nodeCountBadge: HTMLSpanElement | null = null;
@@ -1608,44 +1643,110 @@ export class MetaWidgetStudioView {
     centerSplitBody.append(stagePanel, centerHSplit, this.treePanelEl);
     centerPane.append(this.topbarMount, this.syncBannerMount, this.errorMount, centerSplitBody);
 
-    // --- Right Pane ---
+    // --- Right Pane (Inspector + Collapsible Interactive Lua 5.4 Script Editor) ---
     const rightPane = el("aside", "studio-right-pane");
-    rightPane.setAttribute("aria-label", "Primitive Inspector and Lua 5.4 Code Generator");
+    this.rightPane = rightPane;
+    rightPane.setAttribute("aria-label", "Element Inspector and Lua 5.4 Script Editor");
 
     this.inspectorMount = el("section", "studio-card studio-inspector-card studio-scroll-pane");
 
     this.luaCardEl = el("section", "studio-card studio-lua-card");
     this.luaCardEl.style.height = `${this.luaPaneH}px`;
-    const luaHead = el("div", "studio-card-head");
-    luaHead.appendChild(el("span", "inspector-section-title", "Lua 5.4 Output"));
+
+    const luaHead = el("div", "studio-card-head studio-lua-head");
+    const luaTitleGroup = el("div", "studio-lua-title-group");
+    luaTitleGroup.appendChild(el("span", "inspector-section-title", "Lua 5.4 Script"));
+    this.luaLineCountEl = el("span", "tag mono-val", "0 lines");
+    luaTitleGroup.appendChild(this.luaLineCountEl);
+
+    const luaBtns = el("div", "studio-lua-actions");
     this.luaCopyBtn = el("button", "btn btn-xs btn-ghost");
     this.luaCopyBtn.type = "button";
-    this.luaCopyBtn.append(createUiIcon("copy", 12), el("span", undefined, "Copy"));
+    this.luaCopyBtn.title = "Copy Lua 5.4 script to clipboard";
+    this.luaCopyBtn.append(createUiIcon("copy", 12), el("span", undefined, "Copy Lua"));
     this.luaCopyBtn.addEventListener("click", () => {
-      void copyToClipboard(generateLuaCode(this.draft)).then((ok) => {
-        this.callbacks.onNotify(ok ? "ok" : "error", ok ? "Lua 5.4 code copied to clipboard." : "Copy to clipboard failed.");
+      void copyToClipboard(this.luaTextareaEl.value).then((ok) => {
+        this.callbacks.onNotify(
+          ok ? "ok" : "error",
+          ok ? "Copied Lua to clipboard" : "Copy to clipboard failed."
+        );
       });
     });
-    luaHead.appendChild(this.luaCopyBtn);
 
-    const luaPre = el("pre", "studio-lua-pre studio-scroll-pane");
-    this.luaCodeEl = el("code", "studio-lua-code");
-    luaPre.appendChild(this.luaCodeEl);
-    this.luaCardEl.append(luaHead, luaPre);
+    this.luaResetBtn = el("button", "btn btn-xs btn-ghost");
+    this.luaResetBtn.type = "button";
+    this.luaResetBtn.title = "Regenerate Lua script from the current visual canvas";
+    this.luaResetBtn.append(createUiIcon("rotate-ccw", 12), el("span", undefined, "Reset from Visual"));
+    this.luaResetBtn.addEventListener("click", () => {
+      this.cancelPendingLuaEval();
+      this.luaHasInvalidSyntax = false;
+      this.setLuaErrorBanner(null);
+      this.renderLuaPreview(true);
+      this.callbacks.onNotify("info", "Lua editor reset from visual layout.");
+    });
+
+    this.luaApplyBtn = el("button", "btn btn-xs btn-primary");
+    this.luaApplyBtn.type = "button";
+    this.luaApplyBtn.title = "Evaluate and apply Lua script to visual preview immediately";
+    this.luaApplyBtn.append(createUiIcon("check", 12), el("span", undefined, "Apply Lua"));
+    this.luaApplyBtn.addEventListener("click", () => {
+      this.cancelPendingLuaEval();
+      void this.evaluateLuaFromEditor(true);
+    });
+
+    luaBtns.append(this.luaCopyBtn, this.luaResetBtn, this.luaApplyBtn);
+    luaHead.append(luaTitleGroup, luaBtns);
+
+    this.luaErrorBannerEl = el("div", "studio-lua-error-banner view-hidden");
+    this.luaErrorBannerEl.setAttribute("role", "alert");
+
+    this.luaTextareaEl = document.createElement("textarea");
+    this.luaTextareaEl.className = "studio-lua-editor studio-scroll-pane";
+    this.luaTextareaEl.spellcheck = false;
+    this.luaTextareaEl.autocomplete = "off";
+    this.luaTextareaEl.setAttribute("aria-label", "Lua 5.4 meta-widget script editor");
+    this.luaTextareaEl.addEventListener("keydown", (evt) => {
+      if (evt.key === "Tab") {
+        evt.preventDefault();
+        const ta = this.luaTextareaEl;
+        const start = ta.selectionStart;
+        const end = ta.selectionEnd;
+        const val = ta.value;
+        if (evt.shiftKey) {
+          // Outdent 2 spaces if present right before caret
+          const lineStart = val.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+          if (val.slice(lineStart, lineStart + 2) === "  ") {
+            ta.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
+            ta.selectionStart = Math.max(lineStart, start - 2);
+            ta.selectionEnd = Math.max(lineStart, end - 2);
+            this.handleLuaEditorInput();
+          }
+        } else {
+          ta.value = `${val.slice(0, start)}  ${val.slice(end)}`;
+          ta.selectionStart = start + 2;
+          ta.selectionEnd = start + 2;
+          this.handleLuaEditorInput();
+        }
+      }
+    });
+    this.luaTextareaEl.addEventListener("input", () => this.handleLuaEditorInput());
+
+    this.luaCardEl.append(luaHead, this.luaErrorBannerEl, this.luaTextareaEl);
 
     const rightHSplit = createSplitHandle({
       orientation: "horizontal",
       direction: -1,
-      minPx: 110,
-      maxPx: () => Math.max(110, rightPane.clientHeight - 168),
-      defaultPx: 180,
+      minPx: 140,
+      maxPx: () => Math.max(140, rightPane.clientHeight - 168),
+      defaultPx: 250,
       getSize: () => this.luaPaneH,
       setSize: (px) => {
         this.luaPaneH = px;
         this.luaCardEl.style.height = `${px}px`;
       },
-      ariaLabel: "Resize Studio Inspector and Lua Preview",
+      ariaLabel: "Resize Studio Inspector and Lua Code Drawer",
     });
+    this.rightHSplitHandle = rightHSplit;
 
     rightPane.append(this.inspectorMount, rightHSplit, this.luaCardEl);
 
@@ -1653,7 +1754,7 @@ export class MetaWidgetStudioView {
       orientation: "vertical",
       direction: 1,
       minPx: 190,
-      maxPx: () => Math.max(190, this.layoutEl.clientWidth - this.rightPaneW - 360 - 16),
+      maxPx: () => Math.max(190, this.layoutEl.clientWidth - (this.hasRightPaneVisible() ? this.rightPaneW : 0) - 360 - 16),
       defaultPx: 248,
       getSize: () => this.leftPaneW,
       setSize: (px) => {
@@ -1662,12 +1763,13 @@ export class MetaWidgetStudioView {
       },
       ariaLabel: "Resize Studio Left Sidebar",
     });
+    this.leftVSplitHandle = leftVSplit;
 
     const rightVSplit = createSplitHandle({
       orientation: "vertical",
       direction: -1,
       minPx: 300,
-      maxPx: () => Math.max(300, this.layoutEl.clientWidth - this.leftPaneW - 360 - 16),
+      maxPx: () => Math.max(300, this.layoutEl.clientWidth - (this.leftVisible ? this.leftPaneW : 0) - 360 - 16),
       defaultPx: 368,
       getSize: () => this.rightPaneW,
       setSize: (px) => {
@@ -1676,18 +1778,21 @@ export class MetaWidgetStudioView {
       },
       ariaLabel: "Resize Studio Right Inspector",
     });
+    this.rightVSplitHandle = rightVSplit;
 
     layout.append(this.leftPane, leftVSplit, centerPane, rightVSplit, rightPane);
     root.appendChild(layout);
     container.replaceChildren(root);
 
+    this.applyPanelVisibility();
+
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => {
         const w = this.layoutEl.clientWidth;
         if (w > 0) {
-          const maxLeft = Math.max(190, w - this.rightPaneW - 360 - 16);
+          const maxLeft = Math.max(190, w - (this.hasRightPaneVisible() ? this.rightPaneW : 0) - 360 - 16);
           if (this.leftPaneW > maxLeft) this.leftPaneW = maxLeft;
-          const maxRight = Math.max(300, w - this.leftPaneW - 360 - 16);
+          const maxRight = Math.max(300, w - (this.leftVisible ? this.leftPaneW : 0) - 360 - 16);
           if (this.rightPaneW > maxRight) this.rightPaneW = maxRight;
           applyHorizontalColumns();
         }
@@ -1700,8 +1805,8 @@ export class MetaWidgetStudioView {
           }
         }
         const rightH = rightPane.clientHeight;
-        if (rightH > 0) {
-          const maxLua = Math.max(110, rightH - 168);
+        if (rightH > 0 && this.inspectorVisible && this.luaDrawerOpen) {
+          const maxLua = Math.max(140, rightH - 168);
           if (this.luaPaneH > maxLua) {
             this.luaPaneH = maxLua;
             this.luaCardEl.style.height = `${this.luaPaneH}px`;
@@ -1821,6 +1926,142 @@ export class MetaWidgetStudioView {
     );
   }
 
+  private hasRightPaneVisible(): boolean {
+    return this.inspectorVisible || this.luaDrawerOpen;
+  }
+
+  private applyPanelVisibility(): void {
+    const rightVisible = this.hasRightPaneVisible();
+    this.layoutEl.classList.toggle("hide-left", !this.leftVisible);
+    this.layoutEl.classList.toggle("hide-right", !rightVisible);
+
+    this.leftPane.classList.toggle("view-hidden", !this.leftVisible);
+    this.leftVSplitHandle.classList.toggle("view-hidden", !this.leftVisible);
+
+    this.rightPane.classList.toggle("view-hidden", !rightVisible);
+    this.rightVSplitHandle.classList.toggle("view-hidden", !rightVisible);
+
+    this.inspectorMount.classList.toggle("view-hidden", !this.inspectorVisible);
+    this.luaCardEl.classList.toggle("view-hidden", !this.luaDrawerOpen);
+    this.rightHSplitHandle.classList.toggle(
+      "view-hidden",
+      !(this.inspectorVisible && this.luaDrawerOpen)
+    );
+
+    if (this.luaDrawerOpen && !this.inspectorVisible) {
+      this.luaCardEl.style.height = "100%";
+      this.luaCardEl.style.flex = "1 1 auto";
+    } else if (this.luaDrawerOpen) {
+      this.luaCardEl.style.height = `${this.luaPaneH}px`;
+      this.luaCardEl.style.flex = "0 0 auto";
+    }
+  }
+
+  private cancelPendingLuaEval(): void {
+    if (this.luaDebounceTimer !== null) {
+      window.clearTimeout(this.luaDebounceTimer);
+      this.luaDebounceTimer = null;
+    }
+    this.luaEvalSeq++;
+  }
+
+  private updateLuaLineCount(): void {
+    const text = this.luaTextareaEl.value;
+    const count = text.length === 0 ? 0 : text.split("\n").length;
+    this.luaLineCountEl.textContent = `${count} ${count === 1 ? "line" : "lines"}`;
+  }
+
+  private setLuaErrorBanner(errorMsg: string | null): void {
+    if (errorMsg && errorMsg.trim().length > 0) {
+      this.luaErrorBannerEl.textContent = `Lua error: ${errorMsg}`;
+      this.luaErrorBannerEl.classList.remove("view-hidden");
+    } else {
+      this.luaErrorBannerEl.textContent = "";
+      this.luaErrorBannerEl.classList.add("view-hidden");
+    }
+  }
+
+  private handleLuaEditorInput(): void {
+    this.updateLuaLineCount();
+    if (this.luaDebounceTimer !== null) {
+      window.clearTimeout(this.luaDebounceTimer);
+    }
+    this.luaDebounceTimer = window.setTimeout(() => {
+      this.luaDebounceTimer = null;
+      void this.evaluateLuaFromEditor(false);
+    }, 450);
+  }
+
+  private async evaluateLuaFromEditor(explicitClick: boolean): Promise<void> {
+    if (!this.props.connected) {
+      if (explicitClick) {
+        this.setLuaErrorBanner("Connect to cyd-hub to evaluate Lua 5.4 scripts.");
+      }
+      return;
+    }
+    const code = this.luaTextareaEl.value;
+    const mySeq = ++this.luaEvalSeq;
+    this.luaEvalBusy = true;
+    this.luaApplyBtn.disabled = true;
+
+    try {
+      const res = await this.callbacks.onEvalLua(code);
+      if (mySeq !== this.luaEvalSeq) {
+        return;
+      }
+      if (res.ok && res.template) {
+        const prevHasBuiltin = hasBuiltinDefaultTemplate(this.draft);
+        const evaluated = cloneMetaWidgetTemplate(res.template);
+        if (evaluated.nodes.length === 0) {
+          evaluated.nodes = [{ kind: "col", gap_px: 8, pad_px: 10 }];
+        }
+        if (prevHasBuiltin && isBuiltinMetaWidgetId(evaluated.id)) {
+          evaluated.has_builtin_default = true;
+        }
+        this.luaHasInvalidSyntax = false;
+        this.setLuaErrorBanner(null);
+
+        this.draftGen++;
+        this.draft = evaluated;
+        this.hydrateNodeActionsFromTemplate(this.draft);
+        this.projectNodeActionsToDraft();
+        this.selectedNodeIdx = Math.max(
+          0,
+          Math.min(this.draft.nodes.length - 1, this.selectedNodeIdx)
+        );
+        this.recordHistory(false);
+        this.callbacks.onDirtyStateChanged?.(this.isDirty());
+
+        // Live-update visual panels without clobbering the user's Lua textarea cursor!
+        this.renderLibrary();
+        this.renderTopbar();
+        this.renderSyncBanner();
+        this.renderErrorBanner();
+        this.renderBreadcrumb();
+        this.renderStage();
+        this.renderTree();
+        this.renderInspector();
+        if (explicitClick) {
+          this.callbacks.onNotify("ok", "Applied Lua script to live preview.");
+        }
+      } else {
+        this.luaHasInvalidSyntax = true;
+        this.setLuaErrorBanner(res.error || "Invalid Lua 5.4 meta-widget script.");
+      }
+    } catch (err) {
+      if (mySeq !== this.luaEvalSeq) {
+        return;
+      }
+      this.luaHasInvalidSyntax = true;
+      this.setLuaErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mySeq === this.luaEvalSeq) {
+        this.luaEvalBusy = false;
+        this.luaApplyBtn.disabled = false;
+      }
+    }
+  }
+
   private handleKeyDown(evt: KeyboardEvent): void {
     if (!this.props.isActivePage) return;
     if (document.querySelector(".icon-modal-backdrop")) return;
@@ -1829,8 +2070,9 @@ export class MetaWidgetStudioView {
 
     if (mod && evt.key.toLowerCase() === "s") {
       evt.preventDefault();
-      if (!isBuiltinMetaWidgetId(this.draft.id.trim()) && this.props.connected && !this.props.saveBusy) {
-        void this.handleSaveDraft();
+      if (this.props.connected && !this.props.saveBusy) {
+        const placed = this.findPlacedInstancesForTemplate(this.draft.id.trim());
+        void this.handleSaveDraft(placed.length > 0);
       }
       return;
     }
@@ -1960,6 +2202,9 @@ export class MetaWidgetStudioView {
   }
 
   loadTemplateIntoDraft(tpl: MetaWidgetTemplate, markAsSavedBaseline: boolean): void {
+    this.cancelPendingLuaEval();
+    this.luaHasInvalidSyntax = false;
+    this.setLuaErrorBanner(null);
     this.draftGen++;
     this.draft = cloneMetaWidgetTemplate(tpl);
     if (this.draft.nodes.length === 0) {
@@ -1974,6 +2219,7 @@ export class MetaWidgetStudioView {
     this.history.reset(this.captureSnapshot());
     this.callbacks.onDirtyStateChanged?.(this.isDirty());
     this.renderAll();
+    this.renderLuaPreview(true);
   }
 
   private renderAll(): void {
@@ -2018,7 +2264,7 @@ export class MetaWidgetStudioView {
     this.syncUndoRedoButtons();
     if (this.nodeCountBadge) {
       const count = this.draft.nodes.length;
-      this.nodeCountBadge.textContent = `${count} / ${MAX_NODES_PER_COMPOSITE} nodes`;
+      this.nodeCountBadge.textContent = `${count} / ${MAX_NODES_PER_COMPOSITE} items`;
       this.nodeCountBadge.className =
         count > MAX_NODES_PER_COMPOSITE
           ? "tag danger"
@@ -2027,10 +2273,15 @@ export class MetaWidgetStudioView {
             : "tag usb";
     }
     if (this.saveBtnEl) {
-      const isBuiltin = isBuiltinMetaWidgetId(this.draft.id.trim());
-      this.saveBtnEl.disabled = this.props.saveBusy || !this.props.connected || isBuiltin;
-      this.saveBtnEl.textContent = this.props.saveBusy ? "Saving…" : "Save Template";
+      const placed = this.findPlacedInstancesForTemplate(this.draft.id.trim());
+      this.saveBtnEl.disabled = this.props.saveBusy || this.props.syncBusy || !this.props.connected;
+      this.saveBtnEl.textContent = this.props.saveBusy
+        ? "Saving…"
+        : placed.length > 0
+          ? "Save & Apply to Deck"
+          : "Save Template";
     }
+    this.luaApplyBtn.disabled = this.luaEvalBusy || !this.props.connected;
   }
 
   // --- Placed Instance Counting & Sync Banner ---
@@ -2181,6 +2432,8 @@ export class MetaWidgetStudioView {
 
     this.props.templates.forEach((tpl) => {
       const isActive = tpl.id === this.draft.id;
+      const hasBuiltin = hasBuiltinDefaultTemplate(tpl);
+      const isCustomizedStarter = tpl.source === "user" && hasBuiltin;
       const item = el("div", `studio-lib-item${isActive ? " active" : ""}`);
 
       const mainBtn = el("button", "studio-lib-select-btn");
@@ -2195,47 +2448,79 @@ export class MetaWidgetStudioView {
       headRow.appendChild(el("span", "studio-lib-name", tpl.name));
 
       const pills = el("div", "studio-lib-pills");
-      const srcClass = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
-      const srcLabel = tpl.source === "builtin" ? "BUILTIN" : tpl.source === "lua" ? "LUA" : "USER";
+      const srcClass =
+        tpl.source === "builtin"
+          ? "usb"
+          : tpl.source === "lua"
+            ? "wifi"
+            : isCustomizedStarter
+              ? "warn"
+              : "ok";
+      const srcLabel =
+        tpl.source === "builtin"
+          ? "Starter"
+          : tpl.source === "lua"
+            ? "Lua"
+            : isCustomizedStarter
+              ? "Customized"
+              : "Custom";
       pills.append(
         el("span", `tag ${srcClass}`, srcLabel),
         el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
       );
       headRow.appendChild(pills);
 
-      const revStr = typeof tpl.revision === "number" ? ` · r${tpl.revision}` : "";
-      const idLine = el("div", "studio-lib-id mono-val", `${tpl.id} · ${tpl.nodes.length} nodes${revStr}`);
-      mainBtn.append(headRow, idLine);
       if (tpl.description) {
         mainBtn.appendChild(el("div", "studio-lib-desc", tpl.description));
+      } else {
+        mainBtn.appendChild(
+          el("div", "studio-lib-id mono-val", `${tpl.nodes.length} elements`)
+        );
       }
+      mainBtn.prepend(headRow);
 
       const actionsRow = el("div", "studio-lib-actions");
 
-      const forkBtn = el("button", "btn btn-xs btn-ghost");
-      forkBtn.type = "button";
-      forkBtn.append(createUiIcon("git-fork", 11), el("span", undefined, "Fork"));
-      forkBtn.title = `Fork "${tpl.name}" into an editable custom template`;
-      forkBtn.addEventListener("click", (evt) => {
+      const dupBtn = el("button", "btn btn-xs btn-ghost");
+      dupBtn.type = "button";
+      dupBtn.append(createUiIcon("copy", 11), el("span", undefined, "Duplicate"));
+      dupBtn.title = `Create a separate copy of "${tpl.name}"`;
+      dupBtn.addEventListener("click", (evt) => {
         evt.stopPropagation();
-        if (!this.confirmDiscardIfDirty(`fork "${tpl.name}"`)) return;
-        const forked = cloneTemplateAsCustom(tpl, existingIds);
-        this.loadTemplateIntoDraft(forked, false);
-        this.callbacks.onNotify("ok", `Forked "${tpl.id}" as editable custom template "${forked.id}".`);
+        if (!this.confirmDiscardIfDirty(`duplicate "${tpl.name}"`)) return;
+        const copy = cloneTemplateAsCustom(tpl, existingIds);
+        this.loadTemplateIntoDraft(copy, false);
+        this.callbacks.onNotify("ok", `Duplicated "${tpl.name}" as "${copy.name}".`);
       });
-      actionsRow.appendChild(forkBtn);
+      actionsRow.appendChild(dupBtn);
 
-      if (tpl.source === "user") {
+      if (isCustomizedStarter) {
+        const isResetting = this.props.deleteBusyId === tpl.id;
+        const resetBtn = el("button", "btn btn-xs btn-warn");
+        resetBtn.type = "button";
+        resetBtn.disabled = isResetting || !this.props.connected;
+        resetBtn.append(
+          createUiIcon("rotate-ccw", 11),
+          el("span", undefined, isResetting ? "Resetting…" : "Reset Default")
+        );
+        resetBtn.title = `Restore "${tpl.name}" to factory Starter default`;
+        resetBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          if (!window.confirm(`Reset "${tpl.name}" back to its factory starter layout?`)) return;
+          void this.handleResetOrDeleteTemplate(tpl.id, true);
+        });
+        actionsRow.appendChild(resetBtn);
+      } else if (tpl.source === "user") {
         const isDeleting = this.props.deleteBusyId === tpl.id;
         const delBtn = el("button", "btn btn-xs btn-danger");
         delBtn.type = "button";
         delBtn.disabled = isDeleting || !this.props.connected;
         delBtn.append(createUiIcon("trash", 11), el("span", undefined, isDeleting ? "Deleting…" : "Delete"));
-        delBtn.title = `DELETE /api/v1/meta-widgets/${tpl.id}`;
+        delBtn.title = `Delete custom template "${tpl.name}"`;
         delBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
-          if (!window.confirm(`Delete custom meta-widget "${tpl.name}" (${tpl.id})?`)) return;
-          void this.callbacks.onDeleteMetaWidget(tpl.id);
+          if (!window.confirm(`Delete custom template "${tpl.name}"?`)) return;
+          void this.handleResetOrDeleteTemplate(tpl.id, false);
         });
         actionsRow.appendChild(delBtn);
       }
@@ -2245,13 +2530,75 @@ export class MetaWidgetStudioView {
     });
   }
 
+  private async handleResetOrDeleteTemplate(id: string, isReset: boolean): Promise<void> {
+    const res = await this.callbacks.onDeleteMetaWidget(id);
+    if (!res) return;
+    if (res.reset_to_default && res.template && this.draft.id === id) {
+      this.loadTemplateIntoDraft(res.template, true);
+    } else if (!isReset && res.deleted && this.draft.id === id) {
+      const nextTpl =
+        this.props.templates.find((t) => t.id !== id) ?? createBuiltinMetaWidgetTemplates()[0];
+      if (nextTpl) {
+        this.loadTemplateIntoDraft(nextTpl, true);
+      }
+    }
+  }
+
   // --- Center Top Bar ---
 
   private renderTopbar(): void {
     this.topbarMount.replaceChildren();
-    const isBuiltin = isBuiltinMetaWidgetId(this.draft.id.trim());
+    const tid = this.draft.id.trim();
+    const savedMatch = this.props.templates.find((t) => t.id === tid);
+    const hasBuiltin = hasBuiltinDefaultTemplate(savedMatch ?? this.draft);
+    const isCustomizedStarter = (savedMatch?.source ?? this.draft.source) === "user" && hasBuiltin;
+    const isUnmodifiedStarter = (savedMatch?.source ?? this.draft.source) === "builtin" && hasBuiltin;
+    const placedInstances = tid ? this.findPlacedInstancesForTemplate(tid) : [];
 
     const row1 = el("div", "studio-topbar-row");
+
+    // Workspace panel toggles (Library, Inspector, </> Lua Code)
+    const panelGroup = el("div", "btn-icon-group");
+    const libToggle = el("button", `btn btn-xs btn-ghost panel-toggle-btn${this.leftVisible ? " active" : ""}`);
+    libToggle.type = "button";
+    libToggle.setAttribute("aria-pressed", this.leftVisible ? "true" : "false");
+    libToggle.title = this.leftVisible ? "Hide Library & Primitives sidebar" : "Show Library & Primitives sidebar";
+    libToggle.append(createUiIcon("panel-left", 13), el("span", undefined, "Library"));
+    libToggle.addEventListener("click", () => {
+      this.leftVisible = !this.leftVisible;
+      this.applyPanelVisibility();
+      this.renderTopbar();
+      this.renderStage();
+    });
+
+    const inspToggle = el("button", `btn btn-xs btn-ghost panel-toggle-btn${this.inspectorVisible ? " active" : ""}`);
+    inspToggle.type = "button";
+    inspToggle.setAttribute("aria-pressed", this.inspectorVisible ? "true" : "false");
+    inspToggle.title = this.inspectorVisible ? "Hide Inspector panel" : "Show Inspector panel";
+    inspToggle.append(createUiIcon("panel-right", 13), el("span", undefined, "Inspector"));
+    inspToggle.addEventListener("click", () => {
+      this.inspectorVisible = !this.inspectorVisible;
+      this.applyPanelVisibility();
+      this.renderTopbar();
+      this.renderStage();
+    });
+
+    const luaToggle = el("button", `btn btn-xs btn-ghost panel-toggle-btn${this.luaDrawerOpen ? " active" : ""}`);
+    luaToggle.type = "button";
+    luaToggle.setAttribute("aria-pressed", this.luaDrawerOpen ? "true" : "false");
+    luaToggle.title = this.luaDrawerOpen ? "Hide Lua 5.4 Script Editor" : "Open interactive Lua 5.4 Script Editor";
+    luaToggle.append(createUiIcon("code", 13), el("span", undefined, "Lua Code"));
+    luaToggle.addEventListener("click", () => {
+      this.luaDrawerOpen = !this.luaDrawerOpen;
+      this.applyPanelVisibility();
+      if (this.luaDrawerOpen) {
+        this.renderLuaPreview(false);
+      }
+      this.renderTopbar();
+      this.renderStage();
+    });
+
+    panelGroup.append(libToggle, inspToggle, luaToggle);
 
     // Undo / Redo cluster
     const histGroup = el("div", "btn-icon-group");
@@ -2274,41 +2621,40 @@ export class MetaWidgetStudioView {
     this.redoBtnEl = redoBtn;
     histGroup.append(undoBtn, redoBtn);
 
-    const idWrap = el("label", "inline-field");
-    idWrap.appendChild(el("span", "inline-field-label", "ID"));
-    const idInput = el("input", "studio-id-input");
-    idInput.type = "text";
-    idInput.maxLength = MAX_WIDGET_ID_LEN;
-    idInput.value = this.draft.id;
-    idInput.placeholder = "my_widget_id";
-    idInput.spellcheck = false;
-    idInput.readOnly = isBuiltin;
-    idInput.addEventListener("input", () => {
-      this.draft.id = idInput.value;
-      this.notifyLightEdit();
-    });
-    idWrap.appendChild(idInput);
-
+    // Friendly Name input (Template ID & Description tucked cleanly in Technical & IDs!)
     const nameWrap = el("label", "inline-field");
     nameWrap.appendChild(el("span", "inline-field-label", "Name"));
     const nameInput = el("input", "studio-name-input");
     nameInput.type = "text";
     nameInput.maxLength = MAX_LABEL_LEN;
     nameInput.value = this.draft.name;
-    nameInput.placeholder = "Widget display name";
+    nameInput.placeholder = "Card name";
     nameInput.addEventListener("input", () => {
       this.draft.name = nameInput.value;
       this.notifyLightEdit();
     });
     nameWrap.appendChild(nameInput);
 
+    // Subtle Starter / Customized badge (never read-only locked!)
+    if (isCustomizedStarter) {
+      row1.append(panelGroup, histGroup, nameWrap, el("span", "tag warn", "Customized"));
+    } else if (isUnmodifiedStarter) {
+      row1.append(panelGroup, histGroup, nameWrap, el("span", "tag usb", "Starter"));
+    } else {
+      row1.append(panelGroup, histGroup, nameWrap);
+    }
+
     const count = this.draft.nodes.length;
     const countBadge = el(
       "span",
       count > MAX_NODES_PER_COMPOSITE ? "tag danger" : count >= 20 ? "tag warn" : "tag usb",
-      `${count} / ${MAX_NODES_PER_COMPOSITE} nodes`
+      `${count} / ${MAX_NODES_PER_COMPOSITE} items`
     );
     this.nodeCountBadge = countBadge;
+    row1.appendChild(countBadge);
+
+    // Row 2: Card Size (W×H) + Card BG/FG + Primary Save / Reset / Duplicate / Add to Deck Actions
+    const row2 = el("div", "studio-topbar-row");
 
     const spanBar = el("div", "studio-span-bar");
     const makeSpanStepper = (label: string, val: number, maxVal: number, onApply: (n: number) => void): HTMLElement => {
@@ -2340,7 +2686,7 @@ export class MetaWidgetStudioView {
         if (Number.isInteger(p) && p >= 1 && p <= maxVal) {
           minus.disabled = p <= 1;
           plus.disabled = p >= maxVal;
-          if (label === "C") this.draft.default_col_span = p;
+          if (label === "W") this.draft.default_col_span = p;
           else this.draft.default_row_span = p;
           this.notifyLightEdit();
         }
@@ -2351,18 +2697,18 @@ export class MetaWidgetStudioView {
     };
 
     spanBar.append(
-      makeSpanStepper("C", this.draft.default_col_span, MAX_COLS_PER_TAB, (n) => {
+      makeSpanStepper("W", this.draft.default_col_span, MAX_COLS_PER_TAB, (n) => {
         this.draft.default_col_span = n;
         this.notifyStructuralEdit();
       }),
-      makeSpanStepper("R", this.draft.default_row_span, MAX_ROWS_PER_TAB, (n) => {
+      makeSpanStepper("H", this.draft.default_row_span, MAX_ROWS_PER_TAB, (n) => {
         this.draft.default_row_span = n;
         this.notifyStructuralEdit();
       })
     );
 
     const spanGroup = el("div", "preset-chips studio-span-presets");
-    SPAN_PRESETS.forEach(([c, r, lbl]) => {
+    SPAN_PRESETS.slice(0, 6).forEach(([c, r, lbl]) => {
       const active = this.draft.default_col_span === c && this.draft.default_row_span === r;
       const btn = el("button", `preset-chip${active ? " active" : ""}`, lbl);
       btn.type = "button";
@@ -2375,26 +2721,8 @@ export class MetaWidgetStudioView {
     });
     spanBar.appendChild(spanGroup);
 
-    row1.append(histGroup, idWrap, nameWrap, countBadge, spanBar);
-
-    // Row 2
-    const row2 = el("div", "studio-topbar-row");
-
-    const descWrap = el("label", "inline-field studio-desc-field");
-    descWrap.appendChild(el("span", "inline-field-label", "Desc"));
-    const descInput = el("input", "studio-desc-input");
-    descInput.type = "text";
-    descInput.maxLength = MAX_TEMPLATE_DESCRIPTION_LEN;
-    descInput.value = this.draft.description;
-    descInput.placeholder = "Short template description…";
-    descInput.addEventListener("input", () => {
-      this.draft.description = descInput.value;
-      this.notifyLightEdit();
-    });
-    descWrap.appendChild(descInput);
-
     const cardBgWrap = el("label", "inline-field");
-    cardBgWrap.appendChild(el("span", "inline-field-label", "BG"));
+    cardBgWrap.appendChild(el("span", "inline-field-label", "Card BG"));
     const cardBgPicker = el("input", "color-picker-xs");
     cardBgPicker.type = "color";
     cardBgPicker.value = rgbU32ToHex(this.draft.bg_rgb, 0x000f_172a);
@@ -2408,7 +2736,7 @@ export class MetaWidgetStudioView {
     cardBgWrap.appendChild(cardBgPicker);
 
     const cardFgWrap = el("label", "inline-field");
-    cardFgWrap.appendChild(el("span", "inline-field-label", "FG"));
+    cardFgWrap.appendChild(el("span", "inline-field-label", "Text"));
     const cardFgPicker = el("input", "color-picker-xs");
     cardFgPicker.type = "color";
     cardFgPicker.value = rgbU32ToHex(this.draft.fg_rgb, DEFAULT_FG_RGB);
@@ -2423,38 +2751,61 @@ export class MetaWidgetStudioView {
 
     const actionBtns = el("div", "studio-topbar-actions");
 
-    if (isBuiltin) {
-      const roBadge = el("span", "tag warn");
-      roBadge.append(createUiIcon("lock", 11), el("span", undefined, "Read-Only Built-in"));
-      actionBtns.appendChild(roBadge);
+    // Duplicate button (always available if user wants a second copy)
+    const dupBtn = el("button", "btn btn-xs btn-ghost");
+    dupBtn.type = "button";
+    dupBtn.append(createUiIcon("copy", 12), el("span", undefined, "Duplicate"));
+    dupBtn.title = "Save a separate copy with a new ID";
+    dupBtn.addEventListener("click", () => {
+      const existingIds = new Set(this.props.templates.map((t) => t.id));
+      const copy = cloneTemplateAsCustom(this.draft, existingIds);
+      this.loadTemplateIntoDraft(copy, false);
+      this.callbacks.onNotify("ok", `Duplicated as "${copy.name}" (${copy.id}).`);
+    });
+    actionBtns.appendChild(dupBtn);
 
-      const forkBtn = el("button", "btn btn-sm btn-primary");
-      forkBtn.type = "button";
-      forkBtn.append(createUiIcon("git-fork", 13), el("span", undefined, "Fork to Customize"));
-      forkBtn.title = "Create an editable custom copy of this built-in template";
-      forkBtn.addEventListener("click", () => {
-        const existingIds = new Set(this.props.templates.map((t) => t.id));
-        const forked = cloneTemplateAsCustom(this.draft, existingIds);
-        this.loadTemplateIntoDraft(forked, false);
-        this.callbacks.onNotify("ok", `Forked built-in as "${forked.id}" — ready to customize and save.`);
+    // Reset Default button when editing a customized starter template
+    if (isCustomizedStarter) {
+      const isResetting = this.props.deleteBusyId === tid;
+      const resetBtn = el("button", "btn btn-xs btn-warn");
+      resetBtn.type = "button";
+      resetBtn.disabled = isResetting || !this.props.connected;
+      resetBtn.append(
+        createUiIcon("rotate-ccw", 12),
+        el("span", undefined, isResetting ? "Resetting…" : "Reset Default")
+      );
+      resetBtn.title = "Restore this starter template to its factory default";
+      resetBtn.addEventListener("click", () => {
+        if (!window.confirm(`Reset "${this.draft.name}" back to its factory starter default?`)) return;
+        void this.handleResetOrDeleteTemplate(tid, true);
       });
-      actionBtns.appendChild(forkBtn);
-      this.saveBtnEl = null;
-    } else {
-      const saveBtn = el("button", "btn btn-sm btn-primary", this.props.saveBusy ? "Saving…" : "Save Template");
-      saveBtn.type = "button";
-      saveBtn.disabled = this.props.saveBusy || !this.props.connected;
-      saveBtn.title = this.props.connected
-        ? `Save via PUT /api/v1/meta-widgets/${this.draft.id.trim()} (Ctrl+S)`
-        : "Connect to cyd-hub to save meta-widgets";
-      saveBtn.addEventListener("click", () => void this.handleSaveDraft());
-      this.saveBtnEl = saveBtn;
-      actionBtns.appendChild(saveBtn);
+      actionBtns.appendChild(resetBtn);
     }
 
-    const addToDeckBtn = el("button", "btn btn-sm btn-success", "Add to Active Tab");
+    // Direct in-place Save (works for starters AND custom templates!)
+    const saveBtn = el(
+      "button",
+      "btn btn-sm btn-primary",
+      this.props.saveBusy
+        ? "Saving…"
+        : placedInstances.length > 0
+          ? "Save & Apply to Deck"
+          : "Save Template"
+    );
+    saveBtn.type = "button";
+    saveBtn.disabled = this.props.saveBusy || this.props.syncBusy || !this.props.connected;
+    saveBtn.title = this.props.connected
+      ? placedInstances.length > 0
+        ? `Save changes and update ${placedInstances.length} placed tile(s) on your deck (Ctrl+S)`
+        : `Save changes to "${tid}" (Ctrl+S)`
+      : "Connect to cyd-hub to save templates";
+    saveBtn.addEventListener("click", () => void this.handleSaveDraft(placedInstances.length > 0));
+    this.saveBtnEl = saveBtn;
+    actionBtns.appendChild(saveBtn);
+
+    const addToDeckBtn = el("button", "btn btn-sm btn-success", "Add to Deck");
     addToDeckBtn.type = "button";
-    addToDeckBtn.title = "Place this meta-widget onto the active Deck Editor tab";
+    addToDeckBtn.title = "Place this card onto the active Deck Editor tab";
     addToDeckBtn.addEventListener("click", () => {
       this.projectNodeActionsToDraft();
       const errs = validateMetaWidgetTemplateClient(this.draft);
@@ -2464,20 +2815,23 @@ export class MetaWidgetStudioView {
         return;
       }
       this.studioError = null;
-      const prepared = isBuiltin ? cloneMetaWidgetTemplate(this.draft) : prepareTemplateForPut(this.draft);
+      const prepared = prepareTemplateForPut(this.draft);
       this.callbacks.onAddToActiveDeckTab(prepared);
     });
 
     actionBtns.append(addToDeckBtn);
-    row2.append(descWrap, cardBgWrap, cardFgWrap, actionBtns);
+    row2.append(spanBar, cardBgWrap, cardFgWrap, actionBtns);
 
     this.topbarMount.append(row1, row2);
   }
 
-  private async handleSaveDraft(): Promise<void> {
-    const trimmedId = this.draft.id.trim();
-    if (isBuiltinMetaWidgetId(trimmedId)) {
-      this.callbacks.onNotify("warn", `Built-in template "${trimmedId}" is read-only. Click "Fork to Customize" first.`);
+  private async handleSaveDraft(syncPlacedInstances = false): Promise<void> {
+    if (this.luaDebounceTimer !== null) {
+      this.cancelPendingLuaEval();
+      await this.evaluateLuaFromEditor(false);
+    }
+    if (this.luaHasInvalidSyntax) {
+      this.callbacks.onNotify("warn", "Fix the Lua syntax error (or click Reset from Visual) before saving.");
       return;
     }
     this.projectNodeActionsToDraft();
@@ -2506,6 +2860,18 @@ export class MetaWidgetStudioView {
         this.renderLibrary();
         this.renderSyncBanner();
         this.updateTopbarBadgesOnly();
+      }
+
+      if (syncPlacedInstances) {
+        const placed = this.findPlacedInstancesForTemplate(saved.id);
+        if (placed.length > 0) {
+          await this.callbacks.onSyncInstances(saved.id, {
+            preserve_span: true,
+            preserve_custom_actions: true,
+          });
+          this.justSavedTemplateId = null;
+          this.renderSyncBanner();
+        }
       }
     } catch (err) {
       this.studioError = err instanceof Error ? err.message : String(err);
@@ -2765,6 +3131,28 @@ export class MetaWidgetStudioView {
 
   // --- Right-Click Context Menu for Studio Nodes (Stage & Tree) ---
 
+  private resetNodeStyling(idx: number): void {
+    const node = this.draft.nodes[idx];
+    if (!node) return;
+    delete node.bg_rgb;
+    delete node.fg_rgb;
+    delete node.radius_px;
+    delete node.border_px;
+    delete node.border_rgb;
+    delete node.pad_px;
+    delete node.pad_x_px;
+    delete node.pad_y_px;
+    delete node.active_bg_rgb;
+    delete node.active_fg_rgb;
+    delete node.text_align;
+    delete node.scroll_text;
+    delete node.max_lines;
+    delete node.icon_pos;
+    delete node.image_fit;
+    this.notifyStructuralEdit();
+    this.callbacks.onNotify("info", `Reset styling on #${idx} ${node.kind.toUpperCase()}.`);
+  }
+
   private openNodeContextMenu(idx: number, evt: MouseEvent): void {
     const node = this.draft.nodes[idx];
     if (!node) return;
@@ -2776,27 +3164,30 @@ export class MetaWidgetStudioView {
 
     const isRoot = idx === 0;
     const isContainer = node.kind === "row" || node.kind === "col";
+    const atNodeCap = this.draft.nodes.length >= MAX_NODES_PER_COMPOSITE;
+    const depths = computeDepths(this.draft.nodes);
+    const canAddChild = isContainer && !atNodeCap && (depths[idx] ?? 0) < MAX_COMPOSITE_DEPTH;
     const items: ContextMenuItem[] = [];
-
-    if (!isRoot) {
-      items.push({
-        label: "Duplicate Node",
-        icon: "copy",
-        shortcut: "Ctrl+D",
-        onSelect: () => this.duplicateNode(idx),
-      });
-    }
 
     if (!isRoot) {
       items.push(
         {
+          label: "Duplicate",
+          icon: "copy",
+          shortcut: "Ctrl+D",
+          disabled: atNodeCap,
+          onSelect: () => this.duplicateNode(idx),
+        },
+        {
           label: "Wrap in Row",
           icon: "columns",
+          disabled: atNodeCap,
           onSelect: () => this.wrapNodeInContainer(idx, "row"),
         },
         {
           label: "Wrap in Column",
           icon: "rows",
+          disabled: atNodeCap,
           onSelect: () => this.wrapNodeInContainer(idx, "col"),
         }
       );
@@ -2804,7 +3195,7 @@ export class MetaWidgetStudioView {
 
     if (isContainer) {
       items.push({
-        label: node.kind === "row" ? "Flip Row -> Column" : "Flip Column -> Row",
+        label: node.kind === "row" ? "Flip Row -> Col" : "Flip Col -> Row",
         icon: "swap",
         onSelect: () => {
           node.kind = node.kind === "row" ? "col" : "row";
@@ -2821,31 +3212,57 @@ export class MetaWidgetStudioView {
       });
     }
 
-    if (!isRoot) {
-      items.push(
-        { separator: true },
-        {
-          label: "Copy Subtree",
-          icon: "copy",
-          shortcut: "Ctrl+C",
-          onSelect: () => this.copyNodeSubtree(idx),
-        }
-      );
-    }
-    if (this.copiedSubtree) {
+    const childOptions: ReadonlyArray<readonly [CompositeNodeKind, string]> = [
+      ["button", "Button"],
+      ["label", "Text Label"],
+      ["image", "Image / Icon"],
+      ["slider", "Slider"],
+      ["bar", "Progress Bar"],
+      ["row", "Stack Horizontally (Row)"],
+      ["col", "Stack Vertically (Col)"],
+      ["spacer", "Flex Spacer"],
+    ];
+
+    if (isContainer) {
       items.push({
-        label: isContainer ? "Paste Inside" : "Paste After",
-        icon: "layers",
-        shortcut: "Ctrl+V",
-        onSelect: () => this.pasteCopiedSubtree(),
+        label: "Add Child",
+        icon: "plus",
+        disabled: !canAddChild,
+        submenu: childOptions.map(([k, lbl]) => ({
+          label: lbl,
+          onSelect: () => this.insertPrimitiveIntoContainer(idx, k),
+        })),
       });
     }
+
+    items.push({ separator: true });
+
+    if (!isRoot) {
+      items.push({
+        label: "Copy",
+        icon: "copy",
+        shortcut: "Ctrl+C",
+        onSelect: () => this.copyNodeSubtree(idx),
+      });
+    }
+    items.push({
+      label: isContainer ? "Paste Inside" : "Paste After",
+      icon: "clipboard",
+      shortcut: "Ctrl+V",
+      disabled: !this.copiedSubtree || atNodeCap,
+      onSelect: () => this.pasteCopiedSubtree(),
+    });
+    items.push({
+      label: "Reset Styling",
+      icon: "rotate-ccw",
+      onSelect: () => this.resetNodeStyling(idx),
+    });
 
     if (!isRoot) {
       items.push(
         { separator: true },
         {
-          label: isContainer ? "Delete Container & Children" : "Delete Node",
+          label: isContainer ? "Delete Container & Children" : "Delete",
           icon: "trash",
           shortcut: "Del",
           danger: true,
@@ -3498,59 +3915,6 @@ export class MetaWidgetStudioView {
     const isContainer = node.kind === "row" || node.kind === "col";
     const isInteractiveKind = node.kind === "button" || node.kind === "slider";
 
-    const form = el("div", "inspector-form");
-
-    // 1. Identity & Text (object-identity action preservation!)
-    const idField = el("div", "field");
-    idField.appendChild(el("label", undefined, "Node ID"));
-    const idInput = el("input");
-    idInput.type = "text";
-    idInput.maxLength = MAX_WIDGET_ID_LEN;
-    idInput.value = node.id ?? "";
-    idInput.placeholder = isInteractiveKind ? "Required for action" : "Optional";
-    idInput.spellcheck = false;
-    idInput.addEventListener("input", () => {
-      const nextId = idInput.value.trim();
-      node.id = nextId.length > 0 ? nextId : null;
-      // nodeActions WeakMap keeps the action safely attached to `node` even if id is temporarily empty!
-      this.notifyLightEdit();
-    });
-    idField.appendChild(idInput);
-
-    if (node.kind === "button" || node.kind === "label") {
-      const textField = el("div", "field");
-      textField.appendChild(el("label", undefined, "Text"));
-      const textInput = el("input");
-      textInput.type = "text";
-      textInput.maxLength = MAX_LABEL_LEN;
-      textInput.value = node.text ?? "";
-      textInput.placeholder = node.kind === "button" ? "Button text" : "Label text";
-      textInput.addEventListener("input", () => {
-        node.text = textInput.value.length > 0 ? textInput.value : null;
-        this.notifyLightEdit();
-      });
-      textField.appendChild(textInput);
-      const pair = el("div", "field-pair");
-      pair.append(idField, textField);
-      form.appendChild(pair);
-    } else {
-      form.appendChild(idField);
-    }
-
-    // 2. Live Data Binding Picker (`bind`)
-    if (node.kind !== "spacer" && !isContainer) {
-      form.appendChild(
-        buildBindingPicker({
-          value: node.bind,
-          liveState: this.props.liveState,
-          onChange: (nextBind) => {
-            node.bind = nextBind;
-            this.notifyLightEdit();
-          },
-        })
-      );
-    }
-
     // Helper: Granular Numeric Stepper
     const addStepper = (
       parent: HTMLElement,
@@ -3620,19 +3984,112 @@ export class MetaWidgetStudioView {
       parent.appendChild(f);
     };
 
-    // 3. Figma-Style Layout Section (Container Direction/Alignment OR Sizing Mode Hug|Fill|Fixed)
-    const layoutSec = el("div", "inspector-section");
-    layoutSec.appendChild(el("span", "inspector-section-title", "Layout & Sizing"));
+    // Keep reference to Node ID input (in Technical & IDs) so binding an action auto-syncs it
+    let nodeIdInputRef: HTMLInputElement | null = null;
 
+    // =========================================================================
+    // SECTION 1 (OPEN BY DEFAULT): Element (80-90% of everyday layout & styling)
+    // =========================================================================
+    const elemSummary =
+      node.kind === "row"
+        ? "Horizontal Row"
+        : node.kind === "col"
+          ? "Vertical Col"
+          : node.text || node.id || node.kind;
+    const elemAcc = createCollapsibleSection("Element", true, elemSummary, {
+      stateKey: "studio_element",
+      openStateMap: this.inspectorSectionStates,
+    });
+
+    // Text (Button / Label)
+    if (node.kind === "button" || node.kind === "label") {
+      const textField = el("div", "field");
+      textField.appendChild(el("label", undefined, "Text"));
+      const textInput = el("input");
+      textInput.type = "text";
+      textInput.maxLength = MAX_LABEL_LEN;
+      textInput.value = node.text ?? "";
+      textInput.placeholder = node.kind === "button" ? "Button text" : "Label text";
+      textInput.addEventListener("input", () => {
+        node.text = textInput.value.length > 0 ? textInput.value : null;
+        this.notifyLightEdit();
+      });
+      textField.appendChild(textInput);
+      elemAcc.body.appendChild(textField);
+    }
+
+    // Default Icon picker (non-container, non-spacer)
+    if (node.kind !== "spacer" && !isContainer) {
+      elemAcc.body.appendChild(
+        buildDefaultIconField({
+          target: node,
+          defaultFgRgb: node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB,
+          iconService: this.props.iconService,
+          connected: this.props.connected,
+          label: "Icon",
+          onLightChange: () => this.notifyLightEdit(),
+          onStructuralChange: () => this.notifyStructuralEdit(),
+        })
+      );
+
+      // Plain-English Live Data Picker
+      elemAcc.body.appendChild(
+        buildBindingPicker({
+          value: node.bind,
+          liveState: this.props.liveState,
+          onChange: (nextBind) => {
+            node.bind = nextBind;
+            this.notifyLightEdit();
+          },
+        })
+      );
+    }
+
+    // Plain-English Action Selector (for interactive or clickable leaf nodes)
+    if (!isContainer && node.kind !== "spacer") {
+      const currentAct = this.getNodeAction(node);
+      const missingWarn =
+        isInteractiveKind && !currentAct
+          ? "Pick an action below so pressing this control does something."
+          : null;
+
+      elemAcc.body.appendChild(
+        buildSharedActionEditor({
+          bare: true,
+          currentAction: currentAct,
+          sceneTabs: this.props.sceneTabs,
+          targets: this.props.targets,
+          warnMissingAction: missingWarn,
+          onSetAction: (nextAct, structural) => {
+            if (nextAct && (!node.id || node.id.trim().length === 0)) {
+              const usedIds = new Set<string>();
+              for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
+              const prefix = node.kind === "slider" ? "slider" : node.kind === "button" ? "btn" : "node";
+              node.id = makeUniqueSuffixedId(prefix, usedIds);
+              if (nodeIdInputRef) nodeIdInputRef.value = node.id;
+            }
+            this.setNodeAction(node, nextAct);
+            if (structural) this.notifyStructuralEdit();
+            else this.notifyLightEdit();
+          },
+        })
+      );
+    }
+
+    // Container Direction, Alignment & Gap
     if (isContainer) {
       const dirField = el("div", "field");
-      dirField.appendChild(el("label", undefined, "Direction"));
+      dirField.appendChild(el("label", undefined, "Layout Direction"));
       const dirSeg = el("div", "segmented-group segmented-group-xs");
-      (["row", "col"] as const).forEach((k) => {
+      const dirLabels: ReadonlyArray<readonly ["row" | "col", string]> = [
+        ["row", "Stack Horizontally (Row)"],
+        ["col", "Stack Vertically (Col)"],
+      ];
+      dirLabels.forEach(([k, lbl]) => {
         const b = el("button", "segmented-btn segmented-btn-xs");
         b.type = "button";
         b.setAttribute("aria-pressed", node.kind === k ? "true" : "false");
-        b.append(createUiIcon(k === "row" ? "columns" : "rows", 12), el("span", undefined, k === "row" ? "Row" : "Column"));
+        b.append(createUiIcon(k === "row" ? "columns" : "rows", 12), el("span", undefined, lbl));
         b.addEventListener("click", () => {
           node.kind = k;
           this.notifyStructuralEdit();
@@ -3640,12 +4097,11 @@ export class MetaWidgetStudioView {
         dirSeg.appendChild(b);
       });
       dirField.appendChild(dirSeg);
-      layoutSec.appendChild(dirField);
+      elemAcc.body.appendChild(dirField);
 
-      // Alignment Controls (`align_main` & `align_cross`)
       const alignPair = el("div", "field-pair");
       const mainF = el("div", "field");
-      mainF.appendChild(el("label", undefined, "Main Axis"));
+      mainF.appendChild(el("label", undefined, "Align Along Axis"));
       const mainSel = el("select", "inspector-select");
       const mainOpts: ReadonlyArray<readonly [AlignMain, string]> = [
         ["start", "Start"],
@@ -3668,13 +4124,13 @@ export class MetaWidgetStudioView {
       mainF.appendChild(mainSel);
 
       const crossF = el("div", "field");
-      crossF.appendChild(el("label", undefined, "Cross Axis"));
+      crossF.appendChild(el("label", undefined, "Cross Alignment"));
       const crossSel = el("select", "inspector-select");
       const crossOpts: ReadonlyArray<readonly [AlignCross, string]> = [
-        ["center", "Center (LVGL Default)"],
+        ["center", "Center"],
         ["start", "Start"],
         ["end", "End"],
-        ["stretch", "Stretch"],
+        ["stretch", "Stretch to Fill"],
       ];
       crossOpts.forEach(([v, l]) => {
         const o = el("option", undefined, l);
@@ -3688,53 +4144,16 @@ export class MetaWidgetStudioView {
       });
       crossF.appendChild(crossSel);
       alignPair.append(mainF, crossF);
-      layoutSec.appendChild(alignPair);
+      elemAcc.body.appendChild(alignPair);
 
-      // Gap + Per-Axis Padding (pad_x_px / pad_y_px)
-      const spacingRow = el("div", "field-triple");
-      addStepper(spacingRow, "Gap (px)", node.gap_px, 0, MAX_NODE_GAP_PX, 2, false, (v) => {
+      const gapWrap = el("div", "field-pair");
+      addStepper(gapWrap, "Gap Between Items (px)", node.gap_px, 0, MAX_NODE_GAP_PX, 2, false, (v) => {
         node.gap_px = v;
       });
-      addStepper(spacingRow, "Pad X", node.pad_x_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
-        const curY = node.pad_y_px ?? node.pad_px ?? null;
-        if (v === null) {
-          delete node.pad_x_px;
-          delete node.pad_px;
-          if (curY !== null) {
-            node.pad_y_px = curY;
-          }
-        } else if (curY !== null && v === curY) {
-          node.pad_px = v;
-          delete node.pad_x_px;
-          delete node.pad_y_px;
-        } else {
-          node.pad_x_px = v;
-          if (curY !== null) node.pad_y_px = curY;
-          delete node.pad_px;
-        }
-      });
-      addStepper(spacingRow, "Pad Y", node.pad_y_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
-        const curX = node.pad_x_px ?? node.pad_px ?? null;
-        if (v === null) {
-          delete node.pad_y_px;
-          delete node.pad_px;
-          if (curX !== null) {
-            node.pad_x_px = curX;
-          }
-        } else if (curX !== null && v === curX) {
-          node.pad_px = v;
-          delete node.pad_x_px;
-          delete node.pad_y_px;
-        } else {
-          node.pad_y_px = v;
-          if (curX !== null) node.pad_x_px = curX;
-          delete node.pad_px;
-        }
-      });
-      layoutSec.appendChild(spacingRow);
+      elemAcc.body.appendChild(gapWrap);
     }
 
-    // Sizing Mode (Hug | Fill | Fixed) for non-root nodes
+    // Sizing Mode (Hug | Fill | Fixed) + Square 1:1 for non-root nodes
     if (this.selectedNodeIdx > 0) {
       type SizeMode = "hug" | "fill" | "fixed";
       const isMainW = parentAxis === "row";
@@ -3753,7 +4172,7 @@ export class MetaWidgetStudioView {
 
       const buildAxisModeControl = (axis: "w" | "h", curMode: SizeMode, canFill: boolean): HTMLElement => {
         const f = el("div", "field");
-        f.appendChild(el("label", undefined, axis === "w" ? "Width Mode" : "Height Mode"));
+        f.appendChild(el("label", undefined, axis === "w" ? "Width" : "Height"));
         const seg = el("div", "segmented-group segmented-group-xs");
         const modes: readonly SizeMode[] = canFill ? ["hug", "fill", "fixed"] : ["hug", "fixed"];
         modes.forEach((m) => {
@@ -3797,7 +4216,7 @@ export class MetaWidgetStudioView {
         buildAxisModeControl("w", wMode, isMainW),
         buildAxisModeControl("h", hMode, !isMainW)
       );
-      layoutSec.appendChild(modePair);
+      elemAcc.body.appendChild(modePair);
 
       const dimsRow = el("div", "field-triple");
       if (wMode === "fixed") {
@@ -3811,15 +4230,14 @@ export class MetaWidgetStudioView {
         });
       }
       if (wMode === "fill" || hMode === "fill") {
-        addStepper(dimsRow, `Fill Weight (1..${MAX_NODE_GROW})`, node.grow ?? 1, 1, MAX_NODE_GROW, 1, false, (v) => {
+        addStepper(dimsRow, "Fill Weight", node.grow ?? 1, 1, MAX_NODE_GROW, 1, false, (v) => {
           node.grow = v ?? 1;
         });
       }
       if (dimsRow.childElementCount > 0) {
-        layoutSec.appendChild(dimsRow);
+        elemAcc.body.appendChild(dimsRow);
       }
 
-      // Square 1:1 toggle
       const sqLabel = el("label", "mod-check");
       const sqCb = el("input");
       sqCb.type = "checkbox";
@@ -3828,11 +4246,75 @@ export class MetaWidgetStudioView {
         node.square = sqCb.checked ? true : null;
         this.notifyLightEdit();
       });
-      sqLabel.append(sqCb, createUiIcon("square", 12), document.createTextNode("Square 1:1 aspect ratio"));
-      layoutSec.appendChild(sqLabel);
+      sqLabel.append(sqCb, createUiIcon("square", 12), document.createTextNode("Keep Square (1:1)"));
+      elemAcc.body.appendChild(sqLabel);
     }
 
-    // 4. Typography & Content Controls (for label / button / image / slider / bar)
+    // Color Swatches right inside Element (zero raw hex clutter!)
+    const effBg = node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB;
+    const effFg = node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB;
+    const fgSwatches: ReadonlyArray<readonly [number, string]> = [
+      [0x00f8_fafc, "Snow"],
+      [0x00e2_e8f0, "Silver"],
+      [0x0094_a3b8, "Muted"],
+      [0x0038_bdf8, "Sky"],
+      [0x0022_c55e, "Green"],
+      [0x00fb_bf24, "Amber"],
+      [0x00f8_7171, "Coral"],
+      [0x000f_172a, "Ink"],
+    ];
+
+    if (node.kind !== "spacer") {
+      elemAcc.body.append(
+        buildInlineColorSwatches({
+          label: "Background Color",
+          value: node.bg_rgb,
+          fallback: effBg,
+          optional: true,
+          onChange: (rgb) => {
+            node.bg_rgb = rgb;
+            this.notifyLightEdit();
+          },
+        }),
+        buildInlineColorSwatches({
+          label: "Text / Accent Color",
+          value: node.fg_rgb,
+          fallback: effFg,
+          optional: true,
+          swatches: fgSwatches,
+          onChange: (rgb) => {
+            node.fg_rgb = rgb;
+            this.notifyLightEdit();
+          },
+        })
+      );
+    }
+
+    this.inspectorMount.appendChild(elemAcc.section);
+
+    // =========================================================================
+    // SECTION 2 (COLLAPSED BY DEFAULT): Appearance Details
+    // =========================================================================
+    const appSummaryParts: string[] = [];
+    if (node.font_size) appSummaryParts.push(`${node.font_size}px`);
+    if (typeof node.radius_px === "number") appSummaryParts.push(`r${node.radius_px}`);
+    if (typeof node.border_px === "number" && node.border_px > 0) appSummaryParts.push(`b${node.border_px}`);
+    if (node.pad_px || node.pad_x_px || node.pad_y_px) {
+      appSummaryParts.push(`pad ${node.pad_x_px ?? node.pad_px ?? 0}/${node.pad_y_px ?? node.pad_px ?? 0}`);
+    }
+    if (node.scroll_text) appSummaryParts.push("scroll");
+    if (node.image_fit && node.image_fit !== "auto") appSummaryParts.push(node.image_fit);
+
+    const appAcc = createCollapsibleSection(
+      "Appearance Details",
+      false,
+      appSummaryParts.length > 0 ? appSummaryParts.join(" · ") : null,
+      {
+        stateKey: "studio_appearance",
+        openStateMap: this.inspectorSectionStates,
+      }
+    );
+
     if (node.kind === "label" || node.kind === "button") {
       const fsField = el("div", "field");
       fsField.appendChild(el("label", undefined, "Font Size (px)"));
@@ -3855,10 +4337,9 @@ export class MetaWidgetStudioView {
         fsPills.appendChild(btn);
       });
       fsField.appendChild(fsPills);
-      layoutSec.appendChild(fsField);
+      appAcc.body.appendChild(fsField);
 
       const textPair = el("div", "field-pair");
-      // Text Align
       const taField = el("div", "field");
       taField.appendChild(el("label", undefined, "Text Align"));
       const taSeg = el("div", "segmented-group segmented-group-xs");
@@ -3877,7 +4358,6 @@ export class MetaWidgetStudioView {
       });
       taField.appendChild(taSeg);
 
-      // Icon Position
       const ipField = el("div", "field");
       ipField.appendChild(el("label", undefined, "Icon Position"));
       const ipSel = el("select", "inspector-select");
@@ -3893,9 +4373,8 @@ export class MetaWidgetStudioView {
       });
       ipField.appendChild(ipSel);
       textPair.append(taField, ipField);
-      layoutSec.appendChild(textPair);
+      appAcc.body.appendChild(textPair);
 
-      // Scroll Marquee + Max Lines (for label)
       const textExtraRow = el("div", "field-pair");
       const scWrap = el("label", "mod-check");
       const scCb = el("input");
@@ -3905,7 +4384,7 @@ export class MetaWidgetStudioView {
         node.scroll_text = scCb.checked ? true : null;
         this.notifyLightEdit();
       });
-      scWrap.append(scCb, document.createTextNode("Scroll marquee"));
+      scWrap.append(scCb, document.createTextNode("Scroll Long Text"));
       textExtraRow.appendChild(scWrap);
 
       if (node.kind === "label") {
@@ -3928,7 +4407,7 @@ export class MetaWidgetStudioView {
         mlF.appendChild(mlSeg);
         textExtraRow.appendChild(mlF);
       }
-      layoutSec.appendChild(textExtraRow);
+      appAcc.body.appendChild(textExtraRow);
     }
 
     if (node.kind === "image") {
@@ -3949,74 +4428,48 @@ export class MetaWidgetStudioView {
         fitSeg.appendChild(b);
       });
       fitField.appendChild(fitSeg);
-      layoutSec.appendChild(fitField);
+      appAcc.body.appendChild(fitField);
     }
 
-    if (node.kind === "slider" || node.kind === "bar") {
-      const vertWrap = el("label", "mod-check");
-      const vertCheck = el("input");
-      vertCheck.type = "checkbox";
-      vertCheck.checked = node.vertical === true;
-      vertCheck.addEventListener("change", () => {
-        node.vertical = vertCheck.checked ? true : null;
-        this.notifyLightEdit();
+    // Pad X & Pad Y (for containers or cards)
+    if (isContainer || node.kind === "button" || node.kind === "label") {
+      const padRow = el("div", "field-pair");
+      addStepper(padRow, "Pad X (px)", node.pad_x_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
+        const curY = node.pad_y_px ?? node.pad_px ?? null;
+        if (v === null) {
+          delete node.pad_x_px;
+          delete node.pad_px;
+          if (curY !== null) node.pad_y_px = curY;
+        } else if (curY !== null && v === curY) {
+          node.pad_px = v;
+          delete node.pad_x_px;
+          delete node.pad_y_px;
+        } else {
+          node.pad_x_px = v;
+          if (curY !== null) node.pad_y_px = curY;
+          delete node.pad_px;
+        }
       });
-      vertWrap.append(vertCheck, document.createTextNode("Vertical orientation"));
-      layoutSec.appendChild(vertWrap);
-
-      const valRow = el("div", "field-triple");
-      addStepper(valRow, "Value", node.value, MIN_I32, MAX_I32, 50, false, (v) => { node.value = v; });
-      addStepper(valRow, "Min", node.min_value, MIN_I32, MAX_I32, 50, false, (v) => { node.min_value = v; });
-      addStepper(valRow, "Max", node.max_value, MIN_I32, MAX_I32, 50, false, (v) => { node.max_value = v; });
-      layoutSec.appendChild(valRow);
+      addStepper(padRow, "Pad Y (px)", node.pad_y_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
+        const curX = node.pad_x_px ?? node.pad_px ?? null;
+        if (v === null) {
+          delete node.pad_y_px;
+          delete node.pad_px;
+          if (curX !== null) node.pad_x_px = curX;
+        } else if (curX !== null && v === curX) {
+          node.pad_px = v;
+          delete node.pad_x_px;
+          delete node.pad_y_px;
+        } else {
+          node.pad_y_px = v;
+          if (curX !== null) node.pad_x_px = curX;
+          delete node.pad_px;
+        }
+      });
+      appAcc.body.appendChild(padRow);
     }
 
-    // 5. Appearance Section (Colors with Swatches + Contrast Check + Radius + Border)
-    const styleSec = el("div", "inspector-section");
-    const styleHead = el("div", "inspector-section-head");
-    styleHead.appendChild(el("span", "inspector-section-title", "Appearance"));
-    const effBg = node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB;
-    const effFg = node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB;
-    const contrastHost = el("div");
-    const refreshContrast = (): void => {
-      contrastHost.replaceChildren(
-        createContrastBadge(
-          node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB,
-          node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB
-        )
-      );
-    };
-    refreshContrast();
-    styleHead.appendChild(contrastHost);
-    styleSec.appendChild(styleHead);
-
-    const colorPair = el("div", "field-pair");
-    colorPair.append(
-      buildColorFieldWithSwatches({
-        label: "BG Color",
-        value: node.bg_rgb,
-        fallback: effBg,
-        optional: true,
-        onChange: (rgb) => {
-          node.bg_rgb = rgb;
-          refreshContrast();
-          this.notifyLightEdit();
-        },
-      }),
-      buildColorFieldWithSwatches({
-        label: "FG Color",
-        value: node.fg_rgb,
-        fallback: effFg,
-        optional: true,
-        onChange: (rgb) => {
-          node.fg_rgb = rgb;
-          refreshContrast();
-          this.notifyLightEdit();
-        },
-      })
-    );
-    styleSec.appendChild(colorPair);
-
+    // Radius & Border
     const borderRow = el("div", "field-triple");
     addStepper(borderRow, "Radius (px)", node.radius_px, 0, MAX_NODE_RADIUS_PX, 2, false, (v) => {
       node.radius_px = v;
@@ -4036,15 +4489,55 @@ export class MetaWidgetStudioView {
         },
       })
     );
-    styleSec.appendChild(borderRow);
+    appAcc.body.appendChild(borderRow);
 
-    this.inspectorMount.append(form, layoutSec, styleSec);
+    // Exact Hex Color Inputs + WCAG Contrast Check
+    const contrastHead = el("div", "inspector-section-head");
+    contrastHead.appendChild(el("span", "inline-field-label", "Exact Hex & Contrast"));
+    const contrastHost = el("div");
+    const refreshContrast = (): void => {
+      contrastHost.replaceChildren(
+        createContrastBadge(
+          node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB,
+          node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB
+        )
+      );
+    };
+    refreshContrast();
+    contrastHead.appendChild(contrastHost);
+    appAcc.body.appendChild(contrastHead);
 
-    // 6. Icons & Custom Asset Upload Section (directly inside Studio!)
-    if (node.kind !== "spacer" && !isContainer) {
-      let customAssetTab: HTMLElement | undefined;
-      if (node.kind === "image" || node.kind === "button") {
-        customAssetTab = buildCustomAssetSection({
+    const colorPair = el("div", "field-pair");
+    colorPair.append(
+      buildColorFieldWithSwatches({
+        label: "BG Hex",
+        value: node.bg_rgb,
+        fallback: effBg,
+        optional: true,
+        onChange: (rgb) => {
+          node.bg_rgb = rgb;
+          refreshContrast();
+          this.notifyLightEdit();
+        },
+      }),
+      buildColorFieldWithSwatches({
+        label: "FG Hex",
+        value: node.fg_rgb,
+        fallback: effFg,
+        optional: true,
+        onChange: (rgb) => {
+          node.fg_rgb = rgb;
+          refreshContrast();
+          this.notifyLightEdit();
+        },
+      })
+    );
+    appAcc.body.appendChild(colorPair);
+
+    // Custom LVGL Image Asset Upload (for image / button)
+    if (node.kind === "image" || node.kind === "button") {
+      appAcc.body.appendChild(
+        buildCustomAssetSection({
           currentHash: node.img_hash16,
           assets: this.props.assets,
           connected: this.props.connected,
@@ -4056,59 +4549,139 @@ export class MetaWidgetStudioView {
           },
           onUploadAsset: (req) => this.callbacks.onUploadAsset(req),
           onError: (msg) => this.callbacks.onNotify("error", msg),
-        });
-      }
+        })
+      );
+    }
 
-      this.inspectorMount.appendChild(
-        buildIconAndStateSection({
+    this.inspectorMount.appendChild(appAcc.section);
+
+    // =========================================================================
+    // SECTION 3 (COLLAPSED BY DEFAULT): Active State
+    // =========================================================================
+    if (node.kind !== "spacer" && !isContainer) {
+      const hasAnyActive =
+        node.active_icon !== undefined ||
+        (node.active_label !== undefined && node.active_label.length > 0) ||
+        node.active_bg_rgb !== undefined ||
+        node.active_fg_rgb !== undefined;
+
+      const activeAcc = createCollapsibleSection(
+        "Active State",
+        false,
+        hasAnyActive ? "Configured" : null,
+        {
+          stateKey: "studio_active_state",
+          openStateMap: this.inspectorSectionStates,
+        }
+      );
+
+      activeAcc.body.appendChild(
+        buildActiveStateEditor({
           target: node,
           defaultFgRgb: node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB,
           defaultBgRgb: node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB,
           iconService: this.props.iconService,
           connected: this.props.connected,
-          customAssetTabContent: customAssetTab,
-          hasCustomAsset: Boolean(node.img_hash16),
           onLightChange: () => this.notifyLightEdit(),
           onStructuralChange: () => this.notifyStructuralEdit(),
         })
       );
+
+      this.inspectorMount.appendChild(activeAcc.section);
     }
 
-    // 7. Complete Shared Action Editor (supports hotkey recorder, type_text, run_process, run_shell, etc.)
-    const currentAct = this.getNodeAction(node);
-    const missingWarn =
-      isInteractiveKind && !node.id
-        ? "Assign a Node ID above so this control can receive deck events."
-        : isInteractiveKind && !currentAct
-          ? "No action bound yet — pick an action below."
-          : null;
+    // =========================================================================
+    // SECTION 4 (COLLAPSED BY DEFAULT): Technical & IDs
+    // =========================================================================
+    const techSummary = node.id ? `#${node.id}` : this.draft.id;
+    const techAcc = createCollapsibleSection("Technical & IDs", false, techSummary, {
+      stateKey: "studio_technical",
+      openStateMap: this.inspectorSectionStates,
+    });
 
-    this.inspectorMount.appendChild(
-      buildSharedActionEditor({
-        title: "Default Action Binding",
-        keyBadgeText: node.id ? `default_actions["${node.id}"]` : undefined,
-        currentAction: currentAct,
-        sceneTabs: this.props.sceneTabs,
-        targets: this.props.targets,
-        warnMissingAction: missingWarn,
-        onSetAction: (nextAct, structural) => {
-          if (nextAct && (!node.id || node.id.trim().length === 0)) {
-            const usedIds = new Set<string>();
-            for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
-            const prefix = node.kind === "slider" ? "slider" : node.kind === "button" ? "btn" : "node";
-            node.id = makeUniqueSuffixedId(prefix, usedIds);
-            idInput.value = node.id;
-          }
-          this.setNodeAction(node, nextAct);
-          if (structural) this.notifyStructuralEdit();
-          else this.notifyLightEdit();
-        },
-      })
-    );
+    // Node ID (object-identity action preservation!)
+    const idField = el("div", "field");
+    idField.appendChild(el("label", undefined, "Node ID"));
+    const idInput = el("input");
+    idInput.type = "text";
+    idInput.maxLength = MAX_WIDGET_ID_LEN;
+    idInput.value = node.id ?? "";
+    idInput.placeholder = isInteractiveKind ? "Auto-assigned when action bound" : "Optional";
+    idInput.spellcheck = false;
+    idInput.addEventListener("input", () => {
+      const nextId = idInput.value.trim();
+      node.id = nextId.length > 0 ? nextId : null;
+      this.notifyLightEdit();
+    });
+    nodeIdInputRef = idInput;
+    idField.appendChild(idInput);
+    techAcc.body.appendChild(idField);
+
+    // Slider / Bar orientation & value range
+    if (node.kind === "slider" || node.kind === "bar") {
+      const vertWrap = el("label", "mod-check");
+      const vertCheck = el("input");
+      vertCheck.type = "checkbox";
+      vertCheck.checked = node.vertical === true;
+      vertCheck.addEventListener("change", () => {
+        node.vertical = vertCheck.checked ? true : null;
+        this.notifyLightEdit();
+      });
+      vertWrap.append(vertCheck, document.createTextNode("Vertical orientation"));
+      techAcc.body.appendChild(vertWrap);
+
+      const valRow = el("div", "field-triple");
+      addStepper(valRow, "Value", node.value, MIN_I32, MAX_I32, 50, false, (v) => { node.value = v; });
+      addStepper(valRow, "Min", node.min_value, MIN_I32, MAX_I32, 50, false, (v) => { node.min_value = v; });
+      addStepper(valRow, "Max", node.max_value, MIN_I32, MAX_I32, 50, false, (v) => { node.max_value = v; });
+      techAcc.body.appendChild(valRow);
+    }
+
+    // Template ID & Description
+    const tplIdField = el("div", "field");
+    tplIdField.appendChild(el("label", undefined, "Template ID"));
+    const tplIdInput = el("input");
+    tplIdInput.type = "text";
+    tplIdInput.maxLength = MAX_WIDGET_ID_LEN;
+    tplIdInput.value = this.draft.id;
+    tplIdInput.placeholder = "my_widget_id";
+    tplIdInput.spellcheck = false;
+    tplIdInput.addEventListener("input", () => {
+      this.draft.id = tplIdInput.value;
+      this.notifyLightEdit();
+    });
+    tplIdField.appendChild(tplIdInput);
+
+    const descField = el("div", "field");
+    descField.appendChild(el("label", undefined, "Template Description"));
+    const descInput = el("input");
+    descInput.type = "text";
+    descInput.maxLength = MAX_TEMPLATE_DESCRIPTION_LEN;
+    descInput.value = this.draft.description;
+    descInput.placeholder = "Short description shown in library…";
+    descInput.addEventListener("input", () => {
+      this.draft.description = descInput.value;
+      this.notifyLightEdit();
+    });
+    descField.appendChild(descInput);
+
+    techAcc.body.append(tplIdField, descField);
+    this.inspectorMount.appendChild(techAcc.section);
   }
 
-  private renderLuaPreview(): void {
+  private renderLuaPreview(forceSync = false): void {
     this.projectNodeActionsToDraft();
-    this.luaCodeEl.textContent = generateLuaCode(this.draft);
+    // Keep the Lua editor synced on visual edits unless the user is actively typing invalid Lua!
+    if (
+      !forceSync &&
+      (this.luaHasInvalidSyntax || document.activeElement === this.luaTextareaEl)
+    ) {
+      return;
+    }
+    const generated = generateLuaCode(this.draft);
+    if (this.luaTextareaEl.value !== generated) {
+      this.luaTextareaEl.value = generated;
+    }
+    this.updateLuaLineCount();
   }
 }

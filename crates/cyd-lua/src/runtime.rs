@@ -57,6 +57,16 @@ pub const DEFAULT_HANDLER_CONCURRENCY: usize = 8;
 pub const MAX_HANDLER_CONCURRENCY: usize = 32;
 /// Maximum JSON-serialized byte size allowed for `ui:patch`, `ui:push_layer`, and `ui:push_overlay`.
 pub const DEFAULT_MAX_UI_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Maximum Lua source byte size accepted by [`eval_meta_widget_lua`] (16 KiB).
+pub const MAX_META_WIDGET_EVAL_BYTES: usize = 16 * 1024;
+/// Per-VM memory cap for ephemeral [`eval_meta_widget_lua`] runs (2 MiB).
+const EVAL_META_WIDGET_MEMORY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum Lua VM instructions allowed during a single [`eval_meta_widget_lua`] call.
+const EVAL_META_WIDGET_MAX_INSTRUCTIONS: u64 = 100_000;
+/// Instruction hook cadence for [`eval_meta_widget_lua`].
+const EVAL_META_WIDGET_HOOK_INTERVAL: u32 = 1_000;
+/// Wall-clock synchronous budget cap for [`eval_meta_widget_lua`].
+const EVAL_META_WIDGET_MAX_DURATION: Duration = Duration::from_millis(50);
 /// Default toast display duration when omitted in Lua `ctx:ui():toast(msg)`.
 const DEFAULT_TOAST_DURATION_MS: u32 = 2_500;
 /// Maximum JSON conversion nesting depth (defeats cyclic Lua tables and deeply nested JSON).
@@ -1561,85 +1571,342 @@ impl UserData for DeckHandle {
                             .to_owned(),
                     ));
                 }
-
-                let (opts_tbl, builder_fn) = match (second, third) {
-                    (Value::Function(f), None) => (None, f),
-                    (Value::Table(t), Some(f)) => (Some(t), f),
-                    _ => {
-                        return Err(mlua::Error::RuntimeError(
-                            "deck:define_widget() expects (id, builder_fn) or (id, meta_opts, builder_fn)"
-                                .to_owned(),
-                        ));
-                    }
-                };
-
-                let meta = parse_widget_meta_opts(&widget_id, opts_tbl.as_ref())
-                    .map_err(mlua::Error::RuntimeError)?;
-
-                {
-                    let reg = this.registry.borrow();
-                    if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
-                        )));
-                    }
-                    if reg.widget_templates.iter().any(|t| t.id == widget_id) {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "duplicate widget template id `{widget_id}`"
-                        )));
-                    }
-                }
-
-                // Invoke `builder_fn({})` immediately under the already-armed staging instruction
-                // and wall-clock budget (without holding `this.registry` borrowed).
-                let empty_props = lua.create_table()?;
-                let built: Value = builder_fn.call(empty_props)?;
-                let Value::UserData(ud) = built else {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "deck:define_widget(`{widget_id}`) builder must return a ui.* node, got {}",
-                        built.type_name()
-                    )));
-                };
-                let root_node = ud.borrow::<UiNode>().map_err(|_| {
-                    mlua::Error::RuntimeError(format!(
-                        "deck:define_widget(`{widget_id}`) builder did not return a valid ui.* node"
-                    ))
-                })?;
-                let (flat_nodes, mut merged_actions) = root_node
-                    .flatten_with_actions()
-                    .map_err(mlua::Error::RuntimeError)?;
-                for (k, v) in meta.default_actions {
-                    merged_actions.insert(k, v);
-                }
-
-                let mut reg = this.registry.borrow_mut();
-                if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
-                    )));
-                }
-                if reg.widget_templates.iter().any(|t| t.id == widget_id) {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "duplicate widget template id `{widget_id}`"
-                    )));
-                }
-
-                reg.widget_templates.push(LuaWidgetTemplateDef {
-                    id: widget_id,
-                    name: meta.name,
-                    description: meta.description,
-                    col_span: meta.col_span,
-                    row_span: meta.row_span,
-                    bg_rgb: meta.bg_rgb,
-                    fg_rgb: meta.fg_rgb,
-                    nodes: flat_nodes,
-                    default_actions: merged_actions,
-                    lua_code: None,
-                });
-                Ok(())
+                define_widget_into(
+                    lua,
+                    widget_id,
+                    second,
+                    third,
+                    |f| {
+                        let reg = this.registry.borrow();
+                        f(&reg.widget_templates)
+                    },
+                    |def| {
+                        let mut reg = this.registry.borrow_mut();
+                        if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
+                            )));
+                        }
+                        if reg.widget_templates.iter().any(|t| t.id == def.id) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "duplicate widget template id `{}`",
+                                def.id
+                            )));
+                        }
+                        reg.widget_templates.push(def);
+                        Ok(())
+                    },
+                    MAX_WIDGET_TEMPLATES_PER_SCRIPT,
+                )
             },
         );
     }
+}
+
+/// Shared validated implementation of `deck:define_widget(id, [meta_opts,] builder_fn)` used by
+/// both live script initialization (`DeckHandle`) and ephemeral Studio evaluation
+/// (`eval_meta_widget_lua`).
+fn define_widget_into<R, W>(
+    lua: &Lua,
+    widget_id: String,
+    second: Value,
+    third: Option<Function>,
+    check_existing: R,
+    commit_def: W,
+    max_templates: usize,
+) -> mlua::Result<()>
+where
+    R: FnOnce(&dyn Fn(&[LuaWidgetTemplateDef]) -> mlua::Result<()>) -> mlua::Result<()>,
+    W: FnOnce(LuaWidgetTemplateDef) -> mlua::Result<()>,
+{
+    let (opts_tbl, builder_fn) = match (second, third) {
+        (Value::Function(f), None) => (None, f),
+        (Value::Table(t), Some(f)) => (Some(t), f),
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "deck:define_widget() expects (id, builder_fn) or (id, meta_opts, builder_fn)"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let meta =
+        parse_widget_meta_opts(&widget_id, opts_tbl.as_ref()).map_err(mlua::Error::RuntimeError)?;
+
+    check_existing(&|existing| {
+        if existing.len() >= max_templates {
+            return Err(mlua::Error::RuntimeError(format!(
+                "maximum widget template limit ({max_templates}) exceeded"
+            )));
+        }
+        if existing.iter().any(|t| t.id == widget_id) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "duplicate widget template id `{widget_id}`"
+            )));
+        }
+        Ok(())
+    })?;
+
+    // Invoke `builder_fn({})` immediately under the already-armed staging instruction
+    // and wall-clock budget (without holding any RefCell borrowed).
+    let empty_props = lua.create_table()?;
+    let built: Value = builder_fn.call(empty_props)?;
+    let Value::UserData(ud) = built else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "deck:define_widget(`{widget_id}`) builder must return a ui.* node, got {}",
+            built.type_name()
+        )));
+    };
+    let root_node = ud.borrow::<UiNode>().map_err(|_| {
+        mlua::Error::RuntimeError(format!(
+            "deck:define_widget(`{widget_id}`) builder did not return a valid ui.* node"
+        ))
+    })?;
+    let (flat_nodes, mut merged_actions) = root_node
+        .flatten_with_actions()
+        .map_err(mlua::Error::RuntimeError)?;
+    for (k, v) in meta.default_actions {
+        merged_actions.insert(k, v);
+    }
+
+    commit_def(LuaWidgetTemplateDef {
+        id: widget_id,
+        name: meta.name,
+        description: meta.description,
+        col_span: meta.col_span,
+        row_span: meta.row_span,
+        bg_rgb: meta.bg_rgb,
+        fg_rgb: meta.fg_rgb,
+        nodes: flat_nodes,
+        default_actions: merged_actions,
+        lua_code: None,
+    })
+}
+
+const EVAL_MAX_WIDGET_TEMPLATES: usize = 1;
+
+struct EvalDeckHandle {
+    templates: Rc<RefCell<Vec<LuaWidgetTemplateDef>>>,
+}
+
+impl UserData for EvalDeckHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method(
+            "define_widget",
+            |lua, this, (widget_id, second, third): (String, Value, Option<Function>)| {
+                if !this.templates.borrow().is_empty() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Lua source may define at most 1 widget template; expected exactly 1"
+                            .to_owned(),
+                    ));
+                }
+                define_widget_into(
+                    lua,
+                    widget_id,
+                    second,
+                    third,
+                    |f| {
+                        let list = this.templates.borrow();
+                        f(&list)
+                    },
+                    |def| {
+                        let mut list = this.templates.borrow_mut();
+                        if list.len() >= EVAL_MAX_WIDGET_TEMPLATES {
+                            return Err(mlua::Error::RuntimeError(
+                                "Lua source may define at most 1 widget template; expected exactly 1"
+                                    .to_owned(),
+                            ));
+                        }
+                        list.push(def);
+                        Ok(())
+                    },
+                    EVAL_MAX_WIDGET_TEMPLATES,
+                )
+            },
+        );
+    }
+}
+
+/// Evaluates a single `deck:define_widget(...)` Lua 5.4 template snippet synchronously inside an
+/// ephemeral, strictly isolated sandboxed VM with zero OS/FS/network/side-effect capabilities.
+///
+/// Enforces:
+/// - Non-empty UTF-8 text source (`<= 16 KiB`), no embedded NUL bytes, no Lua binary bytecode (`0x1B`).
+/// - Per-VM 2 MiB memory limit, 100,000-instruction sticky execution hook (including across `pcall`/
+///   `xpcall`/`coroutine`), and 50 ms sync wall-clock cap.
+/// - Stripped `io`, `os`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `print`, and
+///   `collectgarbage`; exposes ONLY `ui.*` builders and a minimal `deck:define_widget(...)` global.
+/// - Requires exactly one `deck:define_widget(...)` definition per evaluation.
+pub fn eval_meta_widget_lua(source: &str) -> Result<LuaWidgetTemplateDef, String> {
+    if source.trim().is_empty() {
+        return Err("Lua source cannot be empty".to_owned());
+    }
+    if source.len() > MAX_META_WIDGET_EVAL_BYTES {
+        return Err(format!(
+            "Lua source size ({} bytes) exceeds 16 KiB limit ({MAX_META_WIDGET_EVAL_BYTES} bytes)",
+            source.len()
+        ));
+    }
+    reject_binary_chunk(source.as_bytes())?;
+    if source.contains('\0') {
+        return Err("Lua source cannot contain embedded NUL bytes".to_owned());
+    }
+
+    let eval_sandbox = SandboxConfig {
+        max_memory_bytes: EVAL_META_WIDGET_MEMORY_BYTES,
+        max_sync_duration: EVAL_META_WIDGET_MAX_DURATION,
+        hook_instruction_interval: EVAL_META_WIDGET_HOOK_INTERVAL,
+        max_sync_instructions: EVAL_META_WIDGET_MAX_INSTRUCTIONS,
+        max_total_instructions: EVAL_META_WIDGET_MAX_INSTRUCTIONS,
+        max_chunk_bytes: MAX_META_WIDGET_EVAL_BYTES,
+        scripts_dir: None,
+        log_sink: None,
+        ..SandboxConfig::default()
+    };
+
+    let vm = create_sandboxed_vm("studio", &eval_sandbox)
+        .map_err(|e| format!("failed to construct ephemeral Lua sandbox: {e}"))?;
+
+    // Strip all remaining non-pure globals (including `coroutine` and `table.sort`) so Studio
+    // evaluation has zero OS/FS/loader/coroutine/C-sort surface.
+    let globals = vm.lua.globals();
+    for forbidden in [
+        "io",
+        "os",
+        "package",
+        "debug",
+        "dofile",
+        "loadfile",
+        "load",
+        "require",
+        "print",
+        "collectgarbage",
+        "coroutine",
+    ] {
+        globals
+            .set(forbidden, Value::Nil)
+            .map_err(|e| format!("failed to strip global `{forbidden}`: {e}"))?;
+    }
+    if let Ok(table_tbl) = globals.get::<Table>("table") {
+        table_tbl
+            .set("sort", Value::Nil)
+            .map_err(|e| format!("failed to strip `table.sort`: {e}"))?;
+    }
+
+    let staging_flag = Rc::new(Cell::new(true));
+    install_ui_builder_global(&vm.lua, staging_flag)
+        .map_err(|e| format!("failed to install `ui` builder global: {e}"))?;
+
+    let templates: Rc<RefCell<Vec<LuaWidgetTemplateDef>>> = Rc::new(RefCell::new(Vec::new()));
+    globals
+        .set(
+            "deck",
+            EvalDeckHandle {
+                templates: Rc::clone(&templates),
+            },
+        )
+        .map_err(|e| format!("failed to install `deck` global: {e}"))?;
+
+    let compiled_fn = vm
+        .lua
+        .load(source)
+        .set_name("studio")
+        .set_mode(ChunkMode::Text)
+        .into_function()
+        .map_err(|e| clean_eval_lua_error(&e, None))?;
+
+    let eval_budget = Arc::new(BudgetTracker::from_config(&eval_sandbox));
+    let exec_res: mlua::Result<Value> = {
+        arm_main_thread_hook(
+            &vm.lua,
+            &vm.active_budget,
+            eval_sandbox.hook_instruction_interval,
+        );
+        let _budget_guard =
+            ActiveBudgetGuard::enter(vm.active_budget.clone(), Arc::clone(&eval_budget));
+        compiled_fn.call::<Value>(())
+    };
+
+    if let Err(err) = exec_res {
+        return Err(clean_eval_lua_error(&err, Some(&eval_budget)));
+    }
+
+    let mut defs = templates.borrow_mut();
+    match defs.len() {
+        0 => Err(
+            "Lua source must call deck:define_widget(id, opts, builder_fn) to define a widget template"
+                .to_owned(),
+        ),
+        1 => {
+            let mut def = defs.remove(0);
+            def.lua_code = Some(source.to_owned());
+            Ok(def)
+        }
+        n => Err(format!(
+            "Lua source defined {n} widget templates; expected exactly 1"
+        )),
+    }
+}
+
+fn clean_eval_lua_error(err: &mlua::Error, budget: Option<&BudgetTracker>) -> String {
+    if let Some(reason) =
+        extract_budget_exceeded(err).or_else(|| budget.and_then(BudgetTracker::aborted_reason))
+    {
+        return format!("execution budget exceeded: {reason}");
+    }
+    if is_memory_error(err) {
+        return "memory limit (2 MiB) exceeded".to_owned();
+    }
+
+    let full = err.to_string();
+    let primary = full
+        .split("\nstack traceback:")
+        .next()
+        .unwrap_or(&full)
+        .trim();
+    let stripped = primary
+        .strip_prefix("syntax error: ")
+        .or_else(|| primary.strip_prefix("runtime error: "))
+        .or_else(|| primary.strip_prefix("error in callback: "))
+        .unwrap_or(primary)
+        .trim();
+
+    let (rewritten, had_line_prefix) = rewrite_lua_chunk_line_prefix(stripped);
+    if had_line_prefix {
+        return rewritten;
+    }
+
+    if let Some(line_no) = extract_lua_line(&full) {
+        format!("line {line_no}: {rewritten}")
+    } else {
+        rewritten
+    }
+}
+
+fn rewrite_lua_chunk_line_prefix(msg: &str) -> (String, bool) {
+    // Lua formats string chunks as `[string "studio"]:12: <message>`.
+    if let Some(after_open) = msg.strip_prefix("[string \"")
+        && let Some(close_idx) = after_open.find("\"]:")
+    {
+        let after_close = &after_open[close_idx + 3..];
+        if let Some((line_digits, rest)) = after_close.split_once(':')
+            && !line_digits.is_empty()
+            && line_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return (format!("line {line_digits}: {}", rest.trim_start()), true);
+        }
+    }
+    // Also handle `studio:12: <message>` or `@studio.lua:12: <message>`.
+    if let Some(after_name) = msg
+        .strip_prefix("studio:")
+        .or_else(|| msg.strip_prefix("@studio:"))
+        && let Some((line_digits, rest)) = after_name.split_once(':')
+        && !line_digits.is_empty()
+        && line_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (format!("line {line_digits}: {}", rest.trim_start()), true);
+    }
+    (msg.to_owned(), false)
 }
 
 struct ScriptContext {

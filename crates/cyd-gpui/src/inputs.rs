@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, Focusable as _, FontWeight, Window, div, px, rgb};
 use gpui_component::Sizable as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{EditorState, Input, InputState};
 
 use crate::action_builder::ActionDraft;
 use crate::hub_client::{CompositeNode, MetaWidgetTemplate, TabDef, WidgetDef};
@@ -63,6 +63,9 @@ pub struct ConsoleInputs {
     pub prov_ssid: Entity<InputState>,
     pub prov_pass: Entity<InputState>,
     pub prov_wss_url: Entity<InputState>,
+
+    // Interactive Studio Lua 5.4 code editor (tree-sitter-lua syntax highlighting + line numbers)
+    pub lua_editor: Entity<EditorState>,
 }
 
 fn make_input<V: 'static>(
@@ -125,6 +128,12 @@ impl ConsoleInputs {
                     .masked(true)
             }),
             prov_wss_url: make_input("wss://<hub-lan-ip>:4171/ws/deck", window, cx),
+
+            lua_editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("lua")
+                    .line_number(true)
+            }),
         }
     }
 
@@ -174,6 +183,27 @@ impl ConsoleInputs {
         ];
         all.iter()
             .any(|ent| ent.read(cx).focus_handle(cx).is_focused(window))
+            || self.lua_editor.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Sync the Studio Lua 5.4 code editor contents without clobbering active typing unless `force` is set.
+    pub fn sync_lua_editor(
+        &self,
+        lua_code: String,
+        force: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focused = self.lua_editor.read(cx).focus_handle(cx).is_focused(window);
+        if focused && !force {
+            return;
+        }
+        if self.lua_editor.read(cx).value().as_ref() == lua_code.as_str() {
+            return;
+        }
+        self.lua_editor.update(cx, |state, cx| {
+            state.set_value(lua_code, window, cx);
+        });
     }
 
     /// Sync Deck Widget inspector inputs from `widget`.

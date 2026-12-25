@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +49,7 @@ use crate::meta_widgets::{
 use crate::router::TargetRegistry;
 use crate::scene::{
     ButtonAction, CompositeNodeKind, DataBinding, MAX_RGB_COLOR, SceneDocument, SceneError,
-    WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
+    TabScope, WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
 use crate::store::{HubStore, StoreError};
@@ -239,6 +239,17 @@ pub struct SyncInstancesResponse {
     pub scene: SceneDocument,
 }
 
+/// Outcome returned by [`HubState::delete_user_meta_widget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteMetaWidgetOutcome {
+    /// Custom user meta-widget template was deleted from memory and disk.
+    Deleted,
+    /// Built-in starter template override (if any) was cleared and its factory default restored.
+    ResetToDefault(MetaWidgetTemplate),
+    /// Custom user meta-widget template ID was not found.
+    NotFound,
+}
+
 /// Live Now-Playing media snapshot returned inside [`LiveStateSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveMediaState {
@@ -265,6 +276,8 @@ pub struct LiveStateSnapshot {
     pub muted: Option<bool>,
     pub active_target: Option<String>,
     pub media: LiveMediaState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex: Option<crate::rex_monitor::LiveRexState>,
 }
 
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
@@ -943,6 +956,7 @@ pub struct HubState {
     lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
+    rex_focus_cursor: AtomicUsize,
     sessions: Mutex<SessionTable>,
     device_status: Mutex<HashMap<String, DeviceRuntimeState>>,
     last_master_volume_drag: Mutex<Option<Instant>>,
@@ -1060,6 +1074,7 @@ impl HubState {
             lua_dispatch: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
+            rex_focus_cursor: AtomicUsize::new(0),
             sessions: Mutex::new(SessionTable::default()),
             device_status: Mutex::new(HashMap::new()),
             last_master_volume_drag: Mutex::new(None),
@@ -1229,24 +1244,50 @@ impl HubState {
     }
 
     /// Return all available composable meta-widget templates in deterministic order:
-    /// built-in templates first, followed by persisted user templates, followed by Lua-defined
-    /// templates (skipping any Lua ID shadowed by a built-in or user template).
+    /// starter templates first (user override when present, else factory default), followed by
+    /// remaining custom user templates, followed by Lua-defined templates (skipping any Lua ID
+    /// shadowed by a starter or user template).
     #[must_use]
     pub fn list_meta_widgets(&self) -> Vec<MetaWidgetTemplate> {
-        let mut out = builtin_meta_widgets();
-        let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+        let user_snapshot: BTreeMap<String, MetaWidgetTemplate> =
+            self.user_meta_widgets.read().map_or_default(|g| g.clone());
 
-        if let Ok(user_guard) = self.user_meta_widgets.read() {
-            for tpl in user_guard.values() {
-                if seen.insert(tpl.id.clone()) {
-                    out.push(tpl.clone());
-                }
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. Starter templates in canonical order: user override if present, else factory default.
+        for mut builtin in builtin_meta_widgets() {
+            if let Some(user_override) = user_snapshot.get(&builtin.id) {
+                let mut tpl = user_override.clone();
+                tpl.source = MetaWidgetSource::User;
+                tpl.has_builtin_default = true;
+                seen.insert(tpl.id.clone());
+                out.push(tpl);
+            } else {
+                builtin.source = MetaWidgetSource::Builtin;
+                builtin.has_builtin_default = true;
+                seen.insert(builtin.id.clone());
+                out.push(builtin);
             }
         }
+
+        // 2. Remaining custom user templates (non-starter IDs).
+        for tpl in user_snapshot.values() {
+            if seen.insert(tpl.id.clone()) {
+                let mut copy = tpl.clone();
+                copy.source = MetaWidgetSource::User;
+                copy.has_builtin_default = false;
+                out.push(copy);
+            }
+        }
+
+        // 3. Lua-defined templates (skipping any shadowed by starter or user templates).
         if let Ok(lua_guard) = self.lua_meta_widgets.read() {
             for tpl in lua_guard.values() {
                 if seen.insert(tpl.id.clone()) {
-                    out.push(tpl.clone());
+                    let mut copy = tpl.clone();
+                    copy.has_builtin_default = is_builtin_meta_widget_id(&copy.id);
+                    out.push(copy);
                 }
             }
         }
@@ -1254,28 +1295,42 @@ impl HubState {
     }
 
     /// Look up a single meta-widget template by ID using the same precedence as
-    /// [`Self::list_meta_widgets`]: built-in -> user -> Lua.
+    /// [`Self::list_meta_widgets`]: user override -> factory starter -> Lua.
     #[must_use]
     pub fn find_meta_widget(&self, id: &str) -> Option<MetaWidgetTemplate> {
-        if let Some(builtin) = builtin_meta_widgets().into_iter().find(|t| t.id == id) {
-            return Some(builtin);
-        }
         if let Ok(user_guard) = self.user_meta_widgets.read()
             && let Some(user_tpl) = user_guard.get(id)
         {
-            return Some(user_tpl.clone());
+            let mut tpl = user_tpl.clone();
+            tpl.source = MetaWidgetSource::User;
+            tpl.has_builtin_default = is_builtin_meta_widget_id(id);
+            return Some(tpl);
+        }
+        if let Some(mut builtin) = builtin_meta_widgets().into_iter().find(|t| t.id == id) {
+            builtin.source = MetaWidgetSource::Builtin;
+            builtin.has_builtin_default = true;
+            return Some(builtin);
         }
         if let Ok(lua_guard) = self.lua_meta_widgets.read()
             && let Some(lua_tpl) = lua_guard.get(id)
         {
-            return Some(lua_tpl.clone());
+            let mut tpl = lua_tpl.clone();
+            tpl.has_builtin_default = is_builtin_meta_widget_id(id);
+            return Some(tpl);
         }
         None
     }
 
-    /// Validate, atomically persist (when [`HubStore`] is configured), and upsert a user-defined
-    /// meta-widget template under `id` (auto-incrementing `revision`). Rejects overwriting
-    /// built-in templates.
+    /// Alias for [`Self::find_meta_widget`]: returns the user override if present before falling
+    /// back to factory starter templates and Lua-defined templates.
+    #[must_use]
+    pub fn get_meta_widget(&self, id: &str) -> Option<MetaWidgetTemplate> {
+        self.find_meta_widget(id)
+    }
+
+    /// Validate, atomically persist (when [`HubStore`] is configured), and upsert a user
+    /// meta-widget template (or editable starter override for `media_player`, `sys_monitor`,
+    /// `volume_strip`) under `id` with auto-incrementing `revision`.
     pub async fn upsert_user_meta_widget(
         &self,
         id: &str,
@@ -1284,17 +1339,16 @@ impl HubState {
         let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
 
         validate_meta_widget_id(id)?;
-        if is_builtin_meta_widget_id(id) {
-            return Err(MetaWidgetError::CannotModifyBuiltin(id.to_owned()));
-        }
         if !template.id.is_empty() && template.id != id {
             return Err(MetaWidgetError::Validation(format!(
                 "body template id `{}` does not match path id `{id}`",
                 template.id
             )));
         }
+        let is_starter = is_builtin_meta_widget_id(id);
         template.id = id.to_owned();
         template.source = MetaWidgetSource::User;
+        template.has_builtin_default = is_starter;
         validate_meta_widget_template(&template)?;
         // Always regenerate canonical Lua code from validated nodes; never persist arbitrary caller Lua.
         template.lua_code = Some(generate_lua_code(&template));
@@ -1305,9 +1359,13 @@ impl HubState {
             let guard = self.user_meta_widgets.read().map_err(|_| {
                 MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
             })?;
-            let next_rev = guard
-                .get(id)
-                .map_or(1, |prev| prev.revision.saturating_add(1).max(1));
+            let next_rev = match guard.get(id) {
+                Some(prev) => prev.revision.saturating_add(1).max(1),
+                // Factory starters begin at revision 1; first user override bumps to revision 2
+                // so placed instances know a newer template revision is available to sync.
+                None if is_starter => 2,
+                None => 1,
+            };
             template.revision = next_rev;
             if !guard.contains_key(id) && guard.len() >= MAX_USER_META_WIDGETS {
                 return Err(MetaWidgetError::TooManyTemplates);
@@ -1611,16 +1669,55 @@ impl HubState {
         })
     }
 
-    /// Delete a user-defined meta-widget template and persist atomically.
-    ///
-    /// Returns `Ok(true)` if deleted, `Ok(false)` if not found, or
-    /// `Err(MetaWidgetError::CannotModifyBuiltin)` if `id` is a built-in template.
-    pub async fn delete_user_meta_widget(&self, id: &str) -> Result<bool, MetaWidgetError> {
+    /// Delete a custom user meta-widget template, or reset a starter template (`media_player`,
+    /// `sys_monitor`, `volume_strip`) back to its factory default by removing any persisted user
+    /// override.
+    pub async fn delete_user_meta_widget(
+        &self,
+        id: &str,
+    ) -> Result<DeleteMetaWidgetOutcome, MetaWidgetError> {
         let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
 
         validate_meta_widget_id(id)?;
+
         if is_builtin_meta_widget_id(id) {
-            return Err(MetaWidgetError::CannotModifyBuiltin(id.to_owned()));
+            let next_list_opt: Option<Vec<MetaWidgetTemplate>> = {
+                let guard = self.user_meta_widgets.read().map_err(|_| {
+                    MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+                })?;
+                if guard.contains_key(id) {
+                    let mut copy = guard.clone();
+                    copy.remove(id);
+                    Some(copy.into_values().collect())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(to_save) = next_list_opt {
+                if let Some(store) = self.store.as_ref().map(Arc::clone) {
+                    tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                        .await
+                        .map_err(|err| {
+                            MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(
+                                format!("meta-widget persistence task failed: {err}"),
+                            )))
+                        })??;
+                }
+                if let Ok(mut guard) = self.user_meta_widgets.write() {
+                    guard.remove(id);
+                }
+            }
+
+            let factory_default = builtin_meta_widgets()
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| {
+                    MetaWidgetError::Validation(format!(
+                        "missing factory starter default for `{id}`"
+                    ))
+                })?;
+            return Ok(DeleteMetaWidgetOutcome::ResetToDefault(factory_default));
         }
 
         let next_list: Vec<MetaWidgetTemplate> = {
@@ -1628,7 +1725,7 @@ impl HubState {
                 MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
             })?;
             if !guard.contains_key(id) {
-                return Ok(false);
+                return Ok(DeleteMetaWidgetOutcome::NotFound);
             }
             let mut copy = guard.clone();
             copy.remove(id);
@@ -1649,7 +1746,7 @@ impl HubState {
         if let Ok(mut guard) = self.user_meta_widgets.write() {
             guard.remove(id);
         }
-        Ok(true)
+        Ok(DeleteMetaWidgetOutcome::Deleted)
     }
 
     fn lua_dispatch_snapshot(&self) -> Option<Arc<LuaDispatchTable>> {
@@ -1744,6 +1841,12 @@ impl HubState {
         }
     }
 
+    /// Advance and return the round-robin focus index for `ButtonAction::FocusRexWaiting`.
+    #[must_use]
+    pub fn next_rex_focus_index(&self) -> usize {
+        self.rex_focus_cursor.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Update `live_state.active_target` and broadcast `host.active_target` patches to all
     /// connected decks whenever the active target changes.
     pub fn notify_active_target_changed(&self) {
@@ -1773,6 +1876,33 @@ impl HubState {
         if !deltas.is_empty() {
             let _ = self.broadcast_widget_patch(&deltas);
         }
+    }
+
+    /// Automatically switch connected decks to the `TabScope::TargetBound` tab matching
+    /// `new_target_id` (or fall back to the first `TabScope::Global` tab when switching back to
+    /// `"local"` in a scene that contains at least one `TargetBound` tab).
+    ///
+    /// Returns the switched tab ID if a tab switch was broadcast.
+    pub fn sync_target_bound_tab(&self, new_target_id: &str) -> Option<String> {
+        let scene = self.scene_snapshot();
+        let matched = scene
+            .tabs
+            .iter()
+            .find(|t| {
+                t.scope == TabScope::TargetBound && t.target_id.as_deref() == Some(new_target_id)
+            })
+            .or_else(|| {
+                let has_target_bound = scene.tabs.iter().any(|t| t.scope == TabScope::TargetBound);
+                if new_target_id == "local" && has_target_bound {
+                    scene.tabs.iter().find(|t| t.scope == TabScope::Global)
+                } else {
+                    None
+                }
+            });
+
+        let tab_id = matched?.id.clone();
+        let _ = self.broadcast_active_tab(&tab_id);
+        Some(tab_id)
     }
 
     /// Record that a user actively dragged a master volume slider on a connected deck.
@@ -2122,6 +2252,14 @@ impl HubState {
             delivered_sessions = delivered_sessions.max(chunk_sent);
         }
         delivered_sessions
+    }
+
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
+    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
+    /// current scene or no devices are connected.
+    #[must_use]
+    pub fn broadcast_active_tab(&self, tab_id: &str) -> usize {
+        self.broadcast_switch_tab(tab_id)
     }
 
     /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
@@ -3301,7 +3439,7 @@ where
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_inbound_envelope(
-    hub_state: &HubState,
+    hub_state: &Arc<HubState>,
     device_id: &str,
     session_id: u64,
     env: Envelope,
@@ -3490,7 +3628,7 @@ async fn handle_inbound_envelope(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_input_event(
-    hub_state: &HubState,
+    hub_state: &Arc<HubState>,
     device_id: &str,
     session_id: u64,
     env_seq: u64,
@@ -3613,15 +3751,17 @@ async fn handle_input_event(
             dispatch_lua_widget_event(hub_state, device_id, &event);
         }
         InputKind::TargetSelect => match action {
-            Some(ButtonAction::SwitchTarget { target_id })
-                if hub_state.targets.set_active_target(target_id).is_ok() =>
-            {
-                hub_state.notify_active_target_changed();
+            Some(ButtonAction::SwitchTarget { target_id }) => {
+                if let Ok(active_id) = hub_state.targets.set_active_target(target_id) {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
             }
-            Some(ButtonAction::CycleTarget)
-                if hub_state.targets.cycle_active_target().is_some() =>
-            {
-                hub_state.notify_active_target_changed();
+            Some(ButtonAction::CycleTarget) => {
+                if let Some(active_id) = hub_state.targets.cycle_active_target() {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
             }
             _ => {}
         },
@@ -3712,7 +3852,7 @@ fn dispatch_lua_widget_event(hub_state: &HubState, device_id: &str, event: &Inpu
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_press_action(
-    hub_state: &HubState,
+    hub_state: &Arc<HubState>,
     device_id: &str,
     env_seq: u64,
     event: &InputEvent,
@@ -3819,16 +3959,38 @@ async fn handle_press_action(
             }
         }
         ButtonAction::SwitchTarget { target_id } => {
-            if let Err(err) = hub_state.targets.set_active_target(target_id) {
-                tracing::warn!(target_id, error = %err, "switch target failed");
-            } else {
-                hub_state.notify_active_target_changed();
+            match hub_state.targets.set_active_target(target_id) {
+                Ok(active_id) => {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
+                Err(err) => {
+                    tracing::warn!(target_id, error = %err, "switch target failed");
+                }
             }
         }
         ButtonAction::CycleTarget => {
-            if hub_state.targets.cycle_active_target().is_some() {
+            if let Some(active_id) = hub_state.targets.cycle_active_target() {
                 hub_state.notify_active_target_changed();
+                let _ = hub_state.sync_target_bound_tab(&active_id);
             }
+        }
+        ButtonAction::FocusRexWaiting => {
+            let state_clone = Arc::clone(hub_state);
+            let dev_id = device_id.to_owned();
+            tokio::spawn(async move {
+                let toast_msg = match tokio::time::timeout(
+                    crate::rex_monitor::REX_CLI_TIMEOUT + Duration::from_millis(250),
+                    crate::rex_monitor::focus_next_rex_agent(&state_clone),
+                )
+                .await
+                {
+                    Ok(msg) => msg,
+                    Err(_) => "Rex focus timed out".to_owned(),
+                };
+                let _ = state_clone.broadcast_toast(toast_msg, 2_500);
+                record_latency(&state_clone, &dev_id, started);
+            });
         }
         ButtonAction::SwitchTab { tab_id } => {
             if !scene.has_tab(tab_id) {

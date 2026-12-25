@@ -26,7 +26,8 @@ pub const MAX_TEMPLATE_DESCRIPTION_LEN: usize = 512;
 /// Maximum permitted byte length for a template's `lua_code` field (16 KiB).
 pub const MAX_TEMPLATE_LUA_CODE_BYTES: usize = 16 * 1024;
 
-/// Built-in template IDs (immutable; cannot be overwritten or deleted via Control API).
+/// Built-in starter template IDs (editable in place; `DELETE /api/v1/meta-widgets/{id}` resets to
+/// the factory default instead of permanently removing them).
 pub const BUILTIN_META_WIDGET_IDS: &[&str] = &["media_player", "sys_monitor", "volume_strip"];
 
 /// Origin of a [`MetaWidgetTemplate`].
@@ -75,6 +76,10 @@ pub struct MetaWidgetTemplate {
     /// Template provenance (`builtin`, `user`, or `lua`).
     #[serde(default = "default_user_source")]
     pub source: MetaWidgetSource,
+    /// `true` when this template ID has a factory starter default (`media_player`, `sys_monitor`,
+    /// `volume_strip`) that can be restored via `DELETE /api/v1/meta-widgets/{id}`.
+    #[serde(default)]
+    pub has_builtin_default: bool,
     /// Monotonic template revision (auto-incremented on `upsert_user_meta_widget`).
     #[serde(default)]
     pub revision: u64,
@@ -89,10 +94,6 @@ pub enum MetaWidgetError {
     /// Template metadata or composite node tree failed semantic validation.
     #[error("invalid meta-widget template: {0}")]
     Validation(String),
-
-    /// Caller attempted to overwrite or delete an immutable built-in template.
-    #[error("cannot modify or delete built-in meta-widget template `{0}`")]
-    CannotModifyBuiltin(String),
 
     /// User template store exceeded [`MAX_USER_META_WIDGETS`].
     #[error("user meta-widget library limit ({MAX_USER_META_WIDGETS}) exceeded")]
@@ -109,7 +110,7 @@ impl From<SceneError> for MetaWidgetError {
     }
 }
 
-/// Returns `true` if `id` is a protected built-in meta-widget template ID.
+/// Returns `true` if `id` is a built-in starter meta-widget template ID.
 #[must_use]
 pub fn is_builtin_meta_widget_id(id: &str) -> bool {
     BUILTIN_META_WIDGET_IDS.contains(&id)
@@ -250,6 +251,7 @@ pub fn from_lua_template(
         nodes,
         default_actions,
         source: MetaWidgetSource::Lua,
+        has_builtin_default: is_builtin_meta_widget_id(&def.id),
         revision: 1,
         lua_code: def.lua_code.clone(),
     };
@@ -548,6 +550,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
         nodes,
         default_actions,
         source: MetaWidgetSource::Builtin,
+        has_builtin_default: true,
         revision: 1,
         lua_code: None,
     };
@@ -691,6 +694,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
         nodes,
         default_actions: BTreeMap::new(),
         source: MetaWidgetSource::Builtin,
+        has_builtin_default: true,
         revision: 1,
         lua_code: None,
     };
@@ -827,6 +831,7 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
         nodes,
         default_actions,
         source: MetaWidgetSource::Builtin,
+        has_builtin_default: true,
         revision: 1,
         lua_code: None,
     };
@@ -1167,6 +1172,7 @@ mod tests {
         for tpl in &builtins {
             validate_meta_widget_template(tpl).expect("builtin template must validate");
             assert_eq!(tpl.source, MetaWidgetSource::Builtin);
+            assert!(tpl.has_builtin_default);
             let code = tpl
                 .lua_code
                 .as_deref()

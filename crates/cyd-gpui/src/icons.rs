@@ -85,17 +85,6 @@ pub enum IconSlot {
     Active,
 }
 
-impl IconSlot {
-    /// Human-readable label for the slot toggle pills.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Active => "Active",
-        }
-    }
-}
-
 /// Non-blocking [`gpui::AssetSource`] serving Lucide SVGs cached from `cyd-hub`.
 #[derive(Clone)]
 pub struct HubIconAssetSource {
@@ -832,6 +821,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 5,
                 rows: 4,
                 widgets: vec![WidgetDef {
@@ -888,6 +878,7 @@ mod tests {
             ],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 0,
             extra: BTreeMap::new(),

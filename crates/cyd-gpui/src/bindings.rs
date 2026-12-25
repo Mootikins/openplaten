@@ -10,6 +10,7 @@ pub enum BindingCategory {
     System,
     Clock,
     HostDeck,
+    Rex,
 }
 
 impl BindingCategory {
@@ -17,12 +18,29 @@ impl BindingCategory {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Media => "Media",
+            Self::Media => "Now Playing",
             Self::Audio => "Audio",
             Self::System => "System",
             Self::Clock => "Clock",
             Self::HostDeck => "Host & Deck",
+            Self::Rex => "Rex Agents",
         }
+    }
+}
+
+/// Format a binding key into a friendly plain-English label (e.g. `"Now Playing · Track Title"`),
+/// falling back to the raw key for custom `lua:` keys.
+#[must_use]
+pub fn friendly_binding_label(key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(spec) = DATA_BINDINGS.iter().find(|s| s.key == trimmed) {
+        if spec.label.contains(" · ") {
+            spec.label.to_owned()
+        } else {
+            format!("{} · {}", spec.category.label(), spec.label)
+        }
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -169,6 +187,30 @@ pub const DATA_BINDINGS: &[DataBindingSpec] = &[
         category: BindingCategory::HostDeck,
         sample_value: "-54 dBm",
     },
+    DataBindingSpec {
+        key: "rex.waiting_count",
+        label: "Rex · Waiting Count",
+        category: BindingCategory::Rex,
+        sample_value: "0",
+    },
+    DataBindingSpec {
+        key: "rex.waiting_label",
+        label: "Rex · Waiting Status",
+        category: BindingCategory::Rex,
+        sample_value: "All clear",
+    },
+    DataBindingSpec {
+        key: "rex.waiting_active",
+        label: "Rex · Waiting Alert (Active)",
+        category: BindingCategory::Rex,
+        sample_value: "Idle",
+    },
+    DataBindingSpec {
+        key: "rex.summary",
+        label: "Rex · Agent Summary",
+        category: BindingCategory::Rex,
+        sample_value: "0 waiting · 0 working",
+    },
 ];
 
 /// Format milliseconds as `M:SS` (e.g. `98_000` -> `"1:38"`).
@@ -287,6 +329,28 @@ pub fn resolve_live_binding_text(
             .and_then(|d| d.latest_telemetry.as_ref())
             .and_then(|t| t.wifi_rssi_dbm)
             .map(|dbm| format!("{dbm} dBm")),
+        "rex.waiting_count" => Some(
+            live.rex
+                .as_ref()
+                .map_or_else(|| "0".to_owned(), |r| r.blocked_count.to_string()),
+        ),
+        "rex.waiting_label" => Some(
+            live.rex
+                .as_ref()
+                .filter(|r| !r.waiting_label.is_empty())
+                .map_or_else(|| "All clear".to_owned(), |r| r.waiting_label.clone()),
+        ),
+        "rex.waiting_active" => Some(if live.rex.as_ref().is_some_and(|r| r.blocked_count > 0) {
+            "Waiting".to_owned()
+        } else {
+            "Idle".to_owned()
+        }),
+        "rex.summary" => Some(
+            live.rex
+                .as_ref()
+                .filter(|r| !r.summary.is_empty())
+                .map_or_else(|| "No Rex agents".to_owned(), |r| r.summary.clone()),
+        ),
         other if other.starts_with("lua:") => Some(other.to_owned()),
         _ => None,
     }
@@ -308,12 +372,14 @@ pub fn resolve_live_binding_permille(bind: &str, live: &LiveStateSnapshot) -> Op
     }
 }
 
-/// Resolve a boolean state binding key (`media.is_playing`, `audio.muted`) for Active-state preview.
+/// Resolve a boolean state binding key (`media.is_playing`, `audio.muted`, `rex.waiting_active`)
+/// for Active-state preview.
 #[must_use]
 pub fn resolve_live_binding_active(bind: &str, live: &LiveStateSnapshot) -> Option<bool> {
     match bind.trim() {
         "media.is_playing" => Some(live.media.is_playing),
         "audio.muted" => live.muted,
+        "rex.waiting_active" => Some(live.rex.as_ref().is_some_and(|r| r.blocked_count > 0)),
         _ => None,
     }
 }
@@ -321,7 +387,7 @@ pub fn resolve_live_binding_active(bind: &str, live: &LiveStateSnapshot) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_client::LiveMediaSnapshot;
+    use crate::hub_client::{LiveMediaSnapshot, LiveRexSnapshot};
 
     #[test]
     fn resolves_live_text_permille_and_boolean_bindings() {
@@ -344,6 +410,7 @@ mod tests {
                 duration_ms: Some(240_000),
                 art_hash16_hex: None,
             },
+            rex: None,
         };
 
         assert_eq!(
@@ -420,6 +487,51 @@ mod tests {
         assert_eq!(
             resolve_live_binding_text("sys.ram_pct", &empty, None).as_deref(),
             Some("—")
+        );
+    }
+
+    #[test]
+    fn resolves_rex_agent_bindings_and_active_flag() {
+        let live = LiveStateSnapshot {
+            rex: Some(LiveRexSnapshot {
+                blocked_count: 2,
+                working_count: 3,
+                done_count: 1,
+                error_count: 0,
+                waiting_label: "2 waiting".to_owned(),
+                summary: "2 waiting · 3 working".to_owned(),
+            }),
+            ..LiveStateSnapshot::default()
+        };
+        let empty = LiveStateSnapshot::default();
+
+        assert_eq!(
+            resolve_live_binding_text("rex.waiting_count", &live, None).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            resolve_live_binding_text("rex.waiting_label", &live, None).as_deref(),
+            Some("2 waiting")
+        );
+        assert_eq!(
+            resolve_live_binding_text("rex.waiting_active", &live, None).as_deref(),
+            Some("Waiting")
+        );
+        assert_eq!(
+            resolve_live_binding_text("rex.summary", &live, None).as_deref(),
+            Some("2 waiting · 3 working")
+        );
+        assert_eq!(
+            resolve_live_binding_active("rex.waiting_active", &live),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_live_binding_active("rex.waiting_active", &empty),
+            Some(false)
+        );
+        assert_eq!(
+            friendly_binding_label("rex.waiting_label"),
+            "Rex · Waiting Status"
         );
     }
 }

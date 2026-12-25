@@ -32,6 +32,10 @@ pub const MAX_UI_NODES: usize = 24;
 /// (caps untracked Rust heap allocations independently of Lua's memory limit).
 pub const MAX_UI_NODES_CONSTRUCTED_PER_INIT: usize = 1024;
 
+/// Maximum cumulative Rust-heap bytes permitted across all `UiNode` strings and JSON action
+/// descriptors constructed via `ui.*` during a single initialization (64 KiB).
+pub const MAX_UI_HEAP_BYTES_PER_INIT: usize = 64 * 1024;
+
 /// Maximum nesting depth permitted in a composite widget tree (root = depth 0; max = 6).
 pub const MAX_UI_DEPTH: usize = 6;
 
@@ -287,6 +291,10 @@ pub enum DataBinding {
     HostActiveTarget,
     DeckBatteryPct,
     DeckWifiRssi,
+    RexWaitingCount,
+    RexWaitingLabel,
+    RexWaitingActive,
+    RexSummary,
     LuaState(String),
 }
 
@@ -328,6 +336,10 @@ impl DataBinding {
             "host.active_target" => Ok(Self::HostActiveTarget),
             "deck.battery_pct" => Ok(Self::DeckBatteryPct),
             "deck.wifi_rssi" => Ok(Self::DeckWifiRssi),
+            "rex.waiting_count" => Ok(Self::RexWaitingCount),
+            "rex.waiting_label" => Ok(Self::RexWaitingLabel),
+            "rex.waiting_active" => Ok(Self::RexWaitingActive),
+            "rex.summary" => Ok(Self::RexSummary),
             other => {
                 if let Some(key) = other.strip_prefix("lua:") {
                     if Self::is_valid_lua_key(key) {
@@ -368,6 +380,10 @@ impl DataBinding {
             Self::HostActiveTarget => Cow::Borrowed("host.active_target"),
             Self::DeckBatteryPct => Cow::Borrowed("deck.battery_pct"),
             Self::DeckWifiRssi => Cow::Borrowed("deck.wifi_rssi"),
+            Self::RexWaitingCount => Cow::Borrowed("rex.waiting_count"),
+            Self::RexWaitingLabel => Cow::Borrowed("rex.waiting_label"),
+            Self::RexWaitingActive => Cow::Borrowed("rex.waiting_active"),
+            Self::RexSummary => Cow::Borrowed("rex.summary"),
             Self::LuaState(key) => Cow::Owned(format!("lua:{key}")),
         }
     }
@@ -631,6 +647,7 @@ impl UiNodeInner {
 struct UiBuilderGate {
     staging: Rc<Cell<bool>>,
     constructed_nodes: Rc<Cell<usize>>,
+    heap_bytes: Rc<Cell<usize>>,
 }
 
 impl UiBuilderGate {
@@ -638,10 +655,11 @@ impl UiBuilderGate {
         Self {
             staging,
             constructed_nodes: Rc::new(Cell::new(0)),
+            heap_bytes: Rc::new(Cell::new(0)),
         }
     }
 
-    fn check_and_charge(&self) -> mlua::Result<()> {
+    fn check_and_charge_node(&self) -> mlua::Result<()> {
         if !self.staging.get() {
             return Err(mlua::Error::RuntimeError(
                 "ui.* builders can only be called during script initialization".to_owned(),
@@ -656,10 +674,76 @@ impl UiBuilderGate {
         self.constructed_nodes.set(next);
         Ok(())
     }
+
+    fn charge_heap_bytes(&self, bytes: usize) -> mlua::Result<()> {
+        let next = self.heap_bytes.get().saturating_add(bytes);
+        if next > MAX_UI_HEAP_BYTES_PER_INIT {
+            return Err(mlua::Error::RuntimeError(format!(
+                "ui.* Rust heap budget ({MAX_UI_HEAP_BYTES_PER_INIT} bytes) exceeded during initialization"
+            )));
+        }
+        self.heap_bytes.set(next);
+        Ok(())
+    }
+}
+
+fn estimate_json_heap_bytes(val: &serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => 24usize.saturating_add(s.len()),
+        serde_json::Value::Array(arr) => arr.iter().fold(24usize, |acc, item| {
+            acc.saturating_add(estimate_json_heap_bytes(item))
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(48usize, |acc, (k, v)| {
+            acc.saturating_add(24)
+                .saturating_add(k.len())
+                .saturating_add(estimate_json_heap_bytes(v))
+        }),
+    }
+}
+
+/// Estimates Rust-heap bytes owned directly by a newly constructed [`UiNode`] (excluding shared
+/// `Rc` children, which were already charged when they were constructed).
+fn estimate_ui_node_own_heap_bytes(node: &UiNode) -> usize {
+    let inner = &node.inner;
+    let mut bytes = std::mem::size_of::<UiNodeInner>().saturating_add(
+        inner
+            .children
+            .len()
+            .saturating_mul(std::mem::size_of::<Rc<UiNodeInner>>()),
+    );
+    let n = &inner.node;
+    if let Some(ref s) = n.id {
+        bytes = bytes.saturating_add(s.len());
+    }
+    if let Some(ref s) = n.text {
+        bytes = bytes.saturating_add(s.len());
+    }
+    if let Some(ref s) = n.img_hash16 {
+        bytes = bytes.saturating_add(s.len());
+    }
+    if let Some(ref s) = n.active_label {
+        bytes = bytes.saturating_add(s.len());
+    }
+    if let Some(ref icon) = n.icon {
+        bytes = bytes.saturating_add(icon.name.len());
+    }
+    if let Some(ref icon) = n.active_icon {
+        bytes = bytes.saturating_add(icon.name.len());
+    }
+    if let Some(DataBinding::LuaState(ref key)) = n.bind {
+        bytes = bytes.saturating_add(key.len());
+    }
+    if let Some(ref action) = inner.action {
+        bytes = bytes.saturating_add(estimate_json_heap_bytes(action));
+    }
+    bytes
 }
 
 /// Installs the read-only `ui` global builder table into `lua`, strictly gated to `staging = true`
-/// and capped at [`MAX_UI_NODES_CONSTRUCTED_PER_INIT`] total constructed nodes.
+/// and capped at [`MAX_UI_NODES_CONSTRUCTED_PER_INIT`] total constructed nodes and
+/// [`MAX_UI_HEAP_BYTES_PER_INIT`] cumulative Rust-heap bytes.
 pub(crate) fn install_ui_builder_global(lua: &Lua, staging: Rc<Cell<bool>>) -> mlua::Result<()> {
     let methods = lua.create_table()?;
     let gate = UiBuilderGate::new(staging);
@@ -669,8 +753,10 @@ pub(crate) fn install_ui_builder_global(lua: &Lua, staging: Rc<Cell<bool>>) -> m
         methods.set(
             name,
             lua.create_function(move |_, (first, second): (Option<Value>, Option<Value>)| {
-                g.check_and_charge()?;
-                build_container_node(kind, first, second)
+                g.check_and_charge_node()?;
+                let node = build_container_node(kind, first, second)?;
+                g.charge_heap_bytes(estimate_ui_node_own_heap_bytes(&node))?;
+                Ok(node)
             })?,
         )?;
     }
@@ -687,8 +773,10 @@ pub(crate) fn install_ui_builder_global(lua: &Lua, staging: Rc<Cell<bool>>) -> m
         methods.set(
             name,
             lua.create_function(move |_, opts: Option<Value>| {
-                g.check_and_charge()?;
-                build_leaf_node(kind, opts)
+                g.check_and_charge_node()?;
+                let node = build_leaf_node(kind, opts)?;
+                g.charge_heap_bytes(estimate_ui_node_own_heap_bytes(&node))?;
+                Ok(node)
             })?,
         )?;
     }

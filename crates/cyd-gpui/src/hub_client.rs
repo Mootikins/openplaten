@@ -846,9 +846,9 @@ impl MetaWidgetSource {
     #[must_use]
     pub const fn badge_label(self) -> &'static str {
         match self {
-            Self::Builtin => "BUILT-IN",
-            Self::User => "USER",
-            Self::Lua => "LUA",
+            Self::Builtin => "Starter",
+            Self::User => "Custom",
+            Self::Lua => "Lua",
         }
     }
 }
@@ -879,12 +879,41 @@ pub struct MetaWidgetTemplate {
     pub default_actions: BTreeMap<String, serde_json::Value>,
     #[serde(default = "default_user_source")]
     pub source: MetaWidgetSource,
+    #[serde(default)]
+    pub has_builtin_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_code: Option<String>,
     #[serde(default)]
     pub revision: u64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl MetaWidgetTemplate {
+    /// Returns `true` when this template is an unmodified factory starter suggestion.
+    #[must_use]
+    pub const fn is_unmodified_starter(&self) -> bool {
+        matches!(self.source, MetaWidgetSource::Builtin)
+    }
+
+    /// Returns `true` when this starter template has been customized in place by the user
+    /// and can be reset back to its factory default via `DELETE /api/v1/meta-widgets/{id}`.
+    #[must_use]
+    pub const fn is_customized_starter(&self) -> bool {
+        matches!(self.source, MetaWidgetSource::User) && self.has_builtin_default
+    }
+
+    /// Human-friendly badge label (`"Starter"`, `"Customized"`, `"Custom"`, or `"Lua"`).
+    #[must_use]
+    pub const fn status_badge_label(&self) -> &'static str {
+        if self.is_customized_starter() {
+            "Customized"
+        } else if self.is_unmodified_starter() {
+            "Starter"
+        } else {
+            self.source.badge_label()
+        }
+    }
 }
 
 /// Request body for `POST /api/v1/meta-widgets/{id}/sync-instances`.
@@ -931,6 +960,23 @@ pub struct LiveMediaSnapshot {
     pub art_hash16_hex: Option<String>,
 }
 
+/// Live Rex multi-agent status snapshot embedded inside [`LiveStateSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRexSnapshot {
+    #[serde(default)]
+    pub blocked_count: u32,
+    #[serde(default)]
+    pub working_count: u32,
+    #[serde(default)]
+    pub done_count: u32,
+    #[serde(default)]
+    pub error_count: u32,
+    #[serde(default)]
+    pub waiting_label: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
 /// Live host snapshot returned by `GET /api/v1/live-state`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveStateSnapshot {
@@ -952,6 +998,8 @@ pub struct LiveStateSnapshot {
     pub active_target: Option<String>,
     #[serde(default)]
     pub media: LiveMediaSnapshot,
+    #[serde(default)]
+    pub rex: Option<LiveRexSnapshot>,
 }
 
 /// Response from `GET /api/v1/meta-widgets`.
@@ -967,10 +1015,32 @@ pub struct MetaWidgetUpsertResponse {
 }
 
 /// Response from `DELETE /api/v1/meta-widgets/{id}`.
+///
+/// Deleting a customized starter template resets it to its factory default and sets
+/// `reset_to_default = true` with the restored factory `template`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaWidgetDeleteResponse {
     pub deleted: bool,
+    #[serde(default)]
+    pub reset_to_default: bool,
     pub id: String,
+    #[serde(default)]
+    pub template: Option<MetaWidgetTemplate>,
+}
+
+#[derive(Debug, Serialize)]
+struct EvalMetaWidgetLuaRequest<'a> {
+    lua_code: &'a str,
+}
+
+/// Response from `POST /api/v1/meta-widgets/eval-lua` (`200 OK` or `400 Bad Request`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalMetaWidgetLuaResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub template: Option<MetaWidgetTemplate>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Scope of a scene tab (`global` or `target_bound`).
@@ -1054,6 +1124,8 @@ pub struct TabDef {
     pub id: String,
     pub title: String,
     pub scope: TabScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
     pub cols: u8,
     pub rows: u8,
     pub widgets: Vec<WidgetDef>,
@@ -1297,6 +1369,7 @@ pub fn summarize_action(action: Option<&serde_json::Value>) -> String {
                 .unwrap_or("?");
             format!("Switch Tab -> {tab}")
         }
+        "focus_rex_waiting" => "Rex: Focus Waiting Agent".to_owned(),
         other => format!("Action: {other}"),
     }
 }
@@ -1837,6 +1910,61 @@ impl HubClient {
         let valid_id = validate_meta_widget_id(id)?;
         let path = format!("/api/v1/meta-widgets/{valid_id}/sync-instances");
         self.post_json(&path, req)
+    }
+
+    /// `POST /api/v1/meta-widgets/eval-lua`
+    ///
+    /// Evaluates raw Lua 5.4 `deck:define_widget(...)` source via `cyd-hub` without persisting it.
+    /// Cleanly handles BOTH `200 OK` (`{ ok: true, template }`) and `400 Bad Request`
+    /// (`{ ok: false, error }`) as structured [`EvalMetaWidgetLuaResponse`] results.
+    pub fn eval_meta_widget_lua(
+        &self,
+        lua_code: &str,
+    ) -> Result<EvalMetaWidgetLuaResponse, HubClientError> {
+        let auth = self.token.authorization_header();
+        let payload = serde_json::to_vec(&EvalMetaWidgetLuaRequest { lua_code })?;
+        let mut response = self
+            .agent
+            .post(&self.endpoint("/api/v1/meta-widgets/eval-lua"))
+            .header("Authorization", auth.as_str())
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .send(payload.as_slice())
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        if (200..300).contains(&status) {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        if status == 400
+            && let Ok(parsed) = serde_json::from_slice::<EvalMetaWidgetLuaResponse>(&bytes)
+        {
+            return Ok(parsed);
+        }
+
+        let (code, message) = if let Ok(api_err) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
+            (api_err.error, api_err.message)
+        } else {
+            (
+                "http_error".to_owned(),
+                sanitize_fallback_error_body(&bytes, status),
+            )
+        };
+        if status == 401 || status == 403 {
+            return Err(HubClientError::AuthError { status, message });
+        }
+        Err(HubClientError::ApiError {
+            status,
+            code,
+            message,
+        })
     }
 
     /// `GET /api/v1/live-state`
@@ -2629,6 +2757,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 5,
                 rows: 4,
                 widgets: Vec::new(),
@@ -2792,6 +2921,7 @@ mod tests {
             ],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 0,
             extra: BTreeMap::new(),
@@ -2806,7 +2936,9 @@ mod tests {
         .expect("serialize put");
         let del_body = serde_json::to_string(&MetaWidgetDeleteResponse {
             deleted: true,
+            reset_to_default: false,
             id: "custom_deck_1".to_owned(),
+            template: None,
         })
         .expect("serialize delete");
 
@@ -2904,6 +3036,7 @@ mod tests {
             ],
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
+            has_builtin_default: false,
             lua_code: None,
             revision: 0,
             extra: BTreeMap::new(),
@@ -3609,5 +3742,162 @@ mod tests {
         );
 
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn eval_meta_widget_lua_parses_200_ok_and_400_syntax_error_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. 200 OK valid Lua evaluation
+            let (mut stream, _) = listener.accept().expect("accept eval ok");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("POST /api/v1/meta-widgets/eval-lua HTTP/1.1"),
+                "unexpected req: {req}"
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{
+                    "ok": true,
+                    "template": {
+                        "id": "media_player",
+                        "name": "Custom Media",
+                        "description": "Edited via Lua",
+                        "default_col_span": 2,
+                        "default_row_span": 2,
+                        "nodes": [{ "kind": "col" }],
+                        "source": "user",
+                        "has_builtin_default": true,
+                        "revision": 3
+                    },
+                    "error": null
+                }"#,
+            );
+
+            // 2. 400 Bad Request structured Lua syntax error
+            let (mut stream, _) = listener.accept().expect("accept eval err");
+            let _ = read_full_http_request(&mut stream);
+            write_mock_json_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{
+                    "ok": false,
+                    "template": null,
+                    "error": "line 4: unexpected symbol near 'end'"
+                }"#,
+            );
+
+            // 3. DELETE customized starter returning reset_to_default = true + factory template
+            let (mut stream, _) = listener.accept().expect("accept delete reset");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("DELETE /api/v1/meta-widgets/media_player HTTP/1.1"),
+                "unexpected req: {req}"
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{
+                    "deleted": true,
+                    "reset_to_default": true,
+                    "id": "media_player",
+                    "template": {
+                        "id": "media_player",
+                        "name": "Media Player",
+                        "description": "Factory starter",
+                        "default_col_span": 2,
+                        "default_row_span": 2,
+                        "nodes": [{ "kind": "col" }],
+                        "source": "builtin",
+                        "has_builtin_default": true,
+                        "revision": 1
+                    }
+                }"#,
+            );
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("lua-tok".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let ok_resp = client
+            .eval_meta_widget_lua(
+                "deck:define_widget('media_player', {}, function() return ui.col({}) end)",
+            )
+            .expect("eval 200");
+        assert!(ok_resp.ok);
+        assert!(ok_resp.error.is_none());
+        let tpl = ok_resp.template.expect("evaluated template");
+        assert_eq!(tpl.id, "media_player");
+        assert!(tpl.has_builtin_default);
+        assert!(tpl.is_customized_starter());
+        assert_eq!(tpl.status_badge_label(), "Customized");
+
+        let err_resp = client
+            .eval_meta_widget_lua("bad lua syntax end")
+            .expect("eval 400 should parse cleanly without throwing HTTP ApiError");
+        assert!(!err_resp.ok);
+        assert!(err_resp.template.is_none());
+        assert_eq!(
+            err_resp.error.as_deref(),
+            Some("line 4: unexpected symbol near 'end'")
+        );
+
+        let reset_resp = client
+            .delete_meta_widget("media_player")
+            .expect("delete reset");
+        assert!(reset_resp.deleted);
+        assert!(reset_resp.reset_to_default);
+        let restored = reset_resp.template.expect("restored factory starter");
+        assert!(restored.is_unmodified_starter());
+        assert_eq!(restored.status_badge_label(), "Starter");
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn tab_target_id_live_rex_and_focus_rex_waiting_roundtrip() {
+        let tab_json = r#"{
+            "id": "impulse_ops",
+            "title": "Impulse",
+            "scope": "target_bound",
+            "target_id": "impulse",
+            "cols": 5,
+            "rows": 4,
+            "widgets": []
+        }"#;
+        let tab: TabDef = serde_json::from_str(tab_json).expect("deser tab");
+        assert_eq!(tab.scope, TabScope::TargetBound);
+        assert_eq!(tab.target_id.as_deref(), Some("impulse"));
+        let ser = serde_json::to_value(&tab).expect("ser tab");
+        assert_eq!(ser["target_id"], serde_json::json!("impulse"));
+
+        let live_json = r#"{
+            "clock_time": "12:00",
+            "clock_date": "Fri",
+            "rex": {
+                "blocked_count": 1,
+                "working_count": 2,
+                "done_count": 3,
+                "error_count": 0,
+                "waiting_label": "1 waiting",
+                "summary": "1 waiting · 2 working"
+            }
+        }"#;
+        let live: LiveStateSnapshot = serde_json::from_str(live_json).expect("deser live rex");
+        let rex = live.rex.expect("rex snapshot present");
+        assert_eq!(rex.blocked_count, 1);
+        assert_eq!(rex.working_count, 2);
+        assert_eq!(rex.done_count, 3);
+        assert_eq!(rex.waiting_label, "1 waiting");
+        assert_eq!(rex.summary, "1 waiting · 2 working");
+
+        assert_eq!(
+            summarize_action(Some(&serde_json::json!({ "action": "focus_rex_waiting" }))),
+            "Rex: Focus Waiting Agent"
+        );
     }
 }

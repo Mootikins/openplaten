@@ -398,8 +398,8 @@ pub(crate) fn create_sandboxed_vm(
     // 2. Harden `string`: strip `dump`, bound expensive operations & ReDoS patterns, lock string metatable.
     install_safe_string(&lua, config.max_string_len, config.max_pattern_len)?;
 
-    // 3. Harden `table`: bound `move`, `insert`, `remove`, and `concat` via `raw_len()` + span cap.
-    install_safe_table(&lua, config.max_string_len)?;
+    // 3. Harden `table`: bound `sort`, `move`, `insert`, `remove`, and `concat` via `raw_len()` + span cap.
+    install_safe_table(&lua, config.max_string_len, &active_budget)?;
 
     // 4. Install redirected `print` (propagates budget/memory errors, byte-safe truncation).
     install_redirected_print(&lua, script_id, config.log_sink.clone())?;
@@ -875,15 +875,56 @@ fn validate_pack_format(fmt: &[u8], max_string_len: usize) -> mlua::Result<()> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn install_safe_table(lua: &Lua, max_string_len: usize) -> mlua::Result<()> {
+fn install_safe_table(
+    lua: &Lua,
+    max_string_len: usize,
+    active_budget: &ActiveBudgetSlot,
+) -> mlua::Result<()> {
     let globals = lua.globals();
     let orig_table: Table = globals.get("table")?;
     let safe_table = lua.create_table()?;
 
-    for name in ["pack", "sort", "unpack"] {
+    for name in ["pack", "unpack"] {
         let f: Function = orig_table.get(name)?;
         safe_table.set(name, f)?;
     }
+
+    // Bounded `table.sort(list [, comp])`: rejects tables with metatables (defeats hostile
+    // `__len` / `__index` C-loop bypass), enforces `raw_len() <= MAX_TABLE_OP_SPAN`, rejects
+    // non-Lua C comparators (e.g. `rawequal`), and wraps Lua comparators in a sticky budget check.
+    let orig_sort: Function = orig_table.get("sort")?;
+    let sort_budget = active_budget.clone();
+    let safe_sort =
+        lua.create_function(move |lua, (list, comp_opt): (Table, Option<Function>)| {
+            sort_budget.check_aborted()?;
+            if list.metatable().is_some() {
+                return Err(mlua::Error::RuntimeError(
+                    "table.sort does not permit tables with metatables in sandbox".to_owned(),
+                ));
+            }
+            let len = list.raw_len();
+            if len > MAX_TABLE_OP_SPAN {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "table.sort length ({len}) exceeds sandbox limit ({MAX_TABLE_OP_SPAN})"
+                )));
+            }
+            if let Some(comp) = comp_opt {
+                if comp.info().what != "Lua" {
+                    return Err(mlua::Error::RuntimeError(
+                        "table.sort comparator must be a Lua function in sandbox".to_owned(),
+                    ));
+                }
+                let cmp_budget = sort_budget.clone();
+                let checked_comp = lua.create_function(move |_, (a, b): (Value, Value)| {
+                    cmp_budget.check_aborted()?;
+                    comp.call::<bool>((a, b))
+                })?;
+                orig_sort.call::<()>((list, checked_comp))
+            } else {
+                orig_sort.call::<()>(list)
+            }
+        })?;
+    safe_table.set("sort", safe_sort)?;
 
     // Bounded `table.move(a1, f, e, t [, a2])` using raw ops & span cap (blocks `10^12` hangs).
     let safe_move = lua.create_function(
@@ -1387,6 +1428,7 @@ pub(crate) fn arm_coroutine_hook(thread: &Thread, active_budget: &ActiveBudgetSl
 /// Wraps `pcall`, `xpcall`, `coroutine.resume`, and `coroutine.wrap` in pure-Lua yieldable
 /// wrappers backed by private upvalues and a pre-allocated zero-allocation Lua 5.4 `<close>`
 /// guard so sticky budget aborts and `MemoryError`s can never disarm the parent coroutine hook.
+#[allow(clippy::too_many_lines)]
 fn install_sticky_budget_wrappers(
     lua: &Lua,
     active_budget: &ActiveBudgetSlot,
@@ -1412,6 +1454,7 @@ fn install_sticky_budget_wrappers(
                 local raw_pack = table.pack
                 local raw_unpack = table.unpack
                 local raw_resume = coroutine.resume
+                local raw_close = coroutine.close
                 local raw_create = coroutine.create
                 local raw_running = coroutine.running
                 local raw_error = error
@@ -1464,6 +1507,21 @@ fn install_sticky_budget_wrappers(
                     end
                     check_budget()
                     return raw_unpack(res, 1, res.n)
+                end
+
+                if raw_close then
+                    coroutine.close = function(co)
+                        local _ <close> = rearm_guard
+                        check_budget()
+                        arm_thread_hook(co)
+                        local res = raw_pack(raw_close(co))
+                        local cur = raw_running()
+                        if cur then
+                            arm_thread_hook(cur)
+                        end
+                        check_budget()
+                        return raw_unpack(res, 1, res.n)
+                    end
                 end
 
                 coroutine.wrap = function(fn)

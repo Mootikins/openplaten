@@ -1,5 +1,6 @@
 import {
-  buildIconAndStateSection,
+  buildActiveStateEditor,
+  buildDefaultIconField,
   validateIconSpecClient,
   type IconService,
 } from "./iconPicker.ts";
@@ -20,6 +21,7 @@ import { createSplitHandle } from "./splitter.ts";
 import {
   findFirstFreeRect,
   instantiateMetaWidgetForScene,
+  isBuiltinMetaWidgetId,
   validateCompositeNodesClient,
 } from "./studio.ts";
 import {
@@ -27,11 +29,14 @@ import {
   buildBindingPicker,
   buildColorFieldWithSwatches,
   buildCustomAssetSection,
+  buildInlineColorSwatches,
   buildSharedActionEditor,
   classifyFullAction,
   closeActiveOverlay,
+  createCollapsibleSection,
   createContrastBadge,
   createUiIcon,
+  describeBindingFriendly,
   isEditableElement,
   isValidBindKey,
   openAnchoredPopover,
@@ -386,6 +391,30 @@ interface CopiedWidgetBundle {
   readonly actions: Record<string, ButtonAction>;
 }
 
+interface CopiedWidgetStyle {
+  readonly bg_rgb: number | null;
+  readonly fg_rgb: number | null;
+  readonly radius_px?: number | null;
+  readonly border_px?: number | null;
+  readonly border_rgb?: number | null;
+  readonly active_bg_rgb?: number;
+  readonly active_fg_rgb?: number;
+}
+
+function getTemplateBadgeMeta(tpl: MetaWidgetTemplate): { readonly text: string; readonly cls: string } {
+  const hasBuiltin = tpl.has_builtin_default === true || isBuiltinMetaWidgetId(tpl.id);
+  if (tpl.source === "builtin") {
+    return { text: "Starter", cls: "usb" };
+  }
+  if (tpl.source === "lua") {
+    return { text: "Lua", cls: "wifi" };
+  }
+  if (hasBuiltin) {
+    return { text: "Customized", cls: "ok" };
+  }
+  return { text: "Custom", cls: "ok" };
+}
+
 export interface DeckEditorProps {
   readonly isActivePage: boolean;
   readonly savedScene: SceneDocument;
@@ -421,16 +450,22 @@ export class DeckEditorView {
 
   private leftSidebarW = 228;
   private rightInspectorW = 368;
+  private leftVisible = true;
+  private rightVisible = true;
   private previewActiveState = false;
   private previewLiveData = false;
   private highlightedWidgetIds = new Set<string>();
   private highlightTimer: number | null = null;
   private copiedWidget: CopiedWidgetBundle | null = null;
+  private copiedStyle: CopiedWidgetStyle | null = null;
+  private readonly inspectorSectionStates = new Map<string, boolean>();
   private readonly history: UndoStack<DeckSnapshot>;
 
   // Persistent sub-containers
   private readonly workspaceEl: HTMLDivElement;
   private readonly leftSidebarMount: HTMLElement;
+  private readonly leftSplitHandle: HTMLElement;
+  private readonly rightSplitHandle: HTMLElement;
   private readonly toolbarMount: HTMLDivElement;
   private readonly errorMount: HTMLDivElement;
   private readonly tabBarMount: HTMLDivElement;
@@ -490,7 +525,7 @@ export class DeckEditorView {
       orientation: "vertical",
       direction: 1,
       minPx: 180,
-      maxPx: () => Math.max(180, this.workspaceEl.clientWidth - this.rightInspectorW - 360 - 16),
+      maxPx: () => Math.max(180, this.workspaceEl.clientWidth - (this.rightVisible ? this.rightInspectorW : 0) - 360 - 16),
       defaultPx: 228,
       getSize: () => this.leftSidebarW,
       setSize: (px) => {
@@ -499,12 +534,13 @@ export class DeckEditorView {
       },
       ariaLabel: "Resize Deck Left Sidebar",
     });
+    this.leftSplitHandle = leftSplit;
 
     const rightSplit = createSplitHandle({
       orientation: "vertical",
       direction: -1,
       minPx: 300,
-      maxPx: () => Math.max(300, this.workspaceEl.clientWidth - this.leftSidebarW - 360 - 16),
+      maxPx: () => Math.max(300, this.workspaceEl.clientWidth - (this.leftVisible ? this.leftSidebarW : 0) - 360 - 16),
       defaultPx: 368,
       getSize: () => this.rightInspectorW,
       setSize: (px) => {
@@ -513,18 +549,21 @@ export class DeckEditorView {
       },
       ariaLabel: "Resize Deck Right Inspector",
     });
+    this.rightSplitHandle = rightSplit;
 
     workspace.append(this.leftSidebarMount, leftSplit, stage, rightSplit, this.inspectorMount);
     root.append(this.toolbarMount, this.errorMount, this.tabBarMount, workspace);
     container.replaceChildren(root);
 
+    this.applyPanelVisibility();
+
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => {
         const w = this.workspaceEl.clientWidth;
         if (w <= 0) return;
-        const maxLeft = Math.max(180, w - this.rightInspectorW - 360 - 16);
+        const maxLeft = Math.max(180, w - (this.rightVisible ? this.rightInspectorW : 0) - 360 - 16);
         if (this.leftSidebarW > maxLeft) this.leftSidebarW = maxLeft;
-        const maxRight = Math.max(300, w - this.leftSidebarW - 360 - 16);
+        const maxRight = Math.max(300, w - (this.leftVisible ? this.leftSidebarW : 0) - 360 - 16);
         if (this.rightInspectorW > maxRight) this.rightInspectorW = maxRight;
         applyWorkspaceColumns();
       });
@@ -1067,6 +1106,108 @@ export class DeckEditorView {
     this.props.onSelectWidget(a.id);
   }
 
+  private applyPanelVisibility(): void {
+    this.workspaceEl.classList.toggle("hide-left", !this.leftVisible);
+    this.workspaceEl.classList.toggle("hide-right", !this.rightVisible);
+    this.leftSidebarMount.classList.toggle("view-hidden", !this.leftVisible);
+    this.leftSplitHandle.classList.toggle("view-hidden", !this.leftVisible);
+    this.inspectorMount.classList.toggle("view-hidden", !this.rightVisible);
+    this.rightSplitHandle.classList.toggle("view-hidden", !this.rightVisible);
+  }
+
+  private copyWidgetStyle(src: WidgetDef): void {
+    this.copiedStyle = {
+      bg_rgb: src.bg_rgb,
+      fg_rgb: src.fg_rgb,
+      ...(src.radius_px !== undefined ? { radius_px: src.radius_px } : {}),
+      ...(src.border_px !== undefined ? { border_px: src.border_px } : {}),
+      ...(src.border_rgb !== undefined ? { border_rgb: src.border_rgb } : {}),
+      ...(src.active_bg_rgb !== undefined ? { active_bg_rgb: src.active_bg_rgb } : {}),
+      ...(src.active_fg_rgb !== undefined ? { active_fg_rgb: src.active_fg_rgb } : {}),
+    };
+    this.callbacks.onNotify("info", `Copied style from "${src.label || src.id}".`);
+  }
+
+  private pasteWidgetStyle(dest: WidgetDef): void {
+    const st = this.copiedStyle;
+    if (!st) return;
+    dest.bg_rgb = st.bg_rgb;
+    dest.fg_rgb = st.fg_rgb;
+    if (st.radius_px !== undefined) dest.radius_px = st.radius_px;
+    else delete dest.radius_px;
+    if (st.border_px !== undefined) dest.border_px = st.border_px;
+    else delete dest.border_px;
+    if (st.border_rgb !== undefined) dest.border_rgb = st.border_rgb;
+    else delete dest.border_rgb;
+    if (st.active_bg_rgb !== undefined) dest.active_bg_rgb = st.active_bg_rgb;
+    else delete dest.active_bg_rgb;
+    if (st.active_fg_rgb !== undefined) dest.active_fg_rgb = st.active_fg_rgb;
+    else delete dest.active_fg_rgb;
+
+    this.captureHistory(false);
+    this.props.onDraftMutated();
+    this.renderAll();
+    this.callbacks.onNotify("ok", `Pasted style onto "${dest.label || dest.id}".`);
+  }
+
+  private resetWidgetColors(widget: WidgetDef): void {
+    widget.bg_rgb = widget.kind === "button" ? 0x001e_293b : 0x000f_172a;
+    widget.fg_rgb =
+      widget.kind === "slider"
+        ? 0x0038_bdf8
+        : widget.kind === "gauge"
+          ? 0x0022_c55e
+          : 0x00f8_fafc;
+    delete widget.border_px;
+    delete widget.border_rgb;
+    delete widget.radius_px;
+    delete widget.active_bg_rgb;
+    delete widget.active_fg_rgb;
+    this.captureHistory(false);
+    this.props.onDraftMutated();
+    this.renderAll();
+    this.callbacks.onNotify("info", `Reset colors for "${widget.label || widget.id}".`);
+  }
+
+  private moveWidgetToTab(fromTab: TabDef, widget: WidgetDef, targetTabId: string): void {
+    const destTab = this.props.draftScene.tabs.find((t) => t.id === targetTabId);
+    if (!destTab || destTab.id === fromTab.id) return;
+    if (destTab.widgets.length >= MAX_WIDGETS_PER_TAB) {
+      this.callbacks.onNotify("warn", `Tab "${destTab.title}" already has ${MAX_WIDGETS_PER_TAB} widgets.`);
+      return;
+    }
+    if (widget.kind === "composite" && widget.nodes) {
+      const existingNodes = this.countTabCompositeNodes(destTab);
+      if (existingNodes + widget.nodes.length > MAX_COMPOSITE_NODES_PER_TAB) {
+        this.callbacks.onNotify(
+          "warn",
+          `Tab "${destTab.title}" cannot fit ${widget.nodes.length} more composite nodes.`
+        );
+        return;
+      }
+    }
+    const cs = Math.max(1, Math.min(destTab.cols, widget.col_span));
+    const rs = Math.max(1, Math.min(destTab.rows, widget.row_span));
+    const cell = findFirstFreeRect(destTab, rs, cs);
+    if (!cell) {
+      this.callbacks.onNotify("warn", `No free space on tab "${destTab.title}" for a ${cs}×${rs} tile.`);
+      return;
+    }
+    const idx = fromTab.widgets.indexOf(widget);
+    if (idx === -1) return;
+    fromTab.widgets.splice(idx, 1);
+    widget.col = cell.col;
+    widget.row = cell.row;
+    widget.col_span = cs;
+    widget.row_span = rs;
+    destTab.widgets.push(widget);
+
+    this.captureHistory(false);
+    this.props.onDraftMutated();
+    this.props.onReplaceDraftScene(this.props.draftScene, destTab.id, widget.id);
+    this.callbacks.onNotify("ok", `Moved "${widget.label || widget.id}" to tab "${destTab.title}".`);
+  }
+
   private deleteWidget(tab: TabDef, widget: WidgetDef): void {
     const scene = this.props.draftScene;
     const idx = tab.widgets.indexOf(widget);
@@ -1178,10 +1319,9 @@ export class DeckEditorView {
         const top = el("div", "meta-picker-item-top");
         top.appendChild(el("span", "meta-picker-item-name", tpl.name));
         const badges = el("div", "meta-picker-item-badges");
-        const srcCls = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
-        const srcTxt = tpl.source === "builtin" ? "BI" : tpl.source === "lua" ? "LUA" : "USR";
+        const badgeMeta = getTemplateBadgeMeta(tpl);
         badges.append(
-          el("span", `tag ${srcCls}`, srcTxt),
+          el("span", `tag ${badgeMeta.cls}`, badgeMeta.text),
           el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
         );
         top.appendChild(badges);
@@ -1280,6 +1420,32 @@ export class DeckEditorView {
     const dirty = this.isDirty();
 
     const leftGroup = el("div", "editor-toolbar-group");
+
+    // Workspace panel toggles (Library + Inspector)
+    const panelToggleGroup = el("div", "btn-icon-group");
+    const leftToggleBtn = el("button", `btn btn-xs btn-ghost panel-toggle-btn${this.leftVisible ? " active" : ""}`);
+    leftToggleBtn.type = "button";
+    leftToggleBtn.setAttribute("aria-pressed", this.leftVisible ? "true" : "false");
+    leftToggleBtn.title = this.leftVisible ? "Hide Library sidebar" : "Show Library sidebar";
+    leftToggleBtn.append(createUiIcon("panel-left", 13), el("span", undefined, "Library"));
+    leftToggleBtn.addEventListener("click", () => {
+      this.leftVisible = !this.leftVisible;
+      this.applyPanelVisibility();
+      this.renderToolbar();
+    });
+
+    const rightToggleBtn = el("button", `btn btn-xs btn-ghost panel-toggle-btn${this.rightVisible ? " active" : ""}`);
+    rightToggleBtn.type = "button";
+    rightToggleBtn.setAttribute("aria-pressed", this.rightVisible ? "true" : "false");
+    rightToggleBtn.title = this.rightVisible ? "Hide Inspector panel" : "Show Inspector panel";
+    rightToggleBtn.append(createUiIcon("panel-right", 13), el("span", undefined, "Inspector"));
+    rightToggleBtn.addEventListener("click", () => {
+      this.rightVisible = !this.rightVisible;
+      this.applyPanelVisibility();
+      this.renderToolbar();
+    });
+    panelToggleGroup.append(leftToggleBtn, rightToggleBtn);
+    leftGroup.appendChild(panelToggleGroup);
 
     // Undo / Redo
     const histGroup = el("div", "btn-icon-group");
@@ -1510,6 +1676,7 @@ export class DeckEditorView {
     const scene = this.props.draftScene;
     const activeTab = this.getActiveTab();
 
+    const row = el("div", "tab-strip-single");
     const pillsRow = el("div", "tab-pills-row");
     scene.tabs.forEach((tab) => {
       const isCurrent = tab.id === activeTab.id;
@@ -1523,7 +1690,7 @@ export class DeckEditorView {
         star.classList.add("tab-startup-icon");
         btn.appendChild(star);
       }
-      btn.title = `Tab "${tab.id}" (${tab.cols}×${tab.rows}, ${tab.widgets.length}/${MAX_WIDGETS_PER_TAB} widgets)${isDefault ? " · Startup tab" : ""}`;
+      btn.title = `${tab.title} (${tab.cols}×${tab.rows}, ${tab.widgets.length}/${MAX_WIDGETS_PER_TAB} tiles)${isDefault ? " · Startup tab" : ""}`;
       btn.addEventListener("click", () => this.props.onSelectTab(tab.id));
       pillsRow.appendChild(btn);
     });
@@ -1533,8 +1700,9 @@ export class DeckEditorView {
     addTabBtn.disabled = scene.tabs.length >= MAX_TABS_PER_SCENE;
     addTabBtn.append(
       createUiIcon("plus", 12),
-      el("span", undefined, `Add Tab (${scene.tabs.length}/${MAX_TABS_PER_SCENE})`)
+      el("span", undefined, "New Tab")
     );
+    addTabBtn.title = `Add a new tab (${scene.tabs.length}/${MAX_TABS_PER_SCENE})`;
     addTabBtn.addEventListener("click", () => {
       if (scene.tabs.length >= MAX_TABS_PER_SCENE) return;
       const newId = generateUniqueTabId(scene);
@@ -1552,159 +1720,166 @@ export class DeckEditorView {
     });
     pillsRow.appendChild(addTabBtn);
 
-    const tabPropsRow = el("div", "tab-props-row");
-
-    const titleField = el("label", "inline-field");
-    titleField.appendChild(el("span", "inline-field-label", "Tab"));
-    const titleInput = el("input", "tab-title-input");
-    titleInput.type = "text";
-    titleInput.maxLength = MAX_WIDGET_ID_LEN;
-    titleInput.value = activeTab.title;
-    titleInput.addEventListener("input", () => {
-      activeTab.title = titleInput.value;
-      this.notifyLightMutation();
-      const currentPillSpan = this.tabBarMount.querySelector<HTMLSpanElement>(".tab-pill-btn.active > span");
-      if (currentPillSpan) currentPillSpan.textContent = activeTab.title;
-    });
-    titleField.appendChild(titleInput);
-
-    const scopeField = el("label", "inline-field");
-    scopeField.appendChild(el("span", "inline-field-label", "Scope"));
-    const scopeSelect = el("select", "compact-select compact-select-xs");
-    const scopeOpts: ReadonlyArray<readonly [TabScope, string]> = [
-      ["global", "Global"],
-      ["target_bound", "Target-Bound"],
-    ];
-    scopeOpts.forEach(([val, lbl]) => {
-      const opt = el("option", undefined, lbl);
-      opt.value = val;
-      opt.selected = activeTab.scope === val;
-      scopeSelect.appendChild(opt);
-    });
-    scopeSelect.addEventListener("change", () => {
-      activeTab.scope = scopeSelect.value === "target_bound" ? "target_bound" : "global";
-      this.notifyLightMutation();
-    });
-    scopeField.appendChild(scopeSelect);
-
-    const makeTabDimStepper = (
-      lbl: string,
-      val: number,
-      minVal: number,
-      maxVal: number,
-      onApply: (n: number) => boolean
-    ): HTMLElement => {
-      const wrap = el("div", "inline-field");
-      wrap.appendChild(el("span", "inline-field-label", lbl));
-      const st = el("div", "num-stepper num-stepper-xs");
-      const minus = el("button", "stepper-btn");
-      minus.type = "button";
-      minus.disabled = val <= minVal;
-      minus.appendChild(createUiIcon("minus", 11));
-      const inp = el("input", "stepper-input");
-      inp.type = "number";
-      inp.min = String(minVal);
-      inp.max = String(maxVal);
-      inp.value = String(val);
-      const plus = el("button", "stepper-btn");
-      plus.type = "button";
-      plus.disabled = val >= maxVal;
-      plus.appendChild(createUiIcon("plus", 11));
-
-      const readCur = (): number => {
-        const p = Number.parseInt(inp.value, 10);
-        return Number.isInteger(p) ? p : val;
-      };
-      minus.addEventListener("click", () => {
-        onApply(Math.max(minVal, readCur() - 1));
-      });
-      plus.addEventListener("click", () => {
-        onApply(Math.min(maxVal, readCur() + 1));
-      });
-      inp.addEventListener("change", () => {
-        const p = Number.parseInt(inp.value, 10);
-        if (!Number.isInteger(p) || p < minVal || p > maxVal || !onApply(p)) {
-          inp.value = String(lbl === "Cols" ? activeTab.cols : activeTab.rows);
-        }
-      });
-
-      st.append(minus, inp, plus);
-      wrap.appendChild(st);
-      return wrap;
-    };
-
-    const colsField = makeTabDimStepper("Cols", activeTab.cols, 2, MAX_COLS_PER_TAB, (n) =>
-      this.tryResizeTabGrid(activeTab, n, activeTab.rows)
+    // Compact Tab Settings popover trigger (keeps tab bar a single ultra-clean row!)
+    const tabSettingsBtn = el("button", "btn btn-xs btn-ghost");
+    tabSettingsBtn.type = "button";
+    tabSettingsBtn.append(
+      createUiIcon("sliders", 12),
+      el("span", undefined, "Tab Settings"),
+      createUiIcon("chevron-down", 11)
     );
-    const rowsField = makeTabDimStepper("Rows", activeTab.rows, 2, MAX_ROWS_PER_TAB, (n) =>
-      this.tryResizeTabGrid(activeTab, activeTab.cols, n)
-    );
+    tabSettingsBtn.title = `Rename, change scope, set startup, or delete "${activeTab.title}"`;
+    tabSettingsBtn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      const pop = el("div", "tab-settings-popover");
+      pop.appendChild(el("div", "swatch-pop-title", `Tab: ${activeTab.title}`));
 
-    const gridPresetChips = el("div", "preset-chips");
-    TAB_GRID_PRESETS.forEach(([c, r, lbl]) => {
-      const isMatch = activeTab.cols === c && activeTab.rows === r;
-      const chip = el("button", `preset-chip${isMatch ? " active" : ""}`, lbl);
-      chip.type = "button";
-      chip.title = `Set tab grid to ${c}×${r}`;
-      chip.addEventListener("click", () => {
-        this.tryResizeTabGrid(activeTab, c, r);
+      const titleField = el("div", "field");
+      titleField.appendChild(el("label", undefined, "Tab Name"));
+      const titleInput = el("input");
+      titleInput.type = "text";
+      titleInput.maxLength = MAX_WIDGET_ID_LEN;
+      titleInput.value = activeTab.title;
+      titleInput.addEventListener("input", () => {
+        activeTab.title = titleInput.value;
+        this.notifyLightMutation();
+        const currentPillSpan = this.tabBarMount.querySelector<HTMLSpanElement>(".tab-pill-btn.active > span");
+        if (currentPillSpan) currentPillSpan.textContent = activeTab.title;
       });
-      gridPresetChips.appendChild(chip);
-    });
+      titleField.appendChild(titleInput);
 
-    const tabActions = el("div", "tab-props-actions");
+      const scopeField = el("div", "field");
+      scopeField.appendChild(el("label", undefined, "Tab Scope"));
+      const scopeSelect = el("select", "inspector-select");
+      const scopeOpts: ReadonlyArray<readonly [TabScope, string]> = [
+        ["global", "Global (Always Available)"],
+        ["target_bound", "Per-Computer Target"],
+      ];
+      scopeOpts.forEach(([val, lbl]) => {
+        const opt = el("option", undefined, lbl);
+        opt.value = val;
+        opt.selected = activeTab.scope === val;
+        scopeSelect.appendChild(opt);
+      });
+      scopeField.appendChild(scopeSelect);
 
-    const setDefaultBtn = el("button", "btn btn-xs btn-ghost");
-    setDefaultBtn.type = "button";
-    setDefaultBtn.disabled = scene.active_tab === activeTab.id;
-    setDefaultBtn.append(
-      createUiIcon("star", 11),
-      el("span", undefined, scene.active_tab === activeTab.id ? "Startup Tab" : "Set Startup")
-    );
-    setDefaultBtn.addEventListener("click", () => {
-      scene.active_tab = activeTab.id;
-      this.captureHistory(false);
-      this.props.onDraftMutated();
-      this.renderAll();
-    });
+      // Bound Computer (`target_id`) input + quick chips for online targets (visible when scope === "target_bound")
+      const boundTargetField = el("div", "field");
+      boundTargetField.classList.toggle("view-hidden", activeTab.scope !== "target_bound");
+      boundTargetField.appendChild(el("label", undefined, "Bound Computer (target_id)"));
+      const targetIdInput = el("input");
+      targetIdInput.type = "text";
+      targetIdInput.maxLength = MAX_WIDGET_ID_LEN;
+      targetIdInput.value = activeTab.target_id ?? "";
+      targetIdInput.placeholder = "e.g. local or impulse";
+      targetIdInput.spellcheck = false;
+      targetIdInput.addEventListener("input", () => {
+        const clean = targetIdInput.value.trim();
+        if (clean.length > 0) activeTab.target_id = clean;
+        else delete activeTab.target_id;
+        this.notifyLightMutation();
+      });
+      boundTargetField.appendChild(targetIdInput);
 
-    const delTabBtn = el("button", "btn btn-xs btn-danger");
-    delTabBtn.type = "button";
-    delTabBtn.disabled = scene.tabs.length <= 1;
-    delTabBtn.append(createUiIcon("trash", 11), el("span", undefined, "Delete Tab"));
-    delTabBtn.addEventListener("click", () => {
-      if (scene.tabs.length <= 1) return;
-      if (!window.confirm(`Delete tab "${activeTab.title}" and its ${activeTab.widgets.length} widget(s)?`)) return;
-      const idx = scene.tabs.findIndex((t) => t.id === activeTab.id);
-      if (idx === -1) return;
-      const removed = scene.tabs[idx];
-      if (removed) {
-        for (const w of removed.widgets) {
-          delete scene.actions[w.id];
-          if (w.nodes) {
-            for (const n of w.nodes) if (n.id) delete scene.actions[n.id];
-          }
-        }
-        for (const [actWidgetId, act] of Object.entries(scene.actions)) {
-          if (act.action === "switch_tab" && act.tab_id === removed.id) {
-            delete scene.actions[actWidgetId];
-          }
-        }
+      const onlineTargets = this.props.targets.filter((t) => t.online);
+      const chipTargets = onlineTargets.length > 0 ? onlineTargets : this.props.targets;
+      if (chipTargets.length > 0) {
+        const targetChips = el("div", "preset-chips");
+        chipTargets.forEach((t) => {
+          const chip = el(
+            "button",
+            `preset-chip${activeTab.target_id === t.target_id ? " active" : ""}`,
+            t.target_id
+          );
+          chip.type = "button";
+          chip.title = t.online ? `Bind tab to online target "${t.target_id}"` : `Bind tab to target "${t.target_id}"`;
+          chip.addEventListener("click", () => {
+            activeTab.target_id = t.target_id;
+            targetIdInput.value = t.target_id;
+            targetChips.querySelectorAll<HTMLButtonElement>(".preset-chip").forEach((b) => {
+              b.classList.toggle("active", b === chip);
+            });
+            this.notifyLightMutation();
+          });
+          targetChips.appendChild(chip);
+        });
+        boundTargetField.appendChild(targetChips);
       }
-      scene.tabs.splice(idx, 1);
-      const fallbackTab = scene.tabs[Math.max(0, idx - 1)] ?? scene.tabs[0];
-      if (fallbackTab) {
-        if (scene.active_tab === activeTab.id) scene.active_tab = fallbackTab.id;
+
+      scopeSelect.addEventListener("change", () => {
+        const nextScope: TabScope =
+          scopeSelect.value === "target_bound" ? "target_bound" : "global";
+        activeTab.scope = nextScope;
+        if (nextScope === "global") {
+          delete activeTab.target_id;
+        } else if (!activeTab.target_id && chipTargets.length > 0) {
+          const defaultTarget = chipTargets[0]?.target_id;
+          if (defaultTarget) {
+            activeTab.target_id = defaultTarget;
+            targetIdInput.value = defaultTarget;
+          }
+        }
+        boundTargetField.classList.toggle("view-hidden", nextScope !== "target_bound");
+        this.notifyLightMutation();
+      });
+
+      const popActions = el("div", "tab-pop-actions");
+      const setDefaultBtn = el("button", "btn btn-xs btn-ghost");
+      setDefaultBtn.type = "button";
+      setDefaultBtn.disabled = scene.active_tab === activeTab.id;
+      setDefaultBtn.append(
+        createUiIcon("star", 11),
+        el("span", undefined, scene.active_tab === activeTab.id ? "Startup Tab" : "Set as Startup")
+      );
+      setDefaultBtn.addEventListener("click", () => {
+        scene.active_tab = activeTab.id;
+        closeActiveOverlay();
         this.captureHistory(false);
         this.props.onDraftMutated();
-        this.props.onSelectTab(fallbackTab.id);
-      }
+        this.renderAll();
+      });
+
+      const delTabBtn = el("button", "btn btn-xs btn-danger");
+      delTabBtn.type = "button";
+      delTabBtn.disabled = scene.tabs.length <= 1;
+      delTabBtn.append(createUiIcon("trash", 11), el("span", undefined, "Delete Tab"));
+      delTabBtn.addEventListener("click", () => {
+        if (scene.tabs.length <= 1) return;
+        closeActiveOverlay();
+        if (!window.confirm(`Delete tab "${activeTab.title}" and its ${activeTab.widgets.length} tile(s)?`)) return;
+        const idx = scene.tabs.findIndex((t) => t.id === activeTab.id);
+        if (idx === -1) return;
+        const removed = scene.tabs[idx];
+        if (removed) {
+          for (const w of removed.widgets) {
+            delete scene.actions[w.id];
+            if (w.nodes) {
+              for (const n of w.nodes) if (n.id) delete scene.actions[n.id];
+            }
+          }
+          for (const [actWidgetId, act] of Object.entries(scene.actions)) {
+            if (act.action === "switch_tab" && act.tab_id === removed.id) {
+              delete scene.actions[actWidgetId];
+            }
+          }
+        }
+        scene.tabs.splice(idx, 1);
+        const fallbackTab = scene.tabs[Math.max(0, idx - 1)] ?? scene.tabs[0];
+        if (fallbackTab) {
+          if (scene.active_tab === activeTab.id) scene.active_tab = fallbackTab.id;
+          this.captureHistory(false);
+          this.props.onDraftMutated();
+          this.props.onSelectTab(fallbackTab.id);
+        }
+      });
+
+      popActions.append(setDefaultBtn, delTabBtn);
+      pop.append(titleField, scopeField, boundTargetField, popActions);
+      openAnchoredPopover(tabSettingsBtn, pop, { align: "right", widthPx: 272 });
     });
 
-    tabActions.append(setDefaultBtn, delTabBtn);
-    tabPropsRow.append(titleField, scopeField, colsField, rowsField, gridPresetChips, tabActions);
-
-    this.tabBarMount.append(pillsRow, tabPropsRow);
+    row.append(pillsRow, tabSettingsBtn);
+    this.tabBarMount.appendChild(row);
   }
 
   private renderCanvasHeader(): void {
@@ -1712,11 +1887,103 @@ export class DeckEditorView {
     const activeTab = this.getActiveTab();
     const atCap = activeTab.widgets.length >= MAX_WIDGETS_PER_TAB;
 
+    const leftCluster = el("div", "canvas-subbar-left");
+
+    // Compact Grid Size (`5×4 ▾`) Popover Button
+    const gridBtn = el("button", "btn btn-xs btn-ghost grid-size-trigger");
+    gridBtn.type = "button";
+    gridBtn.append(
+      createUiIcon("grid", 12),
+      el("span", "mono-val", `${activeTab.cols}×${activeTab.rows}`),
+      createUiIcon("chevron-down", 11)
+    );
+    gridBtn.title = "Change grid columns and rows for this tab";
+    gridBtn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      const pop = el("div", "grid-size-popover");
+      pop.appendChild(el("div", "swatch-pop-title", `Grid Size (${activeTab.title})`));
+
+      const makeDimRow = (
+        lbl: string,
+        val: number,
+        minVal: number,
+        maxVal: number,
+        onApply: (n: number) => boolean
+      ): HTMLElement => {
+        const f = el("div", "field");
+        f.appendChild(el("label", undefined, lbl));
+        const st = el("div", "num-stepper num-stepper-xs");
+        const minus = el("button", "stepper-btn");
+        minus.type = "button";
+        minus.disabled = val <= minVal;
+        minus.appendChild(createUiIcon("minus", 11));
+        const inp = el("input", "stepper-input");
+        inp.type = "number";
+        inp.min = String(minVal);
+        inp.max = String(maxVal);
+        inp.value = String(val);
+        const plus = el("button", "stepper-btn");
+        plus.type = "button";
+        plus.disabled = val >= maxVal;
+        plus.appendChild(createUiIcon("plus", 11));
+
+        const readCur = (): number => {
+          const p = Number.parseInt(inp.value, 10);
+          return Number.isInteger(p) ? p : val;
+        };
+        minus.addEventListener("click", () => {
+          if (onApply(Math.max(minVal, readCur() - 1))) closeActiveOverlay();
+        });
+        plus.addEventListener("click", () => {
+          if (onApply(Math.min(maxVal, readCur() + 1))) closeActiveOverlay();
+        });
+        inp.addEventListener("change", () => {
+          const p = Number.parseInt(inp.value, 10);
+          if (!Number.isInteger(p) || p < minVal || p > maxVal || !onApply(p)) {
+            inp.value = String(lbl === "Columns" ? activeTab.cols : activeTab.rows);
+          } else {
+            closeActiveOverlay();
+          }
+        });
+        st.append(minus, inp, plus);
+        f.appendChild(st);
+        return f;
+      };
+
+      const stepPair = el("div", "field-pair");
+      stepPair.append(
+        makeDimRow("Columns", activeTab.cols, 2, MAX_COLS_PER_TAB, (n) =>
+          this.tryResizeTabGrid(activeTab, n, activeTab.rows)
+        ),
+        makeDimRow("Rows", activeTab.rows, 2, MAX_ROWS_PER_TAB, (n) =>
+          this.tryResizeTabGrid(activeTab, activeTab.cols, n)
+        )
+      );
+
+      const presetsTitle = el("div", "swatch-pop-title", "Quick Presets");
+      const presetGrid = el("div", "preset-chips");
+      TAB_GRID_PRESETS.forEach(([c, r, lbl]) => {
+        const isMatch = activeTab.cols === c && activeTab.rows === r;
+        const chip = el("button", `preset-chip${isMatch ? " active" : ""}`, lbl);
+        chip.type = "button";
+        chip.addEventListener("click", () => {
+          if (this.tryResizeTabGrid(activeTab, c, r)) {
+            closeActiveOverlay();
+          }
+        });
+        presetGrid.appendChild(chip);
+      });
+
+      pop.append(stepPair, presetsTitle, presetGrid);
+      openAnchoredPopover(gridBtn, pop, { align: "left", widthPx: 244 });
+    });
+
     const info = el(
       "span",
       "mono-label canvas-count",
-      `Tab "${activeTab.id}" · ${activeTab.widgets.length} / ${MAX_WIDGETS_PER_TAB} widgets`
+      `${activeTab.widgets.length} / ${MAX_WIDGETS_PER_TAB} tiles`
     );
+    leftCluster.append(gridBtn, info);
 
     const actionRow = el("div", "canvas-subbar-actions");
 
@@ -1727,7 +1994,7 @@ export class DeckEditorView {
     liveToggle.type = "button";
     liveToggle.setAttribute("aria-pressed", this.previewLiveData ? "true" : "false");
     liveToggle.append(createUiIcon("radio", 12), el("span", undefined, "Live Data"));
-    liveToggle.title = "Preview live bound values from cyd-hub (/api/v1/live-state)";
+    liveToggle.title = "Preview live song title, CPU/RAM, and volume values from your computer";
     liveToggle.addEventListener("click", () => {
       this.previewLiveData = !this.previewLiveData;
       this.renderCanvasHeader();
@@ -1741,7 +2008,7 @@ export class DeckEditorView {
     activeStateToggle.type = "button";
     activeStateToggle.setAttribute("aria-pressed", this.previewActiveState ? "true" : "false");
     activeStateToggle.append(createUiIcon("eye", 12), el("span", undefined, "Active State"));
-    activeStateToggle.title = "Toggle preview of active icons, labels, and colors on the deck grid";
+    activeStateToggle.title = "Preview how buttons look while playing, muted, or active";
     activeStateToggle.addEventListener("click", () => {
       this.previewActiveState = !this.previewActiveState;
       this.renderCanvasHeader();
@@ -1766,14 +2033,13 @@ export class DeckEditorView {
         const top = el("div", "meta-picker-item-top");
         top.appendChild(el("span", "meta-picker-item-name", tpl.name));
         const badges = el("div", "meta-picker-item-badges");
-        const srcCls = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
-        const srcTxt = tpl.source === "builtin" ? "BUILTIN" : tpl.source === "lua" ? "LUA" : "USER";
+        const badgeMeta = getTemplateBadgeMeta(tpl);
         badges.append(
-          el("span", `tag ${srcCls}`, srcTxt),
+          el("span", `tag ${badgeMeta.cls}`, badgeMeta.text),
           el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
         );
         top.appendChild(badges);
-        const sub = el("div", "meta-picker-item-sub", tpl.description || `${tpl.id} · ${tpl.nodes.length} nodes`);
+        const sub = el("div", "meta-picker-item-sub", tpl.description || `${tpl.id} · ${tpl.nodes.length} items`);
         itemBtn.append(top, sub);
         itemBtn.addEventListener("click", () => {
           closeActiveOverlay();
@@ -1795,7 +2061,7 @@ export class DeckEditorView {
     const addWidgetBtn = el("button", "btn btn-xs btn-primary");
     addWidgetBtn.type = "button";
     addWidgetBtn.disabled = atCap;
-    addWidgetBtn.append(createUiIcon("plus", 12), el("span", undefined, "Add Widget"));
+    addWidgetBtn.append(createUiIcon("plus", 12), el("span", undefined, "Add Button"));
     addWidgetBtn.addEventListener("click", () => {
       if (activeTab.widgets.length >= MAX_WIDGETS_PER_TAB) return;
       const cell = findFirstFreeCell(activeTab);
@@ -1811,7 +2077,7 @@ export class DeckEditorView {
     });
 
     actionRow.append(liveToggle, activeStateToggle, metaPickerBtn, addWidgetBtn);
-    this.canvasHeaderMount.append(info, actionRow);
+    this.canvasHeaderMount.append(leftCluster, actionRow);
   }
 
   private renderCanvasOnly(): void {
@@ -1894,26 +2160,13 @@ export class DeckEditorView {
           tplMatch !== undefined &&
           typeof tplMatch.revision === "number" &&
           (w.template_revision ?? 0) < tplMatch.revision;
+        const atCap = activeTab.widgets.length >= MAX_WIDGETS_PER_TAB;
 
-        const items: ContextMenuItem[] = [
-          {
-            label: "Duplicate",
-            icon: "copy",
-            shortcut: "Ctrl+D",
-            onSelect: () => this.duplicateWidget(activeTab, w),
-          },
-          {
-            label: "Copy Widget",
-            icon: "copy",
-            shortcut: "Ctrl+C",
-            onSelect: () => this.copyWidget(w),
-          },
-        ];
+        const items: ContextMenuItem[] = [];
 
         if (w.kind === "composite") {
-          items.push({ separator: true });
           items.push({
-            label: "Edit in Meta-Widget Studio",
+            label: "Edit Layout in Studio",
             icon: "external-link",
             onSelect: () => this.callbacks.onEditCompositeInStudio(w, activeTab.id),
           });
@@ -1932,12 +2185,66 @@ export class DeckEditorView {
               },
             });
           }
+          items.push({ separator: true });
+        }
+
+        items.push(
+          {
+            label: "Duplicate",
+            icon: "copy",
+            shortcut: "Ctrl+D",
+            disabled: atCap,
+            onSelect: () => this.duplicateWidget(activeTab, w),
+          },
+          {
+            label: "Copy",
+            icon: "copy",
+            shortcut: "Ctrl+C",
+            onSelect: () => this.copyWidget(w),
+          },
+          {
+            label: "Paste",
+            icon: "clipboard",
+            shortcut: "Ctrl+V",
+            disabled: !this.copiedWidget || atCap,
+            onSelect: () => this.pasteCopiedWidget(activeTab),
+          },
+          { separator: true },
+          {
+            label: "Copy Style",
+            icon: "paintbrush",
+            onSelect: () => this.copyWidgetStyle(w),
+          },
+          {
+            label: "Paste Style",
+            icon: "paintbrush",
+            disabled: !this.copiedStyle,
+            onSelect: () => this.pasteWidgetStyle(w),
+          },
+          {
+            label: "Reset Colors",
+            icon: "rotate-ccw",
+            onSelect: () => this.resetWidgetColors(w),
+          }
+        );
+
+        const otherTabs = this.props.draftScene.tabs.filter((t) => t.id !== activeTab.id);
+        if (otherTabs.length > 0) {
+          items.push({
+            label: "Move to Tab",
+            icon: "arrow-right",
+            submenu: otherTabs.map((dest) => ({
+              label: `${dest.title} (${dest.widgets.length}/${MAX_WIDGETS_PER_TAB})`,
+              disabled: dest.widgets.length >= MAX_WIDGETS_PER_TAB,
+              onSelect: () => this.moveWidgetToTab(activeTab, w, dest.id),
+            })),
+          });
         }
 
         items.push(
           { separator: true },
           {
-            label: "Delete Widget",
+            label: "Delete",
             icon: "trash",
             shortcut: "Del",
             danger: true,
@@ -1949,7 +2256,7 @@ export class DeckEditorView {
       },
       onContextMenuCell: (col, row, evt) => {
         const atCap = activeTab.widgets.length >= MAX_WIDGETS_PER_TAB;
-        const placeKind = (kind: WidgetKind): void => {
+        const placeKind = (kind: WidgetKind, asVolumeSlider = false): void => {
           if (atCap) return;
           const spec = QUICK_WIDGET_PALETTE.find((s) => s.kind === kind);
           const cs = Math.max(1, Math.min(activeTab.cols - col, spec?.colSpan ?? 1));
@@ -1961,6 +2268,11 @@ export class DeckEditorView {
             return;
           }
           const w = this.createWidgetOfKind(kind, col, row, fitCs, fitRs);
+          if (asVolumeSlider) {
+            w.label = "Volume";
+            w.bind = "audio.volume_level";
+            this.props.draftScene.actions[w.id] = { action: "volume_slider", target: "master" };
+          }
           activeTab.widgets.push(w);
           this.captureHistory(false);
           this.props.onDraftMutated();
@@ -1968,31 +2280,27 @@ export class DeckEditorView {
         };
 
         const items: ContextMenuItem[] = [
-          { label: `Add Button at c${col},r${row}`, icon: "plus", disabled: atCap, onSelect: () => placeKind("button") },
-          { label: `Add Slider at c${col},r${row}`, icon: "sliders", disabled: atCap, onSelect: () => placeKind("slider") },
-          { label: `Add Gauge at c${col},r${row}`, icon: "radio", disabled: atCap, onSelect: () => placeKind("gauge") },
-          { label: `Add Clock at c${col},r${row}`, icon: "eye", disabled: atCap, onSelect: () => placeKind("clock") },
-          { label: `Add Media Card at c${col},r${row}`, icon: "layers", disabled: atCap, onSelect: () => placeKind("media_card") },
+          { label: "Add Button Here", icon: "plus", disabled: atCap, onSelect: () => placeKind("button") },
+          { label: "Add Volume Slider Here", icon: "sliders", disabled: atCap, onSelect: () => placeKind("slider", true) },
+          { label: "Add Gauge Here", icon: "radio", disabled: atCap, onSelect: () => placeKind("gauge") },
+          { label: "Add Clock Here", icon: "eye", disabled: atCap, onSelect: () => placeKind("clock") },
         ];
-
-        if (this.copiedWidget) {
-          items.push(
-            { separator: true },
-            {
-              label: `Paste "${this.copiedWidget.widget.label || this.copiedWidget.widget.id}" here`,
-              icon: "copy",
-              shortcut: "Ctrl+V",
-              disabled: atCap,
-              onSelect: () => this.pasteCopiedWidget(activeTab, { col, row }),
-            }
-          );
-        }
 
         if (this.props.metaWidgets.length > 0) {
           items.push({ separator: true });
-          this.props.metaWidgets.slice(0, 5).forEach((tpl) => {
+          // Prioritize Media Player, Volume Strip, System Monitor first, then any custom templates
+          const priorityOrder = ["media_player", "volume_strip", "sys_monitor"];
+          const sortedTpls = [...this.props.metaWidgets].sort((a, b) => {
+            const ia = priorityOrder.indexOf(a.id);
+            const ib = priorityOrder.indexOf(b.id);
+            if (ia !== -1 && ib !== -1) return ia - ib;
+            if (ia !== -1) return -1;
+            if (ib !== -1) return 1;
+            return a.name.localeCompare(b.name);
+          });
+          sortedTpls.slice(0, 6).forEach((tpl) => {
             items.push({
-              label: `Place "${tpl.name}" (${tpl.default_col_span}×${tpl.default_row_span})`,
+              label: `Place ${tpl.name} (${tpl.default_col_span}×${tpl.default_row_span})`,
               icon: "layers",
               disabled: atCap,
               onSelect: () => {
@@ -2007,6 +2315,19 @@ export class DeckEditorView {
               },
             });
           });
+        }
+
+        if (this.copiedWidget) {
+          items.push(
+            { separator: true },
+            {
+              label: `Paste "${this.copiedWidget.widget.label || this.copiedWidget.widget.id}" Here`,
+              icon: "clipboard",
+              shortcut: "Ctrl+V",
+              disabled: atCap,
+              onSelect: () => this.pasteCopiedWidget(activeTab, { col, row }),
+            }
+          );
         }
 
         openContextMenu(evt.clientX, evt.clientY, items);
@@ -2054,14 +2375,14 @@ export class DeckEditorView {
         : null;
 
     const head = el("div", "inspector-head-row");
-    head.appendChild(el("h3", "inspector-title", widget ? widget.label || widget.id : "Widget Inspector"));
+    head.appendChild(el("h3", "inspector-title", widget ? widget.label || widget.id : "Inspector"));
 
     if (widget) {
       const headActions = el("div", "inspector-head-actions");
       if (widget.kind === "composite") {
         const editStudioBtn = el("button", "btn btn-xs btn-primary");
         editStudioBtn.type = "button";
-        editStudioBtn.append(createUiIcon("external-link", 12), el("span", undefined, "Edit in Studio"));
+        editStudioBtn.append(createUiIcon("external-link", 12), el("span", undefined, "Edit Layout"));
         editStudioBtn.addEventListener("click", () => {
           this.callbacks.onEditCompositeInStudio(widget, activeTab.id);
         });
@@ -2069,13 +2390,15 @@ export class DeckEditorView {
       }
       const dupBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
       dupBtn.type = "button";
-      dupBtn.title = "Duplicate Widget (Ctrl+D)";
+      dupBtn.title = "Duplicate (Ctrl+D)";
+      dupBtn.setAttribute("aria-label", "Duplicate tile");
       dupBtn.appendChild(createUiIcon("copy", 12));
       dupBtn.addEventListener("click", () => this.duplicateWidget(activeTab, widget));
 
       const deleteBtn = el("button", "btn btn-xs btn-danger btn-icon-only");
       deleteBtn.type = "button";
-      deleteBtn.title = "Delete Widget (Del)";
+      deleteBtn.title = "Delete (Del)";
+      deleteBtn.setAttribute("aria-label", "Delete tile");
       deleteBtn.appendChild(createUiIcon("trash", 12));
       deleteBtn.addEventListener("click", () => this.deleteWidget(activeTab, widget));
 
@@ -2085,9 +2408,282 @@ export class DeckEditorView {
 
     this.inspectorMount.appendChild(head);
 
-    if (activeTab.widgets.length > 0) {
-      const pickerWrap = el("div", "field inspector-widget-picker");
-      pickerWrap.appendChild(el("label", undefined, `Tab Widgets (${activeTab.widgets.length})`));
+    if (!widget) {
+      const emptyCard = el("div", "empty-hint-card");
+      emptyCard.appendChild(el("strong", "empty-hint-title", "Pick a tile to customize it"));
+      const tips = el("ul", "empty-hint-list");
+      tips.append(
+        el("li", undefined, "Click any tile on the deck to edit its label, icon, color, and action."),
+        el("li", undefined, "Drag tiles to move or swap equal-sized tiles. Drag the corner handle to resize."),
+        el("li", undefined, "Right-click any tile or empty cell to add buttons, copy styles, or place templates.")
+      );
+      emptyCard.appendChild(tips);
+      this.inspectorMount.appendChild(emptyCard);
+      return;
+    }
+
+    // =========================================================================
+    // SECTION 1 (OPEN BY DEFAULT): Basics (80-90% of everyday customization)
+    // =========================================================================
+    const basicsAcc = createCollapsibleSection("Basics", true, `${widget.col_span}×${widget.row_span}`, {
+      stateKey: "deck_basics",
+      openStateMap: this.inspectorSectionStates,
+    });
+
+    // Label
+    const labelField = el("div", "field");
+    labelField.appendChild(el("label", undefined, "Label"));
+    const labelInput = el("input");
+    labelInput.type = "text";
+    labelInput.maxLength = MAX_LABEL_LEN;
+    labelInput.value = widget.label;
+    labelInput.placeholder = "Button label";
+    labelInput.addEventListener("input", () => {
+      widget.label = labelInput.value;
+      const titleNode = this.inspectorMount.querySelector<HTMLElement>(".inspector-title");
+      if (titleNode) titleNode.textContent = widget.label || widget.id;
+      this.syncWidgetPickerOptions(activeTab);
+      this.notifyLightMutation();
+    });
+    labelField.appendChild(labelInput);
+    basicsAcc.body.appendChild(labelField);
+
+    if (widget.kind === "composite") {
+      // Composite card quick summary & Studio CTA right inside Basics!
+      const tplMatch = widget.template_id
+        ? this.props.metaWidgets.find((t) => t.id === widget.template_id)
+        : undefined;
+      const hasUpdate =
+        tplMatch !== undefined &&
+        typeof tplMatch.revision === "number" &&
+        (widget.template_revision ?? 0) < tplMatch.revision;
+
+      if (hasUpdate && widget.template_id) {
+        const tid = widget.template_id;
+        const updBox = el("div", "template-update-banner");
+        updBox.appendChild(
+          el("span", undefined, `Template "${tplMatch?.name ?? tid}" has updates (rev ${tplMatch?.revision ?? 1}).`)
+        );
+        const syncBtn = el("button", "btn btn-xs btn-primary", this.props.syncBusy ? "Syncing…" : "Update Tile");
+        syncBtn.type = "button";
+        syncBtn.disabled = !this.props.connected || this.props.syncBusy;
+        syncBtn.addEventListener("click", () => {
+          void this.callbacks.onSyncTemplateInstances(tid, {
+            widget_ids: [widget.id],
+            preserve_span: true,
+            preserve_custom_actions: true,
+          });
+        });
+        updBox.appendChild(syncBtn);
+        basicsAcc.body.appendChild(updBox);
+      }
+
+      const studioCta = el("button", "btn btn-sm btn-primary full-width-btn");
+      studioCta.type = "button";
+      studioCta.append(createUiIcon("external-link", 13), el("span", undefined, "Edit Layout in Studio"));
+      studioCta.addEventListener("click", () => this.callbacks.onEditCompositeInStudio(widget, activeTab.id));
+      basicsAcc.body.appendChild(studioCta);
+
+      const subNodeBindings = (widget.nodes ?? []).filter((n) => Boolean(n.id));
+      if (subNodeBindings.length > 0) {
+        const list = el("div", "comp-inspector-nodelist");
+        subNodeBindings.forEach((n) => {
+          const nid = n.id ?? "";
+          const boundAct = scene.actions[nid];
+          const row = el("div", "comp-inspector-noderow");
+          row.append(
+            el("span", `studio-kind-pill kind-${n.kind}`, n.kind.toUpperCase()),
+            el("span", "mono-val comp-inspector-nid", n.text || nid),
+            el(
+              "span",
+              boundAct ? "tag ok" : "tag",
+              boundAct ? classifyFullAction(boundAct) : n.bind ? describeBindingFriendly(n.bind) : "display"
+            )
+          );
+          list.appendChild(row);
+        });
+        basicsAcc.body.appendChild(list);
+      }
+    } else {
+      // Icon Picker Button right in Basics
+      basicsAcc.body.appendChild(
+        buildDefaultIconField({
+          target: widget,
+          defaultFgRgb: widget.fg_rgb ?? DEFAULT_FG_RGB,
+          iconService: this.props.iconService,
+          connected: this.props.connected,
+          label: "Icon",
+          onLightChange: () => this.notifyLightMutation(),
+          onStructuralChange: () => {
+            this.captureHistory(false);
+            this.props.onDraftMutated();
+            this.renderAll();
+          },
+        })
+      );
+
+      // Plain-English Action Selector right in Basics
+      const currentAction = ownedActionKey !== null ? scene.actions[ownedActionKey] : undefined;
+      basicsAcc.body.appendChild(
+        buildSharedActionEditor({
+          bare: true,
+          currentAction,
+          sceneTabs: scene.tabs,
+          targets: this.props.targets,
+          onSetAction: (nextAct, structural) => {
+            if (ownedActionKey === null) {
+              this.callbacks.onNotify("warn", "Assign a unique non-empty Widget ID in Advanced before binding an action.");
+              return;
+            }
+            if (nextAct) scene.actions[ownedActionKey] = nextAct;
+            else delete scene.actions[ownedActionKey];
+            if (structural) {
+              this.captureHistory(false);
+              this.props.onDraftMutated();
+              this.renderAll();
+            } else {
+              this.notifyLightMutation();
+            }
+          },
+        })
+      );
+    }
+
+    // Color Swatches (compact zero-jargon palette!)
+    const fgSwatches: ReadonlyArray<readonly [number, string]> = [
+      [0x00f8_fafc, "Snow"],
+      [0x00e2_e8f0, "Silver"],
+      [0x0094_a3b8, "Muted"],
+      [0x0038_bdf8, "Sky"],
+      [0x0022_c55e, "Green"],
+      [0x00fb_bf24, "Amber"],
+      [0x00f8_7171, "Coral"],
+      [0x000f_172a, "Ink"],
+    ];
+
+    basicsAcc.body.append(
+      buildInlineColorSwatches({
+        label: "Tile Color",
+        value: widget.bg_rgb,
+        fallback: DEFAULT_BG_RGB,
+        onChange: (rgb) => {
+          widget.bg_rgb = rgb ?? DEFAULT_BG_RGB;
+          this.notifyLightMutation();
+        },
+      }),
+      buildInlineColorSwatches({
+        label: "Text & Icon Color",
+        value: widget.fg_rgb,
+        fallback: DEFAULT_FG_RGB,
+        swatches: fgSwatches,
+        onChange: (rgb) => {
+          widget.fg_rgb = rgb ?? DEFAULT_FG_RGB;
+          this.notifyLightMutation();
+        },
+      })
+    );
+
+    // Quick Size (W×H) Span Chips
+    const spanPresetsWrap = el("div", "field");
+    spanPresetsWrap.appendChild(el("label", undefined, "Tile Size (W×H)"));
+    const spanPresetsRow = el("div", "preset-chips");
+    WIDGET_SPAN_PRESETS.forEach(([cs, rs, lbl]) => {
+      const fitsTab = cs <= activeTab.cols && rs <= activeTab.rows;
+      const isActive = widget.col_span === cs && widget.row_span === rs;
+      const chip = el("button", `preset-chip${isActive ? " active" : ""}`, lbl);
+      chip.type = "button";
+      chip.disabled = !fitsTab;
+      chip.addEventListener("click", () => {
+        widget.col_span = cs;
+        widget.row_span = rs;
+        if (widget.col + cs > activeTab.cols) widget.col = Math.max(0, activeTab.cols - cs);
+        if (widget.row + rs > activeTab.rows) widget.row = Math.max(0, activeTab.rows - rs);
+        this.captureHistory(false);
+        this.props.onDraftMutated();
+        this.renderAll();
+      });
+      spanPresetsRow.appendChild(chip);
+    });
+    spanPresetsWrap.appendChild(spanPresetsRow);
+    basicsAcc.body.appendChild(spanPresetsWrap);
+
+    this.inspectorMount.appendChild(basicsAcc.section);
+
+    // =========================================================================
+    // SECTION 2 (COLLAPSED BY DEFAULT): Live Data & Active State
+    // =========================================================================
+    if (widget.kind !== "composite") {
+      const hasActiveState =
+        widget.active_icon !== undefined ||
+        (widget.active_label !== undefined && widget.active_label.length > 0) ||
+        widget.active_bg_rgb !== undefined ||
+        widget.active_fg_rgb !== undefined;
+
+      const liveSummaryParts: string[] = [];
+      if (widget.bind) liveSummaryParts.push(describeBindingFriendly(widget.bind));
+      if (hasActiveState) liveSummaryParts.push("Active style");
+      const liveBadge = liveSummaryParts.length > 0 ? liveSummaryParts.join(" · ") : null;
+
+      const liveAcc = createCollapsibleSection("Live Data & Active State", false, liveBadge, {
+        stateKey: "deck_live_active",
+        openStateMap: this.inspectorSectionStates,
+      });
+
+      liveAcc.body.appendChild(
+        buildBindingPicker({
+          value: widget.bind,
+          liveState: this.props.liveState,
+          onChange: (nextBind) => {
+            widget.bind = nextBind;
+            const nextParts: string[] = [];
+            if (nextBind) nextParts.push(describeBindingFriendly(nextBind));
+            if (hasActiveState) nextParts.push("Active style");
+            liveAcc.setSummaryBadge(nextParts.length > 0 ? nextParts.join(" · ") : null);
+            this.notifyLightMutation();
+          },
+        })
+      );
+
+      liveAcc.body.appendChild(
+        buildActiveStateEditor({
+          target: widget,
+          defaultFgRgb: widget.fg_rgb ?? DEFAULT_FG_RGB,
+          defaultBgRgb: widget.bg_rgb ?? DEFAULT_BG_RGB,
+          iconService: this.props.iconService,
+          connected: this.props.connected,
+          onLightChange: () => this.notifyLightMutation(),
+          onStructuralChange: () => {
+            this.captureHistory(false);
+            this.props.onDraftMutated();
+            this.renderAll();
+          },
+        })
+      );
+
+      this.inspectorMount.appendChild(liveAcc.section);
+    }
+
+    // =========================================================================
+    // SECTION 3 (COLLAPSED BY DEFAULT): Advanced Style & Technical
+    // =========================================================================
+    const advSummaryParts: string[] = [`c${widget.col},r${widget.row}`];
+    if (typeof widget.radius_px === "number") advSummaryParts.push(`r${widget.radius_px}`);
+    if (typeof widget.border_px === "number" && widget.border_px > 0) advSummaryParts.push(`b${widget.border_px}`);
+
+    const advAcc = createCollapsibleSection(
+      "Advanced Style & Technical",
+      false,
+      advSummaryParts.join(" · "),
+      {
+        stateKey: "deck_advanced",
+        openStateMap: this.inspectorSectionStates,
+      }
+    );
+
+    // Tab Widgets quick selector (helpful for overlapping tiles)
+    if (activeTab.widgets.length > 1) {
+      const pickerWrap = el("div", "field");
+      pickerWrap.appendChild(el("label", undefined, `Jump to Tile (${activeTab.widgets.length})`));
       const pickerSel = el("select", "inspector-select");
       this.widgetPickerSelect = pickerSel;
       this.syncWidgetPickerOptions(activeTab);
@@ -2097,23 +2693,10 @@ export class DeckEditorView {
         if (chosen) this.props.onSelectWidget(chosen.id);
       });
       pickerWrap.appendChild(pickerSel);
-      this.inspectorMount.appendChild(pickerWrap);
+      advAcc.body.appendChild(pickerWrap);
     }
 
-    if (!widget) {
-      this.inspectorMount.appendChild(
-        el(
-          "p",
-          "inspector-empty",
-          "Select a widget on the deck canvas to configure geometry, styling, live bindings, icons, and actions — or right-click any cell to insert."
-        )
-      );
-      return;
-    }
-
-    const formGrid = el("div", "inspector-form");
-
-    // ID & Kind
+    // Widget ID & Kind
     const idField = el("div", "field");
     idField.appendChild(el("label", undefined, "Widget ID"));
     const idInput = el("input");
@@ -2147,7 +2730,7 @@ export class DeckEditorView {
     idField.appendChild(idInput);
 
     const kindField = el("div", "field");
-    kindField.appendChild(el("label", undefined, "Kind"));
+    kindField.appendChild(el("label", undefined, "Tile Type"));
     const kindSelect = el("select", "inspector-select");
     const kindOptions: ReadonlyArray<readonly [WidgetKind, string]> = [
       ["button", "Button"],
@@ -2155,7 +2738,7 @@ export class DeckEditorView {
       ["gauge", "Gauge"],
       ["clock", "Clock"],
       ["media_card", "Media Card"],
-      ["composite", "Composite (Meta-Widget)"],
+      ["composite", "Meta-Widget Card"],
     ];
     kindOptions.forEach(([k, lbl]) => {
       const opt = el("option", undefined, lbl);
@@ -2178,7 +2761,7 @@ export class DeckEditorView {
         if (!widget.nodes || widget.nodes.length === 0) {
           widget.nodes = [
             { kind: "col", gap_px: 6, pad_px: 8 },
-            { kind: "label", parent_idx: 0, text: widget.label || "Composite", font_size: 16 },
+            { kind: "label", parent_idx: 0, text: widget.label || "Card", font_size: 16 },
           ];
         }
       } else {
@@ -2195,56 +2778,24 @@ export class DeckEditorView {
 
     const rowIdKind = el("div", "field-pair");
     rowIdKind.append(idField, kindField);
-    formGrid.appendChild(rowIdKind);
+    advAcc.body.appendChild(rowIdKind);
 
-    // Label & Sublabel
-    const labelField = el("div", "field");
-    labelField.appendChild(el("label", undefined, "Label"));
-    const labelInput = el("input");
-    labelInput.type = "text";
-    labelInput.maxLength = MAX_LABEL_LEN;
-    labelInput.value = widget.label;
-    labelInput.addEventListener("input", () => {
-      widget.label = labelInput.value;
-      const titleNode = this.inspectorMount.querySelector<HTMLElement>(".inspector-title");
-      if (titleNode) titleNode.textContent = widget.label || widget.id;
-      this.syncWidgetPickerOptions(activeTab);
-      this.notifyLightMutation();
-    });
-    labelField.appendChild(labelInput);
-
+    // Sublabel
     const sublabelField = el("div", "field");
     sublabelField.appendChild(el("label", undefined, "Sublabel"));
     const sublabelInput = el("input");
     sublabelInput.type = "text";
     sublabelInput.maxLength = MAX_LABEL_LEN;
     sublabelInput.value = widget.sublabel ?? "";
-    sublabelInput.placeholder = "None";
+    sublabelInput.placeholder = "Optional secondary line";
     sublabelInput.addEventListener("input", () => {
       widget.sublabel = sublabelInput.value.length > 0 ? sublabelInput.value : null;
       this.notifyLightMutation();
     });
     sublabelField.appendChild(sublabelInput);
+    advAcc.body.appendChild(sublabelField);
 
-    const rowLabels = el("div", "field-pair");
-    rowLabels.append(labelField, sublabelField);
-    formGrid.appendChild(rowLabels);
-
-    // Live Data Binding Picker on Deck Widget
-    if (widget.kind !== "composite") {
-      formGrid.appendChild(
-        buildBindingPicker({
-          value: widget.bind,
-          liveState: this.props.liveState,
-          onChange: (nextBind) => {
-            widget.bind = nextBind;
-            this.notifyLightMutation();
-          },
-        })
-      );
-    }
-
-    // Geometry Steppers
+    // Exact Grid Coordinates
     const gridCoords = el("div", "field-pair");
     const addCoordStepper = (
       lbl: string,
@@ -2303,36 +2854,11 @@ export class DeckEditorView {
     addCoordStepper("Row", widget.row, 0, Math.max(0, activeTab.rows - 1), (n) => { widget.row = Math.max(0, n); });
     addCoordStepper(`Col Span (1..${activeTab.cols})`, widget.col_span, 1, activeTab.cols, (n) => { widget.col_span = Math.max(1, n); });
     addCoordStepper(`Row Span (1..${activeTab.rows})`, widget.row_span, 1, activeTab.rows, (n) => { widget.row_span = Math.max(1, n); });
-    formGrid.appendChild(gridCoords);
+    advAcc.body.appendChild(gridCoords);
 
-    // Quick Span Presets
-    const spanPresetsWrap = el("div", "field");
-    spanPresetsWrap.appendChild(el("label", undefined, "Span Presets"));
-    const spanPresetsRow = el("div", "preset-chips");
-    WIDGET_SPAN_PRESETS.forEach(([cs, rs, lbl]) => {
-      const fitsTab = cs <= activeTab.cols && rs <= activeTab.rows;
-      const isActive = widget.col_span === cs && widget.row_span === rs;
-      const chip = el("button", `preset-chip${isActive ? " active" : ""}`, lbl);
-      chip.type = "button";
-      chip.disabled = !fitsTab;
-      chip.addEventListener("click", () => {
-        widget.col_span = cs;
-        widget.row_span = rs;
-        if (widget.col + cs > activeTab.cols) widget.col = Math.max(0, activeTab.cols - cs);
-        if (widget.row + rs > activeTab.rows) widget.row = Math.max(0, activeTab.rows - rs);
-        this.captureHistory(false);
-        this.props.onDraftMutated();
-        this.renderAll();
-      });
-      spanPresetsRow.appendChild(chip);
-    });
-    spanPresetsWrap.appendChild(spanPresetsRow);
-    formGrid.appendChild(spanPresetsWrap);
-
-    // Appearance: Swatches + WCAG Contrast + Radius + Border
-    const styleSec = el("div", "inspector-section");
-    const styleHead = el("div", "inspector-section-head");
-    styleHead.appendChild(el("span", "inspector-section-title", "Appearance"));
+    // Exact Hex Color Inputs + WCAG Contrast Badge
+    const contrastRow = el("div", "inspector-section-head");
+    contrastRow.appendChild(el("span", "inline-field-label", "Exact Hex & Contrast"));
     const contrastHost = el("div");
     const refreshContrast = (): void => {
       contrastHost.replaceChildren(
@@ -2340,13 +2866,13 @@ export class DeckEditorView {
       );
     };
     refreshContrast();
-    styleHead.appendChild(contrastHost);
-    styleSec.appendChild(styleHead);
+    contrastRow.appendChild(contrastHost);
+    advAcc.body.appendChild(contrastRow);
 
     const colorRow = el("div", "field-pair");
     colorRow.append(
       buildColorFieldWithSwatches({
-        label: "Background",
+        label: "Background Hex",
         value: widget.bg_rgb,
         fallback: DEFAULT_BG_RGB,
         onChange: (rgb) => {
@@ -2356,7 +2882,7 @@ export class DeckEditorView {
         },
       }),
       buildColorFieldWithSwatches({
-        label: "Foreground",
+        label: "Foreground Hex",
         value: widget.fg_rgb,
         fallback: DEFAULT_FG_RGB,
         onChange: (rgb) => {
@@ -2366,8 +2892,9 @@ export class DeckEditorView {
         },
       })
     );
-    styleSec.appendChild(colorRow);
+    advAcc.body.appendChild(colorRow);
 
+    // Radius & Border
     const borderRow = el("div", "field-triple");
     const addSmallNum = (lbl: string, val: number | null | undefined, max: number, onSet: (v: number | null) => void): void => {
       const f = el("div", "field");
@@ -2403,9 +2930,9 @@ export class DeckEditorView {
         },
       })
     );
-    styleSec.appendChild(borderRow);
+    advAcc.body.appendChild(borderRow);
 
-    // Value range (Slider / Gauge) or Long-Press (Button)
+    // Value Range (Slider / Gauge) or Long-Press (Button)
     if (widget.kind === "slider" || widget.kind === "gauge") {
       const rangeRow = el("div", "field-triple");
       const addOptInt = (lbl: string, val: number | null, onVal: (v: number | null) => void): void => {
@@ -2428,7 +2955,7 @@ export class DeckEditorView {
       addOptInt("Min", widget.min_value, (v) => { widget.min_value = v; });
       addOptInt("Max", widget.max_value, (v) => { widget.max_value = v; });
       addOptInt("Value", widget.value, (v) => { widget.value = v; });
-      formGrid.appendChild(rangeRow);
+      advAcc.body.appendChild(rangeRow);
     } else if (widget.kind === "button") {
       const lpField = el("div", "field");
       lpField.appendChild(el("label", undefined, "Long-Press Threshold (ms)"));
@@ -2448,140 +2975,37 @@ export class DeckEditorView {
         this.notifyLightMutation();
       });
       lpField.appendChild(lpInput);
-      formGrid.appendChild(lpField);
+      advAcc.body.appendChild(lpField);
     }
 
-    this.inspectorMount.append(formGrid, styleSec);
-
+    // Template metadata (composite) or Custom LVGL Image Asset (non-composite)
     if (widget.kind === "composite") {
-      const compBox = el("div", "inspector-section");
-      const compHead = el("div", "inspector-section-head");
-      compHead.appendChild(el("span", "inspector-section-title", "Composite Structure"));
       const nodeCount = widget.nodes?.length ?? 0;
-      compHead.appendChild(el("span", "tag usb", `${nodeCount} / ${MAX_NODES_PER_COMPOSITE} nodes`));
-      compBox.appendChild(compHead);
-
-      const tplMatch = widget.template_id
-        ? this.props.metaWidgets.find((t) => t.id === widget.template_id)
-        : undefined;
-      const hasUpdate =
-        tplMatch !== undefined &&
-        typeof tplMatch.revision === "number" &&
-        (widget.template_revision ?? 0) < tplMatch.revision;
-
-      if (widget.template_id) {
-        const revTxt =
-          typeof widget.template_revision === "number" ? ` (rev ${widget.template_revision})` : "";
-        compBox.appendChild(
-          el("div", "asset-current-pill mono-val", `template: ${widget.template_id}${revTxt}`)
-        );
-      }
-
-      if (hasUpdate && widget.template_id) {
-        const tid = widget.template_id;
-        const updBox = el("div", "template-update-banner");
-        updBox.appendChild(
-          el("span", undefined, `Template "${tid}" updated to rev ${tplMatch?.revision ?? 1}.`)
-        );
-        const syncBtn = el("button", "btn btn-xs btn-primary", this.props.syncBusy ? "Syncing…" : "Sync Instance");
-        syncBtn.type = "button";
-        syncBtn.disabled = !this.props.connected || this.props.syncBusy;
-        syncBtn.addEventListener("click", () => {
-          void this.callbacks.onSyncTemplateInstances(tid, {
-            widget_ids: [widget.id],
-            preserve_span: true,
-            preserve_custom_actions: true,
-          });
-        });
-        updBox.appendChild(syncBtn);
-        compBox.appendChild(updBox);
-      }
-
-      const subNodeBindings = (widget.nodes ?? []).filter((n) => Boolean(n.id));
-      if (subNodeBindings.length > 0) {
-        const list = el("div", "comp-inspector-nodelist");
-        subNodeBindings.forEach((n) => {
-          const nid = n.id ?? "";
-          const boundAct = scene.actions[nid];
-          const row = el("div", "comp-inspector-noderow");
-          row.append(
-            el("span", `studio-kind-pill kind-${n.kind}`, n.kind.toUpperCase()),
-            el("span", "mono-val comp-inspector-nid", nid),
-            el("span", boundAct ? "tag ok" : "tag", boundAct ? classifyFullAction(boundAct) : n.bind ?? "display")
-          );
-          list.appendChild(row);
-        });
-        compBox.appendChild(list);
-      }
-
-      const studioCta = el("button", "btn btn-sm btn-primary", "Open in Meta-Widget Studio");
-      studioCta.type = "button";
-      studioCta.addEventListener("click", () => this.callbacks.onEditCompositeInStudio(widget, activeTab.id));
-      compBox.appendChild(studioCta);
-
-      this.inspectorMount.appendChild(compBox);
+      const infoRow = el("div", "comp-tech-meta mono-val");
+      const revTxt = typeof widget.template_revision === "number" ? ` · rev ${widget.template_revision}` : "";
+      infoRow.textContent = `${widget.template_id ? `Template: ${widget.template_id}${revTxt} · ` : ""}${nodeCount} / ${MAX_NODES_PER_COMPOSITE} nodes`;
+      advAcc.body.appendChild(infoRow);
     } else {
-      // Icons & Active State + Custom Asset Upload (selectable 64/96/128/192/256!)
-      const customAssetTab = buildCustomAssetSection({
-        currentHash: widget.img_hash16,
-        assets: this.props.assets,
-        connected: this.props.connected,
-        uploadBusy: this.props.uploadBusy,
-        defaultDimPx: 96,
-        onSelectHash: (hash) => {
-          if (hash) widget.img_hash16 = hash;
-          else delete widget.img_hash16;
-          this.captureHistory(false);
-          this.props.onDraftMutated();
-          this.renderAll();
-        },
-        onUploadAsset: (req) => this.callbacks.onUploadAsset(req),
-        onError: (msg) => this.callbacks.onNotify("error", msg),
-      });
-
-      this.inspectorMount.appendChild(
-        buildIconAndStateSection({
-          target: widget,
-          defaultFgRgb: widget.fg_rgb ?? DEFAULT_FG_RGB,
-          defaultBgRgb: widget.bg_rgb ?? DEFAULT_BG_RGB,
-          iconService: this.props.iconService,
+      advAcc.body.appendChild(
+        buildCustomAssetSection({
+          currentHash: widget.img_hash16,
+          assets: this.props.assets,
           connected: this.props.connected,
-          customAssetTabContent: customAssetTab,
-          hasCustomAsset: Boolean(widget.img_hash16),
-          onLightChange: () => this.notifyLightMutation(),
-          onStructuralChange: () => {
+          uploadBusy: this.props.uploadBusy,
+          defaultDimPx: 96,
+          onSelectHash: (hash) => {
+            if (hash) widget.img_hash16 = hash;
+            else delete widget.img_hash16;
             this.captureHistory(false);
             this.props.onDraftMutated();
             this.renderAll();
           },
-        })
-      );
-
-      // Complete Shared Action Editor
-      const currentAction = ownedActionKey !== null ? scene.actions[ownedActionKey] : undefined;
-      this.inspectorMount.appendChild(
-        buildSharedActionEditor({
-          title: "Hub Action Binding",
-          currentAction,
-          sceneTabs: scene.tabs,
-          targets: this.props.targets,
-          onSetAction: (nextAct, structural) => {
-            if (ownedActionKey === null) {
-              this.callbacks.onNotify("warn", "Assign a unique non-empty Widget ID before binding an action.");
-              return;
-            }
-            if (nextAct) scene.actions[ownedActionKey] = nextAct;
-            else delete scene.actions[ownedActionKey];
-            if (structural) {
-              this.captureHistory(false);
-              this.props.onDraftMutated();
-              this.renderAll();
-            } else {
-              this.notifyLightMutation();
-            }
-          },
+          onUploadAsset: (req) => this.callbacks.onUploadAsset(req),
+          onError: (msg) => this.callbacks.onNotify("error", msg),
         })
       );
     }
+
+    this.inspectorMount.appendChild(advAcc.section);
   }
 }

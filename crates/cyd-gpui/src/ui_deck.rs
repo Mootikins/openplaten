@@ -9,11 +9,13 @@ use gpui_component::IconName;
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 
-use crate::bindings::{resolve_live_binding_permille, resolve_live_binding_text};
+use crate::bindings::{
+    friendly_binding_label, resolve_live_binding_permille, resolve_live_binding_text,
+};
 use crate::deck_ops::{DropFootprintKind, compute_drop_preview_state};
 use crate::hub_client::{
     ActiveTransport, DeviceSnapshot, MAX_HUB_WSS_URL_LEN, MAX_RGB_COLOR, MAX_WIFI_PASS_LEN,
-    MAX_WIFI_SSID_LEN, MetaWidgetSource, WidgetDef, WidgetKind, summarize_action,
+    MAX_WIFI_SSID_LEN, MetaWidgetSource, TabScope, WidgetDef, WidgetKind, summarize_action,
 };
 use crate::icons::{HubIconAssetSource, render_lucide_icon, ui_icon};
 use crate::inputs::{compact_metric_input, labeled_input};
@@ -28,25 +30,26 @@ use crate::theme::{
     TEXT_SECONDARY,
 };
 use crate::ui::{
-    COLOR_PRESETS, ControlConsole, DECK_GRID_PRESETS, DeckWidgetResizeState, MAX_COLS_PER_TAB,
-    MAX_ROWS_PER_TAB, PaneLayout, compute_value_ratio, compute_widget_rect, format_bytes_human,
-    format_fingerprint_grouped, format_latency_ms, format_power_pill, local_clock_hh_mm,
+    COLOR_PRESETS, ContextMenuTarget, ControlConsole, DECK_GRID_PRESETS, DeckWidgetResizeState,
+    MAX_COLS_PER_TAB, MAX_ROWS_PER_TAB, PaneLayout, compute_value_ratio, compute_widget_rect,
+    format_bytes_human, format_fingerprint_grouped, format_latency_ms, format_power_pill,
+    local_clock_hh_mm,
 };
 use crate::ui_shared::{
-    action_button, danger_button, icon_action_btn, icon_step_btn, kv_row, mini_step_btn,
-    section_label,
+    action_button, danger_button, disclosure_header, icon_action_btn, icon_step_btn, kv_row,
+    mini_step_btn, section_label,
 };
 
 const BASIC_WIDGET_CHOICES: [(WidgetKind, &str); 5] = [
     (WidgetKind::Button, "Button"),
-    (WidgetKind::Slider, "Slider"),
+    (WidgetKind::Slider, "Volume Slider"),
     (WidgetKind::Gauge, "Gauge"),
     (WidgetKind::Clock, "Clock"),
-    (WidgetKind::MediaCard, "Media"),
+    (WidgetKind::MediaCard, "Media Card"),
 ];
 
 impl ControlConsole {
-    // --- Deck Console Left Sidebar (Tab Grid 16x12 + Add Basic Widgets + Meta-Widget Library) ---
+    // --- Deck Console Left Sidebar (Add Basic Widgets + Meta-Widget Library) ---
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render_deck_left_sidebar(
@@ -54,47 +57,6 @@ impl ControlConsole {
         layout: PaneLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_tab = self.active_tab();
-        let (cols, rows) = active_tab.map_or((5, 4), |t| (t.cols, t.rows));
-
-        let grid_presets: Vec<_> = DECK_GRID_PRESETS
-            .iter()
-            .enumerate()
-            .map(|(i, &(gc, gr))| {
-                let active = cols == gc && rows == gr;
-                div()
-                    .id(("deck-grid-preset", i))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .cursor_pointer()
-                    .font_family("Consolas")
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(if active {
-                        rgb(ACCENT_CTA)
-                    } else {
-                        rgb(BG_ELEVATED)
-                    })
-                    .border_color(if active {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(BORDER_SUBTLE)
-                    })
-                    .text_color(if active {
-                        rgb(TEXT_PRIMARY)
-                    } else {
-                        rgb(TEXT_SECONDARY)
-                    })
-                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.deck_resize_tab_grid(gc, gr, cx);
-                    }))
-                    .child(format!("{gc}×{gr}"))
-            })
-            .collect();
-
         let basic_widget_btns: Vec<_> = BASIC_WIDGET_CHOICES
             .iter()
             .enumerate()
@@ -134,10 +96,14 @@ impl ControlConsole {
                 let tpl_name = tpl.name.clone();
                 let cs = tpl.default_col_span;
                 let rs = tpl.default_row_span;
-                let src_color = match tpl.source {
-                    MetaWidgetSource::Builtin => TEXT_SECONDARY,
-                    MetaWidgetSource::Lua => SEMANTIC_LUA,
-                    MetaWidgetSource::User => SEMANTIC_SUCCESS,
+                let src_color = if tpl.is_customized_starter() {
+                    ACCENT
+                } else {
+                    match tpl.source {
+                        MetaWidgetSource::Builtin => TEXT_SECONDARY,
+                        MetaWidgetSource::Lua => SEMANTIC_LUA,
+                        MetaWidgetSource::User => SEMANTIC_SUCCESS,
+                    }
                 };
 
                 div()
@@ -202,13 +168,9 @@ impl ControlConsole {
                             .child(
                                 div()
                                     .text_color(rgb(src_color))
-                                    .child(tpl.source.badge_label()),
+                                    .child(tpl.status_badge_label()),
                             )
-                            .child(
-                                div()
-                                    .font_family("Consolas")
-                                    .child(format!("{cs}×{rs} · {}n", tpl.nodes.len())),
-                            ),
+                            .child(div().font_family("Consolas").child(format!("{cs}×{rs}"))),
                     )
             })
             .collect();
@@ -227,7 +189,7 @@ impl ControlConsole {
             .flex_col()
             .gap_2()
             .overflow_hidden()
-            // Section 1: Tab Grid (up to 16x12)
+            // Section 1: Add Basic Widgets
             .child(
                 div()
                     .flex_shrink_0()
@@ -237,100 +199,10 @@ impl ControlConsole {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_label("Tab Grid"))
-                            .child(
-                                div()
-                                    .font_family("Consolas")
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ACCENT))
-                                    .child(format!("{cols}×{rows}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Cols"),
-                                    )
-                                    .child(icon_step_btn("grid-col-dec", IconName::Minus).on_click(
-                                        cx.listener(|v, _, _, cx| v.deck_step_tab_cols(-1, cx)),
-                                    ))
-                                    .child(
-                                        div()
-                                            .w(px(18.0))
-                                            .flex()
-                                            .justify_center()
-                                            .font_family("Consolas")
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(cols.to_string()),
-                                    )
-                                    .child(icon_step_btn("grid-col-inc", IconName::Plus).on_click(
-                                        cx.listener(|v, _, _, cx| v.deck_step_tab_cols(1, cx)),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Rows"),
-                                    )
-                                    .child(icon_step_btn("grid-row-dec", IconName::Minus).on_click(
-                                        cx.listener(|v, _, _, cx| v.deck_step_tab_rows(-1, cx)),
-                                    ))
-                                    .child(
-                                        div()
-                                            .w(px(18.0))
-                                            .flex()
-                                            .justify_center()
-                                            .font_family("Consolas")
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(rows.to_string()),
-                                    )
-                                    .child(icon_step_btn("grid-row-inc", IconName::Plus).on_click(
-                                        cx.listener(|v, _, _, cx| v.deck_step_tab_rows(1, cx)),
-                                    )),
-                            ),
-                    )
-                    .child(div().flex().flex_wrap().gap_1().children(grid_presets)),
-            )
-            // Section 2: Add Basic Widgets
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(section_label("Add Widget"))
+                    .child(section_label("Quick Add"))
                     .child(div().flex().flex_wrap().gap_1().children(basic_widget_btns)),
             )
-            // Section 3: Draggable Meta-Widget Library
+            // Section 2: Draggable Widget Templates Library
             .child(
                 div()
                     .flex_shrink_0()
@@ -342,13 +214,13 @@ impl ControlConsole {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("Meta-Widgets ({})", self.studio.library.len())),
+                            .child(format!("Widget Library ({})", self.studio.library.len())),
                     )
                     .child(
                         div()
                             .text_size(px(9.5))
                             .text_color(rgb(TEXT_MUTED))
-                            .child("drag to grid"),
+                            .child("drag or +"),
                     ),
             )
             .child(
@@ -446,19 +318,39 @@ impl ControlConsole {
         let is_dragging = cx.has_active_drag();
 
         let tab_editor_extra_h = if self.tab_editor_open { 42.0 } else { 0.0 };
+        let grid_pop_extra_h = if self.workspace_ui.grid_popover_open {
+            36.0
+        } else {
+            0.0
+        };
+        let left_w = if self.workspace_ui.deck_sidebar_open {
+            layout.deck_left_w + 8.0
+        } else {
+            0.0
+        };
+        let right_w = if self.workspace_ui.deck_inspector_open {
+            layout.deck_right_w + 8.0
+        } else {
+            0.0
+        };
+        let bottom_h = if self.workspace_ui.devices_drawer_open {
+            layout.deck_bottom_h + 10.0
+        } else {
+            34.0
+        };
         let vp = window.viewport_size();
-        let avail_w =
-            (f32::from(vp.width) - layout.deck_left_w - layout.deck_right_w - 48.0).max(180.0);
+        let avail_w = (f32::from(vp.width) - left_w - right_w - 40.0).max(180.0);
         let avail_h =
-            (f32::from(vp.height) - layout.deck_bottom_h - 148.0 - tab_editor_extra_h).max(120.0);
+            (f32::from(vp.height) - bottom_h - 142.0 - tab_editor_extra_h - grid_pop_extra_h)
+                .max(120.0);
         let screen_w = f32::from(scene.screen_w.max(320));
         let screen_h = f32::from(scene.screen_h.max(200));
         let aspect = screen_w / screen_h;
         let (canvas_w, canvas_h) = if avail_w / avail_h > aspect {
-            let h = avail_h.min(620.0);
+            let h = avail_h.min(680.0);
             (h * aspect, h)
         } else {
-            let w = avail_w.min(1060.0);
+            let w = avail_w.min(1160.0);
             (w, w / aspect)
         };
         let scale = canvas_w / screen_w;
@@ -518,7 +410,10 @@ impl ControlConsole {
                             .bg(rgba(0x090d_1355))
                             .text_size(px(9.0))
                             .text_color(rgb(TEXT_SECONDARY))
-                            .child(tab.scope.badge_label()),
+                            .child(match (tab.scope, tab.target_id.as_deref()) {
+                                (TabScope::TargetBound, Some(tid)) => format!("@{tid}"),
+                                _ => tab.scope.badge_label().to_owned(),
+                            }),
                     )
             })
             .collect();
@@ -537,15 +432,17 @@ impl ControlConsole {
         let cell_h =
             ((grid_h - scaled_gap * (f32::from(tab_rows) - 1.0)) / f32::from(tab_rows)).max(8.0);
 
-        // Subtle grid cell guides
-        let mut guide_cells: Vec<Div> =
+        // Interactive grid cell guides (right-click any empty cell to add widgets directly there!)
+        let mut guide_cells: Vec<gpui::Stateful<Div>> =
             Vec::with_capacity(usize::from(tab_cols) * usize::from(tab_rows));
         for r in 0..tab_rows {
             for c in 0..tab_cols {
+                let cell_idx = usize::from(r) * usize::from(tab_cols) + usize::from(c);
                 let (gx, gy, gw, gh) =
                     compute_widget_rect(c, r, 1, 1, tab_cols, tab_rows, grid_w, grid_h, scaled_gap);
                 guide_cells.push(
                     div()
+                        .id(("deck-empty-cell", cell_idx))
                         .absolute()
                         .left(px(gx))
                         .top(px(gy))
@@ -554,7 +451,19 @@ impl ControlConsole {
                         .rounded_md()
                         .border_1()
                         .border_color(rgba(0x1f2a_3a66))
-                        .bg(rgba(0x1016_1f44)),
+                        .bg(rgba(0x1016_1f44))
+                        .hover(|s| s.border_color(rgba(0x38bd_f844)))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                view.open_context_menu(
+                                    ev.position,
+                                    ContextMenuTarget::DeckEmptyCell { col: c, row: r },
+                                    cx,
+                                );
+                            }),
+                        ),
                 );
             }
         }
@@ -582,6 +491,7 @@ impl ControlConsole {
                         scaled_gap,
                     );
                     let widget_id_click = widget.id.clone();
+                    let widget_id_ctx = widget.id.clone();
                     let widget_id_drag = widget.id.clone();
                     let widget_label = widget.label.clone();
                     let w_col = widget.col;
@@ -610,6 +520,18 @@ impl ControlConsole {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_widget(widget_id_click.clone(), window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            view.deck_open_widget_context_menu(
+                                widget_id_ctx.clone(),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_drag(
                         DeckWidgetDrag {
                             widget_id: widget_id_drag,
@@ -857,6 +779,111 @@ impl ControlConsole {
         let is_default_tab = active_tab.is_some_and(|t| scene.active_tab == t.id);
         let can_delete_tab = scene.tabs.len() > 1;
         let active_tab_scope = active_tab.map_or("Global", |t| t.scope.badge_label());
+        let is_target_bound = active_tab.is_some_and(|t| t.scope == TabScope::TargetBound);
+        let active_tab_target_id = active_tab.and_then(|t| t.target_id.clone());
+        let grid_pop_open = self.workspace_ui.grid_popover_open;
+
+        let tab_target_chips: Vec<_> = if is_target_bound {
+            let mut target_ids: Vec<(String, bool)> = self
+                .targets
+                .iter()
+                .map(|t| (t.target_id.clone(), t.online))
+                .collect();
+            if let Some(ref bound_tid) = active_tab_target_id
+                && !target_ids.iter().any(|(id, _)| id == bound_tid)
+            {
+                target_ids.push((bound_tid.clone(), false));
+            }
+            target_ids
+                .into_iter()
+                .enumerate()
+                .map(|(i, (tid, online))| {
+                    let is_sel = active_tab_target_id.as_deref() == Some(tid.as_str());
+                    let tid_click = tid.clone();
+                    div()
+                        .id(("tab-target-chip", i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(10.0))
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if is_sel {
+                            rgba(0x38bd_f822)
+                        } else {
+                            rgb(BG_ELEVATED)
+                        })
+                        .border_color(if is_sel {
+                            rgb(ACCENT)
+                        } else {
+                            rgb(BORDER_SUBTLE)
+                        })
+                        .text_color(if is_sel {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        })
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.deck_set_active_tab_target_id(Some(&tid_click), cx);
+                        }))
+                        .child(div().size(px(5.0)).rounded_full().bg(rgb(if online {
+                            SEMANTIC_SUCCESS
+                        } else {
+                            TEXT_MUTED
+                        })))
+                        .child(tid)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let grid_presets: Vec<_> = DECK_GRID_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, &(gc, gr))| {
+                let active = tab_cols == gc && tab_rows == gr;
+                div()
+                    .id(("deck-grid-preset", i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if active {
+                        rgb(ACCENT_CTA)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_color(if active {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.deck_resize_tab_grid(gc, gr, cx);
+                    }))
+                    .child(format!("{gc}×{gr}"))
+            })
+            .collect();
 
         div()
             .flex_1()
@@ -871,7 +898,7 @@ impl ControlConsole {
             .flex_col()
             .gap_1p5()
             .overflow_hidden()
-            // Deck Tab Bar + Tab CRUD Controls
+            // Deck Tab Bar + Compact Grid Size Popover Pill + Preview State Toggle
             .child(
                 div()
                     .flex_shrink_0()
@@ -942,9 +969,158 @@ impl ControlConsole {
                                         )),
                                 )
                             })
+                            // Compact Grid Size Popover Pill (e.g. `5×4 ▾` / `9×5 ▾`)
+                            .child(
+                                div()
+                                    .id("deck-grid-popover-toggle")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if grid_pop_open {
+                                        rgba(0x38bd_f81e)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_color(if grid_pop_open {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_color(if grid_pop_open {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(TEXT_PRIMARY)
+                                    })
+                                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.workspace_ui.grid_popover_open =
+                                            !v.workspace_ui.grid_popover_open;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Grid {tab_cols}×{tab_rows}"))
+                                    .child(ui_icon(
+                                        if grid_pop_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        },
+                                        11.0,
+                                        TEXT_SECONDARY,
+                                    )),
+                            )
                             .child(self.render_preview_active_pill("deck-preview-active", cx)),
                     ),
             )
+            // Inline Grid Size Popover (collapsed by default!)
+            .when(grid_pop_open && active_tab.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(BG_INSET))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Cols"),
+                                        )
+                                        .child(
+                                            icon_step_btn("grid-col-dec", IconName::Minus)
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_tab_cols(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(18.0))
+                                                .flex()
+                                                .justify_center()
+                                                .font_family("Consolas")
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(tab_cols.to_string()),
+                                        )
+                                        .child(
+                                            icon_step_btn("grid-col-inc", IconName::Plus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_tab_cols(1, cx);
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Rows"),
+                                        )
+                                        .child(
+                                            icon_step_btn("grid-row-dec", IconName::Minus)
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_tab_rows(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(18.0))
+                                                .flex()
+                                                .justify_center()
+                                                .font_family("Consolas")
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(tab_rows.to_string()),
+                                        )
+                                        .child(
+                                            icon_step_btn("grid-row-inc", IconName::Plus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_tab_rows(1, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(grid_presets),
+                        ),
+                )
+            })
             // Inline Tab Editor Bar (Title, ID, Scope, Default, Delete Tab)
             .when(self.tab_editor_open && active_tab.is_some(), |el| {
                 el.child(
@@ -985,6 +1161,51 @@ impl ControlConsole {
                                 view.deck_toggle_active_tab_scope(cx);
                             })),
                         )
+                        .when(is_target_bound, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("Target:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tab-target-any")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .border_1()
+                                            .cursor_pointer()
+                                            .text_size(px(10.0))
+                                            .bg(if active_tab_target_id.is_none() {
+                                                rgba(0x38bd_f822)
+                                            } else {
+                                                rgb(BG_ELEVATED)
+                                            })
+                                            .border_color(if active_tab_target_id.is_none() {
+                                                rgb(ACCENT)
+                                            } else {
+                                                rgb(BORDER_SUBTLE)
+                                            })
+                                            .text_color(if active_tab_target_id.is_none() {
+                                                rgb(TEXT_PRIMARY)
+                                            } else {
+                                                rgb(TEXT_SECONDARY)
+                                            })
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.deck_set_active_tab_target_id(None, cx);
+                                            }))
+                                            .child("Any"),
+                                    )
+                                    .children(tab_target_chips),
+                            )
+                        })
                         .when(!is_default_tab, |row| {
                             row.child(
                                 action_button("tab-set-default", "Set Default", false).on_click(
@@ -1153,8 +1374,7 @@ impl ControlConsole {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(self.render_widget_inspector(cx))
-                    .child(self.render_pairing_card(cx)),
+                    .child(self.render_widget_inspector(cx)),
             )
             .child(render_draggable_scrollbar_rail(
                 "rail-deck-inspector",
@@ -1172,7 +1392,7 @@ impl ControlConsole {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(section_label("Widget Inspector"))
+                .child(section_label("Inspector"))
                 .when(self.scene_dirty, |el| {
                     el.child(
                         div()
@@ -1258,360 +1478,544 @@ impl ControlConsole {
                 })
                 .collect();
 
-            panel = panel
-                // Identity & Position header strip (flat, no nested card soup)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
+            // Concise summary badges for collapsed accordions
+            let live_state_summary = {
+                let mut parts = Vec::new();
+                if let Some(ref b) = widget.bind {
+                    parts.push(friendly_binding_label(b));
+                }
+                if let Some(ref aic) = widget.active_icon {
+                    parts.push(format!("active: {}", aic.name));
+                } else if widget.active_label.is_some()
+                    || widget.active_bg_rgb.is_some()
+                    || widget.active_fg_rgb.is_some()
+                {
+                    parts.push("active style".to_owned());
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            };
+            let advanced_summary = {
+                let mut parts = Vec::new();
+                if let Some(r) = widget.radius_px {
+                    parts.push(format!("r{r}"));
+                }
+                if let Some(b) = widget.border_px
+                    && b > 0
+                {
+                    parts.push(format!("b{b}"));
+                }
+                parts.push(format!("id: {}", widget.id));
+                Some(parts.join(" · "))
+            };
+
+            let live_open = self.workspace_ui.deck_live_state_open;
+            let adv_open = self.workspace_ui.deck_advanced_open;
+
+            panel =
+                panel
+                    // --- OPEN BY DEFAULT: Basics (80–90% everyday tasks) ---
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(widget.kind.display_name()),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("{}×{}", widget.col_span, widget.row_span)),
+                            ),
+                    )
+                    .child(labeled_input("Label", &self.inputs.widget_label))
+                    // Default Icon picker inline (non-composite widgets)
+                    .when(widget.kind != WidgetKind::Composite, |el| {
+                        el.child(self.render_default_icon_editor(
+                            "deck-icon",
+                            widget.icon.as_ref(),
+                            cx,
+                        ))
+                    })
+                    // What It Does (Action) — non-composite widgets
+                    .when(widget.kind != WidgetKind::Composite, |el| {
+                        el.child(self.render_action_builder("deck-act", action_summary, cx))
+                    })
+                    // Composite quick link to Studio
+                    .when(widget.kind == WidgetKind::Composite, |el| {
+                        el.child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(BG_ELEVATED))
-                                .border_1()
-                                .border_color(rgb(BORDER_SUBTLE))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(ACCENT))
-                                .child(widget.kind.display_name()),
-                        )
-                        .child(
-                            div()
-                                .font_family("Consolas")
-                                .text_size(px(10.0))
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child(format!(
-                                    "col {}, row {} · {}×{}",
-                                    widget.col, widget.row, widget.col_span, widget.row_span
-                                )),
-                        ),
-                )
-                // Real gpui-component Inputs: Label, Sublabel, ID
-                .child(labeled_input("Label", &self.inputs.widget_label))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .child(labeled_input("Sublabel", &self.inputs.widget_sublabel))
-                        .child(labeled_input("Widget ID", &self.inputs.widget_id)),
-                )
-                // Span controls
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(section_label("Grid Span"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("W"),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-cspan-dec", IconName::Minus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_selected_span(-1, 0, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("Consolas")
-                                                .text_size(px(10.5))
-                                                .child(widget.col_span.to_string()),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-cspan-inc", IconName::Plus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_selected_span(1, 0, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .pl_1()
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("H"),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-rspan-dec", IconName::Minus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_selected_span(0, -1, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("Consolas")
-                                                .text_size(px(10.5))
-                                                .child(widget.row_span.to_string()),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-rspan-inc", IconName::Plus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_selected_span(0, 1, cx);
-                                                }),
-                                            ),
-                                        ),
-                                ),
-                        )
-                        .child(div().flex().flex_wrap().gap_1().children(span_pills)),
-                )
-                // Appearance: Swatches + #RRGGBB Hex Inputs + Radius/Border
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(section_label("Colors & Border"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .children(preset_swatches),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(compact_metric_input("BG #Hex", &self.inputs.widget_bg_hex))
-                                .child(compact_metric_input("FG #Hex", &self.inputs.widget_fg_hex))
-                                .child(compact_metric_input(
-                                    "Border #Hex",
-                                    &self.inputs.widget_border_hex,
-                                )),
-                        )
-                        .child(
-                            div()
+                                .pt_1()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_1()
+                                .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(
+                                    format!("Custom card · {} elements", widget.nodes.len()),
+                                ))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("Radius"),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-rad-dec", IconName::Minus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_widget_radius(-2, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("Consolas")
-                                                .text_size(px(10.0))
-                                                .child(
-                                                    widget
-                                                        .radius_px
-                                                        .map_or("Auto".to_owned(), |r| {
-                                                            format!("{r}px")
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-rad-inc", IconName::Plus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_widget_radius(2, cx);
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("Border"),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-brd-dec", IconName::Minus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_widget_border(-1, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("Consolas")
-                                                .text_size(px(10.0))
-                                                .child(
-                                                    widget
-                                                        .border_px
-                                                        .map_or("Auto".to_owned(), |b| {
-                                                            format!("{b}px")
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            icon_step_btn("w-brd-inc", IconName::Plus).on_click(
-                                                cx.listener(|v, _, _, cx| {
-                                                    v.deck_step_widget_border(1, cx);
-                                                }),
-                                            ),
-                                        ),
+                                    action_button("btn-edit-in-studio", "Edit Layout", true)
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.edit_selected_composite_in_studio(window, cx);
+                                        })),
                                 ),
-                        ),
-                )
-                // Slider/Gauge Value steppers
-                .when(supports_value, |el| {
-                    el.child(
+                        )
+                    })
+                    // Color & Size (Swatches + W×H Span)
+                    .child(
                         div()
                             .pt_2()
                             .border_t_1()
                             .border_color(rgb(BORDER_SUBTLE))
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(section_label("Value"))
+                            .flex_col()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .child(mini_step_btn("val-m10", "-10%").on_click(
-                                        cx.listener(|v, _, _, cx| v.step_selected_value(-10, cx)),
-                                    ))
-                                    .child(mini_step_btn("val-m5", "-5%").on_click(
-                                        cx.listener(|v, _, _, cx| v.step_selected_value(-5, cx)),
-                                    ))
-                                    .child(mini_step_btn("val-p5", "+5%").on_click(
-                                        cx.listener(|v, _, _, cx| v.step_selected_value(5, cx)),
-                                    ))
-                                    .child(mini_step_btn("val-p10", "+10%").on_click(
-                                        cx.listener(|v, _, _, cx| v.step_selected_value(10, cx)),
-                                    )),
-                            ),
+                                    .justify_between()
+                                    .child(section_label("Color & Size"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child("W"),
+                                            )
+                                            .child(
+                                                icon_step_btn("w-cspan-dec", IconName::Minus)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.deck_step_selected_span(-1, 0, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.5))
+                                                    .child(widget.col_span.to_string()),
+                                            )
+                                            .child(
+                                                icon_step_btn("w-cspan-inc", IconName::Plus)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.deck_step_selected_span(1, 0, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pl_1()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child("H"),
+                                            )
+                                            .child(
+                                                icon_step_btn("w-rspan-dec", IconName::Minus)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.deck_step_selected_span(0, -1, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.5))
+                                                    .child(widget.row_span.to_string()),
+                                            )
+                                            .child(
+                                                icon_step_btn("w-rspan-inc", IconName::Plus)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.deck_step_selected_span(0, 1, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .children(preset_swatches),
+                            )
+                            .child(div().flex().flex_wrap().gap_1().children(span_pills)),
                     )
-                })
-                // Live Data Binding Picker
-                .child(self.render_binding_picker("deck-bind", widget.bind.as_deref(), false, cx))
-                // Unified Action Builder (for non-Composite widgets; Composites bind per-subnode in Studio)
-                .when(widget.kind != WidgetKind::Composite, |el| {
-                    el.child(self.render_action_builder("deck-act", action_summary, cx))
-                })
-                // Composite quick link to Studio
-                .when(widget.kind == WidgetKind::Composite, |el| {
-                    el.child(
+                    // Quick Tile Actions + Deploy CTA Row
+                    .child(
                         div()
                             .pt_2()
                             .border_t_1()
                             .border_color(rgb(BORDER_SUBTLE))
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .justify_between()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(format!("Composite · {} nodes", widget.nodes.len())),
-                            )
-                            .child(
-                                action_button("btn-edit-in-studio", "Edit in Studio", true)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.edit_selected_composite_in_studio(window, cx);
-                                    })),
-                            ),
-                    )
-                })
-                // State & Lucide Icon Picker (for non-composite widgets)
-                .when(widget.kind != WidgetKind::Composite, |el| {
-                    el.child(self.render_state_and_icon_editor(
-                        "deck-icon",
-                        widget.icon.as_ref(),
-                        widget.active_icon.as_ref(),
-                        widget.active_bg_rgb,
-                        widget.active_fg_rgb,
-                        false,
-                        cx,
-                    ))
-                })
-                // Primary CTA + Destructive Delete Row
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            action_button("btn-push-scene", "Push Scene", true).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.push_scene(cx);
-                                }),
-                            ),
-                        )
-                        .when(self.scene_dirty, |row| {
-                            row.child(
-                                action_button("btn-discard-scene", "Discard", false).on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.discard_local_scene_edits(window, cx);
+                                action_button("btn-push-scene", "Push to Deck", true).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.push_scene(cx);
                                     }),
                                 ),
                             )
-                        })
-                        .child(action_button("btn-resync-all", "Resync", false).on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.resync_all_connected(cx);
+                            .when(self.scene_dirty, |row| {
+                                row.child(
+                                    action_button("btn-discard-scene", "Discard", false).on_click(
+                                        cx.listener(|view, _, window, cx| {
+                                            view.discard_local_scene_edits(window, cx);
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(
+                                icon_action_btn(
+                                    "btn-dup-widget",
+                                    IconName::Copy,
+                                    Some("Duplicate".to_owned()),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.deck_duplicate_selected_widget(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                danger_button("btn-delete-widget", IconName::Delete, "Delete")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.deck_delete_selected_widget(window, cx);
+                                    })),
+                            ),
+                    )
+                    // --- COLLAPSED BY DEFAULT: Live Data & Active State ---
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                disclosure_header(
+                                    "deck-acc-live-state",
+                                    "Live Data & Active State",
+                                    live_open,
+                                    live_state_summary,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.workspace_ui.deck_live_state_open =
+                                            !v.workspace_ui.deck_live_state_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(live_open, |el| {
+                                el.child(
+                                    div()
+                                        .p_1p5()
+                                        .rounded_md()
+                                        .bg(rgb(BG_INSET))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(self.render_binding_picker(
+                                            "deck-bind",
+                                            widget.bind.as_deref(),
+                                            false,
+                                            cx,
+                                        ))
+                                        .when(widget.kind != WidgetKind::Composite, |inner| {
+                                            inner.child(
+                                                div()
+                                                    .pt_2()
+                                                    .border_t_1()
+                                                    .border_color(rgb(BORDER_SUBTLE))
+                                                    .child(self.render_active_state_editor(
+                                                        "deck-act-state",
+                                                        widget.active_icon.as_ref(),
+                                                        widget.active_bg_rgb,
+                                                        widget.active_fg_rgb,
+                                                        false,
+                                                        cx,
+                                                    )),
+                                            )
+                                        }),
+                                )
                             }),
-                        ))
-                        .child(
-                            danger_button("btn-delete-widget", IconName::Delete, "Delete")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.deck_delete_selected_widget(window, cx);
-                                })),
-                        ),
-                );
+                    )
+                    // --- COLLAPSED BY DEFAULT: Advanced Style & Technical ---
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                disclosure_header(
+                                    "deck-acc-advanced",
+                                    "Advanced Style & Technical",
+                                    adv_open,
+                                    advanced_summary,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.workspace_ui.deck_advanced_open =
+                                            !v.workspace_ui.deck_advanced_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(adv_open, |el| {
+                                el.child(
+                                    div()
+                                        .p_1p5()
+                                        .rounded_md()
+                                        .bg(rgb(BG_INSET))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_1p5()
+                                                .child(labeled_input(
+                                                    "Widget ID",
+                                                    &self.inputs.widget_id,
+                                                ))
+                                                .child(labeled_input(
+                                                    "Sublabel",
+                                                    &self.inputs.widget_sublabel,
+                                                )),
+                                        )
+                                        .child(kv_row(
+                                            "Grid Position",
+                                            format!("Col {}, Row {}", widget.col, widget.row),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_1()
+                                                .child(compact_metric_input(
+                                                    "BG #Hex",
+                                                    &self.inputs.widget_bg_hex,
+                                                ))
+                                                .child(compact_metric_input(
+                                                    "FG #Hex",
+                                                    &self.inputs.widget_fg_hex,
+                                                ))
+                                                .child(compact_metric_input(
+                                                    "Border #Hex",
+                                                    &self.inputs.widget_border_hex,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(TEXT_MUTED))
+                                                                .child("Radius"),
+                                                        )
+                                                        .child(
+                                                            icon_step_btn(
+                                                                "w-rad-dec",
+                                                                IconName::Minus,
+                                                            )
+                                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                                v.deck_step_widget_radius(-2, cx);
+                                                            })),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family("Consolas")
+                                                                .text_size(px(10.0))
+                                                                .child(widget.radius_px.map_or(
+                                                                    "Auto".to_owned(),
+                                                                    |r| format!("{r}px"),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            icon_step_btn(
+                                                                "w-rad-inc",
+                                                                IconName::Plus,
+                                                            )
+                                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                                v.deck_step_widget_radius(2, cx);
+                                                            })),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(TEXT_MUTED))
+                                                                .child("Border"),
+                                                        )
+                                                        .child(
+                                                            icon_step_btn(
+                                                                "w-brd-dec",
+                                                                IconName::Minus,
+                                                            )
+                                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                                v.deck_step_widget_border(-1, cx);
+                                                            })),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family("Consolas")
+                                                                .text_size(px(10.0))
+                                                                .child(widget.border_px.map_or(
+                                                                    "Auto".to_owned(),
+                                                                    |b| format!("{b}px"),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            icon_step_btn(
+                                                                "w-brd-inc",
+                                                                IconName::Plus,
+                                                            )
+                                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                                v.deck_step_widget_border(1, cx);
+                                                            })),
+                                                        ),
+                                                ),
+                                        )
+                                        .when(supports_value, |inner| {
+                                            inner.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .child("Value"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                mini_step_btn("val-m10", "-10%")
+                                                                    .on_click(cx.listener(
+                                                                        |v, _, _, cx| {
+                                                                            v.step_selected_value(
+                                                                                -10, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                mini_step_btn("val-m5", "-5%")
+                                                                    .on_click(cx.listener(
+                                                                        |v, _, _, cx| {
+                                                                            v.step_selected_value(
+                                                                                -5, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                mini_step_btn("val-p5", "+5%")
+                                                                    .on_click(cx.listener(
+                                                                        |v, _, _, cx| {
+                                                                            v.step_selected_value(
+                                                                                5, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                mini_step_btn("val-p10", "+10%")
+                                                                    .on_click(cx.listener(
+                                                                        |v, _, _, cx| {
+                                                                            v.step_selected_value(
+                                                                                10, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div().flex().justify_end().child(
+                                                action_button(
+                                                    "btn-resync-all",
+                                                    "Resync Deck",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.resync_all_connected(cx);
+                                                })),
+                                            ),
+                                        ),
+                                )
+                            }),
+                    );
         } else {
-            panel = panel.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(BG_INSET))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .text_xs()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .child("Select a widget on the Deck Canvas to edit its label, colors, live binding, or action — or click Add Widget in the left sidebar."),
-            );
+            panel = panel
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(BG_INSET))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .text_xs()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child("Click any tile to edit it, drag to move or swap, or right-click any cell to add widgets."),
+                )
+                .when(self.scene_dirty, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                action_button("btn-push-scene-empty", "Push to Deck", true)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.push_scene(cx);
+                                    })),
+                            )
+                            .child(
+                                action_button("btn-discard-scene-empty", "Discard", false)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.discard_local_scene_edits(window, cx);
+                                    })),
+                            ),
+                    )
+                });
         }
 
         panel
@@ -1946,8 +2350,127 @@ impl ControlConsole {
             )
     }
 
-    // --- Bottom Paired Devices Telemetry Strip ---
+    // --- Sleek 30px Collapsed Devices & USB Wi-Fi Status Footer Bar ---
 
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_devices_footer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let first_dev = self
+            .first_connected_device()
+            .or_else(|| self.devices.first());
+        let (dot_color, status_text) = if let Some(dev) = first_dev {
+            let dot = if dev.connected {
+                SEMANTIC_SUCCESS
+            } else {
+                TEXT_MUTED
+            };
+            let transport = dev
+                .transport
+                .map_or("Offline", ActiveTransport::badge_label);
+            let port = dev
+                .port_name
+                .as_deref()
+                .map_or(String::new(), |p| format!(" {p}"));
+            let res = match (dev.screen_w, dev.screen_h) {
+                (Some(w), Some(h)) => format!(" · {w}×{h}"),
+                _ => String::new(),
+            };
+            let rev = dev
+                .applied_scene_rev
+                .map_or(String::new(), |r| format!(" · rev {r}"));
+            (dot, format!("{transport}{port}{res}{rev}"))
+        } else {
+            (TEXT_MUTED, "No deck connected".to_owned())
+        };
+
+        div()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .px_2p5()
+            .rounded_lg()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().size(px(7.0)).rounded_full().bg(rgb(dot_color)))
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(status_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("footer-wifi-setup-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .bg(rgb(BG_ELEVATED))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| {
+                                s.border_color(rgb(BORDER_STRONG))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.workspace_ui.devices_drawer_open = true;
+                                v.pairing_expanded = true;
+                                cx.notify();
+                            }))
+                            .child(ui_icon(IconName::Network, 11.0, ACCENT))
+                            .child("Wi-Fi Setup"),
+                    )
+                    .child(
+                        div()
+                            .id("footer-devices-expand-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .bg(rgb(BG_ELEVATED))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(ACCENT)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.workspace_ui.devices_drawer_open = true;
+                                cx.notify();
+                            }))
+                            .child(format!("Devices ({})", self.devices.len()))
+                            .child(ui_icon(IconName::ChevronUp, 11.0, TEXT_SECONDARY)),
+                    ),
+            )
+    }
+
+    // --- Bottom Expanded Paired Devices & USB Wi-Fi Setup Drawer ---
+
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn render_devices_strip(
         &self,
         layout: PaneLayout,
@@ -1961,7 +2484,7 @@ impl ControlConsole {
             .collect();
 
         div()
-            .h(px(layout.deck_bottom_h))
+            .h(px(layout.deck_bottom_h.max(150.0)))
             .flex_shrink_0()
             .p_2()
             .rounded_lg()
@@ -1980,17 +2503,72 @@ impl ControlConsole {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("Paired Devices ({})", self.devices.len())),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!("Devices ({})", self.devices.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("drawer-wifi-toggle")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.0))
+                                    .bg(if self.pairing_expanded {
+                                        rgba(0x38bd_f81e)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_color(if self.pairing_expanded {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_color(if self.pairing_expanded {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.toggle_pairing_expanded(cx);
+                                    }))
+                                    .child(ui_icon(IconName::Network, 11.0, ACCENT))
+                                    .child("Wi-Fi Setup"),
+                            ),
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .id("drawer-devices-collapse")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .bg(rgb(BG_ELEVATED))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_size(px(10.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("2s poll · loopback"),
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.workspace_ui.devices_drawer_open = false;
+                                cx.notify();
+                            }))
+                            .child("Hide")
+                            .child(ui_icon(IconName::ChevronDown, 11.0, TEXT_SECONDARY)),
                     ),
             )
             .child(
@@ -2012,6 +2590,9 @@ impl ControlConsole {
                             .track_scroll(&self.deck_devices_scroll)
                             .pr_0p5()
                             .pb_1()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                             .child(if cards.is_empty() {
                                 div()
                                     .p_2()
@@ -2019,7 +2600,7 @@ impl ControlConsole {
                                     .bg(rgb(BG_INSET))
                                     .text_xs()
                                     .text_color(rgb(TEXT_SECONDARY))
-                                    .child("No paired decks reported by cyd-hub yet. Connect your ESP32 deck over USB or Wi-Fi.")
+                                    .child("No decks connected yet. Plug your deck into USB or connect over Wi-Fi.")
                                     .into_any_element()
                             } else {
                                 div()
@@ -2028,6 +2609,9 @@ impl ControlConsole {
                                     .gap_2()
                                     .children(cards)
                                     .into_any_element()
+                            })
+                            .when(self.pairing_expanded, |el| {
+                                el.child(self.render_pairing_card(cx))
                             }),
                     )
                     .child(render_draggable_scrollbar_rail(

@@ -1032,6 +1032,320 @@ export interface IconAndStateSectionOptions {
   readonly onStructuralChange: () => void;
 }
 
+export interface DefaultIconFieldOptions {
+  readonly target: IconAndStateTarget;
+  readonly defaultFgRgb: number;
+  readonly iconService: IconService;
+  readonly connected: boolean;
+  readonly label?: string;
+  readonly onLightChange: () => void;
+  readonly onStructuralChange: () => void;
+}
+
+export interface ActiveStateEditorOptions {
+  readonly target: IconAndStateTarget;
+  readonly defaultFgRgb: number;
+  readonly defaultBgRgb: number;
+  readonly iconService: IconService;
+  readonly connected: boolean;
+  readonly onLightChange: () => void;
+  readonly onStructuralChange: () => void;
+}
+
+function buildSharedIconSlotCard(opts: {
+  readonly slotTitle: string;
+  readonly getSpec: () => IconSpec | undefined;
+  readonly setSpec: (next: IconSpec | undefined) => void;
+  readonly fallbackColorRgb: number;
+  readonly iconService: IconService;
+  readonly connected: boolean;
+  readonly onLightChange: () => void;
+  readonly onStructuralChange: () => void;
+  readonly extraHeaderBtn?: HTMLButtonElement;
+}): HTMLElement {
+  const { iconService } = opts;
+  const card = el("div", "icon-slot-card");
+  const curSpec = opts.getSpec();
+
+  const rowTop = el("div", "icon-slot-top");
+  const swatch = el("div", "icon-slot-swatch");
+  if (curSpec) {
+    iconService.mountIcon(swatch, curSpec, {
+      fixedPx: 22,
+      fallbackColorHex: rgbToHex(opts.fallbackColorRgb, 0x00f8_fafc),
+    });
+  } else {
+    swatch.appendChild(el("span", "lucide-icon-placeholder", "None"));
+  }
+
+  const meta = el("div", "icon-slot-meta");
+  meta.append(
+    el("span", "icon-slot-kicker", opts.slotTitle),
+    el("span", "icon-slot-name mono-val", curSpec ? curSpec.name : "No icon")
+  );
+
+  const btns = el("div", "icon-slot-btns");
+  if (opts.extraHeaderBtn) {
+    btns.appendChild(opts.extraHeaderBtn);
+  }
+  const pickBtn = el("button", "btn btn-xs btn-primary", curSpec ? "Change" : "Pick Icon");
+  pickBtn.type = "button";
+  pickBtn.disabled = !opts.connected && iconService.getCatalogSync() === null;
+  pickBtn.title = opts.connected
+    ? `Browse searchable Lucide icons for ${opts.slotTitle}`
+    : "Connect to cyd-hub to browse Lucide icons";
+  pickBtn.addEventListener("click", () => {
+    openLucideIconPickerModal({
+      title: `Pick ${opts.slotTitle}`,
+      initialSpec: opts.getSpec(),
+      fallbackColorRgb: opts.fallbackColorRgb,
+      iconService,
+      onApply: (next) => {
+        opts.setSpec(next);
+        opts.onStructuralChange();
+      },
+    });
+  });
+  btns.appendChild(pickBtn);
+
+  if (curSpec) {
+    const clearBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
+    clearBtn.type = "button";
+    clearBtn.title = `Clear ${opts.slotTitle}`;
+    clearBtn.setAttribute("aria-label", `Clear ${opts.slotTitle}`);
+    clearBtn.appendChild(createUiIcon("x", 13));
+    clearBtn.addEventListener("click", () => {
+      opts.setSpec(undefined);
+      opts.onStructuralChange();
+    });
+    btns.appendChild(clearBtn);
+  }
+
+  rowTop.append(swatch, meta, btns);
+  card.appendChild(rowTop);
+
+  if (curSpec) {
+    const tuneRow = el("div", "icon-slot-tune");
+
+    const cPicker = el("input", "color-picker-xs");
+    cPicker.type = "color";
+    cPicker.title = "Icon tint color";
+    cPicker.value = rgbToHex(curSpec.color_rgb, opts.fallbackColorRgb);
+    cPicker.addEventListener("input", () => {
+      const rgb = hexToRgb(cPicker.value);
+      if (rgb !== null) {
+        curSpec.color_rgb = rgb;
+        iconService.mountIcon(swatch, curSpec, {
+          fixedPx: 22,
+          fallbackColorHex: rgbToHex(opts.fallbackColorRgb, 0x00f8_fafc),
+        });
+        opts.onLightChange();
+      }
+    });
+
+    const szWrap = el("div", "icon-mini-stepper");
+    szWrap.title = "Icon size (16..96 px)";
+    const szVal = el("input", "icon-mini-num");
+    szVal.type = "number";
+    szVal.min = String(MIN_ICON_SIZE_PX);
+    szVal.max = String(MAX_ICON_SIZE_PX);
+    szVal.step = "2";
+    szVal.value = String(curSpec.size_px ?? DEFAULT_ICON_SIZE_PX);
+    szVal.addEventListener("input", () => {
+      const parsed = Number.parseInt(szVal.value, 10);
+      if (Number.isInteger(parsed) && parsed >= MIN_ICON_SIZE_PX && parsed <= MAX_ICON_SIZE_PX) {
+        curSpec.size_px = parsed;
+        opts.onLightChange();
+      }
+    });
+    szWrap.append(el("span", "icon-mini-lbl", "px"), szVal);
+
+    const swWrap = el("div", "icon-mini-stepper");
+    swWrap.title = "Stroke width (1.0..3.0)";
+    const swVal = el("input", "icon-mini-num");
+    swVal.type = "number";
+    swVal.min = "1.0";
+    swVal.max = "3.0";
+    swVal.step = "0.1";
+    swVal.value = ((curSpec.stroke_width_x10 ?? DEFAULT_STROKE_WIDTH_X10) / 10).toFixed(1);
+    swVal.addEventListener("input", () => {
+      const parsed = Number.parseFloat(swVal.value);
+      if (Number.isFinite(parsed) && parsed >= 1.0 && parsed <= 3.0) {
+        curSpec.stroke_width_x10 = Math.round(parsed * 10);
+        iconService.mountIcon(swatch, curSpec, {
+          fixedPx: 22,
+          fallbackColorHex: rgbToHex(opts.fallbackColorRgb, 0x00f8_fafc),
+        });
+        opts.onLightChange();
+      }
+    });
+    swWrap.append(el("span", "icon-mini-lbl", "sw"), swVal);
+
+    tuneRow.append(cPicker, szWrap, swWrap);
+    card.appendChild(tuneRow);
+  }
+
+  return card;
+}
+
+export function buildDefaultIconField(opts: DefaultIconFieldOptions): HTMLElement {
+  return buildSharedIconSlotCard({
+    slotTitle: opts.label ?? "Icon",
+    getSpec: () => opts.target.icon,
+    setSpec: (next) => {
+      if (next) opts.target.icon = next;
+      else delete opts.target.icon;
+    },
+    fallbackColorRgb: opts.defaultFgRgb,
+    iconService: opts.iconService,
+    connected: opts.connected,
+    onLightChange: opts.onLightChange,
+    onStructuralChange: opts.onStructuralChange,
+  });
+}
+
+export function buildActiveStateEditor(opts: ActiveStateEditorOptions): HTMLElement {
+  const { target } = opts;
+  const activeBox = el("div", "active-state-editor");
+
+  let copyDefaultBtn: HTMLButtonElement | undefined;
+  if (target.icon && !target.active_icon) {
+    copyDefaultBtn = el("button", "btn btn-xs btn-ghost", "Copy Default");
+    copyDefaultBtn.type = "button";
+    copyDefaultBtn.title = "Copy default icon to active icon";
+    copyDefaultBtn.addEventListener("click", () => {
+      if (target.icon) {
+        target.active_icon = cloneIconSpec(target.icon);
+        opts.onStructuralChange();
+      }
+    });
+  }
+
+  activeBox.appendChild(
+    buildSharedIconSlotCard({
+      slotTitle: "Active Icon",
+      getSpec: () => target.active_icon,
+      setSpec: (next) => {
+        if (next) target.active_icon = next;
+        else delete target.active_icon;
+      },
+      fallbackColorRgb: target.active_fg_rgb ?? opts.defaultFgRgb,
+      iconService: opts.iconService,
+      connected: opts.connected,
+      onLightChange: opts.onLightChange,
+      onStructuralChange: opts.onStructuralChange,
+      extraHeaderBtn: copyDefaultBtn,
+    })
+  );
+
+  const activeLblField = el("div", "field");
+  activeLblField.appendChild(el("label", undefined, "Active Label (optional)"));
+  const activeLblInput = el("input");
+  activeLblInput.type = "text";
+  activeLblInput.maxLength = MAX_LABEL_LEN;
+  activeLblInput.value = target.active_label ?? "";
+  activeLblInput.placeholder = "Same as default label";
+  activeLblInput.addEventListener("input", () => {
+    const val = activeLblInput.value;
+    if (val.length > 0) target.active_label = val;
+    else delete target.active_label;
+    opts.onLightChange();
+  });
+  activeLblField.appendChild(activeLblInput);
+  activeBox.appendChild(activeLblField);
+
+  const buildOptRgbField = (
+    lbl: string,
+    getVal: () => number | undefined,
+    setVal: (v: number | undefined) => void,
+    fallback: number
+  ): HTMLElement => {
+    const f = el("div", "field");
+    const fHead = el("div", "studio-color-head");
+    fHead.appendChild(el("label", undefined, lbl));
+    const clr = el("button", "btn btn-ghost btn-xxs", "Clear");
+    clr.type = "button";
+    clr.disabled = getVal() === undefined;
+    fHead.appendChild(clr);
+    f.appendChild(fHead);
+
+    const row = el("div", "color-input-row");
+    const cur = getVal();
+    const picker = el("input", "color-picker-native");
+    picker.type = "color";
+    picker.value = rgbToHex(cur, fallback);
+
+    const hexInp = el("input", "color-hex-input");
+    hexInp.type = "text";
+    hexInp.maxLength = 7;
+    hexInp.value = cur !== undefined ? rgbToHex(cur, fallback) : "";
+    hexInp.placeholder = "inherit";
+    hexInp.spellcheck = false;
+
+    picker.addEventListener("input", () => {
+      const rgb = hexToRgb(picker.value);
+      if (rgb !== null) {
+        hexInp.value = rgbToHex(rgb, fallback);
+        clr.disabled = false;
+        setVal(rgb);
+        opts.onLightChange();
+      }
+    });
+    hexInp.addEventListener("input", () => {
+      const raw = hexInp.value.trim();
+      if (raw === "") {
+        clr.disabled = true;
+        setVal(undefined);
+        opts.onLightChange();
+        return;
+      }
+      const rgb = hexToRgb(raw);
+      if (rgb !== null) {
+        picker.value = rgbToHex(rgb, fallback);
+        clr.disabled = false;
+        setVal(rgb);
+        opts.onLightChange();
+      }
+    });
+    clr.addEventListener("click", () => {
+      hexInp.value = "";
+      picker.value = rgbToHex(fallback, fallback);
+      clr.disabled = true;
+      setVal(undefined);
+      opts.onLightChange();
+    });
+
+    row.append(picker, hexInp);
+    f.appendChild(row);
+    return f;
+  };
+
+  const activeColorsRow = el("div", "field-pair");
+  activeColorsRow.append(
+    buildOptRgbField(
+      "Active Background",
+      () => target.active_bg_rgb,
+      (v) => {
+        if (v !== undefined) target.active_bg_rgb = v;
+        else delete target.active_bg_rgb;
+      },
+      opts.defaultBgRgb
+    ),
+    buildOptRgbField(
+      "Active Text / Icon",
+      () => target.active_fg_rgb,
+      (v) => {
+        if (v !== undefined) target.active_fg_rgb = v;
+        else delete target.active_fg_rgb;
+      },
+      opts.defaultFgRgb
+    )
+  );
+  activeBox.appendChild(activeColorsRow);
+
+  return activeBox;
+}
+
 /**
  * Reusable inspector section for BOTH Deck Editor Widget Inspector and Meta-Widget Studio Node Inspector.
  * Delivers:

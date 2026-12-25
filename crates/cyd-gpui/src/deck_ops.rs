@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hub_client::{
-    MAX_WIDGET_ID_LEN, SceneDocument, TabDef, TabScope, WidgetDef, WidgetKind,
+    MAX_COMPOSITE_NODES_PER_TAB, MAX_WIDGET_ID_LEN, SceneDocument, TabDef, TabScope, WidgetDef,
+    WidgetKind,
 };
 use crate::studio::is_grid_rect_open;
 
@@ -78,11 +79,32 @@ fn find_open_slot(tab: &TabDef, col_span: u8, row_span: u8) -> Option<(u8, u8)> 
 }
 
 /// Add a basic non-composite widget (`Button`, `Slider`, `Gauge`, `Clock`, `MediaCard`) to `tab_id`.
-#[allow(clippy::too_many_lines)]
 pub fn add_basic_widget_to_tab(
     scene: &mut SceneDocument,
     tab_id: &str,
     kind: WidgetKind,
+) -> Result<String, &'static str> {
+    add_basic_widget_impl(scene, tab_id, kind, None)
+}
+
+/// Add a basic non-composite widget directly at `(col, row)` on `tab_id` (used by empty-cell
+/// right-click context menus). Uses preferred span if open at `(col, row)`, falling back to `1×1`.
+pub fn add_basic_widget_at_cell(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    kind: WidgetKind,
+    col: u8,
+    row: u8,
+) -> Result<String, &'static str> {
+    add_basic_widget_impl(scene, tab_id, kind, Some((col, row)))
+}
+
+#[allow(clippy::too_many_lines)]
+fn add_basic_widget_impl(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    kind: WidgetKind,
+    explicit_cell: Option<(u8, u8)>,
 ) -> Result<String, &'static str> {
     if kind == WidgetKind::Composite {
         return Err("use Meta-Widget Studio or Library to instantiate Composite widgets");
@@ -103,19 +125,25 @@ pub fn add_basic_widget_to_tab(
         WidgetKind::MediaCard | WidgetKind::Composite => (2, 2),
     };
 
-    let (col, row, col_span, row_span) =
-        if let Some((c, r)) = find_open_slot(&scene.tabs[tab_idx], pref_cols, pref_rows) {
-            (
-                c,
-                r,
-                pref_cols.min(scene.tabs[tab_idx].cols),
-                pref_rows.min(scene.tabs[tab_idx].rows),
-            )
-        } else if let Some((c, r)) = find_open_slot(&scene.tabs[tab_idx], 1, 1) {
-            (c, r, 1, 1)
+    let tab_ref = &scene.tabs[tab_idx];
+    let eff_pref_c = pref_cols.min(tab_ref.cols.max(1));
+    let eff_pref_r = pref_rows.min(tab_ref.rows.max(1));
+
+    let (col, row, col_span, row_span) = if let Some((ec, er)) = explicit_cell {
+        if is_grid_rect_open(tab_ref, None, ec, er, eff_pref_c, eff_pref_r) {
+            (ec, er, eff_pref_c, eff_pref_r)
+        } else if is_grid_rect_open(tab_ref, None, ec, er, 1, 1) {
+            (ec, er, 1, 1)
         } else {
-            return Err("no open cell available on this tab — expand the grid or remove a widget");
-        };
+            return Err("that cell is already occupied");
+        }
+    } else if let Some((c, r)) = find_open_slot(tab_ref, eff_pref_c, eff_pref_r) {
+        (c, r, eff_pref_c, eff_pref_r)
+    } else if let Some((c, r)) = find_open_slot(tab_ref, 1, 1) {
+        (c, r, 1, 1)
+    } else {
+        return Err("no open cell available on this tab — expand the grid or remove a widget");
+    };
 
     let used = collect_all_scene_ids(scene);
     let (prefix, label, sublabel, bg_rgb, fg_rgb, value, min_v, max_v, bind) = match kind {
@@ -395,6 +423,7 @@ pub fn add_tab(scene: &mut SceneDocument) -> String {
         id: id.clone(),
         title,
         scope: TabScope::Global,
+        target_id: None,
         cols: 5,
         rows: 4,
         widgets: Vec::new(),
@@ -463,9 +492,31 @@ pub fn toggle_tab_scope(scene: &mut SceneDocument, tab_id: &str) -> Option<TabSc
     let tab = scene.tabs.iter_mut().find(|t| t.id == tab_id)?;
     tab.scope = match tab.scope {
         TabScope::Global => TabScope::TargetBound,
-        TabScope::TargetBound => TabScope::Global,
+        TabScope::TargetBound => {
+            tab.target_id = None;
+            TabScope::Global
+        }
     };
     Some(tab.scope)
+}
+
+/// Bind a `TargetBound` tab to a specific `target_id` (or clear it with `None`).
+pub fn set_tab_target_id(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    target_id: Option<String>,
+) -> bool {
+    let Some(tab) = scene.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        return false;
+    };
+    let normalized = target_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if tab.target_id == normalized {
+        return false;
+    }
+    tab.target_id = normalized;
+    true
 }
 
 /// Set `scene.active_tab` (the default boot tab on the deck) to `tab_id`.
@@ -670,6 +721,111 @@ pub fn move_or_swap_widget_to_cell(
     Err("cannot move widget: target cells overlap another widget")
 }
 
+/// Visual styling properties copied by the Deck Widget right-click `Copy Style` / `Paste Style` menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidgetStyleClipboard {
+    pub bg_rgb: Option<u32>,
+    pub fg_rgb: Option<u32>,
+    pub radius_px: Option<u8>,
+    pub border_px: Option<u8>,
+    pub border_rgb: Option<u32>,
+}
+
+/// Snapshot visual styling from `widget` into a [`WidgetStyleClipboard`].
+#[must_use]
+pub const fn copy_widget_style(widget: &WidgetDef) -> WidgetStyleClipboard {
+    WidgetStyleClipboard {
+        bg_rgb: widget.bg_rgb,
+        fg_rgb: widget.fg_rgb,
+        radius_px: widget.radius_px,
+        border_px: widget.border_px,
+        border_rgb: widget.border_rgb,
+    }
+}
+
+/// Apply copied visual styling onto `widget`.
+pub const fn paste_widget_style(widget: &mut WidgetDef, style: WidgetStyleClipboard) {
+    widget.bg_rgb = style.bg_rgb;
+    widget.fg_rgb = style.fg_rgb;
+    widget.radius_px = style.radius_px;
+    widget.border_px = style.border_px;
+    widget.border_rgb = style.border_rgb;
+}
+
+/// Reset all custom color overrides on `widget` back to clean defaults.
+pub const fn reset_widget_colors(widget: &mut WidgetDef) {
+    widget.bg_rgb = None;
+    widget.fg_rgb = None;
+    widget.border_rgb = None;
+    widget.active_bg_rgb = None;
+    widget.active_fg_rgb = None;
+}
+
+/// Move `widget_id` from `from_tab_id` to the first open slot on `to_tab_id` (falling back to
+/// `1×1` if the widget's original span does not fit). Preserves all `scene.actions` intact.
+pub fn move_widget_to_tab(
+    scene: &mut SceneDocument,
+    from_tab_id: &str,
+    to_tab_id: &str,
+    widget_id: &str,
+) -> Result<(u8, u8), &'static str> {
+    if from_tab_id == to_tab_id {
+        return Err("widget is already on that tab");
+    }
+    let from_idx = scene
+        .tabs
+        .iter()
+        .position(|t| t.id == from_tab_id)
+        .ok_or("source tab not found")?;
+    let to_idx = scene
+        .tabs
+        .iter()
+        .position(|t| t.id == to_tab_id)
+        .ok_or("destination tab not found")?;
+    let w_pos = scene.tabs[from_idx]
+        .widgets
+        .iter()
+        .position(|w| w.id == widget_id)
+        .ok_or("widget not found")?;
+
+    if scene.tabs[to_idx].widgets.len() >= MAX_WIDGETS_PER_TAB {
+        return Err("destination tab has reached the 24-widget protocol limit");
+    }
+
+    let incoming_nodes = scene.tabs[from_idx].widgets[w_pos].nodes.len();
+    let dest_nodes: usize = scene.tabs[to_idx]
+        .widgets
+        .iter()
+        .map(|w| w.nodes.len())
+        .sum();
+    if dest_nodes.saturating_add(incoming_nodes) > MAX_COMPOSITE_NODES_PER_TAB {
+        return Err("destination tab exceeds the 96 composite-node budget");
+    }
+
+    let orig_col_span = scene.tabs[from_idx].widgets[w_pos].col_span;
+    let orig_row_span = scene.tabs[from_idx].widgets[w_pos].row_span;
+    let dest_tab = &scene.tabs[to_idx];
+    let fit_cols = orig_col_span.clamp(1, dest_tab.cols.max(1));
+    let fit_rows = orig_row_span.clamp(1, dest_tab.rows.max(1));
+
+    let (dest_col, dest_row, placed_cols, placed_rows) =
+        if let Some((c, r)) = find_open_slot(dest_tab, fit_cols, fit_rows) {
+            (c, r, fit_cols, fit_rows)
+        } else if let Some((c, r)) = find_open_slot(dest_tab, 1, 1) {
+            (c, r, 1, 1)
+        } else {
+            return Err("no open cell available on destination tab");
+        };
+
+    let mut widget = scene.tabs[from_idx].widgets.remove(w_pos);
+    widget.col = dest_col;
+    widget.row = dest_row;
+    widget.col_span = placed_cols;
+    widget.row_span = placed_rows;
+    scene.tabs[to_idx].widgets.push(widget);
+    Ok((dest_col, dest_row))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +843,7 @@ mod tests {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
                 scope: TabScope::Global,
+                target_id: None,
                 cols: 5,
                 rows: 4,
                 widgets: Vec::new(),
@@ -739,11 +896,17 @@ mod tests {
             serde_json::json!("media")
         );
 
-        // Toggle scope & set default
+        // Toggle scope, bind target_id, & set default
         assert_eq!(
             toggle_tab_scope(&mut scene, "media"),
             Some(TabScope::TargetBound)
         );
+        assert!(set_tab_target_id(
+            &mut scene,
+            "media",
+            Some("impulse".to_owned())
+        ));
+        assert_eq!(scene.tabs[1].target_id.as_deref(), Some("impulse"));
         assert!(set_default_tab(&mut scene, "media"));
         assert_eq!(scene.active_tab, "media");
 
@@ -852,5 +1015,62 @@ mod tests {
             Some(dup_sub_id)
         );
         assert_eq!(scene.actions.get(dup_sub_id), scene.actions.get("btn_play"));
+    }
+
+    #[test]
+    fn context_menu_copy_paste_style_reset_colors_add_at_cell_and_move_to_tab() {
+        let mut scene = test_scene();
+        let tab2 = add_tab(&mut scene);
+
+        // Add button directly at cell (3, 2)
+        let btn_a =
+            add_basic_widget_at_cell(&mut scene, "main", WidgetKind::Button, 3, 2).expect("btn_a");
+        let w_a = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == btn_a)
+            .expect("find btn_a");
+        assert_eq!((w_a.col, w_a.row), (3, 2));
+        w_a.bg_rgb = Some(0x0025_63EB);
+        w_a.fg_rgb = Some(0x00F8_FAFC);
+        w_a.radius_px = Some(14);
+        w_a.border_px = Some(2);
+        w_a.border_rgb = Some(0x0038_BDF8);
+        let copied = copy_widget_style(w_a);
+
+        // Adding at occupied cell (3, 2) fails cleanly
+        assert!(add_basic_widget_at_cell(&mut scene, "main", WidgetKind::Clock, 3, 2).is_err());
+
+        // Add clock at cell (0, 0) and paste style
+        let clk =
+            add_basic_widget_at_cell(&mut scene, "main", WidgetKind::Clock, 0, 0).expect("clk");
+        let w_clk = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == clk)
+            .expect("find clk");
+        paste_widget_style(w_clk, copied);
+        assert_eq!(w_clk.bg_rgb, Some(0x0025_63EB));
+        assert_eq!(w_clk.radius_px, Some(14));
+        assert_eq!(w_clk.border_px, Some(2));
+        assert_eq!(w_clk.border_rgb, Some(0x0038_BDF8));
+
+        // Reset colors clears RGB overrides
+        reset_widget_colors(w_clk);
+        assert_eq!(w_clk.bg_rgb, None);
+        assert_eq!(w_clk.fg_rgb, None);
+        assert_eq!(w_clk.border_rgb, None);
+
+        // Move btn_a from main -> tab2
+        scene.actions.insert(
+            btn_a.clone(),
+            serde_json::json!({ "action": "cycle_target" }),
+        );
+        let (dc, dr) = move_widget_to_tab(&mut scene, "main", &tab2, &btn_a).expect("move tab");
+        assert_eq!((dc, dr), (0, 0));
+        assert_eq!(scene.tabs[0].widgets.len(), 1);
+        assert_eq!(scene.tabs[1].widgets.len(), 1);
+        assert_eq!(scene.tabs[1].widgets[0].id, btn_a);
+        assert!(scene.actions.contains_key(&btn_a));
     }
 }
