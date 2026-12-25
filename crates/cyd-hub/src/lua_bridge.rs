@@ -29,7 +29,7 @@ use cyd_lua::{
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, WidgetDelta};
 
 use crate::assets::parse_hash16_hex;
-use crate::scene::{CompositeNodeKind, MAX_RGB_COLOR};
+use crate::scene::{CompositeNodeKind, DataBinding, MAX_RGB_COLOR};
 use crate::session::{DEFAULT_ACTION_DEADLINE, HubState};
 
 /// [`LuaHostBridge`] implementation wired directly into [`HubState`].
@@ -152,6 +152,52 @@ impl LuaHostBridge for HubLuaBridge {
         patch_json: serde_json::Value,
     ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
+            if widget_id.starts_with("lua:") {
+                let binding =
+                    DataBinding::parse_str(widget_id).map_err(LuaHostErr::script_error)?;
+                let (template_delta, icon_spec) = parse_widget_delta_fields(&patch_json)?;
+                let target_ids: Vec<String> = {
+                    let scene = self.state.scene_snapshot();
+                    scene
+                        .targets_for_binding(&binding)
+                        .into_iter()
+                        .map(|t| t.id.to_owned())
+                        .collect()
+                };
+                if target_ids.is_empty() {
+                    return Ok(());
+                }
+                let mut deltas = Vec::with_capacity(target_ids.len());
+                for tid in target_ids {
+                    let mut delta = template_delta.clone();
+                    delta.widget_id = tid.clone();
+                    if let Some(ref spec) = icon_spec {
+                        let (default_color, default_size) =
+                            self.resolve_widget_icon_defaults(&tid, delta.fg_rgb);
+                        let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
+                        let size = spec.size_px.unwrap_or(default_size);
+                        let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
+                        let meta = self
+                            .state
+                            .resolve_icon_async(&spec.name, color, size, stroke)
+                            .await
+                            .map_err(|err| {
+                                LuaHostErr::script_error(format!(
+                                    "failed to resolve icon `{}`: {err}",
+                                    spec.name
+                                ))
+                            })?;
+                        let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
+                            LuaHostErr::script_error(format!("invalid resolved icon hash: {err}"))
+                        })?;
+                        delta.img_hash16 = Some(hash16);
+                    }
+                    deltas.push(delta);
+                }
+                let _ = self.state.broadcast_widget_patch(&deltas);
+                return Ok(());
+            }
+
             let (mut delta, icon_spec) = parse_widget_delta(widget_id, &patch_json)?;
             if let Some(spec) = icon_spec {
                 let (default_color, default_size) =
@@ -608,9 +654,19 @@ fn parse_widget_delta(
     widget_id: &str,
     patch_json: &serde_json::Value,
 ) -> Result<(WidgetDelta, Option<IconSpec>), LuaHostErr> {
-    if widget_id.is_empty() || widget_id.len() > MAX_WIDGET_ID_LEN {
-        return Err(LuaHostErr::script_error("widget_id length out of bounds"));
+    if widget_id.is_empty() || widget_id.len() > MAX_WIDGET_ID_LEN || widget_id.contains('\0') {
+        return Err(LuaHostErr::script_error(
+            "widget_id invalid, out of bounds, or contains embedded NUL bytes",
+        ));
     }
+    let (mut delta, icon_spec) = parse_widget_delta_fields(patch_json)?;
+    widget_id.clone_into(&mut delta.widget_id);
+    Ok((delta, icon_spec))
+}
+
+fn parse_widget_delta_fields(
+    patch_json: &serde_json::Value,
+) -> Result<(WidgetDelta, Option<IconSpec>), LuaHostErr> {
     let Some(obj) = patch_json.as_object() else {
         return Err(LuaHostErr::script_error(
             "ui:patch payload must be a table/object",
@@ -624,6 +680,11 @@ fn parse_widget_delta(
                 if s.len() > MAX_LABEL_LEN {
                     return Err(LuaHostErr::script_error(format!(
                         "`{key}` exceeds MAX_LABEL_LEN ({MAX_LABEL_LEN})"
+                    )));
+                }
+                if s.contains('\0') {
+                    return Err(LuaHostErr::script_error(format!(
+                        "`{key}` cannot contain embedded NUL bytes"
                     )));
                 }
                 Ok(Some(s.clone()))
@@ -679,7 +740,7 @@ fn parse_widget_delta(
 
     Ok((
         WidgetDelta {
-            widget_id: widget_id.to_owned(),
+            widget_id: String::new(),
             label: parse_opt_str("label")?,
             sublabel: parse_opt_str("sublabel")?,
             bg_rgb: parse_opt_rgb("bg_rgb")?,

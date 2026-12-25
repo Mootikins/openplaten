@@ -1605,7 +1605,12 @@ impl UserData for DeckHandle {
                         "deck:define_widget(`{widget_id}`) builder did not return a valid ui.* node"
                     ))
                 })?;
-                let flat_nodes = root_node.flatten().map_err(mlua::Error::RuntimeError)?;
+                let (flat_nodes, mut merged_actions) = root_node
+                    .flatten_with_actions()
+                    .map_err(mlua::Error::RuntimeError)?;
+                for (k, v) in meta.default_actions {
+                    merged_actions.insert(k, v);
+                }
 
                 let mut reg = this.registry.borrow_mut();
                 if reg.widget_templates.len() >= MAX_WIDGET_TEMPLATES_PER_SCRIPT {
@@ -1628,6 +1633,7 @@ impl UserData for DeckHandle {
                     bg_rgb: meta.bg_rgb,
                     fg_rgb: meta.fg_rgb,
                     nodes: flat_nodes,
+                    default_actions: merged_actions,
                     lua_code: None,
                 });
                 Ok(())
@@ -1948,7 +1954,29 @@ impl UserData for UiHandle {
                     if let Err(err) = guard.check_side_effect_allowed("ctx:ui():patch") {
                         return lua_err_pair(&lua, err.into_error_obj());
                     }
-                    if widget_id.is_empty() || widget_id.len() > MAX_WIDGET_ID_LEN {
+                    if widget_id.contains('\0') {
+                        return lua_err_pair(
+                            &lua,
+                            LuaErrorObj::new(
+                                LuaErrorCode::ScriptError,
+                                "widget_id cannot contain embedded NUL bytes",
+                            ),
+                        );
+                    }
+                    if let Some(key) = widget_id.strip_prefix("lua:") {
+                        if !crate::ui_builder::DataBinding::is_valid_lua_key(key) {
+                            return lua_err_pair(
+                                &lua,
+                                LuaErrorObj::new(
+                                    LuaErrorCode::ScriptError,
+                                    format!(
+                                        "invalid lua:<key> binding `{widget_id}` (key must be 1..={} ASCII [a-z0-9._:-])",
+                                        crate::ui_builder::MAX_LUA_BINDING_KEY_LEN
+                                    ),
+                                ),
+                            );
+                        }
+                    } else if widget_id.is_empty() || widget_id.len() > MAX_WIDGET_ID_LEN {
                         return lua_err_pair(
                             &lua,
                             LuaErrorObj::new(
@@ -1961,13 +1989,28 @@ impl UserData for UiHandle {
                         Ok(v) => v,
                         Err(err) => return lua_err_pair(&lua, err),
                     };
-                    if let Some(obj) = patch_json.as_object_mut()
-                        && let Err(msg) = normalize_patch_icon_field(obj)
-                    {
-                        return lua_err_pair(
-                            &lua,
-                            LuaErrorObj::new(LuaErrorCode::ScriptError, msg),
-                        );
+                    if let Some(obj) = patch_json.as_object_mut() {
+                        for field in ["label", "sublabel"] {
+                            if obj
+                                .get(field)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|s| s.contains('\0'))
+                            {
+                                return lua_err_pair(
+                                    &lua,
+                                    LuaErrorObj::new(
+                                        LuaErrorCode::ScriptError,
+                                        format!("`{field}` cannot contain embedded NUL bytes"),
+                                    ),
+                                );
+                            }
+                        }
+                        if let Err(msg) = normalize_patch_icon_field(obj) {
+                            return lua_err_pair(
+                                &lua,
+                                LuaErrorObj::new(LuaErrorCode::ScriptError, msg),
+                            );
+                        }
                     }
                     if let Err(err) = limiter.borrow_mut().check_and_record() {
                         return lua_err_pair(&lua, err.into_error_obj());

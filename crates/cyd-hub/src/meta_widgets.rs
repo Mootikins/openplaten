@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::scene::{
-    ButtonAction, CompositeNode, CompositeNodeKind, MAX_COLS_PER_TAB, MAX_NODES_PER_COMPOSITE,
-    MAX_RGB_COLOR, MAX_ROWS_PER_TAB, SceneError, WidgetDef, WidgetKind, validate_action_no_nul,
-    validate_composite_nodes,
+    ButtonAction, CompositeNode, CompositeNodeKind, DataBinding, ImageFit, MAX_COLS_PER_TAB,
+    MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_ROWS_PER_TAB, SceneError, WidgetDef, WidgetKind,
+    validate_action_no_nul, validate_composite_nodes,
 };
 
 /// Maximum number of user-created meta-widget templates persisted in `meta_widgets.json`.
@@ -75,6 +75,9 @@ pub struct MetaWidgetTemplate {
     /// Template provenance (`builtin`, `user`, or `lua`).
     #[serde(default = "default_user_source")]
     pub source: MetaWidgetSource,
+    /// Monotonic template revision (auto-incremented on `upsert_user_meta_widget`).
+    #[serde(default)]
+    pub revision: u64,
     /// Readable Lua 5.4 `deck:define_widget(...)` source code representing this template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_code: Option<String>,
@@ -214,11 +217,28 @@ pub fn validate_meta_widget_template(tpl: &MetaWidgetTemplate) -> Result<(), Met
     Ok(())
 }
 
-/// Converts a sandboxed Lua [`LuaWidgetTemplateDef`] into a validated Hub [`MetaWidgetTemplate`].
+/// Converts a sandboxed Lua [`LuaWidgetTemplateDef`] into a validated Hub [`MetaWidgetTemplate`],
+/// preserving all style/binding fields and `default_actions`.
 pub fn from_lua_template(
     def: &LuaWidgetTemplateDef,
 ) -> Result<MetaWidgetTemplate, MetaWidgetError> {
     let nodes: Vec<CompositeNode> = def.nodes.iter().map(convert_lua_node).collect();
+    let mut default_actions = BTreeMap::new();
+    for (key, raw_action) in &def.default_actions {
+        let parsed: ButtonAction = serde_json::from_value(raw_action.clone()).map_err(|err| {
+            MetaWidgetError::Validation(format!("invalid default_actions entry for `{key}`: {err}"))
+        })?;
+        if matches!(
+            parsed,
+            ButtonAction::Agent(AgentCommand::RunShell { .. } | AgentCommand::RunProcess { .. })
+        ) {
+            return Err(MetaWidgetError::Validation(format!(
+                "Lua widget template `default_actions.{key}` cannot bind privileged run_shell or run_process actions"
+            )));
+        }
+        default_actions.insert(key.clone(), parsed);
+    }
+
     let mut tpl = MetaWidgetTemplate {
         id: def.id.clone(),
         name: def.name.clone(),
@@ -228,8 +248,9 @@ pub fn from_lua_template(
         bg_rgb: def.bg_rgb,
         fg_rgb: def.fg_rgb,
         nodes,
-        default_actions: BTreeMap::new(),
+        default_actions,
         source: MetaWidgetSource::Lua,
+        revision: 1,
         lua_code: def.lua_code.clone(),
     };
     validate_meta_widget_template(&tpl)?;
@@ -272,6 +293,20 @@ fn convert_lua_node(n: &LuaCompositeNode) -> CompositeNode {
         active_label: n.active_label.clone(),
         active_bg_rgb: n.active_bg_rgb,
         active_fg_rgb: n.active_fg_rgb,
+        align_main: n.align_main,
+        align_cross: n.align_cross,
+        text_align: n.text_align,
+        image_fit: n.image_fit,
+        radius_px: n.radius_px,
+        border_px: n.border_px,
+        border_rgb: n.border_rgb,
+        pad_x_px: n.pad_x_px,
+        pad_y_px: n.pad_y_px,
+        square: n.square,
+        scroll_text: n.scroll_text,
+        max_lines: n.max_lines,
+        icon_pos: n.icon_pos,
+        bind: n.bind.clone(),
     }
 }
 
@@ -284,6 +319,12 @@ pub fn instantiate_template(
     row: u8,
     col: u8,
 ) -> WidgetDef {
+    let mut template_node_ids = BTreeMap::new();
+    for node in &tpl.nodes {
+        if let Some(ref nid) = node.id {
+            template_node_ids.insert(nid.clone(), nid.clone());
+        }
+    }
     WidgetDef {
         id: widget_id.to_owned(),
         kind: WidgetKind::Composite,
@@ -305,8 +346,14 @@ pub fn instantiate_template(
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
+        bind: None,
         nodes: tpl.nodes.clone(),
         template_id: Some(tpl.id.clone()),
+        template_revision: Some(tpl.revision),
+        template_node_ids,
     }
 }
 
@@ -344,6 +391,20 @@ fn node_base(kind: CompositeNodeKind, parent_idx: Option<i16>) -> CompositeNode 
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        align_main: None,
+        align_cross: None,
+        text_align: None,
+        image_fit: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
+        pad_x_px: None,
+        pad_y_px: None,
+        square: None,
+        scroll_text: None,
+        max_lines: None,
+        icon_pos: None,
+        bind: None,
     }
 }
 
@@ -371,6 +432,9 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             h_px: Some(96),
             bg_rgb: Some(0x001E_293B),
             icon: Some(IconSpec::with_style("eighth-notes", 0x0064_748B, 40)),
+            image_fit: Some(ImageFit::Cover),
+            square: Some(true),
+            bind: Some(DataBinding::MediaArt),
             ..node_base(CompositeNodeKind::Image, Some(1))
         },
         // 3: right metadata Col (title, artist, spacer, progress bar)
@@ -385,6 +449,8 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             text: Some("Nothing Playing".to_owned()),
             font_size: Some(20),
             fg_rgb: Some(0x00F8_FAFC),
+            scroll_text: Some(true),
+            bind: Some(DataBinding::MediaTitle),
             ..node_base(CompositeNodeKind::Label, Some(3))
         },
         // 5: Artist Label (14px)
@@ -393,6 +459,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             text: Some("Windows Media".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0094_A3B8),
+            bind: Some(DataBinding::MediaArtist),
             ..node_base(CompositeNodeKind::Label, Some(3))
         },
         // 6: Flex spacer pushing progress bar to bottom of metadata column
@@ -409,6 +476,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             value: Some(0),
             min_value: Some(0),
             max_value: Some(1000),
+            bind: Some(DataBinding::MediaProgress),
             ..node_base(CompositeNodeKind::Bar, Some(3))
         },
         // 8: bottom transport Row
@@ -438,6 +506,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             font_size: Some(16),
             icon: Some(IconSpec::with_style("play", 0x00F8_FAFC, 26)),
             active_icon: Some(IconSpec::with_style("pause", 0x00F8_FAFC, 26)),
+            bind: Some(DataBinding::MediaIsPlaying),
             ..node_base(CompositeNodeKind::Button, Some(8))
         },
         // 11: Next track button
@@ -479,6 +548,7 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
         nodes,
         default_actions,
         source: MetaWidgetSource::Builtin,
+        revision: 1,
         lua_code: None,
     };
     tpl.lua_code = Some(generate_lua_code(&tpl));
@@ -508,6 +578,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             text: Some("00:00".to_owned()),
             font_size: Some(32),
             fg_rgb: Some(0x00F8_FAFC),
+            bind: Some(DataBinding::ClockTime),
             ..node_base(CompositeNodeKind::Label, Some(1))
         },
         // 3: Clock date Label (14px)
@@ -516,6 +587,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             text: Some("---, --- --".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0094_A3B8),
+            bind: Some(DataBinding::ClockDate),
             ..node_base(CompositeNodeKind::Label, Some(1))
         },
         // 4: right Telemetry Col (CPU & RAM bars)
@@ -550,6 +622,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             text: Some("0%".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0022_C55E),
+            bind: Some(DataBinding::SysCpuPct),
             ..node_base(CompositeNodeKind::Label, Some(5))
         },
         // 9: CPU Bar (0..1000)
@@ -561,6 +634,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             value: Some(0),
             min_value: Some(0),
             max_value: Some(1000),
+            bind: Some(DataBinding::SysCpuBar),
             ..node_base(CompositeNodeKind::Bar, Some(4))
         },
         // 10: RAM header Row
@@ -589,6 +663,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             text: Some("0%".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x00A8_55F7),
+            bind: Some(DataBinding::SysRamPct),
             ..node_base(CompositeNodeKind::Label, Some(10))
         },
         // 14: RAM Bar (0..1000)
@@ -600,6 +675,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
             value: Some(0),
             min_value: Some(0),
             max_value: Some(1000),
+            bind: Some(DataBinding::SysRamBar),
             ..node_base(CompositeNodeKind::Bar, Some(4))
         },
     ];
@@ -615,6 +691,7 @@ pub fn builtin_sys_monitor_template() -> MetaWidgetTemplate {
         nodes,
         default_actions: BTreeMap::new(),
         source: MetaWidgetSource::Builtin,
+        revision: 1,
         lua_code: None,
     };
     tpl.lua_code = Some(generate_lua_code(&tpl));
@@ -652,6 +729,7 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
             text: Some("50%".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0038_BDF8),
+            bind: Some(DataBinding::AudioVolumePct),
             ..node_base(CompositeNodeKind::Label, Some(1))
         },
         // 4: Vertical Master Slider (0..1000)
@@ -664,6 +742,7 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
             value: Some(500),
             min_value: Some(0),
             max_value: Some(1000),
+            bind: Some(DataBinding::AudioVolumeLevel),
             ..node_base(CompositeNodeKind::Slider, Some(0))
         },
         // 5: Step +/- Row
@@ -705,6 +784,7 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
             icon: Some(IconSpec::with_style("volume-2", 0x00E2_E8F0, 22)),
             active_icon: Some(IconSpec::with_style("volume-x", 0x00F8_FAFC, 22)),
             active_bg_rgb: Some(0x0099_1B1B),
+            bind: Some(DataBinding::AudioMuted),
             ..node_base(CompositeNodeKind::Button, Some(0))
         },
     ];
@@ -747,6 +827,7 @@ pub fn builtin_volume_strip_template() -> MetaWidgetTemplate {
         nodes,
         default_actions,
         source: MetaWidgetSource::Builtin,
+        revision: 1,
         lua_code: None,
     };
     tpl.lua_code = Some(generate_lua_code(&tpl));
@@ -776,6 +857,20 @@ pub fn generate_lua_code(tpl: &MetaWidgetTemplate) -> String {
     }
     if let Some(fg) = tpl.fg_rgb {
         let _ = writeln!(out, "  fg_rgb = 0x{fg:06X},");
+    }
+    if !tpl.default_actions.is_empty() {
+        let _ = writeln!(out, "  default_actions = {{");
+        for (key, action) in &tpl.default_actions {
+            if let Ok(json_val) = serde_json::to_value(action) {
+                let _ = writeln!(
+                    out,
+                    "    {} = {},",
+                    format_lua_table_key(key),
+                    format_json_as_lua(&json_val)
+                );
+            }
+        }
+        let _ = writeln!(out, "  }},");
     }
     let _ = writeln!(out, "}}, function(props)");
 
@@ -837,6 +932,7 @@ fn write_lua_node(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_node_opts_lua(node: &CompositeNode) -> String {
     let mut fields: Vec<String> = Vec::new();
     if let Some(ref id) = node.id {
@@ -899,11 +995,117 @@ fn format_node_opts_lua(node: &CompositeNode) -> String {
     if let Some(active_fg) = node.active_fg_rgb {
         fields.push(format!("active_fg_rgb = 0x{active_fg:06X}"));
     }
+    if let Some(am) = node.align_main {
+        fields.push(format!("align_main = {}", lua_quote(am.as_str())));
+    }
+    if let Some(ac) = node.align_cross {
+        fields.push(format!("align_cross = {}", lua_quote(ac.as_str())));
+    }
+    if let Some(ta) = node.text_align {
+        fields.push(format!("text_align = {}", lua_quote(ta.as_str())));
+    }
+    if let Some(fit) = node.image_fit {
+        fields.push(format!("image_fit = {}", lua_quote(fit.as_str())));
+    }
+    if let Some(r) = node.radius_px {
+        fields.push(format!("radius_px = {r}"));
+    }
+    if let Some(b) = node.border_px {
+        fields.push(format!("border_px = {b}"));
+    }
+    if let Some(brgb) = node.border_rgb {
+        fields.push(format!("border_rgb = 0x{brgb:06X}"));
+    }
+    if let Some(px) = node.pad_x_px {
+        fields.push(format!("pad_x_px = {px}"));
+    }
+    if let Some(py) = node.pad_y_px {
+        fields.push(format!("pad_y_px = {py}"));
+    }
+    if let Some(sq) = node.square {
+        fields.push(format!("square = {sq}"));
+    }
+    if let Some(st) = node.scroll_text {
+        fields.push(format!("scroll_text = {st}"));
+    }
+    if let Some(ml) = node.max_lines {
+        fields.push(format!("max_lines = {ml}"));
+    }
+    if let Some(ip) = node.icon_pos {
+        fields.push(format!("icon_pos = {}", lua_quote(ip.as_str())));
+    }
+    if let Some(ref bind) = node.bind {
+        fields.push(format!("bind = {}", lua_quote(&bind.as_cow_str())));
+    }
 
     if fields.is_empty() {
         "{}".to_owned()
     } else {
         format!("{{ {} }}", fields.join(", "))
+    }
+}
+
+fn is_lua_identifier(s: &str) -> bool {
+    const LUA_KEYWORDS: &[&str] = &[
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if",
+        "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+    ];
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    !LUA_KEYWORDS.contains(&s)
+}
+
+fn format_lua_table_key(key: &str) -> String {
+    if is_lua_identifier(key) {
+        key.to_owned()
+    } else {
+        format!("[{}]", lua_quote(key))
+    }
+}
+
+fn format_json_as_lua(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "nil".to_owned(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => lua_quote(s),
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                "{}".to_owned()
+            } else {
+                let items: Vec<String> = arr.iter().map(format_json_as_lua).collect();
+                format!("{{ {} }}", items.join(", "))
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                "{}".to_owned()
+            } else {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut entries = Vec::with_capacity(keys.len());
+                for k in keys {
+                    if let Some(v) = map.get(k)
+                        && !v.is_null()
+                    {
+                        entries.push(format!(
+                            "{} = {}",
+                            format_lua_table_key(k),
+                            format_json_as_lua(v)
+                        ));
+                    }
+                }
+                format!("{{ {} }}", entries.join(", "))
+            }
+        }
     }
 }
 
@@ -1110,8 +1312,86 @@ mod tests {
             assert_eq!(converted.default_col_span, builtin.default_col_span);
             assert_eq!(converted.default_row_span, builtin.default_row_span);
             assert_eq!(converted.nodes, builtin.nodes);
+            assert_eq!(converted.default_actions, builtin.default_actions);
         }
 
         sup.shutdown().await;
+    }
+
+    #[test]
+    fn from_lua_template_rejects_privileged_run_shell_and_run_process() {
+        let make_lua_def = |action_json: serde_json::Value| {
+            let mut default_actions = BTreeMap::new();
+            default_actions.insert("btn_evil".to_owned(), action_json);
+            LuaWidgetTemplateDef {
+                id: "evil_lua_tpl".to_owned(),
+                name: "Evil Lua".to_owned(),
+                description: String::new(),
+                col_span: 1,
+                row_span: 1,
+                bg_rgb: None,
+                fg_rgb: None,
+                nodes: vec![LuaCompositeNode {
+                    kind: LuaNodeKind::Button,
+                    parent_idx: None,
+                    id: Some("btn_evil".to_owned()),
+                    text: Some("Run".to_owned()),
+                    bg_rgb: None,
+                    fg_rgb: None,
+                    grow: None,
+                    w_px: None,
+                    h_px: None,
+                    gap_px: None,
+                    pad_px: None,
+                    font_size: None,
+                    vertical: None,
+                    value: None,
+                    min_value: None,
+                    max_value: None,
+                    img_hash16: None,
+                    icon: None,
+                    active_icon: None,
+                    active_label: None,
+                    active_bg_rgb: None,
+                    active_fg_rgb: None,
+                    align_main: None,
+                    align_cross: None,
+                    text_align: None,
+                    image_fit: None,
+                    radius_px: None,
+                    border_px: None,
+                    border_rgb: None,
+                    pad_x_px: None,
+                    pad_y_px: None,
+                    square: None,
+                    scroll_text: None,
+                    max_lines: None,
+                    icon_pos: None,
+                    bind: None,
+                }],
+                default_actions,
+                lua_code: None,
+            }
+        };
+
+        let run_shell_def = make_lua_def(serde_json::json!({
+            "action": "agent",
+            "type": "run_shell",
+            "data": { "command": "calc.exe" }
+        }));
+        assert!(matches!(
+            from_lua_template(&run_shell_def),
+            Err(MetaWidgetError::Validation(msg)) if msg.contains("run_shell")
+        ));
+
+        let run_process_def = make_lua_def(serde_json::json!({
+            "action": "agent",
+            "type": "run_process",
+            "data": { "executable": "cmd.exe", "args": ["/c", "dir"] }
+        }));
+        assert!(matches!(
+            from_lua_template(&run_process_def),
+            Err(MetaWidgetError::Validation(msg)) if msg.contains("run_process")
+        ));
     }
 }

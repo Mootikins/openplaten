@@ -13,12 +13,16 @@ export const MAX_COLS_PER_TAB = 16;
 export const MAX_ROWS_PER_TAB = 12;
 export const MAX_NODES_PER_COMPOSITE = 24;
 export const MAX_COMPOSITE_NODES_PER_TAB = 96;
-export const MAX_COMPOSITE_DEPTH = 4;
+export const MAX_COMPOSITE_DEPTH = 6;
 export const MAX_NODE_GROW = 16;
 export const MAX_NODE_W_PX = 1024;
 export const MAX_NODE_H_PX = 600;
 export const MAX_NODE_GAP_PX = 64;
 export const MAX_NODE_PAD_PX = 64;
+export const MAX_NODE_RADIUS_PX = 64;
+export const MAX_NODE_BORDER_PX = 8;
+export const MAX_NODE_MAX_LINES = 3;
+export const MAX_BIND_KEY_LEN = 64;
 export const MAX_USER_META_WIDGETS = 64;
 export const MAX_TEMPLATE_DESCRIPTION_LEN = 512;
 export const MAX_WIDGET_ID_LEN = 64;
@@ -262,6 +266,22 @@ export type CompositeNodeKind =
   | "bar"
   | "spacer";
 
+export type AlignMain =
+  | "start"
+  | "center"
+  | "end"
+  | "space_between"
+  | "space_evenly"
+  | "space_around";
+
+export type AlignCross = "center" | "start" | "end" | "stretch";
+
+export type TextAlign = "left" | "center" | "right";
+
+export type ImageFit = "auto" | "center" | "contain" | "cover";
+
+export type IconPos = "left" | "top" | "right" | "bottom";
+
 export interface IconSpec {
   name: string;
   color_rgb?: number;
@@ -296,6 +316,7 @@ export interface CompositeNode {
   parent_idx?: number | null;
   id?: string | null;
   text?: string | null;
+  bind?: string | null;
   bg_rgb?: number | null;
   fg_rgb?: number | null;
   grow?: number | null;
@@ -303,6 +324,19 @@ export interface CompositeNode {
   h_px?: number | null;
   gap_px?: number | null;
   pad_px?: number | null;
+  pad_x_px?: number | null;
+  pad_y_px?: number | null;
+  align_main?: AlignMain | null;
+  align_cross?: AlignCross | null;
+  text_align?: TextAlign | null;
+  image_fit?: ImageFit | null;
+  radius_px?: number | null;
+  border_px?: number | null;
+  border_rgb?: number | null;
+  square?: boolean | null;
+  scroll_text?: boolean | null;
+  max_lines?: number | null;
+  icon_pos?: IconPos | null;
   font_size?: number | null;
   vertical?: boolean | null;
   value?: number | null;
@@ -329,6 +363,7 @@ export interface MetaWidgetTemplate {
   nodes: CompositeNode[];
   default_actions?: Record<string, ButtonAction>;
   source: MetaWidgetSource;
+  revision?: number;
   lua_code?: string | null;
 }
 
@@ -345,6 +380,44 @@ export interface MetaWidgetDeleteResponse {
   readonly id: string;
 }
 
+export interface SyncMetaWidgetInstancesRequest {
+  readonly widget_ids?: readonly string[];
+  readonly preserve_span?: boolean;
+  readonly preserve_custom_actions?: boolean;
+}
+
+export interface SyncMetaWidgetInstancesResponse {
+  readonly template_id: string;
+  readonly template_revision: number;
+  readonly updated_widget_ids: readonly string[];
+  readonly scene: SceneDocument;
+}
+
+export interface LiveStateMedia {
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly is_playing: boolean;
+  readonly progress_permille: number;
+  readonly position_ms: number | null;
+  readonly duration_ms: number | null;
+  readonly art_hash16_hex: string | null;
+}
+
+export interface LiveStateSnapshot {
+  readonly clock_time: string;
+  readonly clock_date: string;
+  readonly cpu_pct: number | null;
+  readonly ram_pct: number | null;
+  readonly ram_used_gb: number | null;
+  readonly volume_pct: number | null;
+  readonly muted: boolean | null;
+  readonly active_target: string | null;
+  readonly media: LiveStateMedia;
+  readonly bindings?: Readonly<Record<string, string | number | boolean | null>>;
+  readonly lua?: Readonly<Record<string, string | number | boolean | null>>;
+}
+
 export type TabScope = "global" | "target_bound";
 
 export interface WidgetDef {
@@ -352,12 +425,16 @@ export interface WidgetDef {
   kind: WidgetKind;
   label: string;
   sublabel: string | null;
+  bind?: string | null;
   row: number;
   col: number;
   row_span: number;
   col_span: number;
   bg_rgb: number | null;
   fg_rgb: number | null;
+  radius_px?: number | null;
+  border_px?: number | null;
+  border_rgb?: number | null;
   min_value: number | null;
   max_value: number | null;
   value: number | null;
@@ -370,6 +447,8 @@ export interface WidgetDef {
   active_fg_rgb?: number;
   nodes?: CompositeNode[];
   template_id?: string | null;
+  template_revision?: number | null;
+  template_node_ids?: Record<string, string> | null;
 }
 
 export interface TabDef {
@@ -688,6 +767,7 @@ export type ButtonAction =
 export interface SceneDocument {
   revision: number;
   name: string;
+  theme?: string | null;
   screen_w: number;
   screen_h: number;
   long_press_ms: number;

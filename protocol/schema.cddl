@@ -344,7 +344,10 @@ wire_widget = {
   ? 11: int,                ; min_value
   ? 12: int,                ; max_value
   ? 13: bstr .size 16,      ; img_hash16 (optional LVGL v9.3 cached asset key)
-  ? 14: [* wire_node],      ; composite flex child tree (1..24 nodes, flat pre-order, kind=5 only)
+  ? 14: [* wire_node],      ; composite flex child tree (1..24 nodes, max depth 6, flat pre-order, kind=5 only)
+  ? 15: uint,               ; radius_px (0..64)
+  ? 16: uint,               ; border_px (0..8)
+  ? 17: uint,               ; border_rgb (<= 0x00FFFFFF)
 }
 
 wire_node = {
@@ -365,6 +368,16 @@ wire_node = {
   ? 14: int,                ; min_value (for slider/bar)
   ? 15: int,                ; max_value (for slider/bar)
   ? 16: bstr .size 16,      ; img_hash16 (for image/button)
+  ? 17: uint,               ; align_main: 0=start, 1=center, 2=end, 3=space_between, 4=space_evenly, 5=space_around
+  ? 18: uint,               ; align_cross: 0=center, 1=start, 2=end, 3=stretch
+  ? 19: uint,               ; text_align: 0=left, 1=center, 2=right
+  ? 20: uint,               ; image_fit: 0=auto, 1=center, 2=contain, 3=cover
+  ? 21: uint,               ; radius_px (0..64)
+  ? 22: uint,               ; border_px (0..8)
+  ? 23: uint,               ; border_rgb (<= 0x00FFFFFF)
+  ? 24: uint,               ; pad_x_px (0..64)
+  ? 25: uint,               ; pad_y_px (0..64)
+  ? 26: uint,               ; layout_flags bitfield: bit0=square, bit1=scroll_text, bits2..3=max_lines_mode (0=1-line dots, 1=2-line wrap, 2=multi-line wrap), bits4..5=icon_pos (0=left, 1=top, 2=right, 3=bottom)
 }
 
 payload = any

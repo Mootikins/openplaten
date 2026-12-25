@@ -58,8 +58,8 @@ pub const MAX_NODES_PER_COMPOSITE: usize = 24;
 /// Maximum cumulative composite child nodes across all composite widgets on a single tab.
 pub const MAX_COMPOSITE_NODES_PER_TAB: usize = 96;
 
-/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 4).
-pub const MAX_COMPOSITE_DEPTH: usize = 4;
+/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 6).
+pub const MAX_COMPOSITE_DEPTH: usize = 6;
 
 /// Maximum widget / template identifier byte length (`cyd_protocol::MAX_WIDGET_ID_LEN`).
 pub const MAX_WIDGET_ID_LEN: usize = 64;
@@ -754,6 +754,36 @@ pub struct CompositeNode {
     pub active_bg_rgb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_fg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_main: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_cross: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_x_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_y_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub square: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_pos: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl CompositeNode {
@@ -783,6 +813,21 @@ impl CompositeNode {
             active_label: None,
             active_bg_rgb: None,
             active_fg_rgb: None,
+            bind: None,
+            align_main: None,
+            align_cross: None,
+            text_align: None,
+            image_fit: None,
+            radius_px: None,
+            border_px: None,
+            border_rgb: None,
+            pad_x_px: None,
+            pad_y_px: None,
+            square: None,
+            scroll_text: None,
+            max_lines: None,
+            icon_pos: None,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -836,6 +881,77 @@ pub struct MetaWidgetTemplate {
     pub source: MetaWidgetSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_code: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Request body for `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncInstancesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_span: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_custom_actions: Option<bool>,
+}
+
+/// Response from `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncInstancesResponse {
+    #[serde(default)]
+    pub template_id: String,
+    #[serde(default)]
+    pub template_revision: u64,
+    #[serde(default)]
+    pub updated_widget_ids: Vec<String>,
+    pub scene: SceneDocument,
+}
+
+/// Live media player snapshot embedded inside [`LiveStateSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveMediaSnapshot {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub progress_permille: i32,
+    #[serde(default)]
+    pub position_ms: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub art_hash16_hex: Option<String>,
+}
+
+/// Live host snapshot returned by `GET /api/v1/live-state`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveStateSnapshot {
+    #[serde(default)]
+    pub clock_time: String,
+    #[serde(default)]
+    pub clock_date: String,
+    #[serde(default)]
+    pub cpu_pct: Option<f32>,
+    #[serde(default)]
+    pub ram_pct: Option<u8>,
+    #[serde(default)]
+    pub ram_used_gb: Option<f32>,
+    #[serde(default)]
+    pub volume_pct: Option<u8>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub active_target: Option<String>,
+    #[serde(default)]
+    pub media: LiveMediaSnapshot,
 }
 
 /// Response from `GET /api/v1/meta-widgets`.
@@ -912,10 +1028,24 @@ pub struct WidgetDef {
     pub active_bg_rgb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_fg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_rgb: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<CompositeNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub template_node_ids: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Declarative grid tab within a [`SceneDocument`].
@@ -927,6 +1057,8 @@ pub struct TabDef {
     pub cols: u8,
     pub rows: u8,
     pub widgets: Vec<WidgetDef>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 const fn default_screen_w() -> u16 {
@@ -958,9 +1090,13 @@ pub struct SceneDocument {
     #[serde(default = "default_long_press_ms")]
     pub long_press_ms: u32,
     pub active_tab: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     pub tabs: Vec<TabDef>,
     #[serde(default)]
     pub actions: BTreeMap<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1331,6 +1467,7 @@ fn write_lua_node(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_node_opts_lua(node: &CompositeNode) -> String {
     let mut fields: Vec<String> = Vec::new();
     if let Some(ref id) = node.id {
@@ -1392,6 +1529,48 @@ fn format_node_opts_lua(node: &CompositeNode) -> String {
     }
     if let Some(afg) = node.active_fg_rgb {
         fields.push(format!("active_fg_rgb = 0x{afg:06X}"));
+    }
+    if let Some(ref bind) = node.bind {
+        fields.push(format!("bind = {}", lua_quote(bind)));
+    }
+    if let Some(ref am) = node.align_main {
+        fields.push(format!("align_main = {}", lua_quote(am)));
+    }
+    if let Some(ref ac) = node.align_cross {
+        fields.push(format!("align_cross = {}", lua_quote(ac)));
+    }
+    if let Some(ref ta) = node.text_align {
+        fields.push(format!("text_align = {}", lua_quote(ta)));
+    }
+    if let Some(ref fit) = node.image_fit {
+        fields.push(format!("image_fit = {}", lua_quote(fit)));
+    }
+    if let Some(r) = node.radius_px {
+        fields.push(format!("radius_px = {r}"));
+    }
+    if let Some(b) = node.border_px {
+        fields.push(format!("border_px = {b}"));
+    }
+    if let Some(bc) = node.border_rgb {
+        fields.push(format!("border_rgb = 0x{bc:06X}"));
+    }
+    if let Some(px_v) = node.pad_x_px {
+        fields.push(format!("pad_x_px = {px_v}"));
+    }
+    if let Some(py_v) = node.pad_y_px {
+        fields.push(format!("pad_y_px = {py_v}"));
+    }
+    if let Some(sq) = node.square {
+        fields.push(format!("square = {sq}"));
+    }
+    if let Some(sc) = node.scroll_text {
+        fields.push(format!("scroll_text = {sc}"));
+    }
+    if let Some(ml) = node.max_lines {
+        fields.push(format!("max_lines = {ml}"));
+    }
+    if let Some(ref ip) = node.icon_pos {
+        fields.push(format!("icon_pos = {}", lua_quote(ip)));
     }
 
     if fields.is_empty() {
@@ -1647,6 +1826,22 @@ impl HubClient {
         let valid_id = validate_meta_widget_id(id)?;
         let path = format!("/api/v1/meta-widgets/{valid_id}");
         self.delete_json(&path)
+    }
+
+    /// `POST /api/v1/meta-widgets/{id}/sync-instances`
+    pub fn sync_meta_widget_instances(
+        &self,
+        id: &str,
+        req: &SyncInstancesRequest,
+    ) -> Result<SyncInstancesResponse, HubClientError> {
+        let valid_id = validate_meta_widget_id(id)?;
+        let path = format!("/api/v1/meta-widgets/{valid_id}/sync-instances");
+        self.post_json(&path, req)
+    }
+
+    /// `GET /api/v1/live-state`
+    pub fn live_state(&self) -> Result<LiveStateSnapshot, HubClientError> {
+        self.get_json("/api/v1/live-state")
     }
 
     /// `GET /api/v1/icons?q=&category=&limit=&offset=`
@@ -2429,6 +2624,7 @@ mod tests {
             screen_h: 600,
             long_press_ms: 500,
             active_tab: "main".to_owned(),
+            theme: None,
             tabs: vec![TabDef {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
@@ -2436,8 +2632,10 @@ mod tests {
                 cols: 5,
                 rows: 4,
                 widgets: Vec::new(),
+                extra: BTreeMap::new(),
             }],
             actions: BTreeMap::new(),
+            extra: BTreeMap::new(),
         };
 
         let updated = client.put_scene(&scene).expect("put_scene succeeds");
@@ -2595,6 +2793,8 @@ mod tests {
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
             lua_code: None,
+            revision: 0,
+            extra: BTreeMap::new(),
         };
         let list_body = serde_json::to_string(&MetaWidgetsListResponse {
             templates: vec![sample_tpl.clone()],
@@ -2705,6 +2905,8 @@ mod tests {
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
             lua_code: None,
+            revision: 0,
+            extra: BTreeMap::new(),
         };
 
         let lua = generate_lua_preview(&tpl);
@@ -3121,6 +3323,290 @@ mod tests {
         assert!(svg_bytes.starts_with(b"<svg"));
 
         assert!(client.fetch_icon_svg("../bad").is_err());
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn serde_flatten_preserves_unknown_future_fields_across_all_schema_types() {
+        let raw_scene = r#"{
+            "revision": 9,
+            "name": "Future Scene",
+            "active_tab": "main",
+            "theme": "nord",
+            "future_scene_flag": true,
+            "tabs": [{
+                "id": "main",
+                "title": "Main",
+                "scope": "global",
+                "cols": 6,
+                "rows": 4,
+                "future_tab_meta": "keep-me",
+                "widgets": [{
+                    "id": "w_comp",
+                    "kind": "composite",
+                    "label": "Card",
+                    "row": 0,
+                    "col": 0,
+                    "row_span": 2,
+                    "col_span": 2,
+                    "bind": "media.card",
+                    "radius_px": 14,
+                    "border_px": 2,
+                    "border_rgb": 3718648,
+                    "template_id": "media_player",
+                    "template_revision": 4,
+                    "template_node_ids": { "btn_play": "btn_play_2" },
+                    "future_widget_ext": { "nested": 42 },
+                    "nodes": [{
+                        "kind": "col",
+                        "align_main": "space_between",
+                        "align_cross": "stretch",
+                        "pad_x_px": 12,
+                        "pad_y_px": 8,
+                        "radius_px": 12,
+                        "border_px": 1,
+                        "border_rgb": 2240583,
+                        "future_node_ext": "stay"
+                    }, {
+                        "kind": "label",
+                        "parent_idx": 0,
+                        "id": "lbl_song",
+                        "bind": "media.title",
+                        "text_align": "center",
+                        "scroll_text": true,
+                        "max_lines": 2,
+                        "icon_pos": "top",
+                        "square": false,
+                        "image_fit": "contain"
+                    }]
+                }]
+            }],
+            "actions": {}
+        }"#;
+
+        let parsed: SceneDocument = serde_json::from_str(raw_scene).expect("parse future scene");
+        assert_eq!(parsed.theme.as_deref(), Some("nord"));
+        assert_eq!(
+            parsed.extra.get("future_scene_flag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            parsed.tabs[0].extra.get("future_tab_meta"),
+            Some(&serde_json::json!("keep-me"))
+        );
+        let w = &parsed.tabs[0].widgets[0];
+        assert_eq!(w.bind.as_deref(), Some("media.card"));
+        assert_eq!(w.radius_px, Some(14));
+        assert_eq!(w.border_px, Some(2));
+        assert_eq!(w.border_rgb, Some(0x0038_BDF8));
+        assert_eq!(w.template_revision, Some(4));
+        assert_eq!(
+            w.template_node_ids.get("btn_play").map(String::as_str),
+            Some("btn_play_2")
+        );
+        assert_eq!(
+            w.extra.get("future_widget_ext"),
+            Some(&serde_json::json!({ "nested": 42 }))
+        );
+        assert_eq!(w.nodes[0].align_main.as_deref(), Some("space_between"));
+        assert_eq!(w.nodes[0].align_cross.as_deref(), Some("stretch"));
+        assert_eq!(w.nodes[0].pad_x_px, Some(12));
+        assert_eq!(w.nodes[0].pad_y_px, Some(8));
+        assert_eq!(
+            w.nodes[0].extra.get("future_node_ext"),
+            Some(&serde_json::json!("stay"))
+        );
+        assert_eq!(w.nodes[1].bind.as_deref(), Some("media.title"));
+        assert_eq!(w.nodes[1].text_align.as_deref(), Some("center"));
+        assert_eq!(w.nodes[1].scroll_text, Some(true));
+        assert_eq!(w.nodes[1].max_lines, Some(2));
+        assert_eq!(w.nodes[1].icon_pos.as_deref(), Some("top"));
+        assert_eq!(w.nodes[1].image_fit.as_deref(), Some("contain"));
+
+        // Re-serialize and verify every unknown field survived intact
+        let reserialized = serde_json::to_value(&parsed).expect("serialize scene");
+        assert_eq!(reserialized["future_scene_flag"], serde_json::json!(true));
+        assert_eq!(
+            reserialized["tabs"][0]["future_tab_meta"],
+            serde_json::json!("keep-me")
+        );
+        assert_eq!(
+            reserialized["tabs"][0]["widgets"][0]["future_widget_ext"]["nested"],
+            serde_json::json!(42)
+        );
+        assert_eq!(
+            reserialized["tabs"][0]["widgets"][0]["nodes"][0]["future_node_ext"],
+            serde_json::json!("stay")
+        );
+
+        // MetaWidgetTemplate revision + extra roundtrip
+        let raw_tpl = r#"{
+            "id": "custom_t",
+            "name": "Custom",
+            "default_col_span": 2,
+            "default_row_span": 2,
+            "revision": 7,
+            "future_tpl_key": "preserve",
+            "nodes": [{ "kind": "col" }]
+        }"#;
+        let tpl: MetaWidgetTemplate = serde_json::from_str(raw_tpl).expect("parse future tpl");
+        assert_eq!(tpl.revision, 7);
+        assert_eq!(
+            tpl.extra.get("future_tpl_key"),
+            Some(&serde_json::json!("preserve"))
+        );
+        let tpl_val = serde_json::to_value(&tpl).expect("serialize tpl");
+        assert_eq!(tpl_val["future_tpl_key"], serde_json::json!("preserve"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_state_and_sync_instances_endpoints_work_with_auth_and_validation() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. GET /api/v1/live-state
+            let (mut stream, _) = listener.accept().expect("accept live-state");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("GET /api/v1/live-state HTTP/1.1"),
+                "unexpected req: {req}"
+            );
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer live-tok"),
+                "missing auth"
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{
+                    "clock_time": "14:25",
+                    "clock_date": "Fri, Dec 25",
+                    "cpu_pct": 27.5,
+                    "ram_pct": 61,
+                    "ram_used_gb": 19.6,
+                    "volume_pct": 72,
+                    "muted": false,
+                    "active_target": "local",
+                    "media": {
+                        "title": "Midnight City",
+                        "artist": "M83",
+                        "album": "Hurry Up",
+                        "is_playing": true,
+                        "progress_permille": 420,
+                        "position_ms": 98000,
+                        "duration_ms": 243000,
+                        "art_hash16_hex": "0123456789abcdef0123456789abcdef"
+                    }
+                }"#,
+            );
+
+            // 2. GET /api/v1/live-state with explicit JSON nulls
+            let (mut stream, _) = listener.accept().expect("accept live-state nulls");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("GET /api/v1/live-state HTTP/1.1"),
+                "unexpected req: {req}"
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{
+                    "clock_time": "14:26",
+                    "clock_date": "Fri, Dec 25",
+                    "cpu_pct": null,
+                    "ram_pct": null,
+                    "ram_used_gb": null,
+                    "volume_pct": null,
+                    "muted": null,
+                    "active_target": null,
+                    "media": {
+                        "title": "",
+                        "artist": "",
+                        "album": "",
+                        "is_playing": false,
+                        "progress_permille": 0,
+                        "position_ms": null,
+                        "duration_ms": null,
+                        "art_hash16_hex": null
+                    }
+                }"#,
+            );
+
+            // 3. POST /api/v1/meta-widgets/media_player/sync-instances
+            let (mut stream, _) = listener.accept().expect("accept sync-instances");
+            let req = read_full_http_request(&mut stream);
+            assert!(
+                req.starts_with("POST /api/v1/meta-widgets/media_player/sync-instances HTTP/1.1"),
+                "unexpected req: {req}"
+            );
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("content-type: application/json"),
+                "missing content-type"
+            );
+            write_mock_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{
+                    "template_id": "media_player",
+                    "template_revision": 4,
+                    "updated_widget_ids": ["mw_media_player"],
+                    "scene": {
+                        "revision": 12,
+                        "name": "Deck",
+                        "active_tab": "main",
+                        "tabs": [],
+                        "actions": {}
+                    }
+                }"#,
+            );
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("live-tok".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let live = client.live_state().expect("live_state");
+        assert_eq!(live.clock_time, "14:25");
+        assert_eq!(live.ram_pct, Some(61));
+        assert_eq!(live.volume_pct, Some(72));
+        assert_eq!(live.media.title.as_deref(), Some("Midnight City"));
+        assert!(live.media.is_playing);
+        assert_eq!(live.media.progress_permille, 420);
+        assert_eq!(live.media.position_ms, Some(98_000));
+        assert_eq!(live.media.duration_ms, Some(243_000));
+
+        let live_nulls = client.live_state().expect("live_state nulls");
+        assert_eq!(live_nulls.ram_pct, None);
+        assert_eq!(live_nulls.media.position_ms, None);
+        assert_eq!(live_nulls.media.duration_ms, None);
+
+        let sync = client
+            .sync_meta_widget_instances(
+                "media_player",
+                &SyncInstancesRequest {
+                    widget_ids: None,
+                    preserve_span: Some(true),
+                    preserve_custom_actions: Some(true),
+                },
+            )
+            .expect("sync instances");
+        assert_eq!(sync.template_id, "media_player");
+        assert_eq!(sync.template_revision, 4);
+        assert_eq!(sync.updated_widget_ids, vec!["mw_media_player".to_owned()]);
+        assert_eq!(sync.scene.revision, 12);
+
+        // Path traversal rejected client-side
+        assert!(
+            client
+                .sync_meta_widget_instances("../evil", &SyncInstancesRequest::default())
+                .is_err()
+        );
 
         server.join().expect("server thread");
     }

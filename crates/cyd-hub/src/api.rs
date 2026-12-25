@@ -46,8 +46,9 @@ use crate::serial::{
     DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
 };
 use crate::session::{
-    DeviceSnapshot, HubPairingInfo, HubState, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS,
-    SceneUpdateError, SessionControlError,
+    DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot, MAX_TOAST_DURATION_MS,
+    MIN_TOAST_DURATION_MS, SceneUpdateError, SessionControlError, SyncInstancesError,
+    SyncInstancesRequest,
 };
 
 /// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
@@ -135,10 +136,15 @@ pub fn build_router_with_options(
         .route("/api/v1/targets", get(handle_list_targets))
         .route("/api/v1/targets/active", post(handle_set_active_target))
         .route("/api/v1/scene", get(handle_get_scene).put(handle_put_scene))
+        .route("/api/v1/live-state", get(handle_get_live_state))
         .route("/api/v1/meta-widgets", get(handle_list_meta_widgets))
         .route(
             "/api/v1/meta-widgets/{id}",
             put(handle_put_meta_widget).delete(handle_delete_meta_widget),
+        )
+        .route(
+            "/api/v1/meta-widgets/{id}/sync-instances",
+            post(handle_sync_meta_widget_instances),
         )
         .route("/api/v1/toast", post(handle_toast))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
@@ -716,13 +722,20 @@ async fn handle_set_active_target(
     Json(body): Json<SetActiveTargetRequest>,
 ) -> Response {
     match state.targets().set_active_target(&body.target_id) {
-        Ok(active_target) => (
-            StatusCode::OK,
-            Json(SetActiveTargetResponse { active_target }),
-        )
-            .into_response(),
+        Ok(active_target) => {
+            state.notify_active_target_changed();
+            (
+                StatusCode::OK,
+                Json(SetActiveTargetResponse { active_target }),
+            )
+                .into_response()
+        }
         Err(err) => json_error(StatusCode::NOT_FOUND, "unknown_target", err.to_string()),
     }
+}
+
+async fn handle_get_live_state(State(state): State<Arc<HubState>>) -> Json<LiveStateSnapshot> {
+    Json(state.live_state_snapshot())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1450,6 +1463,29 @@ async fn handle_delete_meta_widget(
             format!("user meta-widget template `{id}` not found"),
         ),
         Err(err) => meta_widget_error_response(err),
+    }
+}
+
+async fn handle_sync_meta_widget_instances(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SyncInstancesRequest>,
+) -> Response {
+    match state.sync_meta_widget_instances(&id, body).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(SyncInstancesError::TemplateNotFound(tpl_id)) => json_error(
+            StatusCode::NOT_FOUND,
+            "meta_widget_not_found",
+            format!("meta-widget template `{tpl_id}` not found"),
+        ),
+        Err(SyncInstancesError::Invalid(err)) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_scene", err.to_string())
+        }
+        Err(SyncInstancesError::Persist(err)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persist_failed",
+            err.to_string(),
+        ),
     }
 }
 

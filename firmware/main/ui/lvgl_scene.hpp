@@ -153,6 +153,8 @@ private:
         lv_image_dsc_t image_dsc{};              // Persistent descriptor (never stack temporary!)
         uint16_t box_w               = 0;        // Fixed image container width (0 = auto-size)
         uint16_t box_h               = 0;        // Fixed image container height (0 = auto-size)
+        uint8_t image_fit            = 0;        // 0=auto, 1=center, 2=contain, 3=cover
+        uint8_t radius_px            = kRadiusDefault;  // 0..=64 (0xFF = kind default)
         uint8_t pinned_slot          = kInvalidAssetSlot;
         std::array<uint8_t, 16> pinned_hash16{};
         bool has_pinned_asset        = false;
@@ -212,7 +214,10 @@ private:
         bool& has_pinned_asset,
         const std::optional<std::array<uint8_t, 16>>& target_hash,
         uint16_t box_w = 0u,
-        uint16_t box_h = 0u) noexcept;
+        uint16_t box_h = 0u,
+        uint8_t image_fit = 0u,
+        uint8_t radius_px = kRadiusDefault,
+        bool visible = true) noexcept;
     void unpin_widget_asset_locked(RenderedWidget& rw) noexcept;
     void unpin_subnode_asset_locked(RenderedSubNode& sn) noexcept;
     void unpin_all_rendered_assets_locked() noexcept;
@@ -220,7 +225,8 @@ private:
     void sync_widget_image_locked(RenderedWidget& rw,
                                   const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
     void sync_subnode_image_locked(RenderedSubNode& sn,
-                                   const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept;
+                                   const std::optional<std::array<uint8_t, 16>>& target_hash,
+                                   bool visible = true) noexcept;
     void apply_widget_enabled_locked(RenderedWidget& rw, bool enabled) noexcept;
     void apply_subnode_enabled_locked(RenderedSubNode& sn, bool enabled) noexcept;
     void build_composite_widget_locked(const WireTab& tab,

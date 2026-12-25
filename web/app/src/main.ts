@@ -17,7 +17,9 @@ import {
   instantiateMetaWidgetForScene,
   MetaWidgetStudioView,
   templateFromCompositeWidget,
+  type EditingDeckWidgetRef,
 } from "./studio.ts";
+import { closeActiveOverlay, createUiIcon, ToastManager } from "./ui.ts";
 import {
   MAX_HUB_WSS_URL_LEN,
   MAX_MESSAGE_LEN,
@@ -29,11 +31,13 @@ import {
   type DeviceSummary,
   type HealthResponse,
   type HubPairingInfo,
+  type LiveStateSnapshot,
   type MeasurementSource,
   type MetaWidgetTemplate,
   type PowerTelemetry,
   type ProvisionNetRequest,
   type SceneDocument,
+  type SyncMetaWidgetInstancesRequest,
   type TargetSummary,
   type UploadAssetRequest,
   type WidgetDef,
@@ -41,12 +45,6 @@ import {
 
 type ConnectionState = "idle" | "connecting" | "connected" | "error";
 type AppPage = "deck_editor" | "meta_studio";
-
-interface NoticeBanner {
-  readonly variant: "info" | "ok" | "error";
-  readonly text: string;
-  readonly fromPoll?: boolean;
-}
 
 interface AppState {
   activePage: AppPage;
@@ -60,14 +58,17 @@ interface AppState {
   devices: readonly DeviceSummary[];
   targets: readonly TargetSummary[];
   activeTarget: string | null;
+  liveState: LiveStateSnapshot | null;
   pairing: HubPairingInfo | null;
   pairingFetched: boolean;
   assets: AssetMetadata[];
   metaWidgets: MetaWidgetTemplate[];
   metaWidgetsFetched: boolean;
   studioSaveBusy: boolean;
+  studioSyncBusy: boolean;
   studioDeleteBusyId: string | null;
   studioDirty: boolean;
+  editingDeckWidgetRef: EditingDeckWidgetRef | null;
   savedScene: SceneDocument;
   draftScene: SceneDocument;
   sceneLoadedFromHub: boolean;
@@ -78,7 +79,6 @@ interface AppState {
   toastBusy: boolean;
   provisionBusy: boolean;
   editorError: string | null;
-  notice: NoticeBanner | null;
   busyDevices: Set<string>;
   busyTargetId: string | null;
   resyncDeviceId: string;
@@ -275,6 +275,7 @@ class HubConsoleApp {
   private readonly state: AppState;
   private readonly api: HubApiClient;
   private readonly iconService: IconService;
+  private readonly toasts: ToastManager;
   private pollTimer: number | null = null;
   private clockTimer: number | null = null;
   private refreshInFlight = false;
@@ -295,7 +296,6 @@ class HubConsoleApp {
   private readonly deckPageEl: HTMLDivElement;
   private readonly studioPageEl: HTMLDivElement;
   private readonly studioMount: HTMLDivElement;
-  private readonly noticeMount: HTMLDivElement;
   private readonly metricsMount: HTMLElement;
   private readonly sceneMount: HTMLDivElement;
   private readonly devicesMount: HTMLDivElement;
@@ -344,14 +344,17 @@ class HubConsoleApp {
       devices: [],
       targets: [],
       activeTarget: null,
+      liveState: null,
       pairing: null,
       pairingFetched: false,
       assets: [],
       metaWidgets: fallbackMetaWidgets,
       metaWidgetsFetched: false,
       studioSaveBusy: false,
+      studioSyncBusy: false,
       studioDeleteBusyId: null,
       studioDirty: false,
+      editingDeckWidgetRef: null,
       savedScene: cloneScene(fallbackScene),
       draftScene: cloneScene(fallbackScene),
       sceneLoadedFromHub: false,
@@ -362,12 +365,6 @@ class HubConsoleApp {
       toastBusy: false,
       provisionBusy: false,
       editorError: null,
-      notice: initialCreds.token
-        ? null
-        : {
-            variant: "info",
-            text: "Enter your cyd-hub Bearer token (or launch from tray with #token=...) to connect to the loopback Control API.",
-          },
       busyDevices: new Set<string>(),
       busyTargetId: null,
       resyncDeviceId: "",
@@ -375,7 +372,17 @@ class HubConsoleApp {
 
     this.api = new HubApiClient(this.state.baseUrl, this.state.token);
     this.iconService = new IconService(this.api);
+    this.toasts = new ToastManager();
     this.authDrawerOpen = !this.state.token;
+
+    if (!this.state.token) {
+      this.toasts.show({
+        variant: "info",
+        text: "Enter your cyd-hub Bearer token (or launch from tray with #token=...) to connect.",
+        key: "auth_hint",
+        durationMs: 7000,
+      });
+    }
 
     const shell = el("div", "app-shell");
 
@@ -416,7 +423,7 @@ class HubConsoleApp {
     this.connBadgeText = el("span", undefined, this.state.connectionDetail);
     this.connBadge.append(dot, this.connBadgeText);
 
-    this.authToggleBtn = el("button", "btn btn-xs btn-ghost", this.authDrawerOpen ? "Hide Auth ▲" : "Hub Auth ▾");
+    this.authToggleBtn = el("button", "btn btn-xs btn-ghost");
     this.authToggleBtn.type = "button";
     this.authToggleBtn.title = "Toggle Hub URL & Bearer token connection bar";
     this.authToggleBtn.addEventListener("click", () => {
@@ -497,13 +504,14 @@ class HubConsoleApp {
       this.provisionStatusEl.textContent = "";
       this.provisionStatusEl.className = "provision-status mono-val";
       this.state.assets = [];
+      this.state.liveState = null;
       this.state.metaWidgets = createBuiltinMetaWidgetTemplates();
       this.state.metaWidgetsFetched = false;
       this.state.sceneLoadedFromHub = false;
-      this.state.notice = {
+      this.toasts.show({
         variant: "info",
         text: "Bearer token cleared from this browser session.",
-      };
+      });
       this.renderTelemetryAndStatus();
       this.renderEditorFull();
       this.renderStudioProps();
@@ -532,10 +540,7 @@ class HubConsoleApp {
     authBar.append(authTop, authForm);
     this.syncAuthDrawer();
 
-    // --- 2. Notice Banner Mount ---
-    this.noticeMount = el("div");
-
-    // --- 3. Deck Editor Page Container ---
+    // --- 2. Deck Editor Page Container ---
     this.deckPageEl = el("div", "page-view");
 
     // --- 3a. Overview Metrics Strip ---
@@ -789,7 +794,7 @@ class HubConsoleApp {
     studioPanel.appendChild(this.studioMount);
     this.studioPageEl.appendChild(studioPanel);
 
-    shell.append(authBar, this.noticeMount, this.deckPageEl, this.studioPageEl);
+    shell.append(authBar, this.deckPageEl, this.studioPageEl);
     root.replaceChildren(shell);
 
     // Mount Interactive Editor View
@@ -803,7 +808,9 @@ class HubConsoleApp {
         onResyncDevice: (deviceId) => {
           void this.handleResyncScene(deviceId);
         },
-        onEditCompositeInStudio: (widget) => this.handleEditCompositeInStudio(widget),
+        onEditCompositeInStudio: (widget, tabId) => this.handleEditCompositeInStudio(widget, tabId),
+        onSyncTemplateInstances: (id, req) => this.handleSyncMetaWidgetInstances(id, req),
+        onNotify: (variant, text) => this.toasts.show({ variant, text }),
       }
     );
 
@@ -815,12 +822,33 @@ class HubConsoleApp {
         onSaveMetaWidget: (id, tpl) => this.handleSaveMetaWidget(id, tpl),
         onDeleteMetaWidget: (id) => this.handleDeleteMetaWidget(id),
         onAddToActiveDeckTab: (tpl) => this.handleAddStudioTemplateToDeck(tpl),
+        onSyncInstances: (id, req) => this.handleSyncMetaWidgetInstances(id, req),
+        onUploadAsset: (req) => this.handleUploadAsset(req),
+        onNotify: (variant, text) => this.toasts.show({ variant, text }),
         onDirtyStateChanged: (dirty) => {
           this.state.studioDirty = dirty;
           this.syncNavTabs();
         },
+        onBackToDeck: () => {
+          const ref = this.state.editingDeckWidgetRef;
+          if (ref) {
+            this.state.activeTabId = ref.tabId;
+            this.state.selectedWidgetId = ref.widgetId;
+          }
+          this.switchPage("deck_editor");
+          this.renderEditorFull();
+        },
       }
     );
+
+    // Unsaved changes browser close/refresh guard
+    window.addEventListener("beforeunload", (evt) => {
+      const deckDirty = !scenesEqual(this.state.draftScene, this.state.savedScene);
+      if (deckDirty || this.state.studioDirty) {
+        evt.preventDefault();
+        evt.returnValue = "";
+      }
+    });
 
     this.syncNavTabs();
     this.renderTelemetryAndStatus();
@@ -834,13 +862,19 @@ class HubConsoleApp {
 
   private syncAuthDrawer(): void {
     this.authFormEl.classList.toggle("auth-controls-collapsed", !this.authDrawerOpen);
-    this.authToggleBtn.textContent = this.authDrawerOpen ? "Hide Auth ▲" : "Hub Auth ▾";
+    this.authToggleBtn.replaceChildren(
+      el("span", undefined, this.authDrawerOpen ? "Hide Auth" : "Hub Auth"),
+      createUiIcon(this.authDrawerOpen ? "chevron-up" : "chevron-down", 12)
+    );
     this.authToggleBtn.setAttribute("aria-expanded", this.authDrawerOpen ? "true" : "false");
   }
 
   private switchPage(page: AppPage): void {
+    closeActiveOverlay();
     this.state.activePage = page;
     this.syncNavTabs();
+    this.renderEditorFull();
+    this.renderStudioProps();
   }
 
   private syncNavTabs(): void {
@@ -857,14 +891,30 @@ class HubConsoleApp {
     this.navStudioDirtyDot.classList.toggle("hidden", !this.state.studioDirty);
   }
 
+  private getActiveDraftTab() {
+    return (
+      this.state.draftScene.tabs.find((t) => t.id === this.state.activeTabId) ??
+      this.state.draftScene.tabs[0]!
+    );
+  }
+
   private buildStudioProps() {
     return {
+      isActivePage: this.state.activePage === "meta_studio",
       templates: this.state.metaWidgets,
       assets: this.state.assets,
       sceneTabs: this.state.draftScene.tabs,
+      activeTab: this.getActiveDraftTab(),
+      screenW: this.state.draftScene.screen_w,
+      screenH: this.state.draftScene.screen_h,
+      targets: this.state.targets,
+      liveState: this.state.liveState,
       connected: this.state.connectionState === "connected",
       saveBusy: this.state.studioSaveBusy,
+      syncBusy: this.state.studioSyncBusy,
+      uploadBusy: this.state.uploadBusy,
       deleteBusyId: this.state.studioDeleteBusyId,
+      editingDeckWidgetRef: this.state.editingDeckWidgetRef,
       iconService: this.iconService,
     };
   }
@@ -873,10 +923,22 @@ class HubConsoleApp {
     this.studioView.updateProps(this.buildStudioProps());
   }
 
-  private handleEditCompositeInStudio(widget: WidgetDef): void {
-    const existingIds = new Set(this.state.metaWidgets.map((t) => t.id));
-    const tpl = templateFromCompositeWidget(widget, this.state.draftScene.actions, existingIds);
-    this.studioView.loadTemplateIntoDraft(tpl, false);
+  private handleEditCompositeInStudio(widget: WidgetDef, tabId: string): void {
+    this.state.editingDeckWidgetRef = {
+      tabId,
+      widgetId: widget.id,
+      templateId: widget.template_id ?? null,
+    };
+    const existingUserTpl = widget.template_id
+      ? this.state.metaWidgets.find((t) => t.id === widget.template_id && t.source === "user")
+      : undefined;
+    if (existingUserTpl) {
+      this.studioView.loadTemplateIntoDraft(existingUserTpl, true);
+    } else {
+      const existingIds = new Set(this.state.metaWidgets.map((t) => t.id));
+      const tpl = templateFromCompositeWidget(widget, this.state.draftScene.actions, existingIds);
+      this.studioView.loadTemplateIntoDraft(tpl, false);
+    }
     this.switchPage("meta_studio");
   }
 
@@ -894,21 +956,64 @@ class HubConsoleApp {
       });
       this.state.metaWidgets = refreshed;
       this.state.metaWidgetsFetched = true;
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
         text: `Saved meta-widget "${saved.name}" (${saved.id}) to cyd-hub.`,
-      };
+      });
       return saved;
     } catch (err) {
       const msg = formatErrorMessage(err);
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Save meta-widget failed: ${msg}`,
-      };
+      });
       throw err;
     } finally {
       this.state.studioSaveBusy = false;
       this.renderTelemetryAndStatus();
+      this.renderEditorFull();
+      this.renderStudioProps();
+    }
+  }
+
+  private async handleSyncMetaWidgetInstances(
+    id: string,
+    req: SyncMetaWidgetInstancesRequest
+  ): Promise<void> {
+    this.state.studioSyncBusy = true;
+    this.renderEditorFull();
+    this.renderStudioProps();
+    try {
+      const res = await this.api.syncMetaWidgetInstances(id, req);
+      if (res.scene) {
+        this.state.savedScene = cloneScene(res.scene);
+        this.state.draftScene = cloneScene(res.scene);
+        this.syncValidSelection();
+        this.editorView.resetHistoryFromCurrent();
+      } else {
+        const refreshedScene = await this.api.getScene().catch(() => null);
+        if (refreshedScene) {
+          this.state.savedScene = cloneScene(refreshedScene);
+          this.state.draftScene = cloneScene(refreshedScene);
+          this.syncValidSelection();
+          this.editorView.resetHistoryFromCurrent();
+        }
+      }
+      const count = res.updated_widget_ids.length;
+      this.toasts.show({
+        variant: "ok",
+        text: `Synced ${count} placed instance${count === 1 ? "" : "s"} of "${res.template_id}" (rev ${res.template_revision}) and broadcast to decks.`,
+      });
+      await this.refreshAll(true, false);
+    } catch (err) {
+      this.toasts.show({
+        variant: "error",
+        text: `Sync instances failed: ${formatErrorMessage(err)}`,
+      });
+    } finally {
+      this.state.studioSyncBusy = false;
+      this.renderTelemetryAndStatus();
+      this.syncNavTabs();
       this.renderEditorFull();
       this.renderStudioProps();
     }
@@ -923,16 +1028,15 @@ class HubConsoleApp {
         this.state.metaWidgets.filter((t) => t.id !== id)
       );
       this.state.metaWidgets = refreshed;
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
-        text: `Deleted user meta-widget "${id}" from cyd-hub.`,
-      };
+        text: `Deleted custom meta-widget "${id}" from cyd-hub.`,
+      });
     } catch (err) {
-      const msg = formatErrorMessage(err);
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
-        text: `Delete meta-widget failed: ${msg}`,
-      };
+        text: `Delete meta-widget failed: ${formatErrorMessage(err)}`,
+      });
     } finally {
       this.state.studioDeleteBusyId = null;
       this.renderTelemetryAndStatus();
@@ -945,26 +1049,18 @@ class HubConsoleApp {
     const activeTab =
       this.state.draftScene.tabs.find((t) => t.id === this.state.activeTabId) ??
       this.state.draftScene.tabs[0];
-    if (!activeTab) {
-      return;
-    }
+    if (!activeTab) return;
     const result = instantiateMetaWidgetForScene(this.state.draftScene, activeTab, tpl);
     if (!result.ok) {
-      this.state.notice = {
-        variant: "error",
-        text: result.error,
-      };
-      this.renderNotice();
+      this.toasts.show({ variant: "warn", text: result.error });
       return;
     }
     this.state.selectedWidgetId = result.widget.id;
-    this.state.notice = {
+    this.toasts.show({
       variant: "ok",
-      text: `Placed "${tpl.name}" (${result.widget.col_span}×${result.widget.row_span}) onto tab "${activeTab.title}" as "${result.widget.id}". Click "Push to Deck" to sync.`,
-    };
+      text: `Placed "${tpl.name}" (${result.widget.col_span}×${result.widget.row_span}) onto "${activeTab.title}". Click "Push to Deck" to sync.`,
+    });
     this.renderTelemetryAndStatus();
-    this.renderEditorFull();
-    this.syncNavTabs();
     this.switchPage("deck_editor");
   }
 
@@ -972,6 +1068,7 @@ class HubConsoleApp {
     const resyncBusy =
       this.state.resyncDeviceId !== "" && this.state.busyDevices.has(this.state.resyncDeviceId);
     return {
+      isActivePage: this.state.activePage === "deck_editor",
       savedScene: this.state.savedScene,
       draftScene: this.state.draftScene,
       activeTabId: this.state.activeTabId,
@@ -981,9 +1078,11 @@ class HubConsoleApp {
       devices: this.state.devices,
       targets: this.state.targets,
       activeTarget: this.state.activeTarget,
+      liveState: this.state.liveState,
       connected: this.state.connectionState === "connected",
       pushBusy: this.state.pushBusy,
       uploadBusy: this.state.uploadBusy,
+      syncBusy: this.state.studioSyncBusy,
       editorError: this.state.editorError,
       resyncDeviceId: this.state.resyncDeviceId,
       resyncBusy,
@@ -991,6 +1090,15 @@ class HubConsoleApp {
       onDraftMutated: () => {
         this.renderMetrics();
         this.syncNavTabs();
+      },
+      onReplaceDraftScene: (nextScene: SceneDocument, nextTabId: string, nextWidgetId: string | null) => {
+        this.state.draftScene = nextScene;
+        this.state.activeTabId = nextTabId;
+        this.state.selectedWidgetId = nextWidgetId;
+        this.syncValidSelection();
+        this.renderMetrics();
+        this.syncNavTabs();
+        this.renderEditorFull();
       },
       onSelectTab: (tabId: string) => {
         this.state.activeTabId = tabId;
@@ -1029,6 +1137,7 @@ class HubConsoleApp {
       this.state.devices,
       this.state.targets,
       this.state.activeTarget,
+      this.state.liveState,
       this.state.connectionState === "connected",
       this.state.resyncDeviceId,
       resyncBusy
@@ -1080,10 +1189,10 @@ class HubConsoleApp {
       if (!token) {
         this.state.connectionState = "idle";
         this.state.connectionDetail = "Auth Required";
-        this.state.notice = {
+        this.toasts.show({
           variant: "error",
           text: "Bearer token is required for all Hub Control API endpoints.",
-        };
+        });
         this.renderTelemetryAndStatus();
         this.renderEditorFull();
         return;
@@ -1093,10 +1202,10 @@ class HubConsoleApp {
     } catch (err) {
       this.state.connectionState = "error";
       this.state.connectionDetail = "Invalid URL";
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: formatErrorMessage(err),
-      };
+      });
       this.renderTelemetryAndStatus();
     }
   }
@@ -1117,19 +1226,25 @@ class HubConsoleApp {
     const wasConnected = this.state.connectionState === "connected";
 
     try {
-      const [health, devicesResp, targetsResp] = await Promise.all([
+      const [health, devicesResp, targetsResp, liveStateRes] = await Promise.all([
         this.api.getHealth(),
         this.api.listDevices(),
         this.api.listTargets(),
+        this.api.getLiveState().catch(() => null),
       ]);
 
       this.state.health = health;
       this.state.devices = devicesResp.devices;
       this.state.targets = targetsResp.targets;
       this.state.activeTarget = targetsResp.active_target ?? health.active_target;
+      if (liveStateRes !== null) {
+        this.state.liveState = liveStateRes;
+      }
       this.state.lastSyncedAt = new Date();
       this.state.connectionState = "connected";
       this.state.connectionDetail = `Connected · ${health.hub_id}`;
+      this.toasts.dismissByKey("poll_err");
+      this.toasts.dismissByKey("auth_hint");
 
       if (!wasConnected) {
         needsEditorFullRender = true;
@@ -1176,6 +1291,7 @@ class HubConsoleApp {
           if (!this.state.sceneLoadedFromHub || !prevDirty) {
             this.state.draftScene = cloneScene(sceneRes);
             this.syncValidSelection();
+            this.editorView.resetHistoryFromCurrent();
             needsEditorFullRender = true;
           }
           this.state.sceneLoadedFromHub = true;
@@ -1201,19 +1317,15 @@ class HubConsoleApp {
           }
         }
       }
-
-      if (this.state.notice?.variant === "error" && (!silent || this.state.notice.fromPoll)) {
-        this.state.notice = null;
-      }
     } catch (err) {
       this.state.connectionState = "error";
       this.state.connectionDetail =
         err instanceof HubApiError && err.status === 401 ? "Unauthorized (401)" : "Offline";
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: formatErrorMessage(err),
-        fromPoll: silent,
-      };
+        key: silent ? "poll_err" : undefined,
+      });
       if (wasConnected) {
         needsEditorFullRender = true;
       }
@@ -1230,6 +1342,7 @@ class HubConsoleApp {
         this.renderStudioProps();
       } else {
         this.syncEditorTelemetryOnly();
+        this.renderStudioProps();
       }
     }
   }
@@ -1267,27 +1380,27 @@ class HubConsoleApp {
       if (scenesEqual(this.state.draftScene, pushedScene)) {
         this.state.draftScene = cloneScene(updated);
         this.syncValidSelection();
+        this.editorView.resetHistoryFromCurrent();
         shouldRebuildEditor = true;
-        this.state.notice = {
+        this.toasts.show({
           variant: "ok",
           text: `Scene "${updated.name}" pushed to Hub (rev ${updated.revision}) and broadcast to connected decks.`,
-        };
+        });
       } else {
-        // User edited draftScene while PUT was in flight: preserve newer edits and sync revision.
         this.state.draftScene.revision = updated.revision;
-        this.state.notice = {
+        this.toasts.show({
           variant: "ok",
-          text: `Scene pushed to Hub (rev ${updated.revision}). Your newer local edits were preserved — click "Push to Deck" again when ready.`,
-        };
+          text: `Scene pushed (rev ${updated.revision}). Your newer local edits were preserved.`,
+        });
       }
       await this.refreshAll(true, false);
     } catch (err) {
       const msg = formatErrorMessage(err);
       this.state.editorError = msg;
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Push scene failed: ${msg}`,
-      };
+      });
     } finally {
       this.state.pushBusy = false;
       this.renderTelemetryAndStatus();
@@ -1309,10 +1422,11 @@ class HubConsoleApp {
     this.state.draftScene = cloneScene(this.state.savedScene);
     this.state.editorError = null;
     this.syncValidSelection();
-    this.state.notice = {
+    this.editorView.resetHistoryFromCurrent();
+    this.toasts.show({
       variant: "info",
       text: `Reverted local edits to Hub scene revision ${this.state.savedScene.revision}.`,
-    };
+    });
     this.renderTelemetryAndStatus();
     this.syncNavTabs();
     this.renderEditorFull();
@@ -1323,6 +1437,7 @@ class HubConsoleApp {
     this.state.uploadBusy = true;
     this.state.editorError = null;
     this.renderEditorFull();
+    this.renderStudioProps();
     try {
       const meta = await this.api.uploadAsset(req);
       const updatedList = await this.api.listAssets().catch(() => {
@@ -1330,18 +1445,18 @@ class HubConsoleApp {
         return [meta, ...filtered];
       });
       this.state.assets = updatedList;
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
-        text: `Icon transcoded (${meta.width}×${meta.height} ${meta.format}, ${formatKiB(meta.byte_len)}, hash ${meta.hash16.slice(0, 12)}…). Click "Push to Deck" to apply.`,
-      };
+        text: `Image transcoded (${meta.width}×${meta.height} ${meta.format}, ${formatKiB(meta.byte_len)}).`,
+      });
       return meta;
     } catch (err) {
       const msg = formatErrorMessage(err);
-      this.state.editorError = `Icon upload failed: ${msg}`;
-      this.state.notice = {
+      this.state.editorError = `Image upload failed: ${msg}`;
+      this.toasts.show({
         variant: "error",
-        text: `Icon upload failed: ${msg}`,
-      };
+        text: `Image upload failed: ${msg}`,
+      });
       throw err;
     } finally {
       this.state.uploadBusy = false;
@@ -1530,16 +1645,16 @@ class HubConsoleApp {
     this.renderTelemetryAndStatus();
     try {
       const res = await this.api.releaseSerial(deviceId, DEFAULT_RELEASE_TTL_SECS);
-      this.state.notice = {
+      this.toasts.show({
         variant: res.all_handles_closed ? "ok" : "info",
-        text: `COM released for "${res.device_id}" (TTL ${res.ttl_secs}s · closed ${res.closed_sessions} session(s) · all_handles_closed=${String(res.all_handles_closed)}). Ready for WebSerial flashing.`,
-      };
+        text: `COM released for "${res.device_id}" (TTL ${res.ttl_secs}s · closed ${res.closed_sessions} session(s)). Ready for WebSerial flashing.`,
+      });
       await this.refreshAll(true, false);
     } catch (err) {
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Release COM failed: ${formatErrorMessage(err)}`,
-      };
+      });
     } finally {
       this.state.busyDevices.delete(deviceId);
       this.renderTelemetryAndStatus();
@@ -1551,16 +1666,16 @@ class HubConsoleApp {
     this.renderTelemetryAndStatus();
     try {
       const res = await this.api.reclaimSerial(deviceId);
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
         text: `COM reclaimed for "${res.device_id}" (had_lease=${String(res.had_lease)}). Hub USB scanner will reconnect automatically.`,
-      };
+      });
       await this.refreshAll(true, false);
     } catch (err) {
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Reclaim COM failed: ${formatErrorMessage(err)}`,
-      };
+      });
     } finally {
       this.state.busyDevices.delete(deviceId);
       this.renderTelemetryAndStatus();
@@ -1573,16 +1688,16 @@ class HubConsoleApp {
     this.syncEditorTelemetryOnly();
     try {
       const res = await this.api.resyncScene(deviceId);
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
         text: `Scene revision ${res.scene_revision} resync queued for "${res.device_id}".`,
-      };
+      });
       await this.refreshAll(true, false);
     } catch (err) {
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Scene resync failed: ${formatErrorMessage(err)}`,
-      };
+      });
     } finally {
       this.state.busyDevices.delete(deviceId);
       this.renderTelemetryAndStatus();
@@ -1596,16 +1711,16 @@ class HubConsoleApp {
     try {
       const res = await this.api.setActiveTarget(targetId);
       this.state.activeTarget = res.active_target;
-      this.state.notice = {
+      this.toasts.show({
         variant: "ok",
         text: `Active target switched to "${res.active_target}" (applies to new interactions only).`,
-      };
+      });
       await this.refreshAll(true, false);
     } catch (err) {
-      this.state.notice = {
+      this.toasts.show({
         variant: "error",
         text: `Switch target failed: ${formatErrorMessage(err)}`,
-      };
+      });
     } finally {
       this.state.busyTargetId = null;
       this.renderTelemetryAndStatus();
@@ -1618,7 +1733,6 @@ class HubConsoleApp {
 
   private renderTelemetryAndStatus(): void {
     this.renderStatusBar();
-    this.renderNotice();
     this.renderMetrics();
     this.renderDevices();
     this.syncToastControls();
@@ -1639,24 +1753,6 @@ class HubConsoleApp {
     } else {
       this.lastSyncEl.textContent = "Not synced";
     }
-  }
-
-  private renderNotice(): void {
-    this.noticeMount.replaceChildren();
-    if (!this.state.notice) {
-      return;
-    }
-    const bar = el("div", `notice-banner ${this.state.notice.variant}`);
-    bar.setAttribute("role", "status");
-    const msg = el("span", undefined, this.state.notice.text);
-    const dismiss = el("button", "btn btn-ghost btn-sm", "Dismiss");
-    dismiss.type = "button";
-    dismiss.addEventListener("click", () => {
-      this.state.notice = null;
-      this.renderNotice();
-    });
-    bar.append(msg, dismiss);
-    this.noticeMount.appendChild(bar);
   }
 
   private renderMetrics(): void {

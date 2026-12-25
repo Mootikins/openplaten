@@ -1631,37 +1631,37 @@ void test_composite_widgets() noexcept {
               cyd::CborError::OutOfRange);
     }
 
-    // (7) Exact max depth 4 ACCEPTED; depth 5 REJECTED!
+    // (7) Exact max depth 6 ACCEPTED; depth 7 REJECTED!
     {
-        // Depth 4: 0(Col) -> 1(Row) -> 2(Col) -> 3(Row) -> 4(Label)
+        // Depth 6: 0(Col) -> 1(Row) -> 2(Col) -> 3(Row) -> 4(Col) -> 5(Row) -> 6(Label)
         const size_t n_ok = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
-            (void)w.write_array_header(5);
+            (void)w.write_array_header(7);
             (void)w.write_map_header(1);
             (void)w.write_uint(0); (void)w.write_uint(1);
-            for (int i = 1; i < 4; ++i) {
+            for (int i = 1; i < 6; ++i) {
                 (void)w.write_map_header(2);
                 (void)w.write_uint(0); (void)w.write_uint(static_cast<uint64_t>(i & 1));
                 (void)w.write_uint(1); (void)w.write_int(i - 1);
             }
             (void)w.write_map_header(2);
             (void)w.write_uint(0); (void)w.write_uint(4);
-            (void)w.write_uint(1); (void)w.write_int(3);
+            (void)w.write_uint(1); (void)w.write_int(5);
         });
         CHECK(cyd::decode_wire_scene_document({enc.data(), n_ok}, doc_dec) == cyd::CborError::Ok);
 
-        // Depth 5: 0(Col) -> 1(Row) -> 2(Col) -> 3(Row) -> 4(Col) -> 5(Label)
+        // Depth 7: 0(Col) -> ... -> 6(Col) -> 7(Label)
         const size_t n_deep = build_single_widget_scene(5u, true, [](cyd::CborWriter& w) {
-            (void)w.write_array_header(6);
+            (void)w.write_array_header(8);
             (void)w.write_map_header(1);
             (void)w.write_uint(0); (void)w.write_uint(1);
-            for (int i = 1; i < 5; ++i) {
+            for (int i = 1; i < 7; ++i) {
                 (void)w.write_map_header(2);
                 (void)w.write_uint(0); (void)w.write_uint(static_cast<uint64_t>(i & 1));
                 (void)w.write_uint(1); (void)w.write_int(i - 1);
             }
             (void)w.write_map_header(2);
             (void)w.write_uint(0); (void)w.write_uint(4);
-            (void)w.write_uint(1); (void)w.write_int(4);
+            (void)w.write_uint(1); (void)w.write_int(6);
         });
         CHECK(cyd::decode_wire_scene_document({enc.data(), n_deep}, doc_dec) ==
               cyd::CborError::OutOfRange);

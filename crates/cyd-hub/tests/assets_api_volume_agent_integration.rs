@@ -1207,8 +1207,14 @@ async fn test_3_live_api_security_scene_validation_body_limits_toast_and_pairing
             active_label: None,
             active_bg_rgb: None,
             active_fg_rgb: None,
+            radius_px: None,
+            border_px: None,
+            border_rgb: None,
+            bind: None,
             nodes: Vec::new(),
             template_id: None,
+            template_revision: None,
+            template_node_ids: std::collections::BTreeMap::new(),
         })
         .collect();
     let r = api_request(

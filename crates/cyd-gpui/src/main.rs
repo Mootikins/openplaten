@@ -3,10 +3,19 @@
 //! Runs strictly as an independent loopback API client executable — never embeds `cyd-hub`
 //! or holds raw OS serial handles.
 
+mod action_builder;
+mod bindings;
+mod deck_ops;
+mod history;
 mod hub_client;
 mod icons;
+mod inputs;
 mod studio;
+mod theme;
 mod ui;
+mod ui_deck;
+mod ui_shared;
+mod ui_studio;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,9 +25,10 @@ use gpui::{
     App, AppContext as _, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions, px,
     size,
 };
+use gpui_component::Root;
 
 use crate::hub_client::{BearerToken, DEFAULT_HUB_URL, HubClient, LoopbackHubUrl};
-use crate::icons::HubIconAssetSource;
+use crate::icons::{CombinedAssetSource, HubIconAssetSource};
 use crate::ui::ControlConsole;
 
 /// Default native window dimensions (`1360x820` pro-desktop studio console).
@@ -67,10 +77,14 @@ fn main() -> ExitCode {
 
     let client = HubClient::new(base_url, token);
     let asset_source = HubIconAssetSource::new(client.clone());
+    let combined_assets = CombinedAssetSource::new(asset_source.clone());
 
     gpui_platform::application()
-        .with_assets(asset_source.clone())
+        .with_assets(combined_assets)
         .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            theme::apply_operate_dark_theme(cx);
+
             let bounds = Bounds::centered(
                 None,
                 size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
@@ -85,8 +99,9 @@ fn main() -> ExitCode {
                 ..WindowOptions::default()
             };
 
-            let open_task = cx.open_window(options, move |_, cx| {
-                cx.new(|cx| ControlConsole::new(client, asset_source, cx))
+            let open_task = cx.open_window(options, move |window, cx| {
+                let console = cx.new(|cx| ControlConsole::new(client, asset_source, window, cx));
+                cx.new(|cx| Root::new(console, window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(err) = open_task.await {

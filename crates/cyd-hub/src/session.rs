@@ -48,8 +48,8 @@ use crate::meta_widgets::{
 };
 use crate::router::TargetRegistry;
 use crate::scene::{
-    ButtonAction, CompositeNodeKind, MAX_RGB_COLOR, SceneDocument, SceneError,
-    build_scene_transfer, encode_scene_cbor,
+    ButtonAction, CompositeNodeKind, DataBinding, MAX_RGB_COLOR, SceneDocument, SceneError,
+    WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
 use crate::store::{HubStore, StoreError};
@@ -184,6 +184,87 @@ pub enum SceneUpdateError {
     /// Atomic persistence to `--data-dir` failed.
     #[error("failed to persist scene: {0}")]
     Persist(#[from] StoreError),
+}
+
+/// Errors returned while syncing placed widget instances to a meta-widget template.
+#[derive(Debug, Error)]
+pub enum SyncInstancesError {
+    /// Requested template ID does not exist in built-in, user, or Lua template catalogs.
+    #[error("meta-widget template `{0}` not found")]
+    TemplateNotFound(String),
+
+    /// Resulting synced scene failed validation or wire CBOR size bounds.
+    #[error("invalid synced scene: {0}")]
+    Invalid(#[from] SceneError),
+
+    /// Atomic persistence to `--data-dir` failed.
+    #[error("failed to persist synced scene: {0}")]
+    Persist(#[from] StoreError),
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request payload for `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncInstancesRequest {
+    /// Optional explicit subset of placed widget IDs to update; updates all instances when omitted.
+    #[serde(default)]
+    pub widget_ids: Option<Vec<String>>,
+    /// Keep each instance's existing `col_span`/`row_span` (default `true`).
+    #[serde(default = "default_true")]
+    pub preserve_span: bool,
+    /// Keep existing customized `scene.actions` on surviving sub-nodes (default `true`).
+    #[serde(default = "default_true")]
+    pub preserve_custom_actions: bool,
+}
+
+impl Default for SyncInstancesRequest {
+    fn default() -> Self {
+        Self {
+            widget_ids: None,
+            preserve_span: true,
+            preserve_custom_actions: true,
+        }
+    }
+}
+
+/// Response payload for `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncInstancesResponse {
+    pub template_id: String,
+    pub template_revision: u64,
+    pub updated_widget_ids: Vec<String>,
+    pub scene: SceneDocument,
+}
+
+/// Live Now-Playing media snapshot returned inside [`LiveStateSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveMediaState {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    pub progress_permille: i32,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub art_hash16_hex: Option<String>,
+}
+
+/// Live host & media state snapshot exposed via `GET /api/v1/live-state` for Web & GPUI preview
+/// canvases and the Binding Picker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveStateSnapshot {
+    pub clock_time: String,
+    pub clock_date: String,
+    pub cpu_pct: Option<f32>,
+    pub ram_pct: Option<u8>,
+    pub ram_used_gb: Option<f32>,
+    pub volume_pct: Option<u8>,
+    pub muted: Option<bool>,
+    pub active_target: Option<String>,
+    pub media: LiveMediaState,
 }
 
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
@@ -853,6 +934,7 @@ pub struct HubState {
     transcode_permits: Arc<Semaphore>,
     store: Option<Arc<HubStore>>,
     pairing_info: RwLock<HubPairingInfo>,
+    live_state: RwLock<LiveStateSnapshot>,
     scene: RwLock<Arc<SceneDocument>>,
     scene_mutation_lock: tokio::sync::Mutex<()>,
     user_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
@@ -953,6 +1035,13 @@ impl HubState {
                 "failed resolving one or more Lucide icons in initial scene"
             );
         }
+        let (clock_time, clock_date) = crate::local_wall_clock_strings();
+        let initial_live_state = LiveStateSnapshot {
+            clock_time,
+            clock_date,
+            active_target: targets.active_target_id(),
+            ..LiveStateSnapshot::default()
+        };
         Ok(Self {
             config,
             targets,
@@ -962,6 +1051,7 @@ impl HubState {
             transcode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
             store,
             pairing_info: RwLock::new(HubPairingInfo::default()),
+            live_state: RwLock::new(initial_live_state),
             scene: RwLock::new(Arc::new(scene)),
             scene_mutation_lock: tokio::sync::Mutex::new(()),
             user_meta_widgets: RwLock::new(initial_user_meta_widgets),
@@ -1163,8 +1253,29 @@ impl HubState {
         out
     }
 
+    /// Look up a single meta-widget template by ID using the same precedence as
+    /// [`Self::list_meta_widgets`]: built-in -> user -> Lua.
+    #[must_use]
+    pub fn find_meta_widget(&self, id: &str) -> Option<MetaWidgetTemplate> {
+        if let Some(builtin) = builtin_meta_widgets().into_iter().find(|t| t.id == id) {
+            return Some(builtin);
+        }
+        if let Ok(user_guard) = self.user_meta_widgets.read()
+            && let Some(user_tpl) = user_guard.get(id)
+        {
+            return Some(user_tpl.clone());
+        }
+        if let Ok(lua_guard) = self.lua_meta_widgets.read()
+            && let Some(lua_tpl) = lua_guard.get(id)
+        {
+            return Some(lua_tpl.clone());
+        }
+        None
+    }
+
     /// Validate, atomically persist (when [`HubStore`] is configured), and upsert a user-defined
-    /// meta-widget template under `id`. Rejects overwriting built-in templates.
+    /// meta-widget template under `id` (auto-incrementing `revision`). Rejects overwriting
+    /// built-in templates.
     pub async fn upsert_user_meta_widget(
         &self,
         id: &str,
@@ -1194,6 +1305,10 @@ impl HubState {
             let guard = self.user_meta_widgets.read().map_err(|_| {
                 MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
             })?;
+            let next_rev = guard
+                .get(id)
+                .map_or(1, |prev| prev.revision.saturating_add(1).max(1));
+            template.revision = next_rev;
             if !guard.contains_key(id) && guard.len() >= MAX_USER_META_WIDGETS {
                 return Err(MetaWidgetError::TooManyTemplates);
             }
@@ -1217,6 +1332,283 @@ impl HubState {
             guard.insert(id.to_owned(), template.clone());
         }
         Ok(template)
+    }
+
+    /// Atomically sync placed composite widget instances sharing `template_id == id` to the latest
+    /// template definition: preserves grid position (and span when `preserve_span` is `true`),
+    /// remaps surviving sub-node IDs via `template_node_ids`, reconciles `scene.actions` without
+    /// orphans, updates `template_revision`, resolves icons, persists `scene.json`, and pushes the
+    /// updated scene to all connected decks.
+    #[allow(clippy::too_many_lines)]
+    pub async fn sync_meta_widget_instances(
+        &self,
+        template_id: &str,
+        req: SyncInstancesRequest,
+    ) -> Result<SyncInstancesResponse, SyncInstancesError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+
+        let tpl = self
+            .find_meta_widget(template_id)
+            .ok_or_else(|| SyncInstancesError::TemplateNotFound(template_id.to_owned()))?;
+
+        let current_scene = self.scene_snapshot();
+        let mut next_scene = (*current_scene).clone();
+
+        let filter_ids: Option<HashSet<String>> = req
+            .widget_ids
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect());
+
+        // Identify matching widget indices (tab_idx, widget_idx).
+        let mut matching: Vec<(usize, usize)> = Vec::new();
+        for (ti, tab) in next_scene.tabs.iter().enumerate() {
+            for (wi, widget) in tab.widgets.iter().enumerate() {
+                if widget.template_id.as_deref() == Some(template_id)
+                    && filter_ids
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&widget.id))
+                {
+                    matching.push((ti, wi));
+                }
+            }
+        }
+
+        if matching.is_empty() {
+            return Ok(SyncInstancesResponse {
+                template_id: template_id.to_owned(),
+                template_revision: tpl.revision,
+                updated_widget_ids: Vec::new(),
+                scene: next_scene,
+            });
+        }
+
+        let matching_set: HashSet<(usize, usize)> = matching.iter().copied().collect();
+
+        // Collect all IDs used outside the sub-nodes of widgets being synced.
+        let mut global_used_ids: HashSet<String> = HashSet::new();
+        for (ti, tab) in next_scene.tabs.iter().enumerate() {
+            for (wi, widget) in tab.widgets.iter().enumerate() {
+                global_used_ids.insert(widget.id.clone());
+                if !matching_set.contains(&(ti, wi)) {
+                    for node in &widget.nodes {
+                        if let Some(ref nid) = node.id {
+                            global_used_ids.insert(nid.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let tpl_node_id_set: HashSet<&str> =
+            tpl.nodes.iter().filter_map(|n| n.id.as_deref()).collect();
+
+        // Pass 1: Build strict per-widget `old_map` (restricted to IDs actually present in each
+        // widget's own `old_subnode_ids`) and pre-reserve every surviving `old_subnode_id` in
+        // `global_used_ids` BEFORE allocating any fresh IDs for newly added template nodes.
+        let mut all_old_subnode_ids: HashSet<String> = HashSet::new();
+        let mut prepared_maps: Vec<BTreeMap<String, String>> = Vec::with_capacity(matching.len());
+
+        for &(ti, wi) in &matching {
+            let widget = &next_scene.tabs[ti].widgets[wi];
+            let old_subnode_ids: HashSet<String> =
+                widget.nodes.iter().filter_map(|n| n.id.clone()).collect();
+
+            let mut old_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut claimed_placed: HashSet<String> = HashSet::new();
+
+            // Retain only explicit `template_node_ids` entries that still exist in both the
+            // new template AND this widget's own current sub-nodes.
+            for (tpl_k, placed_v) in &widget.template_node_ids {
+                if tpl_node_id_set.contains(tpl_k.as_str())
+                    && old_subnode_ids.contains(placed_v.as_str())
+                    && claimed_placed.insert(placed_v.clone())
+                {
+                    old_map.insert(tpl_k.clone(), placed_v.clone());
+                }
+            }
+
+            // Legacy fallback when `template_node_ids` was empty or partial.
+            for old_node in &widget.nodes {
+                if let Some(ref oid) = old_node.id {
+                    if tpl_node_id_set.contains(oid.as_str())
+                        && !old_map.contains_key(oid.as_str())
+                        && claimed_placed.insert(oid.clone())
+                    {
+                        old_map.insert(oid.clone(), oid.clone());
+                    } else {
+                        let base = strip_numeric_suffix(oid);
+                        if tpl_node_id_set.contains(base)
+                            && !old_map.contains_key(base)
+                            && claimed_placed.insert(oid.clone())
+                        {
+                            old_map.insert(base.to_owned(), oid.clone());
+                        }
+                    }
+                }
+            }
+
+            for placed_id in old_map.values() {
+                global_used_ids.insert(placed_id.clone());
+            }
+            all_old_subnode_ids.extend(old_subnode_ids);
+            prepared_maps.push(old_map);
+        }
+
+        // Pass 2: Remap nodes and collect surviving IDs + action assignments without deleting
+        // actions across instances prematurely.
+        let mut updated_widget_ids = Vec::with_capacity(matching.len());
+        let mut all_surviving_ids: HashSet<String> = HashSet::new();
+        let mut claimed_in_pass2: HashSet<String> = HashSet::new();
+        let mut synced_node_maps: Vec<BTreeMap<String, String>> =
+            Vec::with_capacity(matching.len());
+        let mut affected_tabs: HashSet<usize> = HashSet::new();
+
+        for (&(ti, wi), old_map) in matching.iter().zip(prepared_maps.iter()) {
+            affected_tabs.insert(ti);
+            let widget = &mut next_scene.tabs[ti].widgets[wi];
+
+            // Preserve position; optionally update span and card defaults.
+            if !req.preserve_span {
+                widget.col_span = tpl.default_col_span;
+                widget.row_span = tpl.default_row_span;
+            }
+            widget.kind = WidgetKind::Composite;
+            widget.label.clone_from(&tpl.name);
+            widget.bg_rgb = tpl.bg_rgb;
+            widget.fg_rgb = tpl.fg_rgb;
+
+            let mut new_nodes = Vec::with_capacity(tpl.nodes.len());
+            let mut new_template_node_ids = BTreeMap::new();
+
+            for tpl_node in &tpl.nodes {
+                let mut cloned = tpl_node.clone();
+                if let Some(ref tpl_nid) = tpl_node.id {
+                    let chosen = if let Some(prev_placed) = old_map.get(tpl_nid)
+                        && !claimed_in_pass2.contains(prev_placed)
+                    {
+                        prev_placed.clone()
+                    } else if !global_used_ids.contains(tpl_nid) {
+                        tpl_nid.clone()
+                    } else {
+                        allocate_unique_subnode_id(tpl_nid, &global_used_ids)
+                    };
+                    global_used_ids.insert(chosen.clone());
+                    claimed_in_pass2.insert(chosen.clone());
+                    all_surviving_ids.insert(chosen.clone());
+                    cloned.id = Some(chosen.clone());
+                    new_template_node_ids.insert(tpl_nid.clone(), chosen);
+                }
+                new_nodes.push(cloned);
+            }
+
+            widget.nodes = new_nodes;
+            widget.template_revision = Some(tpl.revision);
+            widget.template_node_ids = new_template_node_ids.clone();
+            synced_node_maps.push(new_template_node_ids);
+            updated_widget_ids.push(widget.id.clone());
+        }
+
+        // Pass 3: Reconcile `scene.actions` in a single pass after all widgets are updated so
+        // no instance can ever delete another instance's surviving action.
+        for old_id in &all_old_subnode_ids {
+            if !all_surviving_ids.contains(old_id) {
+                next_scene.actions.remove(old_id);
+            }
+        }
+        for node_map in &synced_node_maps {
+            if !req.preserve_custom_actions {
+                for (tpl_nid, placed_id) in node_map {
+                    if !tpl.default_actions.contains_key(tpl_nid) {
+                        next_scene.actions.remove(placed_id);
+                    }
+                }
+            }
+            for (tpl_nid, default_action) in &tpl.default_actions {
+                if let Some(placed_id) = node_map.get(tpl_nid)
+                    && (!req.preserve_custom_actions || !next_scene.actions.contains_key(placed_id))
+                {
+                    next_scene
+                        .actions
+                        .insert(placed_id.clone(), default_action.clone());
+                }
+            }
+        }
+
+        // When `preserve_span == false`, verify expanding template spans never overlaps a neighbor.
+        if !req.preserve_span {
+            for &ti in &affected_tabs {
+                let widgets = &next_scene.tabs[ti].widgets;
+                for i in 0..widgets.len() {
+                    let a = &widgets[i];
+                    let ax0 = u16::from(a.col);
+                    let ay0 = u16::from(a.row);
+                    let ax1 = ax0 + u16::from(a.col_span);
+                    let ay1 = ay0 + u16::from(a.row_span);
+                    for b in widgets.iter().skip(i + 1) {
+                        let bx0 = u16::from(b.col);
+                        let by0 = u16::from(b.row);
+                        let bx1 = bx0 + u16::from(b.col_span);
+                        let by1 = by0 + u16::from(b.row_span);
+                        if ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1 {
+                            return Err(SyncInstancesError::Invalid(SceneError::Validation(
+                                "synced widget span overlaps another widget on tab",
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        next_scene.revision = current_scene.revision.saturating_add(1).max(1);
+        next_scene.validate()?;
+
+        if scene_has_any_icons(&next_scene) {
+            let permit = self.acquire_transcode_permit().await.map_err(|err| {
+                SyncInstancesError::Invalid(SceneError::IconRender(format!(
+                    "icon transcoder unavailable: {err}"
+                )))
+            })?;
+            let assets = Arc::clone(&self.assets);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            next_scene = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                resolve_scene_icons_into(&assets, &icon_cache, &mut next_scene)?;
+                Ok::<SceneDocument, SceneError>(next_scene)
+            })
+            .await
+            .map_err(|err| {
+                SyncInstancesError::Invalid(SceneError::IconRender(format!(
+                    "icon resolution task failed: {err}"
+                )))
+            })??;
+        }
+
+        let _ = encode_scene_cbor(&next_scene)?;
+        let updated = Arc::new(next_scene);
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let scene_to_save = Arc::clone(&updated);
+            tokio::task::spawn_blocking(move || store.save_scene(&scene_to_save))
+                .await
+                .map_err(|err| {
+                    SyncInstancesError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "scene persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.scene.write() {
+            *guard = Arc::clone(&updated);
+        }
+
+        let _ = self.broadcast_scene_push();
+
+        Ok(SyncInstancesResponse {
+            template_id: template_id.to_owned(),
+            template_revision: tpl.revision,
+            updated_widget_ids,
+            scene: (*updated).clone(),
+        })
     }
 
     /// Delete a user-defined meta-widget template and persist atomically.
@@ -1324,6 +1716,63 @@ impl HubState {
         self.pairing_info
             .read()
             .map_or_else(|_| HubPairingInfo::default(), |g| g.clone())
+    }
+
+    /// Snapshot the latest live host/media/clock state for `GET /api/v1/live-state`.
+    #[must_use]
+    pub fn live_state_snapshot(&self) -> LiveStateSnapshot {
+        let mut snap = self
+            .live_state
+            .read()
+            .map_or_else(|_| LiveStateSnapshot::default(), |g| g.clone());
+        if snap.clock_time.is_empty() || snap.clock_date.is_empty() {
+            let (t, d) = crate::local_wall_clock_strings();
+            snap.clock_time = t;
+            snap.clock_date = d;
+        }
+        snap.active_target = self.targets.active_target_id();
+        snap
+    }
+
+    /// Update the live state snapshot under the short synchronous `RwLock` (never held across `.await`).
+    pub fn update_live_state<F>(&self, f: F)
+    where
+        F: FnOnce(&mut LiveStateSnapshot),
+    {
+        if let Ok(mut guard) = self.live_state.write() {
+            f(&mut guard);
+        }
+    }
+
+    /// Update `live_state.active_target` and broadcast `host.active_target` patches to all
+    /// connected decks whenever the active target changes.
+    pub fn notify_active_target_changed(&self) {
+        let active = self.targets.active_target_id();
+        self.update_live_state(|st| {
+            st.active_target.clone_from(&active);
+        });
+        let label = active.unwrap_or_else(|| "None".to_owned());
+        let scene = self.scene_snapshot();
+        let deltas: Vec<WidgetDelta> = scene
+            .targets_for_binding(&DataBinding::HostActiveTarget)
+            .into_iter()
+            .map(|t| WidgetDelta {
+                widget_id: t.id.to_owned(),
+                label: Some(label.clone()),
+                sublabel: None,
+                bg_rgb: None,
+                fg_rgb: None,
+                value: None,
+                sparkline_push: None,
+                img_hash16: None,
+                active: None,
+                visible: None,
+                enabled: None,
+            })
+            .collect();
+        if !deltas.is_empty() {
+            let _ = self.broadcast_widget_patch(&deltas);
+        }
     }
 
     /// Record that a user actively dragged a master volume slider on a connected deck.
@@ -2894,8 +3343,23 @@ async fn handle_inbound_envelope(
         }
         Payload::Telemetry(telemetry) => {
             hub_state.update_device_status(device_id, |st| {
-                st.latest_telemetry = Some(telemetry);
+                st.latest_telemetry = Some(telemetry.clone());
             });
+            if *applied_scene_rev == Some(*active_scene_rev) {
+                let scene = hub_state.scene_snapshot();
+                if scene.revision == *active_scene_rev {
+                    let deltas = build_per_deck_telemetry_deltas(&scene, &telemetry);
+                    if !deltas.is_empty() {
+                        send_direct_session_deltas(
+                            hub_state,
+                            &scene,
+                            *active_scene_rev,
+                            deltas,
+                            writer_tx,
+                        );
+                    }
+                }
+            }
         }
         Payload::SceneApplied(applied) => {
             if applied.ok {
@@ -2904,6 +3368,39 @@ async fn handle_inbound_envelope(
                 hub_state.update_device_status(device_id, |st| {
                     st.applied_scene_rev = Some(applied.rev);
                 });
+                let scene = hub_state.scene_snapshot();
+                if applied.rev == scene.revision {
+                    let target_label = hub_state
+                        .targets()
+                        .active_target_id()
+                        .unwrap_or_else(|| "None".to_owned());
+                    let target_deltas: Vec<WidgetDelta> = scene
+                        .targets_for_binding(&DataBinding::HostActiveTarget)
+                        .into_iter()
+                        .map(|t| WidgetDelta {
+                            widget_id: t.id.to_owned(),
+                            label: Some(target_label.clone()),
+                            sublabel: None,
+                            bg_rgb: None,
+                            fg_rgb: None,
+                            value: None,
+                            sparkline_push: None,
+                            img_hash16: None,
+                            active: None,
+                            visible: None,
+                            enabled: None,
+                        })
+                        .collect();
+                    if !target_deltas.is_empty() {
+                        send_direct_session_deltas(
+                            hub_state,
+                            &scene,
+                            applied.rev,
+                            target_deltas,
+                            writer_tx,
+                        );
+                    }
+                }
                 tracing::info!(
                     device_id,
                     session_id,
@@ -3116,11 +3613,15 @@ async fn handle_input_event(
             dispatch_lua_widget_event(hub_state, device_id, &event);
         }
         InputKind::TargetSelect => match action {
-            Some(ButtonAction::SwitchTarget { target_id }) => {
-                let _ = hub_state.targets.set_active_target(target_id);
+            Some(ButtonAction::SwitchTarget { target_id })
+                if hub_state.targets.set_active_target(target_id).is_ok() =>
+            {
+                hub_state.notify_active_target_changed();
             }
-            Some(ButtonAction::CycleTarget) => {
-                let _ = hub_state.targets.cycle_active_target();
+            Some(ButtonAction::CycleTarget)
+                if hub_state.targets.cycle_active_target().is_some() =>
+            {
+                hub_state.notify_active_target_changed();
             }
             _ => {}
         },
@@ -3320,10 +3821,14 @@ async fn handle_press_action(
         ButtonAction::SwitchTarget { target_id } => {
             if let Err(err) = hub_state.targets.set_active_target(target_id) {
                 tracing::warn!(target_id, error = %err, "switch target failed");
+            } else {
+                hub_state.notify_active_target_changed();
             }
         }
         ButtonAction::CycleTarget => {
-            let _ = hub_state.targets.cycle_active_target();
+            if hub_state.targets.cycle_active_target().is_some() {
+                hub_state.notify_active_target_changed();
+            }
         }
         ButtonAction::SwitchTab { tab_id } => {
             if !scene.has_tab(tab_id) {
@@ -3614,6 +4119,138 @@ fn enqueue_payload_to_scheduler(scheduler: &mut PriorityScheduler<Payload>, payl
     };
     if let Err(err) = res {
         tracing::warn!(error = %err, "outbound scheduler full; dropping frame");
+    }
+}
+
+fn allocate_unique_subnode_id(base: &str, used: &HashSet<String>) -> String {
+    for n in 2u32..10_000 {
+        let suffix = format!("_{n}");
+        let max_prefix = cyd_protocol::MAX_WIDGET_ID_LEN.saturating_sub(suffix.len());
+        let mut end = base.len().min(max_prefix);
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &base[..end]);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("n_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+fn build_per_deck_telemetry_deltas(
+    scene: &SceneDocument,
+    telemetry: &Telemetry,
+) -> Vec<WidgetDelta> {
+    let mut deltas = Vec::new();
+
+    for target in scene.targets_for_binding(&DataBinding::DeckBatteryPct) {
+        let is_bar_or_gauge = match target.node {
+            Some(n) => matches!(n.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider),
+            None => matches!(target.widget.kind, WidgetKind::Gauge | WidgetKind::Slider),
+        };
+        let mut d = WidgetDelta {
+            widget_id: target.id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        };
+        if let Some(soc) = telemetry.power.state_of_charge {
+            let pct_str = format!("{}%", soc.min(100));
+            let permille = i32::from(soc.min(100)) * 10;
+            if is_bar_or_gauge {
+                d.value = Some(permille);
+                if target.node.is_none() && target.widget.kind == WidgetKind::Gauge {
+                    d.sublabel = Some(pct_str);
+                }
+            } else {
+                d.label = Some(pct_str);
+            }
+        } else if !is_bar_or_gauge {
+            d.label = Some("--".to_owned());
+        } else {
+            continue;
+        }
+        deltas.push(d);
+    }
+
+    for target in scene.targets_for_binding(&DataBinding::DeckWifiRssi) {
+        let is_bar_or_gauge = match target.node {
+            Some(n) => matches!(n.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider),
+            None => matches!(target.widget.kind, WidgetKind::Gauge | WidgetKind::Slider),
+        };
+        let mut d = WidgetDelta {
+            widget_id: target.id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        };
+        if let Some(rssi) = telemetry.wifi_rssi_dbm {
+            let rssi_str = format!("{rssi} dBm");
+            if is_bar_or_gauge {
+                // Map -100..-30 dBm linearly to 0..1000
+                let clamped = rssi.clamp(-100, -30);
+                let permille = ((clamped + 100) * 1000) / 70;
+                d.value = Some(permille.clamp(0, 1000));
+                if target.node.is_none() && target.widget.kind == WidgetKind::Gauge {
+                    d.sublabel = Some(rssi_str);
+                }
+            } else {
+                d.label = Some(rssi_str);
+            }
+        } else if !is_bar_or_gauge {
+            let fallback = match telemetry.active_transport {
+                ActiveTransport::Usb => "USB",
+                _ => "--",
+            };
+            d.label = Some(fallback.to_owned());
+        } else {
+            continue;
+        }
+        deltas.push(d);
+    }
+
+    deltas
+}
+
+fn send_direct_session_deltas(
+    hub_state: &HubState,
+    scene: &SceneDocument,
+    base_rev: u64,
+    mut deltas: Vec<WidgetDelta>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    if deltas.is_empty() {
+        return;
+    }
+    for delta in &mut deltas {
+        if delta.active.is_some() {
+            hub_state.apply_declarative_active_styles(scene, delta);
+        }
+    }
+    for chunk in split_widget_deltas_by_frame_budget(base_rev, deltas) {
+        let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+        let patch = WidgetPatch {
+            base_rev,
+            patch_seq,
+            deltas: chunk,
+            active_tab_id: None,
+        };
+        let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
     }
 }
 

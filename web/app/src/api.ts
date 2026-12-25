@@ -8,6 +8,7 @@ import type {
   IconCatalogResponse,
   IconRenderResponse,
   IconSpec,
+  LiveStateSnapshot,
   MetaWidgetDeleteResponse,
   MetaWidgetsListResponse,
   MetaWidgetTemplate,
@@ -21,6 +22,8 @@ import type {
   SceneResyncResponse,
   SetActiveTargetRequest,
   SetActiveTargetResponse,
+  SyncMetaWidgetInstancesRequest,
+  SyncMetaWidgetInstancesResponse,
   TargetsResponse,
   ToastRequest,
   ToastResponse,
@@ -477,6 +480,22 @@ export class HubApiClient {
     return this.requestJson<MetaWidgetDeleteResponse>(
       "DELETE",
       `/api/v1/meta-widgets/${encodedId}`
+    );
+  }
+
+  getLiveState(): Promise<LiveStateSnapshot> {
+    return this.requestJson<LiveStateSnapshot>("GET", "/api/v1/live-state");
+  }
+
+  syncMetaWidgetInstances(
+    id: string,
+    req: SyncMetaWidgetInstancesRequest = {}
+  ): Promise<SyncMetaWidgetInstancesResponse> {
+    const encodedId = encodeURIComponent(id);
+    return this.requestJson<SyncMetaWidgetInstancesResponse>(
+      "POST",
+      `/api/v1/meta-widgets/${encodedId}/sync-instances`,
+      req
     );
   }
 

@@ -10,9 +10,12 @@
 //! ranges, no NUL bytes, no hostile metatables, no cycles/DAG blowup) before flattening into a
 //! flat pre-order `Vec<LuaCompositeNode>`.
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
+use std::str::FromStr;
 
 use cyd_assets::{
     IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10,
@@ -20,7 +23,7 @@ use cyd_assets::{
 };
 use cyd_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN};
 use mlua::{ChunkMode, Function, Lua, Table, UserData, Value};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Maximum composite nodes permitted in a single widget template (`protocol/schema.cddl`).
 pub const MAX_UI_NODES: usize = 24;
@@ -29,8 +32,8 @@ pub const MAX_UI_NODES: usize = 24;
 /// (caps untracked Rust heap allocations independently of Lua's memory limit).
 pub const MAX_UI_NODES_CONSTRUCTED_PER_INIT: usize = 1024;
 
-/// Maximum nesting depth permitted in a composite widget tree (root = depth 0; max = 4).
-pub const MAX_UI_DEPTH: usize = 4;
+/// Maximum nesting depth permitted in a composite widget tree (root = depth 0; max = 6).
+pub const MAX_UI_DEPTH: usize = 6;
 
 /// Maximum widget templates a single Lua script may define during initialization.
 pub const MAX_WIDGET_TEMPLATES_PER_SCRIPT: usize = 16;
@@ -50,6 +53,30 @@ pub const MAX_UI_GAP_PX: u16 = 64;
 /// Maximum container padding in pixels (`wire_node` key 10).
 pub const MAX_UI_PAD_PX: u16 = 64;
 
+/// Maximum corner radius in pixels (`wire_node` key 21 / `wire_widget` key 15).
+pub const MAX_UI_RADIUS_PX: u8 = 64;
+
+/// Maximum border width in pixels (`wire_node` key 22 / `wire_widget` key 16).
+pub const MAX_UI_BORDER_PX: u8 = 8;
+
+/// Maximum horizontal padding in pixels (`wire_node` key 24).
+pub const MAX_UI_PAD_X_PX: u8 = 64;
+
+/// Maximum vertical padding in pixels (`wire_node` key 25).
+pub const MAX_UI_PAD_Y_PX: u8 = 64;
+
+/// Maximum `max_lines` value (`1..=3`).
+pub const MAX_UI_LINES: u8 = 3;
+
+/// Maximum length of the `<key>` portion of a `lua:<key>` [`DataBinding`].
+pub const MAX_LUA_BINDING_KEY_LEN: usize = 64;
+
+/// `wire_node` key 26 (`layout_flags`) bit 0: clamp rendered box to `min(w, h)`.
+pub const LAYOUT_FLAG_SQUARE: u16 = 0x0001;
+
+/// `wire_node` key 26 (`layout_flags`) bit 1: `LV_LABEL_LONG_MODE_SCROLL_CIRCULAR` marquee.
+pub const LAYOUT_FLAG_SCROLL_TEXT: u16 = 0x0002;
+
 /// Maximum 24-bit RGB value (`0x00RRGGBB`).
 pub const MAX_UI_RGB: u32 = 0x00FF_FFFF;
 
@@ -61,6 +88,329 @@ pub const MAX_TEMPLATE_COL_SPAN: u8 = 16;
 
 /// Maximum grid row span for a template (`protocol/schema.cddl`).
 pub const MAX_TEMPLATE_ROW_SPAN: u8 = 12;
+
+/// Flex main-axis alignment matching `wire_node` key `17`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlexAlignMain {
+    Start = 0,
+    Center = 1,
+    End = 2,
+    SpaceBetween = 3,
+    SpaceEvenly = 4,
+    SpaceAround = 5,
+}
+
+impl FlexAlignMain {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::SpaceBetween => "space_between",
+            Self::SpaceEvenly => "space_evenly",
+            Self::SpaceAround => "space_around",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "start" => Ok(Self::Start),
+            "center" => Ok(Self::Center),
+            "end" => Ok(Self::End),
+            "space_between" => Ok(Self::SpaceBetween),
+            "space_evenly" => Ok(Self::SpaceEvenly),
+            "space_around" => Ok(Self::SpaceAround),
+            other => Err(format!(
+                "invalid `align_main` `{other}` (expected start, center, end, space_between, space_evenly, or space_around)"
+            )),
+        }
+    }
+}
+
+/// Flex cross-axis alignment matching `wire_node` key `18`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlexAlignCross {
+    Center = 0,
+    Start = 1,
+    End = 2,
+    Stretch = 3,
+}
+
+impl FlexAlignCross {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "center" => Ok(Self::Center),
+            "start" => Ok(Self::Start),
+            "end" => Ok(Self::End),
+            "stretch" => Ok(Self::Stretch),
+            other => Err(format!(
+                "invalid `align_cross` `{other}` (expected center, start, end, or stretch)"
+            )),
+        }
+    }
+}
+
+/// Text horizontal alignment matching `wire_node` key `19`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    Left = 0,
+    Center = 1,
+    Right = 2,
+}
+
+impl TextAlign {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "left" => Ok(Self::Left),
+            "center" => Ok(Self::Center),
+            "right" => Ok(Self::Right),
+            other => Err(format!(
+                "invalid `text_align` `{other}` (expected left, center, or right)"
+            )),
+        }
+    }
+}
+
+/// Image scaling/fit mode matching `wire_node` key `20`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFit {
+    Auto = 0,
+    Center = 1,
+    Contain = 2,
+    Cover = 3,
+}
+
+impl ImageFit {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Center => "center",
+            Self::Contain => "contain",
+            Self::Cover => "cover",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "center" => Ok(Self::Center),
+            "contain" => Ok(Self::Contain),
+            "cover" => Ok(Self::Cover),
+            other => Err(format!(
+                "invalid `image_fit` `{other}` (expected auto, center, contain, or cover)"
+            )),
+        }
+    }
+}
+
+/// Icon placement relative to button text matching `wire_node` key `26` bits `4..=5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconPos {
+    Left = 0,
+    Top = 1,
+    Right = 2,
+    Bottom = 3,
+}
+
+impl IconPos {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "left" => Ok(Self::Left),
+            "top" => Ok(Self::Top),
+            "right" => Ok(Self::Right),
+            "bottom" => Ok(Self::Bottom),
+            other => Err(format!(
+                "invalid `icon_pos` `{other}` (expected left, top, right, or bottom)"
+            )),
+        }
+    }
+}
+
+/// Declarative Hub-side live data binding serialized as clean dotted strings (never sent on wire CBOR).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DataBinding {
+    MediaCard,
+    MediaTitle,
+    MediaArtist,
+    MediaAlbum,
+    MediaArt,
+    MediaProgress,
+    MediaTimeElapsed,
+    MediaTimeTotal,
+    MediaIsPlaying,
+    AudioVolumePct,
+    AudioVolumeLevel,
+    AudioMuted,
+    SysCpuPct,
+    SysCpuBar,
+    SysRamPct,
+    SysRamBar,
+    SysRamUsedGb,
+    ClockTime,
+    ClockDate,
+    HostActiveTarget,
+    DeckBatteryPct,
+    DeckWifiRssi,
+    LuaState(String),
+}
+
+impl DataBinding {
+    /// Returns `true` if `key` is a valid `<key>` suffix for `lua:<key>` (`1..=64` ASCII `[a-z0-9._:-]`).
+    #[must_use]
+    pub fn is_valid_lua_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= MAX_LUA_BINDING_KEY_LEN
+            && key.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b':' | b'-')
+            })
+    }
+
+    /// Parse a canonical binding string into a [`DataBinding`].
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "media.card" => Ok(Self::MediaCard),
+            "media.title" => Ok(Self::MediaTitle),
+            "media.artist" => Ok(Self::MediaArtist),
+            "media.album" => Ok(Self::MediaAlbum),
+            "media.art" => Ok(Self::MediaArt),
+            "media.progress" => Ok(Self::MediaProgress),
+            "media.time_elapsed" => Ok(Self::MediaTimeElapsed),
+            "media.time_total" => Ok(Self::MediaTimeTotal),
+            "media.is_playing" => Ok(Self::MediaIsPlaying),
+            "audio.volume_pct" => Ok(Self::AudioVolumePct),
+            "audio.volume_level" => Ok(Self::AudioVolumeLevel),
+            "audio.muted" => Ok(Self::AudioMuted),
+            "sys.cpu_pct" => Ok(Self::SysCpuPct),
+            "sys.cpu_bar" => Ok(Self::SysCpuBar),
+            "sys.ram_pct" => Ok(Self::SysRamPct),
+            "sys.ram_bar" => Ok(Self::SysRamBar),
+            "sys.ram_used_gb" => Ok(Self::SysRamUsedGb),
+            "clock.time" => Ok(Self::ClockTime),
+            "clock.date" => Ok(Self::ClockDate),
+            "host.active_target" => Ok(Self::HostActiveTarget),
+            "deck.battery_pct" => Ok(Self::DeckBatteryPct),
+            "deck.wifi_rssi" => Ok(Self::DeckWifiRssi),
+            other => {
+                if let Some(key) = other.strip_prefix("lua:") {
+                    if Self::is_valid_lua_key(key) {
+                        return Ok(Self::LuaState(key.to_owned()));
+                    }
+                    return Err(format!(
+                        "invalid `lua:<key>` binding `{other}` (key must be 1..={MAX_LUA_BINDING_KEY_LEN} ASCII [a-z0-9._:-])"
+                    ));
+                }
+                Err(format!("unknown data binding `{other}`"))
+            }
+        }
+    }
+
+    /// Return the canonical dotted string representation of this binding.
+    #[must_use]
+    pub fn as_cow_str(&self) -> Cow<'static, str> {
+        match self {
+            Self::MediaCard => Cow::Borrowed("media.card"),
+            Self::MediaTitle => Cow::Borrowed("media.title"),
+            Self::MediaArtist => Cow::Borrowed("media.artist"),
+            Self::MediaAlbum => Cow::Borrowed("media.album"),
+            Self::MediaArt => Cow::Borrowed("media.art"),
+            Self::MediaProgress => Cow::Borrowed("media.progress"),
+            Self::MediaTimeElapsed => Cow::Borrowed("media.time_elapsed"),
+            Self::MediaTimeTotal => Cow::Borrowed("media.time_total"),
+            Self::MediaIsPlaying => Cow::Borrowed("media.is_playing"),
+            Self::AudioVolumePct => Cow::Borrowed("audio.volume_pct"),
+            Self::AudioVolumeLevel => Cow::Borrowed("audio.volume_level"),
+            Self::AudioMuted => Cow::Borrowed("audio.muted"),
+            Self::SysCpuPct => Cow::Borrowed("sys.cpu_pct"),
+            Self::SysCpuBar => Cow::Borrowed("sys.cpu_bar"),
+            Self::SysRamPct => Cow::Borrowed("sys.ram_pct"),
+            Self::SysRamBar => Cow::Borrowed("sys.ram_bar"),
+            Self::SysRamUsedGb => Cow::Borrowed("sys.ram_used_gb"),
+            Self::ClockTime => Cow::Borrowed("clock.time"),
+            Self::ClockDate => Cow::Borrowed("clock.date"),
+            Self::HostActiveTarget => Cow::Borrowed("host.active_target"),
+            Self::DeckBatteryPct => Cow::Borrowed("deck.battery_pct"),
+            Self::DeckWifiRssi => Cow::Borrowed("deck.wifi_rssi"),
+            Self::LuaState(key) => Cow::Owned(format!("lua:{key}")),
+        }
+    }
+
+    /// Validate invariants (ensures `LuaState(key)` satisfies key rules even if constructed directly).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::LuaState(key) = self
+            && !Self::is_valid_lua_key(key)
+        {
+            return Err(format!(
+                "invalid `lua:<key>` binding key `{key}` (must be 1..={MAX_LUA_BINDING_KEY_LEN} ASCII [a-z0-9._:-])"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for DataBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_cow_str())
+    }
+}
+
+impl FromStr for DataBinding {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+
+impl Serialize for DataBinding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_cow_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DataBinding {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse_str(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Composite node kind matching `protocol/schema.cddl` `wire_node` key `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,7 +434,7 @@ impl LuaNodeKind {
     }
 }
 
-/// Flat pre-order composite node emitted by Lua `deck:define_widget` (`wire_node` keys `0..16`).
+/// Flat pre-order composite node emitted by Lua `deck:define_widget` (`wire_node` keys `0..26`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaCompositeNode {
     pub kind: LuaNodeKind,
@@ -130,6 +480,34 @@ pub struct LuaCompositeNode {
     pub active_bg_rgb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_fg_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_main: Option<FlexAlignMain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_cross: Option<FlexAlignCross>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fit: Option<ImageFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_rgb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_x_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_y_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub square: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_pos: Option<IconPos>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<DataBinding>,
 }
 
 /// Declarative meta-widget template produced by `deck:define_widget(...)` during script init.
@@ -146,6 +524,8 @@ pub struct LuaWidgetTemplateDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fg_rgb: Option<u32>,
     pub nodes: Vec<LuaCompositeNode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_actions: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lua_code: Option<String>,
 }
@@ -162,6 +542,7 @@ pub(crate) struct UiNode {
 #[derive(Debug)]
 struct UiNodeInner {
     node: LuaCompositeNode,
+    action: Option<serde_json::Value>,
     children: Vec<Rc<UiNodeInner>>,
     subtree_nodes: usize,
     subtree_height: usize,
@@ -170,9 +551,12 @@ struct UiNodeInner {
 impl UserData for UiNode {}
 
 impl UiNode {
-    /// Flatten this immutable node tree into canonical pre-order `Vec<LuaCompositeNode>`,
-    /// checking unique sub-node IDs, total node count `<= 24`, and depth `<= 4`.
-    pub(crate) fn flatten(&self) -> Result<Vec<LuaCompositeNode>, String> {
+    /// Flatten this immutable node tree into canonical pre-order `Vec<LuaCompositeNode>` plus
+    /// any inline per-node `action` descriptors, checking unique sub-node IDs, total node count
+    /// `<= 24`, and depth `<= 6`.
+    pub(crate) fn flatten_with_actions(
+        &self,
+    ) -> Result<(Vec<LuaCompositeNode>, BTreeMap<String, serde_json::Value>), String> {
         if self.inner.subtree_nodes == 0 || self.inner.subtree_nodes > MAX_UI_NODES {
             return Err(format!(
                 "composite widget node count ({}) must be in 1..={MAX_UI_NODES}",
@@ -188,8 +572,10 @@ impl UiNode {
 
         let mut out = Vec::with_capacity(self.inner.subtree_nodes);
         let mut seen_ids: HashSet<String> = HashSet::new();
-        self.inner.flatten_rec(None, 0, &mut out, &mut seen_ids)?;
-        Ok(out)
+        let mut actions: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        self.inner
+            .flatten_rec(None, 0, &mut out, &mut seen_ids, &mut actions)?;
+        Ok((out, actions))
     }
 }
 
@@ -200,6 +586,7 @@ impl UiNodeInner {
         depth: usize,
         out: &mut Vec<LuaCompositeNode>,
         seen_ids: &mut HashSet<String>,
+        actions: &mut BTreeMap<String, serde_json::Value>,
     ) -> Result<(), String> {
         if depth > MAX_UI_DEPTH {
             return Err(format!(
@@ -214,10 +601,15 @@ impl UiNodeInner {
 
         let mut flat = self.node.clone();
         flat.parent_idx = parent_idx;
-        if let Some(ref id) = flat.id
-            && !seen_ids.insert(id.clone())
-        {
-            return Err(format!("duplicate composite sub-node id `{id}`"));
+        if let Some(ref id) = flat.id {
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!("duplicate composite sub-node id `{id}`"));
+            }
+            if let Some(ref action) = self.action {
+                actions.insert(id.clone(), action.clone());
+            }
+        } else if self.action.is_some() {
+            return Err("ui node with `action` must also specify a non-empty `id`".to_owned());
         }
 
         let self_idx = i16::try_from(out.len())
@@ -229,7 +621,7 @@ impl UiNodeInner {
         }
 
         for child in &self.children {
-            child.flatten_rec(Some(self_idx), depth + 1, out, seen_ids)?;
+            child.flatten_rec(Some(self_idx), depth + 1, out, seen_ids, actions)?;
         }
         Ok(())
     }
@@ -335,6 +727,7 @@ pub(crate) struct ParsedWidgetMeta {
     pub(crate) row_span: u8,
     pub(crate) bg_rgb: Option<u32>,
     pub(crate) fg_rgb: Option<u32>,
+    pub(crate) default_actions: BTreeMap<String, serde_json::Value>,
 }
 
 /// Validates and extracts widget metadata options passed to `deck:define_widget(id, [opts,] fn)`.
@@ -350,6 +743,7 @@ pub(crate) fn parse_widget_meta_opts(
     let mut row_span: u8 = 1;
     let mut bg_rgb: Option<u32> = None;
     let mut fg_rgb: Option<u32> = None;
+    let mut default_actions = BTreeMap::new();
 
     if let Some(tbl) = opts_tbl {
         reject_metatable(tbl, "define_widget options")?;
@@ -378,6 +772,7 @@ pub(crate) fn parse_widget_meta_opts(
         }
         bg_rgb = raw_opt_rgb(tbl, "bg_rgb")?;
         fg_rgb = raw_opt_rgb(tbl, "fg_rgb")?;
+        default_actions = parse_lua_default_actions_map(tbl)?;
     }
 
     Ok(ParsedWidgetMeta {
@@ -387,6 +782,7 @@ pub(crate) fn parse_widget_meta_opts(
         row_span,
         bg_rgb,
         fg_rgb,
+        default_actions,
     })
 }
 
@@ -408,8 +804,8 @@ fn validate_template_id(id: &str) -> Result<(), String> {
 }
 
 fn build_leaf_node(kind: LuaNodeKind, opts: Option<Value>) -> mlua::Result<UiNode> {
-    let node = match opts {
-        None | Some(Value::Nil) => default_node(kind),
+    let (node, action) = match opts {
+        None | Some(Value::Nil) => (default_node(kind), None),
         Some(Value::Table(tbl)) => {
             parse_node_opts(kind, &tbl).map_err(mlua::Error::RuntimeError)?
         }
@@ -424,6 +820,7 @@ fn build_leaf_node(kind: LuaNodeKind, opts: Option<Value>) -> mlua::Result<UiNod
     Ok(UiNode {
         inner: Rc::new(UiNodeInner {
             node,
+            action,
             children: Vec::new(),
             subtree_nodes: 1,
             subtree_height: 0,
@@ -456,9 +853,9 @@ fn build_container_node(
         }
     };
 
-    let node = match opts_tbl {
+    let (node, action) = match opts_tbl {
         Some(ref tbl) => parse_node_opts(kind, tbl).map_err(mlua::Error::RuntimeError)?,
-        None => default_node(kind),
+        None => (default_node(kind), None),
     };
 
     let mut children: Vec<Rc<UiNodeInner>> = Vec::new();
@@ -508,6 +905,7 @@ fn build_container_node(
     Ok(UiNode {
         inner: Rc::new(UiNodeInner {
             node,
+            action,
             children,
             subtree_nodes: total_nodes,
             subtree_height: max_child_height,
@@ -547,6 +945,20 @@ fn default_node(kind: LuaNodeKind) -> LuaCompositeNode {
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        align_main: None,
+        align_cross: None,
+        text_align: None,
+        image_fit: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
+        pad_x_px: None,
+        pad_y_px: None,
+        square: None,
+        scroll_text: None,
+        max_lines: None,
+        icon_pos: None,
+        bind: None,
     }
 }
 
@@ -557,7 +969,11 @@ fn reject_metatable(tbl: &Table, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_node_opts(kind: LuaNodeKind, tbl: &Table) -> Result<LuaCompositeNode, String> {
+#[allow(clippy::too_many_lines)]
+fn parse_node_opts(
+    kind: LuaNodeKind,
+    tbl: &Table,
+) -> Result<(LuaCompositeNode, Option<serde_json::Value>), String> {
     reject_metatable(tbl, "ui node options")?;
 
     let id = match raw_opt_string(tbl, "id", MAX_WIDGET_ID_LEN)? {
@@ -629,30 +1045,269 @@ fn parse_node_opts(kind: LuaNodeKind, tbl: &Table) -> Result<LuaCompositeNode, S
         None => raw_opt_rgb(tbl, "active_fg")?,
     };
 
-    Ok(LuaCompositeNode {
-        kind,
-        parent_idx: None,
-        id,
-        text,
-        bg_rgb,
-        fg_rgb,
-        grow,
-        w_px,
-        h_px,
-        gap_px,
-        pad_px,
-        font_size,
-        vertical,
-        value,
-        min_value,
-        max_value,
-        img_hash16,
-        icon,
-        active_icon,
-        active_label,
-        active_bg_rgb: active_background,
-        active_fg_rgb: active_foreground,
-    })
+    let align_main = match raw_opt_string(tbl, "align_main", 32)? {
+        Some(s) => Some(FlexAlignMain::parse_str(&s)?),
+        None => None,
+    };
+    let align_cross = match raw_opt_string(tbl, "align_cross", 32)? {
+        Some(s) => Some(FlexAlignCross::parse_str(&s)?),
+        None => None,
+    };
+    let text_align = match raw_opt_string(tbl, "text_align", 32)? {
+        Some(s) => Some(TextAlign::parse_str(&s)?),
+        None => None,
+    };
+    let image_fit = match raw_opt_string(tbl, "image_fit", 32)? {
+        Some(s) => Some(ImageFit::parse_str(&s)?),
+        None => None,
+    };
+    let radius_px = raw_opt_u8(tbl, "radius_px", 0, MAX_UI_RADIUS_PX)?;
+    let border_px = raw_opt_u8(tbl, "border_px", 0, MAX_UI_BORDER_PX)?;
+    let border_rgb = raw_opt_rgb(tbl, "border_rgb")?;
+    let pad_horiz_px = raw_opt_u8(tbl, "pad_x_px", 0, MAX_UI_PAD_X_PX)?;
+    let pad_vert_px = raw_opt_u8(tbl, "pad_y_px", 0, MAX_UI_PAD_Y_PX)?;
+    let square = raw_opt_bool(tbl, "square")?;
+    let scroll_text = raw_opt_bool(tbl, "scroll_text")?;
+    let max_lines = raw_opt_u8(tbl, "max_lines", 1, MAX_UI_LINES)?;
+    let icon_pos = match raw_opt_string(tbl, "icon_pos", 16)? {
+        Some(s) => Some(IconPos::parse_str(&s)?),
+        None => None,
+    };
+    let bind = match raw_opt_string(tbl, "bind", MAX_LUA_BINDING_KEY_LEN + 8)? {
+        Some(s) => Some(DataBinding::parse_str(&s)?),
+        None => None,
+    };
+
+    let action_val = tbl
+        .raw_get::<Value>("action")
+        .map_err(|e| format!("failed to read `action`: {e}"))?;
+    let action = match action_val {
+        Value::Nil => None,
+        Value::Table(act_tbl) => {
+            if !matches!(kind, LuaNodeKind::Button | LuaNodeKind::Slider) {
+                return Err("ui node `action` is only valid on button and slider nodes".to_owned());
+            }
+            if id.is_none() {
+                return Err("ui node with `action` must also specify a non-empty `id`".to_owned());
+            }
+            let mut budget = MAX_ACTION_JSON_NODES;
+            Some(lua_table_to_json(&act_tbl, 0, &mut budget)?)
+        }
+        other => {
+            return Err(format!(
+                "ui node `action` must be a table, got {}",
+                other.type_name()
+            ));
+        }
+    };
+
+    Ok((
+        LuaCompositeNode {
+            kind,
+            parent_idx: None,
+            id,
+            text,
+            bg_rgb,
+            fg_rgb,
+            grow,
+            w_px,
+            h_px,
+            gap_px,
+            pad_px,
+            font_size,
+            vertical,
+            value,
+            min_value,
+            max_value,
+            img_hash16,
+            icon,
+            active_icon,
+            active_label,
+            active_bg_rgb: active_background,
+            active_fg_rgb: active_foreground,
+            align_main,
+            align_cross,
+            text_align,
+            image_fit,
+            radius_px,
+            border_px,
+            border_rgb,
+            pad_x_px: pad_horiz_px,
+            pad_y_px: pad_vert_px,
+            square,
+            scroll_text,
+            max_lines,
+            icon_pos,
+            bind,
+        },
+        action,
+    ))
+}
+
+const MAX_ACTION_JSON_DEPTH: usize = 8;
+const MAX_ACTION_JSON_NODES: usize = 128;
+
+fn parse_lua_default_actions_map(
+    tbl: &Table,
+) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let raw = tbl
+        .raw_get::<Value>("default_actions")
+        .map_err(|e| format!("failed to read `default_actions`: {e}"))?;
+    let Value::Table(map_tbl) = raw else {
+        if matches!(raw, Value::Nil) {
+            return Ok(BTreeMap::new());
+        }
+        return Err(format!(
+            "define_widget `default_actions` must be a table, got {}",
+            raw.type_name()
+        ));
+    };
+    reject_metatable(&map_tbl, "define_widget default_actions")?;
+
+    let mut out = BTreeMap::new();
+    for pair in map_tbl.pairs::<Value, Value>() {
+        let (k, v) = pair.map_err(|e| format!("failed iterating `default_actions`: {e}"))?;
+        if out.len() >= MAX_UI_NODES {
+            return Err(format!(
+                "define_widget `default_actions` count exceeds maximum ({MAX_UI_NODES})"
+            ));
+        }
+        let Value::String(ks) = k else {
+            return Err("define_widget `default_actions` keys must be strings".to_owned());
+        };
+        let k_bytes = ks.as_bytes();
+        if k_bytes.is_empty() || k_bytes.len() > MAX_WIDGET_ID_LEN || k_bytes.contains(&0) {
+            return Err("define_widget `default_actions` key invalid or out of bounds".to_owned());
+        }
+        let key_str = std::str::from_utf8(&k_bytes)
+            .map_err(|_| "define_widget `default_actions` key must be valid UTF-8".to_owned())?
+            .to_owned();
+        let Value::Table(act_tbl) = v else {
+            return Err(format!(
+                "define_widget `default_actions.{key_str}` must be a table, got {}",
+                v.type_name()
+            ));
+        };
+        let mut budget = MAX_ACTION_JSON_NODES;
+        let json_val = lua_table_to_json(&act_tbl, 0, &mut budget)?;
+        out.insert(key_str, json_val);
+    }
+    Ok(out)
+}
+
+fn lua_value_to_json(
+    val: &Value,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<serde_json::Value, String> {
+    if *budget == 0 {
+        return Err("action table exceeds maximum value budget".to_owned());
+    }
+    *budget -= 1;
+    match val {
+        Value::Nil => Ok(serde_json::Value::Null),
+        Value::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Integer(i) => Ok(serde_json::Value::Number((*i).into())),
+        Value::Number(n) => {
+            if !n.is_finite() {
+                return Err("action table cannot contain non-finite numbers".to_owned());
+            }
+            serde_json::Number::from_f64(*n)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| "invalid float in action table".to_owned())
+        }
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            if bytes.len() > 1024 {
+                return Err("action string exceeds 1024 bytes".to_owned());
+            }
+            if bytes.contains(&0) {
+                return Err("action string cannot contain NUL bytes".to_owned());
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| "action string must be valid UTF-8".to_owned())?;
+            Ok(serde_json::Value::String(text.to_owned()))
+        }
+        Value::Table(tbl) => lua_table_to_json(tbl, depth + 1, budget),
+        other => Err(format!(
+            "unsupported Lua value type `{}` inside action table",
+            other.type_name()
+        )),
+    }
+}
+
+fn lua_table_to_json(
+    tbl: &Table,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<serde_json::Value, String> {
+    if depth > MAX_ACTION_JSON_DEPTH {
+        return Err("action table exceeds maximum nesting depth".to_owned());
+    }
+    reject_metatable(tbl, "action")?;
+
+    let mut is_seq = true;
+    let mut seq_items: Vec<(usize, Value)> = Vec::new();
+    let mut map_items: Vec<(String, Value)> = Vec::new();
+
+    for pair in tbl.pairs::<Value, Value>() {
+        let (k, v) = pair.map_err(|e| format!("failed reading action table: {e}"))?;
+        if seq_items.len() + map_items.len() >= 64 {
+            return Err("action table exceeds 64 entries".to_owned());
+        }
+        match k {
+            Value::Integer(i) if i >= 1 && is_seq => {
+                if let Ok(idx) = usize::try_from(i) {
+                    seq_items.push((idx, v));
+                } else {
+                    is_seq = false;
+                }
+            }
+            Value::String(ks) => {
+                is_seq = false;
+                let bytes = ks.as_bytes();
+                if bytes.is_empty() || bytes.len() > 128 || bytes.contains(&0) {
+                    return Err("invalid key in action table".to_owned());
+                }
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| "action key must be valid UTF-8".to_owned())?;
+                map_items.push((text.to_owned(), v));
+            }
+            _ => {
+                return Err("action table keys must be strings or sequential integers".to_owned());
+            }
+        }
+    }
+
+    if is_seq && !seq_items.is_empty() {
+        seq_items.sort_by_key(|(idx, _)| *idx);
+        let contiguous = seq_items
+            .iter()
+            .enumerate()
+            .all(|(pos, (idx, _))| *idx == pos + 1);
+        if contiguous {
+            let mut arr = Vec::with_capacity(seq_items.len());
+            for (_, v) in seq_items {
+                arr.push(lua_value_to_json(&v, depth, budget)?);
+            }
+            return Ok(serde_json::Value::Array(arr));
+        }
+        return Err("action array keys must be contiguous 1..N".to_owned());
+    }
+
+    if !seq_items.is_empty() {
+        return Err("action table cannot mix integer and string keys".to_owned());
+    }
+
+    if seq_items.is_empty() && map_items.is_empty() {
+        return Ok(serde_json::Value::Array(Vec::new()));
+    }
+
+    let mut obj = serde_json::Map::with_capacity(map_items.len());
+    for (k, v) in map_items {
+        obj.insert(k, lua_value_to_json(&v, depth, budget)?);
+    }
+    Ok(serde_json::Value::Object(obj))
 }
 
 fn parse_lua_icon_value(val: &Value, field: &str) -> Result<Option<IconSpec>, String> {

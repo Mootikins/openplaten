@@ -172,6 +172,36 @@ CborError decode_wire_node(CborReader& r, WireNode& out, uint8_t depth) noexcept
                 }
                 break;
             }
+            case 17:
+                if (auto e = read_u<uint8_t>(r, out.align_main, kMaxNodeAlignMain); e != CborError::Ok) return e;
+                break;
+            case 18:
+                if (auto e = read_u<uint8_t>(r, out.align_cross, kMaxNodeAlignCross); e != CborError::Ok) return e;
+                break;
+            case 19:
+                if (auto e = read_u<uint8_t>(r, out.text_align, kMaxNodeTextAlign); e != CborError::Ok) return e;
+                break;
+            case 20:
+                if (auto e = read_u<uint8_t>(r, out.image_fit, kMaxNodeImageFit); e != CborError::Ok) return e;
+                break;
+            case 21:
+                if (auto e = read_u<uint8_t>(r, out.radius_px, kMaxRadiusPx); e != CborError::Ok) return e;
+                break;
+            case 22:
+                if (auto e = read_u<uint8_t>(r, out.border_px, kMaxBorderPx); e != CborError::Ok) return e;
+                break;
+            case 23:
+                if (auto e = read_u<uint32_t>(r, out.border_rgb, kMaxSceneRgb24); e != CborError::Ok) return e;
+                break;
+            case 24:
+                if (auto e = read_u<uint8_t>(r, out.pad_x_px, kMaxNodePadPx); e != CborError::Ok) return e;
+                break;
+            case 25:
+                if (auto e = read_u<uint8_t>(r, out.pad_y_px, kMaxNodePadPx); e != CborError::Ok) return e;
+                break;
+            case 26:
+                if (auto e = read_u<uint16_t>(r, out.layout_flags); e != CborError::Ok) return e;
+                break;
             default:
                 if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
                 break;
@@ -223,7 +253,14 @@ CborError validate_composite_tree(const WireTab& tab,
         }
         if (n.grow > kMaxNodeGrow || n.w_px > kMaxNodeWidthPx || n.h_px > kMaxNodeHeightPx ||
             n.gap_px > kMaxNodeGapPx || n.pad_px > kMaxNodePadPx ||
-            !is_valid_node_font_size(n.font_size) || n.min_value > n.max_value) {
+            !is_valid_node_font_size(n.font_size) || n.min_value > n.max_value ||
+            n.align_main > kMaxNodeAlignMain || n.align_cross > kMaxNodeAlignCross ||
+            n.text_align > kMaxNodeTextAlign || n.image_fit > kMaxNodeImageFit ||
+            (n.radius_px != kRadiusDefault && n.radius_px > kMaxRadiusPx) ||
+            (n.border_px != kBorderDefault && n.border_px > kMaxBorderPx) ||
+            (n.border_rgb != kBorderRgbDefault && n.border_rgb > kMaxSceneRgb24) ||
+            (n.pad_x_px != kPadAxisDefault && n.pad_x_px > kMaxNodePadPx) ||
+            (n.pad_y_px != kPadAxisDefault && n.pad_y_px > kMaxNodePadPx)) {
             return CborError::OutOfRange;
         }
 
@@ -378,6 +415,15 @@ CborError decode_wire_widget(CborReader& r,
                 tab.composite_node_count = static_cast<uint16_t>(start_offset + arr_len);
                 break;
             }
+            case 15:
+                if (auto e = read_u<uint8_t>(r, out.radius_px, kMaxRadiusPx); e != CborError::Ok) return e;
+                break;
+            case 16:
+                if (auto e = read_u<uint8_t>(r, out.border_px, kMaxBorderPx); e != CborError::Ok) return e;
+                break;
+            case 17:
+                if (auto e = read_u<uint32_t>(r, out.border_rgb, kMaxSceneRgb24); e != CborError::Ok) return e;
+                break;
             default:
                 if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
                 break;
@@ -541,27 +587,44 @@ CborError encode_wire_node(CborWriter& w, const WireNode& n) noexcept {
     }
     if (n.grow > kMaxNodeGrow || n.w_px > kMaxNodeWidthPx || n.h_px > kMaxNodeHeightPx ||
         n.gap_px > kMaxNodeGapPx || n.pad_px > kMaxNodePadPx ||
-        !is_valid_node_font_size(n.font_size) || n.min_value > n.max_value) {
+        !is_valid_node_font_size(n.font_size) || n.min_value > n.max_value ||
+        n.align_main > kMaxNodeAlignMain || n.align_cross > kMaxNodeAlignCross ||
+        n.text_align > kMaxNodeTextAlign || n.image_fit > kMaxNodeImageFit ||
+        (n.radius_px != kRadiusDefault && n.radius_px > kMaxRadiusPx) ||
+        (n.border_px != kBorderDefault && n.border_px > kMaxBorderPx) ||
+        (n.border_rgb != kBorderRgbDefault && n.border_rgb > kMaxSceneRgb24) ||
+        (n.pad_x_px != kPadAxisDefault && n.pad_x_px > kMaxNodePadPx) ||
+        (n.pad_y_px != kPadAxisDefault && n.pad_y_px > kMaxNodePadPx)) {
         return CborError::OutOfRange;
     }
 
-    const bool has_parent  = (n.parent_idx >= 0);
-    const bool has_id      = !n.id.empty();
-    const bool has_text    = !n.text.empty();
-    const bool has_bg      = n.bg_rgb.has_value();
-    const bool has_fg      = n.fg_rgb.has_value();
-    const bool has_grow    = (n.grow > 0u);
-    const bool has_w       = (n.w_px > 0u);
-    const bool has_h       = (n.h_px > 0u);
-    const bool has_gap     = (n.gap_px > 0u);
-    const bool has_pad     = (n.pad_px > 0u);
-    const bool has_font    = (n.font_size > 0u);
-    const bool has_vert    = n.vertical;
-    const bool is_ranged   = (n.kind == WireNodeKind::Slider || n.kind == WireNodeKind::Bar);
-    const bool has_val     = is_ranged || (n.value != 0);
-    const bool has_min     = is_ranged || (n.min_value != 0);
-    const bool has_max     = is_ranged || (n.max_value != 1000);
-    const bool has_img     = n.img_hash16.has_value() && !is_all_zero_16(*n.img_hash16);
+    const bool has_parent       = (n.parent_idx >= 0);
+    const bool has_id           = !n.id.empty();
+    const bool has_text         = !n.text.empty();
+    const bool has_bg           = n.bg_rgb.has_value();
+    const bool has_fg           = n.fg_rgb.has_value();
+    const bool has_grow         = (n.grow > 0u);
+    const bool has_w            = (n.w_px > 0u);
+    const bool has_h            = (n.h_px > 0u);
+    const bool has_gap          = (n.gap_px > 0u);
+    const bool has_pad          = (n.pad_px > 0u);
+    const bool has_font         = (n.font_size > 0u);
+    const bool has_vert         = n.vertical;
+    const bool is_ranged        = (n.kind == WireNodeKind::Slider || n.kind == WireNodeKind::Bar);
+    const bool has_val          = is_ranged || (n.value != 0);
+    const bool has_min          = is_ranged || (n.min_value != 0);
+    const bool has_max          = is_ranged || (n.max_value != 1000);
+    const bool has_img          = n.img_hash16.has_value() && !is_all_zero_16(*n.img_hash16);
+    const bool has_align_main   = (n.align_main != 0u);
+    const bool has_align_cross  = (n.align_cross != 0u);
+    const bool has_text_align   = (n.text_align != 0u);
+    const bool has_image_fit    = (n.image_fit != 0u);
+    const bool has_radius       = (n.radius_px != kRadiusDefault);
+    const bool has_border_px    = (n.border_px != kBorderDefault);
+    const bool has_border_rgb   = (n.border_rgb != kBorderRgbDefault);
+    const bool has_pad_x        = (n.pad_x_px != kPadAxisDefault);
+    const bool has_pad_y        = (n.pad_y_px != kPadAxisDefault);
+    const bool has_layout_flags = (n.layout_flags != 0u);
 
     const size_t map_len = 1u +
                            (has_parent ? 1u : 0u) + (has_id ? 1u : 0u) +
@@ -571,7 +634,12 @@ CborError encode_wire_node(CborWriter& w, const WireNode& n) noexcept {
                            (has_gap ? 1u : 0u) + (has_pad ? 1u : 0u) +
                            (has_font ? 1u : 0u) + (has_vert ? 1u : 0u) +
                            (has_val ? 1u : 0u) + (has_min ? 1u : 0u) +
-                           (has_max ? 1u : 0u) + (has_img ? 1u : 0u);
+                           (has_max ? 1u : 0u) + (has_img ? 1u : 0u) +
+                           (has_align_main ? 1u : 0u) + (has_align_cross ? 1u : 0u) +
+                           (has_text_align ? 1u : 0u) + (has_image_fit ? 1u : 0u) +
+                           (has_radius ? 1u : 0u) + (has_border_px ? 1u : 0u) +
+                           (has_border_rgb ? 1u : 0u) + (has_pad_x ? 1u : 0u) +
+                           (has_pad_y ? 1u : 0u) + (has_layout_flags ? 1u : 0u);
 
     if (auto e = w.write_map_header(map_len); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
@@ -640,6 +708,46 @@ CborError encode_wire_node(CborWriter& w, const WireNode& n) noexcept {
         if (auto e = w.write_uint(16); e != CborError::Ok) return e;
         if (auto e = w.write_bytes(*n.img_hash16); e != CborError::Ok) return e;
     }
+    if (has_align_main) {
+        if (auto e = w.write_uint(17); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.align_main); e != CborError::Ok) return e;
+    }
+    if (has_align_cross) {
+        if (auto e = w.write_uint(18); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.align_cross); e != CborError::Ok) return e;
+    }
+    if (has_text_align) {
+        if (auto e = w.write_uint(19); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.text_align); e != CborError::Ok) return e;
+    }
+    if (has_image_fit) {
+        if (auto e = w.write_uint(20); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.image_fit); e != CborError::Ok) return e;
+    }
+    if (has_radius) {
+        if (auto e = w.write_uint(21); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.radius_px); e != CborError::Ok) return e;
+    }
+    if (has_border_px) {
+        if (auto e = w.write_uint(22); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.border_px); e != CborError::Ok) return e;
+    }
+    if (has_border_rgb) {
+        if (auto e = w.write_uint(23); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.border_rgb); e != CborError::Ok) return e;
+    }
+    if (has_pad_x) {
+        if (auto e = w.write_uint(24); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.pad_x_px); e != CborError::Ok) return e;
+    }
+    if (has_pad_y) {
+        if (auto e = w.write_uint(25); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.pad_y_px); e != CborError::Ok) return e;
+    }
+    if (has_layout_flags) {
+        if (auto e = w.write_uint(26); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(n.layout_flags); e != CborError::Ok) return e;
+    }
     return CborError::Ok;
 }
 
@@ -649,6 +757,11 @@ CborError encode_wire_widget(CborWriter& w, const WireWidget& v, const WireTab& 
     if (v.col_span == 0u || v.row_span == 0u) return CborError::OutOfRange;
     if (v.bg_rgb > kMaxSceneRgb24 || v.fg_rgb > kMaxSceneRgb24) return CborError::OutOfRange;
     if (v.min_value.has_value() && v.max_value.has_value() && *v.min_value > *v.max_value) {
+        return CborError::OutOfRange;
+    }
+    if ((v.radius_px != kRadiusDefault && v.radius_px > kMaxRadiusPx) ||
+        (v.border_px != kBorderDefault && v.border_px > kMaxBorderPx) ||
+        (v.border_rgb != kBorderRgbDefault && v.border_rgb > kMaxSceneRgb24)) {
         return CborError::OutOfRange;
     }
 
@@ -662,13 +775,20 @@ CborError encode_wire_widget(CborWriter& w, const WireWidget& v, const WireTab& 
         return CborError::OutOfRange;
     }
 
+    const bool has_radius     = (v.radius_px != kRadiusDefault);
+    const bool has_border_px  = (v.border_px != kBorderDefault);
+    const bool has_border_rgb = (v.border_rgb != kBorderRgbDefault);
+
     const size_t n = 9u +
                      (v.sublabel.has_value() ? 1u : 0u) +
                      (v.initial_value.has_value() ? 1u : 0u) +
                      (v.min_value.has_value() ? 1u : 0u) +
                      (v.max_value.has_value() ? 1u : 0u) +
                      (v.img_hash16.has_value() ? 1u : 0u) +
-                     (is_composite ? 1u : 0u);
+                     (is_composite ? 1u : 0u) +
+                     (has_radius ? 1u : 0u) +
+                     (has_border_px ? 1u : 0u) +
+                     (has_border_rgb ? 1u : 0u);
     if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
     if (auto e = w.write_text(v.id.view()); e != CborError::Ok) return e;
@@ -716,6 +836,18 @@ CborError encode_wire_widget(CborWriter& w, const WireWidget& v, const WireTab& 
                 tab.composite_nodes[static_cast<size_t>(v.node_offset) + j];
             if (auto e = encode_wire_node(w, node); e != CborError::Ok) return e;
         }
+    }
+    if (has_radius) {
+        if (auto e = w.write_uint(15); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(v.radius_px); e != CborError::Ok) return e;
+    }
+    if (has_border_px) {
+        if (auto e = w.write_uint(16); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(v.border_px); e != CborError::Ok) return e;
+    }
+    if (has_border_rgb) {
+        if (auto e = w.write_uint(17); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(v.border_rgb); e != CborError::Ok) return e;
     }
     return CborError::Ok;
 }

@@ -1,4 +1,5 @@
 import { HubApiError, type HubApiClient } from "./api.ts";
+import { createUiIcon } from "./ui.ts";
 import {
   MAX_LABEL_LEN,
   MAX_RGB_COLOR,
@@ -843,10 +844,12 @@ export function openLucideIconPickerModal(opts: IconPickerModalOptions): void {
   const footer = el("div", "icon-modal-footer");
   const pageInfo = el("span", "mono-label icon-page-info", "");
   const pageControls = el("div", "icon-page-controls");
-  const prevBtn = el("button", "btn btn-xs btn-ghost", "← Prev");
+  const prevBtn = el("button", "btn btn-xs btn-ghost");
   prevBtn.type = "button";
-  const nextBtn = el("button", "btn btn-xs btn-ghost", "Next →");
+  prevBtn.append(createUiIcon("chevron-left", 13), el("span", undefined, "Prev"));
+  const nextBtn = el("button", "btn btn-xs btn-ghost");
   nextBtn.type = "button";
+  nextBtn.append(el("span", undefined, "Next"), createUiIcon("chevron-right", 13));
   pageControls.append(prevBtn, nextBtn);
   footer.append(pageInfo, pageControls);
 
@@ -1059,7 +1062,7 @@ export function buildIconAndStateSection(opts: IconAndStateSectionOptions): HTML
     const assetTabBtn = el(
       "button",
       "segmented-btn segmented-btn-xs",
-      opts.hasCustomAsset ? "Asset ●" : "Asset"
+      opts.hasCustomAsset ? "Asset (Set)" : "Asset"
     );
     assetTabBtn.type = "button";
 
@@ -1105,7 +1108,7 @@ export function buildIconAndStateSection(opts: IconAndStateSectionOptions): HTML
         fallbackColorHex: rgbToHex(fallbackColorRgb, 0x00f8_fafc),
       });
     } else {
-      swatch.appendChild(el("span", "lucide-icon-placeholder", "∅"));
+      swatch.appendChild(el("span", "lucide-icon-placeholder", "None"));
     }
 
     const meta = el("div", "icon-slot-meta");
@@ -1139,9 +1142,11 @@ export function buildIconAndStateSection(opts: IconAndStateSectionOptions): HTML
     btns.appendChild(pickBtn);
 
     if (curSpec) {
-      const clearBtn = el("button", "btn btn-xs btn-ghost", "×");
+      const clearBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
       clearBtn.type = "button";
       clearBtn.title = `Clear ${slotTitle}`;
+      clearBtn.setAttribute("aria-label", `Clear ${slotTitle}`);
+      clearBtn.appendChild(createUiIcon("x", 13));
       clearBtn.addEventListener("click", () => {
         setSpec(undefined);
         opts.onStructuralChange();

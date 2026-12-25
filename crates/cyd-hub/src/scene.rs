@@ -8,10 +8,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use cyd_agent::{AgentCommand, HotkeyMode, KeyCode, MediaCmd, Modifier, PhysicalKey, VolumeTarget};
+use cyd_agent::{
+    AgentCommand, HotkeyMode, KeyCode, LogicalKey, MediaCmd, Modifier, PhysicalKey, VolumeTarget,
+};
 use cyd_assets::{
     IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10,
     lucide_exists,
+};
+pub use cyd_lua::{
+    DataBinding, FlexAlignCross, FlexAlignMain, IconPos, ImageFit, LAYOUT_FLAG_SCROLL_TEXT,
+    LAYOUT_FLAG_SQUARE, TextAlign,
 };
 use cyd_protocol::{
     MAX_LABEL_LEN, MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, Payload, SceneBegin, SceneChunk, SceneCommit,
@@ -52,8 +58,8 @@ pub const MAX_NODES_PER_COMPOSITE: usize = 24;
 /// Maximum cumulative composite child nodes across all composite widgets on a single tab.
 pub const MAX_COMPOSITE_NODES_PER_TAB: usize = 96;
 
-/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 4).
-pub const MAX_COMPOSITE_DEPTH: usize = 4;
+/// Maximum nesting depth permitted in a composite node tree (root = depth 0; max = 6).
+pub const MAX_COMPOSITE_DEPTH: usize = 6;
 
 /// Maximum flex-grow weight (`wire_node` key 6).
 pub const MAX_NODE_GROW: u8 = 16;
@@ -69,6 +75,21 @@ pub const MAX_NODE_GAP_PX: u16 = 64;
 
 /// Maximum container padding in pixels (`wire_node` key 10).
 pub const MAX_NODE_PAD_PX: u16 = 64;
+
+/// Maximum corner radius in pixels (`wire_node` key 21 / `wire_widget` key 15).
+pub const MAX_RADIUS_PX: u8 = 64;
+
+/// Maximum border width in pixels (`wire_node` key 22 / `wire_widget` key 16).
+pub const MAX_BORDER_PX: u8 = 8;
+
+/// Maximum horizontal padding in pixels (`wire_node` key 24).
+pub const MAX_PAD_X_PX: u8 = 64;
+
+/// Maximum vertical padding in pixels (`wire_node` key 25).
+pub const MAX_PAD_Y_PX: u8 = 64;
+
+/// Maximum `max_lines` value (`1..=3`).
+pub const MAX_TEXT_LINES: u8 = 3;
 
 /// Default display width in pixels (Waveshare `ESP32-S3-Touch-LCD-5B`).
 pub const DEFAULT_SCREEN_W: u16 = 1024;
@@ -232,6 +253,48 @@ pub struct CompositeNode {
     /// Optional 24-bit RGB foreground color applied when `active = true` (`<= 0x00FFFFFF`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_fg_rgb: Option<u32>,
+    /// Optional flex main-axis alignment (`wire_node` key 17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_main: Option<FlexAlignMain>,
+    /// Optional flex cross-axis alignment (`wire_node` key 18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_cross: Option<FlexAlignCross>,
+    /// Optional text horizontal alignment (`wire_node` key 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlign>,
+    /// Optional image scaling/fit mode (`wire_node` key 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fit: Option<ImageFit>,
+    /// Optional corner radius in pixels (`0..=64`, `wire_node` key 21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<u8>,
+    /// Optional border width in pixels (`0..=8`, `wire_node` key 22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_px: Option<u8>,
+    /// Optional 24-bit RGB border color (`<= 0x00FFFFFF`, `wire_node` key 23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_rgb: Option<u32>,
+    /// Optional horizontal padding in pixels (`0..=64`, `wire_node` key 24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_x_px: Option<u8>,
+    /// Optional vertical padding in pixels (`0..=64`, `wire_node` key 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_y_px: Option<u8>,
+    /// Optional square aspect clamp (`wire_node` key 26 bit 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub square: Option<bool>,
+    /// Optional circular marquee text scrolling (`wire_node` key 26 bit 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_text: Option<bool>,
+    /// Optional max lines (`1..=3`, `wire_node` key 26 bits `2..=3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u8>,
+    /// Optional icon placement relative to text (`wire_node` key 26 bits `4..=5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_pos: Option<IconPos>,
+    /// Optional Hub-side declarative live data binding (never transmitted on wire CBOR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<DataBinding>,
 }
 
 /// Declarative widget definition stored in [`SceneDocument`].
@@ -290,12 +353,30 @@ pub struct WidgetDef {
     /// Optional 24-bit RGB foreground color applied when `active = true` (`<= 0x00FFFFFF`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_fg_rgb: Option<u32>,
+    /// Optional corner radius in pixels (`0..=64`, `wire_widget` key 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_px: Option<u8>,
+    /// Optional border width in pixels (`0..=8`, `wire_widget` key 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_px: Option<u8>,
+    /// Optional 24-bit RGB border color (`<= 0x00FFFFFF`, `wire_widget` key 17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_rgb: Option<u32>,
+    /// Optional Hub-side declarative live data binding (never transmitted on wire CBOR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<DataBinding>,
     /// Flat pre-order composite flex child nodes (`WidgetKind::Composite` only; `1..=24` nodes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<CompositeNode>,
     /// Optional meta-widget template identifier from which this widget was instantiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
+    /// Revision of the meta-widget template when this instance was last created/synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_revision: Option<u64>,
+    /// Mapping from template sub-node ID -> placed instance sub-node ID for live instance syncing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub template_node_ids: BTreeMap<String, String>,
 }
 
 /// Scope of a scene tab (`docs/ARCHITECTURE.md` §5.1).
@@ -376,6 +457,9 @@ pub struct SceneDocument {
     /// Hub-side action bindings keyed by `WidgetDef.id`.
     #[serde(default)]
     pub actions: BTreeMap<String, ButtonAction>,
+    /// Optional theme preset identifier (e.g. `"slate"`, `"nord"`, `"catppuccin"`, `"graphite"`, `"light"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 const fn default_screen_w() -> u16 {
@@ -390,7 +474,7 @@ const fn default_long_press_ms() -> u32 {
     DEFAULT_LONG_PRESS_MS
 }
 
-/// Canonical wire composite node matching `wire_node` in `protocol/schema.cddl` (keys `0..16`).
+/// Canonical wire composite node matching `wire_node` in `protocol/schema.cddl` (keys `0..26`).
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct WireNode {
@@ -429,9 +513,29 @@ pub struct WireNode {
     #[n(16)]
     #[cbor(with = "minicbor::bytes")]
     pub img_hash16: Option<[u8; 16]>,
+    #[n(17)]
+    pub align_main: Option<u8>,
+    #[n(18)]
+    pub align_cross: Option<u8>,
+    #[n(19)]
+    pub text_align: Option<u8>,
+    #[n(20)]
+    pub image_fit: Option<u8>,
+    #[n(21)]
+    pub radius_px: Option<u8>,
+    #[n(22)]
+    pub border_px: Option<u8>,
+    #[n(23)]
+    pub border_rgb: Option<u32>,
+    #[n(24)]
+    pub pad_x_px: Option<u8>,
+    #[n(25)]
+    pub pad_y_px: Option<u8>,
+    #[n(26)]
+    pub layout_flags: Option<u16>,
 }
 
-/// Canonical wire widget descriptor matching `wire_widget` in `protocol/schema.cddl`.
+/// Canonical wire widget descriptor matching `wire_widget` in `protocol/schema.cddl` (keys `0..17`).
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct WireWidget {
@@ -466,6 +570,12 @@ pub struct WireWidget {
     pub img_hash16: Option<[u8; 16]>,
     #[n(14)]
     pub nodes: Option<Vec<WireNode>>,
+    #[n(15)]
+    pub radius_px: Option<u8>,
+    #[n(16)]
+    pub border_px: Option<u8>,
+    #[n(17)]
+    pub border_rgb: Option<u32>,
 }
 
 /// Canonical wire tab descriptor matching `wire_tab` in `protocol/schema.cddl`.
@@ -505,7 +615,158 @@ pub struct WireSceneDocument {
     pub active_tab_index: Option<u8>,
 }
 
+/// A resolved widget or composite sub-node target matching a [`DataBinding`].
+#[derive(Debug, Clone, Copy)]
+pub struct BoundTarget<'a> {
+    /// Target identifier sent in `WidgetDelta.widget_id`.
+    pub id: &'a str,
+    /// Owning tab definition (for grid coordinate & pixel box math).
+    pub tab: &'a TabDef,
+    /// Owning top-level widget definition.
+    pub widget: &'a WidgetDef,
+    /// Matched composite sub-node, or `None` when the top-level widget itself matched.
+    pub node: Option<&'a CompositeNode>,
+    /// Index of `node` inside `widget.nodes`, if `node` is `Some`.
+    pub node_index: Option<usize>,
+}
+
+/// Strip a trailing `_\d+` numeric copy suffix from a widget/sub-node ID
+/// (e.g. `"media_title_2"` -> `"media_title"`, `"btn_play_pause_12"` -> `"btn_play_pause"`).
+#[must_use]
+pub fn strip_numeric_suffix(id: &str) -> &str {
+    if let Some((prefix, suffix)) = id.rsplit_once('_')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        prefix
+    } else {
+        id
+    }
+}
+
+/// Pack ergonomic [`CompositeNode`] layout flags into wire CBOR key `26` (`layout_flags`),
+/// returning `None` when all bits are `0` (default) for zero wire overhead.
+#[must_use]
+pub fn pack_node_layout_flags(node: &CompositeNode) -> Option<u16> {
+    let mut flags: u16 = 0;
+    if node.square == Some(true) {
+        flags |= LAYOUT_FLAG_SQUARE;
+    }
+    if node.scroll_text == Some(true) {
+        flags |= LAYOUT_FLAG_SCROLL_TEXT;
+    }
+    let max_lines_mode: u16 = match node.max_lines {
+        Some(2) => 1,
+        Some(m) if m >= 3 => 2,
+        _ => 0,
+    };
+    flags |= (max_lines_mode & 0x3) << 2;
+    let icon_pos_bits: u16 = match node.icon_pos {
+        Some(pos) => (pos as u16) & 0x3,
+        None => 0,
+    };
+    flags |= icon_pos_bits << 4;
+    (flags != 0).then_some(flags)
+}
+
 impl SceneDocument {
+    /// Return EVERY top-level widget and composite sub-node across ALL tabs matching `binding`:
+    /// - Explicit `bind == Some(binding)` ALWAYS matches.
+    /// - When `bind.is_none()`, backwards-compatible legacy fallback matches legacy magic IDs
+    ///   (stripping trailing `_\d+` suffixes so copied instances auto-heal immediately).
+    #[must_use]
+    pub fn targets_for_binding(&self, binding: &DataBinding) -> Vec<BoundTarget<'_>> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        for tab in &self.tabs {
+            for widget in &tab.widgets {
+                let widget_matches = match widget.bind.as_ref() {
+                    Some(explicit) => explicit == binding,
+                    None => self.legacy_matches_binding(&widget.id, Some(widget.kind), binding),
+                };
+                if widget_matches && seen.insert(widget.id.as_str()) {
+                    out.push(BoundTarget {
+                        id: widget.id.as_str(),
+                        tab,
+                        widget,
+                        node: None,
+                        node_index: None,
+                    });
+                }
+
+                for (node_idx, node) in widget.nodes.iter().enumerate() {
+                    let Some(nid) = node.id.as_deref() else {
+                        continue;
+                    };
+                    let node_matches = match node.bind.as_ref() {
+                        Some(explicit) => explicit == binding,
+                        None => self.legacy_matches_binding(nid, None, binding),
+                    };
+                    if node_matches && seen.insert(nid) {
+                        out.push(BoundTarget {
+                            id: nid,
+                            tab,
+                            widget,
+                            node: Some(node),
+                            node_index: Some(node_idx),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn legacy_matches_binding(
+        &self,
+        id: &str,
+        top_level_kind: Option<WidgetKind>,
+        binding: &DataBinding,
+    ) -> bool {
+        let base = strip_numeric_suffix(id);
+        match binding {
+            DataBinding::MediaCard => {
+                top_level_kind == Some(WidgetKind::MediaCard)
+                    || (top_level_kind.is_some() && base == "media_now_playing")
+            }
+            DataBinding::MediaTitle => base == "media_title",
+            DataBinding::MediaArtist => base == "media_artist",
+            DataBinding::MediaAlbum => base == "media_album",
+            DataBinding::MediaArt => base == "media_art",
+            DataBinding::MediaProgress => base == "media_prog",
+            DataBinding::MediaTimeElapsed => base == "media_time_elapsed",
+            DataBinding::MediaTimeTotal => base == "media_time_total",
+            DataBinding::MediaIsPlaying => base == "btn_play_pause",
+            DataBinding::AudioVolumePct => base == "vol_pct",
+            DataBinding::AudioVolumeLevel => {
+                base == "vol_master"
+                    || base == "slider_master"
+                    || matches!(
+                        self.actions.get(id),
+                        Some(ButtonAction::VolumeSlider {
+                            target: VolumeTarget::Master
+                        })
+                    )
+            }
+            DataBinding::AudioMuted => base == "btn_mute" || base == "btn_util_mute",
+            DataBinding::SysCpuPct => base == "lbl_cpu" || base == "gauge_cpu",
+            DataBinding::SysCpuBar => base == "bar_cpu" || base == "gauge_cpu",
+            DataBinding::SysRamPct => base == "lbl_ram" || base == "gauge_ram",
+            DataBinding::SysRamBar => base == "bar_ram" || base == "gauge_ram",
+            DataBinding::SysRamUsedGb => base == "lbl_ram_gb" || base == "ram_used_gb",
+            DataBinding::ClockTime => {
+                base == "clock_time" || top_level_kind == Some(WidgetKind::Clock)
+            }
+            DataBinding::ClockDate => base == "clock_date",
+            DataBinding::HostActiveTarget => base == "active_target" || base == "lbl_target",
+            DataBinding::DeckBatteryPct => base == "deck_battery" || base == "lbl_battery",
+            DataBinding::DeckWifiRssi => base == "deck_wifi" || base == "lbl_wifi",
+            DataBinding::LuaState(_) => false,
+        }
+    }
+
     /// Look up the Hub-side [`ButtonAction`] bound to `widget_id`.
     #[must_use]
     pub fn action_for(&self, widget_id: &str) -> Option<&ButtonAction> {
@@ -529,21 +790,13 @@ impl SceneDocument {
         })
     }
 
-    /// Collect widget IDs in this scene representing live Now-Playing media cards
-    /// (`WidgetKind::MediaCard` or widget ID `"media_now_playing"`).
+    /// Collect widget IDs in this scene representing live Now-Playing media cards.
     #[must_use]
     pub fn media_card_widget_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for tab in &self.tabs {
-            for widget in &tab.widgets {
-                if (widget.kind == WidgetKind::MediaCard || widget.id == "media_now_playing")
-                    && !out.contains(&widget.id)
-                {
-                    out.push(widget.id.clone());
-                }
-            }
-        }
-        out
+        self.targets_for_binding(&DataBinding::MediaCard)
+            .into_iter()
+            .map(|t| t.id.to_owned())
+            .collect()
     }
 
     /// Collect all unique, valid 16-byte asset hashes referenced by top-level widgets and
@@ -573,35 +826,13 @@ impl SceneDocument {
         out
     }
 
-    /// Collect widget & composite sub-node IDs in this scene representing master volume sliders
-    /// (named `"vol_master"` or `"slider_master"`, or bound to `VolumeSlider { target: Master }`).
+    /// Collect widget & composite sub-node IDs in this scene representing master volume sliders.
     #[must_use]
     pub fn master_volume_widget_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut push_if_master = |id: &str| {
-            let is_master = id == "vol_master"
-                || id == "slider_master"
-                || matches!(
-                    self.actions.get(id),
-                    Some(ButtonAction::VolumeSlider {
-                        target: VolumeTarget::Master
-                    })
-                );
-            if is_master && !out.iter().any(|existing: &String| existing == id) {
-                out.push(id.to_owned());
-            }
-        };
-        for tab in &self.tabs {
-            for widget in &tab.widgets {
-                push_if_master(&widget.id);
-                for node in &widget.nodes {
-                    if let Some(ref nid) = node.id {
-                        push_if_master(nid);
-                    }
-                }
-            }
-        }
-        out
+        self.targets_for_binding(&DataBinding::AudioVolumeLevel)
+            .into_iter()
+            .map(|t| t.id.to_owned())
+            .collect()
     }
 
     /// Validate structural, grid-bounds, RGB, value-range, NUL-safety, and protocol length invariants.
@@ -612,6 +843,15 @@ impl SceneDocument {
         if self.name.is_empty() || self.name.len() > MAX_LABEL_LEN || self.name.contains('\0') {
             return Err(SceneError::Validation(
                 "scene name invalid or out of bounds",
+            ));
+        }
+        if let Some(ref theme) = self.theme
+            && (theme.is_empty()
+                || theme.len() > MAX_WIDGET_ID_LEN
+                || theme.chars().any(char::is_control))
+        {
+            return Err(SceneError::Validation(
+                "scene theme invalid or out of bounds",
             ));
         }
         if self.active_tab.contains('\0') {
@@ -654,69 +894,92 @@ impl SceneDocument {
     /// Project this scene document to its wire-only visual representation (`protocol/schema.cddl`).
     #[must_use]
     pub fn to_wire(&self) -> WireSceneDocument {
-        let tabs =
-            self.tabs
-                .iter()
-                .map(|tab| WireTab {
-                    id: tab.id.clone(),
-                    title: tab.title.clone(),
-                    cols: tab.cols,
-                    rows: tab.rows,
-                    widgets: tab
-                        .widgets
-                        .iter()
-                        .map(|w| WireWidget {
-                            id: w.id.clone(),
-                            kind: w.kind,
-                            col: w.col,
-                            row: w.row,
-                            col_span: w.col_span,
-                            row_span: w.row_span,
-                            label: w.label.clone(),
-                            sublabel: w.sublabel.clone(),
-                            bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
-                            fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
-                            initial_value: w.value,
-                            min_value: w.min_value,
-                            max_value: w.max_value,
-                            img_hash16: w
-                                .img_hash16
-                                .as_deref()
-                                .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
-                            nodes: if w.kind == WidgetKind::Composite {
-                                Some(
-                                    w.nodes
-                                        .iter()
-                                        .map(|n| WireNode {
-                                            kind: n.kind,
-                                            parent_idx: n.parent_idx,
-                                            id: n.id.clone(),
-                                            text: n.text.clone(),
-                                            bg_rgb: n.bg_rgb,
-                                            fg_rgb: n.fg_rgb,
-                                            grow: n.grow,
-                                            w_px: n.w_px,
-                                            h_px: n.h_px,
-                                            gap_px: n.gap_px,
-                                            pad_px: n.pad_px,
-                                            font_size: n.font_size,
-                                            vertical: n.vertical,
-                                            value: n.value,
-                                            min_value: n.min_value,
-                                            max_value: n.max_value,
-                                            img_hash16: n.img_hash16.as_deref().and_then(|s| {
-                                                crate::assets::parse_hash16_hex(s).ok()
-                                            }),
-                                        })
-                                        .collect(),
-                                )
-                            } else {
-                                None
-                            },
-                        })
-                        .collect(),
-                })
-                .collect();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| WireTab {
+                id: tab.id.clone(),
+                title: tab.title.clone(),
+                cols: tab.cols,
+                rows: tab.rows,
+                widgets: tab
+                    .widgets
+                    .iter()
+                    .map(|w| WireWidget {
+                        id: w.id.clone(),
+                        kind: w.kind,
+                        col: w.col,
+                        row: w.row,
+                        col_span: w.col_span,
+                        row_span: w.row_span,
+                        label: w.label.clone(),
+                        sublabel: w.sublabel.clone(),
+                        bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
+                        fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
+                        initial_value: w.value,
+                        min_value: w.min_value,
+                        max_value: w.max_value,
+                        img_hash16: w
+                            .img_hash16
+                            .as_deref()
+                            .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
+                        nodes: if w.kind == WidgetKind::Composite {
+                            Some(
+                                w.nodes
+                                    .iter()
+                                    .map(|n| WireNode {
+                                        kind: n.kind,
+                                        parent_idx: n.parent_idx,
+                                        id: n.id.clone(),
+                                        text: n.text.clone(),
+                                        bg_rgb: n.bg_rgb,
+                                        fg_rgb: n.fg_rgb,
+                                        grow: n.grow,
+                                        w_px: n.w_px,
+                                        h_px: n.h_px,
+                                        gap_px: n.gap_px,
+                                        pad_px: n.pad_px,
+                                        font_size: n.font_size,
+                                        vertical: n.vertical,
+                                        value: n.value,
+                                        min_value: n.min_value,
+                                        max_value: n.max_value,
+                                        img_hash16: n
+                                            .img_hash16
+                                            .as_deref()
+                                            .and_then(|s| crate::assets::parse_hash16_hex(s).ok()),
+                                        align_main: n
+                                            .align_main
+                                            .map(|v| v as u8)
+                                            .filter(|&v| v != 0),
+                                        align_cross: n
+                                            .align_cross
+                                            .map(|v| v as u8)
+                                            .filter(|&v| v != 0),
+                                        text_align: n
+                                            .text_align
+                                            .map(|v| v as u8)
+                                            .filter(|&v| v != 0),
+                                        image_fit: n.image_fit.map(|v| v as u8).filter(|&v| v != 0),
+                                        radius_px: n.radius_px,
+                                        border_px: n.border_px,
+                                        border_rgb: n.border_rgb,
+                                        pad_x_px: n.pad_x_px,
+                                        pad_y_px: n.pad_y_px,
+                                        layout_flags: pack_node_layout_flags(n),
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        },
+                        radius_px: w.radius_px,
+                        border_px: w.border_px,
+                        border_rgb: w.border_rgb,
+                    })
+                    .collect(),
+            })
+            .collect();
 
         let active_tab_index = self
             .tabs
@@ -747,6 +1010,14 @@ pub(crate) fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneE
         }
         Ok(())
     };
+    let check_key_no_nul = |key: &KeyCode| -> Result<(), SceneError> {
+        if matches!(key, KeyCode::Logical(LogicalKey::Char('\0'))) {
+            return Err(SceneError::Validation(
+                "action key cannot contain embedded NUL character",
+            ));
+        }
+        Ok(())
+    };
 
     match action {
         ButtonAction::SwitchTarget { target_id } if target_id.contains('\0') => Err(
@@ -755,8 +1026,24 @@ pub(crate) fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneE
         ButtonAction::SwitchTab { tab_id } if tab_id.contains('\0') => Err(SceneError::Validation(
             "action tab_id cannot contain embedded NUL bytes",
         )),
+        ButtonAction::HoldKey { keys, .. } => {
+            for k in keys {
+                check_key_no_nul(k)?;
+            }
+            Ok(())
+        }
         ButtonAction::VolumeSlider { target } => check_volume_target(target),
         ButtonAction::Agent(cmd) => match cmd {
+            AgentCommand::Hotkey {
+                physical_or_logical,
+                ..
+            } => check_key_no_nul(physical_or_logical),
+            AgentCommand::KeyHold { keys, .. } => {
+                for k in keys {
+                    check_key_no_nul(k)?;
+                }
+                Ok(())
+            }
             AgentCommand::NamedHotkey { id, .. } if id.contains('\0') => Err(
                 SceneError::Validation("named hotkey id cannot contain embedded NUL bytes"),
             ),
@@ -876,7 +1163,7 @@ pub(crate) fn validate_composite_nodes<'a>(
             let d = depths[pu] + 1;
             if d > MAX_COMPOSITE_DEPTH {
                 return Err(SceneError::Validation(
-                    "composite node tree exceeds maximum depth (4)",
+                    "composite node tree exceeds maximum depth (6)",
                 ));
             }
             d
@@ -957,6 +1244,39 @@ pub(crate) fn validate_composite_nodes<'a>(
             n.active_bg_rgb,
             n.active_fg_rgb,
         )?;
+        if n.radius_px.is_some_and(|r| r > MAX_RADIUS_PX) {
+            return Err(SceneError::Validation(
+                "composite node radius_px exceeds 64",
+            ));
+        }
+        if n.border_px.is_some_and(|b| b > MAX_BORDER_PX) {
+            return Err(SceneError::Validation("composite node border_px exceeds 8"));
+        }
+        if n.border_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+            return Err(SceneError::Validation(
+                "composite node border_rgb exceeds 0x00FFFFFF",
+            ));
+        }
+        if n.pad_x_px.is_some_and(|p| p > MAX_PAD_X_PX) {
+            return Err(SceneError::Validation("composite node pad_x_px exceeds 64"));
+        }
+        if n.pad_y_px.is_some_and(|p| p > MAX_PAD_Y_PX) {
+            return Err(SceneError::Validation("composite node pad_y_px exceeds 64"));
+        }
+        if n.max_lines
+            .is_some_and(|m| !(1..=MAX_TEXT_LINES).contains(&m))
+        {
+            return Err(SceneError::Validation(
+                "composite node max_lines must be in 1..=3",
+            ));
+        }
+        if let Some(ref bind) = n.bind
+            && bind.validate().is_err()
+        {
+            return Err(SceneError::Validation(
+                "composite node bind key invalid or out of bounds",
+            ));
+        }
     }
 
     Ok(())
@@ -1011,6 +1331,7 @@ fn validate_active_state_fields(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_widget<'a>(
     w: &'a WidgetDef,
     cols: u8,
@@ -1072,12 +1393,48 @@ fn validate_widget<'a>(
         w.active_bg_rgb,
         w.active_fg_rgb,
     )?;
+    if w.radius_px.is_some_and(|r| r > MAX_RADIUS_PX) {
+        return Err(SceneError::Validation("widget radius_px exceeds 64"));
+    }
+    if w.border_px.is_some_and(|b| b > MAX_BORDER_PX) {
+        return Err(SceneError::Validation("widget border_px exceeds 8"));
+    }
+    if w.border_rgb.is_some_and(|rgb| rgb > MAX_RGB_COLOR) {
+        return Err(SceneError::Validation(
+            "widget border_rgb exceeds 0x00FFFFFF",
+        ));
+    }
+    if let Some(ref bind) = w.bind
+        && bind.validate().is_err()
+    {
+        return Err(SceneError::Validation(
+            "widget bind key invalid or out of bounds",
+        ));
+    }
     if let Some(ref tid) = w.template_id
         && (tid.is_empty() || tid.len() > MAX_WIDGET_ID_LEN || tid.contains('\0'))
     {
         return Err(SceneError::Validation(
             "widget template_id invalid or out of bounds",
         ));
+    }
+    if w.template_node_ids.len() > MAX_NODES_PER_COMPOSITE {
+        return Err(SceneError::Validation(
+            "widget template_node_ids exceeds MAX_NODES_PER_COMPOSITE (24)",
+        ));
+    }
+    for (k, v) in &w.template_node_ids {
+        if k.is_empty()
+            || k.len() > MAX_WIDGET_ID_LEN
+            || k.contains('\0')
+            || v.is_empty()
+            || v.len() > MAX_WIDGET_ID_LEN
+            || v.contains('\0')
+        {
+            return Err(SceneError::Validation(
+                "widget template_node_ids entry invalid or out of bounds",
+            ));
+        }
     }
     if !widget_ids.insert(w.id.as_str()) {
         return Err(SceneError::Validation("duplicate widget id in scene"));
@@ -1223,8 +1580,14 @@ fn make_button_icon(
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
+        bind: None,
         nodes: Vec::new(),
         template_id: None,
+        template_revision: None,
+        template_node_ids: BTreeMap::new(),
     }
 }
 
@@ -1258,8 +1621,14 @@ fn make_button_span(
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
+        bind: None,
         nodes: Vec::new(),
         template_id: None,
+        template_revision: None,
+        template_node_ids: BTreeMap::new(),
     }
 }
 
@@ -1346,6 +1715,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             icon: Some(IconSpec::with_style("volume-2", 0x00E2_E8F0, 28)),
             active_icon: Some(IconSpec::with_style("volume-x", 0x00F8_FAFC, 28)),
             active_bg_rgb: Some(0x0099_1B1B),
+            bind: Some(DataBinding::AudioMuted),
             ..make_button_icon("btn_util_mute", "Mute", 0, 2, 0x00B4_5309, None)
         },
         make_button_icon(
@@ -1532,6 +1902,7 @@ pub fn default_phase1b_scene() -> SceneDocument {
             },
         ],
         actions,
+        theme: None,
     }
 }
 
@@ -1880,6 +2251,20 @@ mod tests {
             active_label: None,
             active_bg_rgb: None,
             active_fg_rgb: None,
+            align_main: None,
+            align_cross: None,
+            text_align: None,
+            image_fit: None,
+            radius_px: None,
+            border_px: None,
+            border_rgb: None,
+            pad_x_px: None,
+            pad_y_px: None,
+            square: None,
+            scroll_text: None,
+            max_lines: None,
+            icon_pos: None,
+            bind: None,
         }
     }
 
@@ -1966,8 +2351,14 @@ mod tests {
                 active_label: None,
                 active_bg_rgb: None,
                 active_fg_rgb: None,
+                radius_px: None,
+                border_px: None,
+                border_rgb: None,
+                bind: None,
                 nodes: n20,
                 template_id: None,
+                template_revision: None,
+                template_node_ids: BTreeMap::new(),
             });
         }
         assert!(matches!(
@@ -2004,6 +2395,18 @@ mod tests {
             Err(SceneError::Validation(_))
         ));
 
+        let mut depth6_ok = default_phase1b_scene();
+        depth6_ok.tabs[0].widgets[0].nodes = vec![
+            blank_node(CompositeNodeKind::Col, None),      // depth 0
+            blank_node(CompositeNodeKind::Row, Some(0)),   // depth 1
+            blank_node(CompositeNodeKind::Col, Some(1)),   // depth 2
+            blank_node(CompositeNodeKind::Row, Some(2)),   // depth 3
+            blank_node(CompositeNodeKind::Col, Some(3)),   // depth 4
+            blank_node(CompositeNodeKind::Row, Some(4)),   // depth 5
+            blank_node(CompositeNodeKind::Label, Some(5)), // depth 6 == MAX_COMPOSITE_DEPTH
+        ];
+        depth6_ok.validate().expect("depth 6 must be valid");
+
         let mut too_deep = default_phase1b_scene();
         too_deep.tabs[0].widgets[0].nodes = vec![
             blank_node(CompositeNodeKind::Col, None),      // depth 0
@@ -2011,7 +2414,9 @@ mod tests {
             blank_node(CompositeNodeKind::Col, Some(1)),   // depth 2
             blank_node(CompositeNodeKind::Row, Some(2)),   // depth 3
             blank_node(CompositeNodeKind::Col, Some(3)),   // depth 4
-            blank_node(CompositeNodeKind::Label, Some(4)), // depth 5 > 4!
+            blank_node(CompositeNodeKind::Row, Some(4)),   // depth 5
+            blank_node(CompositeNodeKind::Col, Some(5)),   // depth 6
+            blank_node(CompositeNodeKind::Label, Some(6)), // depth 7 > 6!
         ];
         assert!(matches!(
             too_deep.validate(),

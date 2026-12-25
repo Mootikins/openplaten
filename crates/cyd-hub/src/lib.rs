@@ -17,6 +17,7 @@ pub mod store;
 pub mod tls;
 pub mod ws_deck;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,14 +65,16 @@ pub use router::{
     TargetRegistry,
 };
 pub use scene::{
-    ButtonAction, CompositeNode, CompositeNodeKind, DEFAULT_LONG_PRESS_MS, DEFAULT_SCREEN_H,
-    DEFAULT_SCREEN_W, MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB, MAX_NODE_GAP_PX,
-    MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE,
-    MAX_RGB_COLOR, MAX_SCENE_BYTES, MAX_SCENE_DOCUMENT_BYTES, MAX_TABS_PER_SCENE,
-    MAX_WIDGETS_PER_TAB, SceneDocument, SceneError, TabDef, TabScope, WIRE_SCENE_SCHEMA_VERSION,
-    WidgetDef, WidgetKind, WireNode, WireSceneDocument, WireTab, WireWidget, build_scene_transfer,
-    build_scene_transfer_messages, decode_wire_scene_cbor, default_phase1b_scene,
-    encode_scene_cbor,
+    BoundTarget, ButtonAction, CompositeNode, CompositeNodeKind, DEFAULT_LONG_PRESS_MS,
+    DEFAULT_SCREEN_H, DEFAULT_SCREEN_W, DataBinding, FlexAlignCross, FlexAlignMain, IconPos,
+    ImageFit, LAYOUT_FLAG_SCROLL_TEXT, LAYOUT_FLAG_SQUARE, MAX_BORDER_PX, MAX_COMPOSITE_DEPTH,
+    MAX_COMPOSITE_NODES_PER_TAB, MAX_NODE_GAP_PX, MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX,
+    MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE, MAX_PAD_X_PX, MAX_PAD_Y_PX, MAX_RADIUS_PX,
+    MAX_RGB_COLOR, MAX_SCENE_BYTES, MAX_SCENE_DOCUMENT_BYTES, MAX_TABS_PER_SCENE, MAX_TEXT_LINES,
+    MAX_WIDGETS_PER_TAB, SceneDocument, SceneError, TabDef, TabScope, TextAlign,
+    WIRE_SCENE_SCHEMA_VERSION, WidgetDef, WidgetKind, WireNode, WireSceneDocument, WireTab,
+    WireWidget, build_scene_transfer, build_scene_transfer_messages, decode_wire_scene_cbor,
+    default_phase1b_scene, encode_scene_cbor, pack_node_layout_flags, strip_numeric_suffix,
 };
 pub use serial::{
     DEFAULT_RELEASE_TTL_SECS, DEFAULT_USB_BAUD_RATE, ESP32_S3_USB_PID, ESP32_S3_USB_VID,
@@ -81,11 +84,12 @@ pub use serial::{
 };
 pub use session::{
     DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeviceSnapshot, HUB_SUPPORTED_CAPS,
-    HubPairingInfo, HubState, LatencyStats, MAX_CONCURRENT_TRANSCODES,
-    MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS,
-    MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, SLIDER_IDLE_TIMEOUT, SceneUpdateError,
-    SessionControlError, SessionError, SessionOutcome, UNIFORM_AUTH_REJECT_REASON,
-    resolve_scene_icons, run_deck_session, run_deck_session_with_port,
+    HubPairingInfo, HubState, LatencyStats, LiveMediaState, LiveStateSnapshot,
+    MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS,
+    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, SLIDER_IDLE_TIMEOUT,
+    SceneUpdateError, SessionControlError, SessionError, SessionOutcome, SyncInstancesError,
+    SyncInstancesRequest, SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons,
+    run_deck_session, run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
@@ -124,8 +128,196 @@ pub const MEDIA_PROGRESS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// patching the slider so the Hub never fights the user's finger.
 pub const VOLUME_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(600);
 
-/// Target width/height (in pixels) for transcoded SMTC album art thumbnails (`96×96` RGB565).
-const ALBUM_ART_DIM: u16 = 96;
+/// Maximum transcoded SMTC album art dimension (256×256 RGB565 = 128 KiB) so 2-cover track
+/// swaps stay safely within firmware's 1 MiB PSRAM cache pool.
+pub const MAX_ALBUM_ART_DIM: u16 = 256;
+
+/// Firmware top chrome bar height in pixels used for grid pixel-box estimation.
+const FIRMWARE_CHROME_BAR_H: u32 = 48;
+
+/// Firmware grid outer padding in pixels (`pad=12`).
+const FIRMWARE_GRID_PAD_PX: u32 = 12;
+
+/// Firmware grid cell gap in pixels (`gap=10`).
+const FIRMWARE_GRID_GAP_PX: u32 = 10;
+
+/// Compute the optimal square RGB565 album art bucket (`96`, `160`, or `256` px) from the
+/// maximum rendered pixel box across ALL `media.art` and `media.card` targets in `scene_doc`
+/// using firmware grid math (`screen_w`, `screen_h - 48`, `pad = 12`, `gap = 10`).
+#[must_use]
+pub fn optimal_album_art_dim_for_scene(scene_doc: &SceneDocument) -> u16 {
+    let mut max_dim: u32 = 0;
+
+    for target in scene_doc
+        .targets_for_binding(&DataBinding::MediaArt)
+        .into_iter()
+        .chain(scene_doc.targets_for_binding(&DataBinding::MediaCard))
+    {
+        let dim = estimate_target_art_box_px(scene_doc, &target);
+        if dim > max_dim {
+            max_dim = dim;
+        }
+    }
+
+    if max_dim <= 96 {
+        96
+    } else if max_dim <= 160 {
+        160
+    } else {
+        MAX_ALBUM_ART_DIM
+    }
+}
+
+fn estimate_widget_box_px(
+    scene_doc: &SceneDocument,
+    tab: &TabDef,
+    widget: &WidgetDef,
+) -> (u32, u32) {
+    let screen_w = u32::from(scene_doc.screen_w);
+    let screen_h = u32::from(scene_doc.screen_h);
+    let avail_w = screen_w.saturating_sub(FIRMWARE_GRID_PAD_PX * 2);
+    let avail_h = screen_h
+        .saturating_sub(FIRMWARE_CHROME_BAR_H)
+        .saturating_sub(FIRMWARE_GRID_PAD_PX * 2);
+    let cols = u32::from(tab.cols.max(1));
+    let rows = u32::from(tab.rows.max(1));
+    let cell_w = avail_w.saturating_sub(FIRMWARE_GRID_GAP_PX * cols.saturating_sub(1)) / cols;
+    let cell_h = avail_h.saturating_sub(FIRMWARE_GRID_GAP_PX * rows.saturating_sub(1)) / rows;
+    let col_span = u32::from(widget.col_span.max(1));
+    let row_span = u32::from(widget.row_span.max(1));
+    let widget_w = cell_w * col_span + FIRMWARE_GRID_GAP_PX * col_span.saturating_sub(1);
+    let widget_h = cell_h * row_span + FIRMWARE_GRID_GAP_PX * row_span.saturating_sub(1);
+    (widget_w, widget_h)
+}
+
+#[allow(clippy::too_many_lines)]
+fn estimate_target_art_box_px(scene_doc: &SceneDocument, target: &BoundTarget<'_>) -> u32 {
+    let (widget_w, widget_h) = estimate_widget_box_px(scene_doc, target.tab, target.widget);
+    let (Some(node), Some(node_idx)) = (target.node, target.node_index) else {
+        return widget_w.min(widget_h);
+    };
+
+    // Fast path: explicit positive w_px and h_px both set on the leaf image node.
+    if let (Some(w), Some(h)) = (node.w_px.filter(|&v| v > 0), node.h_px.filter(|&v| v > 0)) {
+        return if node.square == Some(true) {
+            u32::from(w.min(h))
+        } else {
+            u32::from(w.max(h))
+        };
+    }
+
+    // Walk ancestor chain from root (0) down to `node_idx` estimating flex allocations.
+    let nodes = &target.widget.nodes;
+    let mut chain = Vec::new();
+    let mut cursor = node_idx;
+    let mut guard = 0usize;
+    while cursor < nodes.len() && guard <= nodes.len() {
+        chain.push(cursor);
+        guard += 1;
+        match nodes[cursor].parent_idx {
+            Some(p) if p >= 0 => {
+                let pu = usize::try_from(p).unwrap_or(usize::MAX);
+                if pu >= cursor {
+                    break;
+                }
+                cursor = pu;
+            }
+            _ => break,
+        }
+    }
+    chain.reverse();
+
+    let mut cur_w = widget_w;
+    let mut cur_h = widget_h;
+
+    for win in chain.windows(2) {
+        let parent_i = win[0];
+        let child_i = win[1];
+        let parent = &nodes[parent_i];
+        let child = &nodes[child_i];
+
+        let pad_x = u32::from(
+            parent
+                .pad_x_px
+                .map(u16::from)
+                .or(parent.pad_px)
+                .unwrap_or(0),
+        );
+        let pad_y = u32::from(
+            parent
+                .pad_y_px
+                .map(u16::from)
+                .or(parent.pad_px)
+                .unwrap_or(0),
+        );
+        let inner_w = cur_w.saturating_sub(pad_x * 2);
+        let inner_h = cur_h.saturating_sub(pad_y * 2);
+        let gap = u32::from(parent.gap_px.unwrap_or(0));
+
+        // Gather direct siblings of `child_i`.
+        let siblings: Vec<&CompositeNode> = nodes
+            .iter()
+            .enumerate()
+            .skip(parent_i + 1)
+            .filter(|(_, n)| n.parent_idx == i16::try_from(parent_i).ok())
+            .map(|(_, n)| n)
+            .collect();
+        let sib_count = siblings.len() as u32;
+        let total_gaps = gap * sib_count.saturating_sub(1);
+
+        match parent.kind {
+            CompositeNodeKind::Row => {
+                let fixed_w: u32 = siblings
+                    .iter()
+                    .map(|s| u32::from(s.w_px.unwrap_or(0)))
+                    .sum();
+                let total_grow: u32 = siblings
+                    .iter()
+                    .filter(|s| s.w_px.unwrap_or(0) == 0)
+                    .map(|s| u32::from(s.grow.unwrap_or(0)))
+                    .sum();
+                let flex_avail = inner_w.saturating_sub(total_gaps).saturating_sub(fixed_w);
+                cur_w = if let Some(explicit_w) = child.w_px.filter(|&v| v > 0) {
+                    u32::from(explicit_w)
+                } else if child.grow.unwrap_or(0) > 0 && total_grow > 0 {
+                    (flex_avail * u32::from(child.grow.unwrap_or(1))) / total_grow
+                } else {
+                    inner_w / sib_count.max(1)
+                };
+                cur_h = child.h_px.filter(|&v| v > 0).map_or(inner_h, u32::from);
+            }
+            CompositeNodeKind::Col => {
+                let fixed_h: u32 = siblings
+                    .iter()
+                    .map(|s| u32::from(s.h_px.unwrap_or(0)))
+                    .sum();
+                let total_grow: u32 = siblings
+                    .iter()
+                    .filter(|s| s.h_px.unwrap_or(0) == 0)
+                    .map(|s| u32::from(s.grow.unwrap_or(0)))
+                    .sum();
+                let flex_avail = inner_h.saturating_sub(total_gaps).saturating_sub(fixed_h);
+                cur_h = if let Some(explicit_h) = child.h_px.filter(|&v| v > 0) {
+                    u32::from(explicit_h)
+                } else if child.grow.unwrap_or(0) > 0 && total_grow > 0 {
+                    (flex_avail * u32::from(child.grow.unwrap_or(1))) / total_grow
+                } else {
+                    inner_h / sib_count.max(1)
+                };
+                cur_w = child.w_px.filter(|&v| v > 0).map_or(inner_w, u32::from);
+            }
+            _ => {}
+        }
+    }
+
+    let final_w = node.w_px.filter(|&v| v > 0).map_or(cur_w, u32::from);
+    let final_h = node.h_px.filter(|&v| v > 0).map_or(cur_h, u32::from);
+    if node.square == Some(true) {
+        final_w.min(final_h)
+    } else {
+        final_w.max(final_h)
+    }
+}
 
 /// Hardcoded insecure PSK used ONLY when `--dev-bench-device <id>` is explicitly passed
 /// for local hardware bench bring-up (never enabled by default).
@@ -167,6 +359,7 @@ const CLEAR_IMG_HASH16: [u8; 16] = [0u8; 16];
 struct TelemetrySyncCache {
     vol_permille: Option<i32>,
     muted: Option<bool>,
+    pushed_active_target: Option<String>,
     target_id: Option<String>,
     scene_rev: Option<u64>,
     applied_sessions: Vec<(u64, Option<u64>)>,
@@ -185,6 +378,7 @@ impl TelemetrySyncCache {
         {
             self.vol_permille = None;
             self.muted = None;
+            self.pushed_active_target = None;
             self.target_id = Some(target_id.to_owned());
             self.scene_rev = Some(scene_rev);
             self.applied_sessions = current_applied_sessions;
@@ -215,13 +409,17 @@ impl LocalClockSyncCache {
     }
 }
 
+type NowPlayingCacheKey = (String, String, String, bool, Option<[u8; 32]>, u16);
+
 #[derive(Debug, Default)]
 struct NowPlayingSyncCache {
-    now_playing_key: Option<(String, String, bool, Option<[u8; 32]>)>,
+    now_playing_key: Option<NowPlayingCacheKey>,
+    has_displayed_media: bool,
     had_album_art: bool,
-    thumb_sha256: Option<[u8; 32]>,
+    thumb_art_key: Option<([u8; 32], u16)>,
     thumb_hash16: Option<[u8; 16]>,
     last_prog_permille: Option<i32>,
+    last_elapsed_str: Option<String>,
     anchored: Option<(u64, u64, std::time::Instant, bool)>,
     target_id: Option<String>,
     scene_rev: Option<u64>,
@@ -235,18 +433,29 @@ impl NowPlayingSyncCache {
         target_id: &str,
         scene_rev: u64,
     ) {
-        if current_applied_sessions != self.applied_sessions
-            || self.target_id.as_deref() != Some(target_id)
-            || self.scene_rev != Some(scene_rev)
-        {
+        let session_or_scene_changed =
+            current_applied_sessions != self.applied_sessions || self.scene_rev != Some(scene_rev);
+        if session_or_scene_changed {
+            self.has_displayed_media = false;
+            self.had_album_art = false;
+        }
+        if session_or_scene_changed || self.target_id.as_deref() != Some(target_id) {
             self.now_playing_key = None;
             self.last_prog_permille = None;
+            self.last_elapsed_str = None;
             self.anchored = None;
             self.target_id = Some(target_id.to_owned());
             self.scene_rev = Some(scene_rev);
             self.applied_sessions = current_applied_sessions;
         }
     }
+}
+
+/// Format an optional playback timestamp in milliseconds as `"m:ss"` (e.g. `"1:05"`, `"0:00"`).
+#[must_use]
+fn format_media_mm_ss(ms: Option<u64>) -> String {
+    let total_secs = ms.unwrap_or(0) / 1000;
+    format!("{}:{:02}", total_secs / 60, total_secs % 60)
 }
 
 /// Compute normalized `0..=1000` media progress permille from optional SMTC timeline fields.
@@ -357,7 +566,7 @@ fn format_clock_strings(
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn local_wall_clock_strings() -> (String, String) {
+pub(crate) fn local_wall_clock_strings() -> (String, String) {
     #[repr(C)]
     struct SystemTimeWin {
         year: u16,
@@ -392,7 +601,7 @@ fn local_wall_clock_strings() -> (String, String) {
 
 #[cfg(not(windows))]
 #[allow(unsafe_code)]
-fn local_wall_clock_strings() -> (String, String) {
+pub(crate) fn local_wall_clock_strings() -> (String, String) {
     let mut now: libc::time_t = 0;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `now` and `tm` are valid stack-allocated pointers passed to thread-safe POSIX `localtime_r`.
@@ -409,28 +618,47 @@ fn local_wall_clock_strings() -> (String, String) {
 }
 
 fn push_local_clock_if_needed(state: &HubState, clock_cache: &mut LocalClockSyncCache) {
+    let now_clock = local_wall_clock_strings();
+    state.update_live_state(|st| {
+        st.clock_time.clone_from(&now_clock.0);
+        st.clock_date.clone_from(&now_clock.1);
+    });
+
     let current_applied_sessions = state.active_applied_sessions();
     if current_applied_sessions.is_empty() {
         clock_cache.applied_sessions.clear();
         return;
     }
     let scene_doc = state.scene_snapshot();
-    let has_clock_date = scene_doc.has_widget("clock_date");
     clock_cache.sync_session_context(current_applied_sessions, scene_doc.revision);
 
-    let now_clock = local_wall_clock_strings();
     if clock_cache.last_clock.as_ref() == Some(&now_clock) {
         return;
     }
 
-    // Always emit `clock_time` so the firmware's 48px top chrome bar displays live local
-    // wall-clock time on every tab/scene (and also updates any `clock_time` widget).
-    let mut deltas: Vec<WidgetDelta> = Vec::with_capacity(2);
-    let mut d_time = empty_widget_delta("clock_time".to_owned());
-    d_time.label = Some(now_clock.0.clone());
-    deltas.push(d_time);
-    if has_clock_date {
-        let mut d = empty_widget_delta("clock_date".to_owned());
+    let time_targets = scene_doc.targets_for_binding(&DataBinding::ClockTime);
+    let date_targets = scene_doc.targets_for_binding(&DataBinding::ClockDate);
+
+    let mut deltas: Vec<WidgetDelta> =
+        Vec::with_capacity(time_targets.len() + date_targets.len() + 1);
+    let mut emitted_chrome_clock = false;
+    for t in &time_targets {
+        if t.id == "clock_time" {
+            emitted_chrome_clock = true;
+        }
+        let mut d = empty_widget_delta(t.id.to_owned());
+        d.label = Some(now_clock.0.clone());
+        deltas.push(d);
+    }
+    // Always emit synthetic `clock_time` if no widget uses exact ID `"clock_time"` so the
+    // firmware's 48px top chrome bar displays live local wall-clock time on every tab/scene.
+    if !emitted_chrome_clock {
+        let mut d_time = empty_widget_delta("clock_time".to_owned());
+        d_time.label = Some(now_clock.0.clone());
+        deltas.push(d_time);
+    }
+    for t in &date_targets {
+        let mut d = empty_widget_delta(t.id.to_owned());
         d.label = Some(now_clock.1.clone());
         deltas.push(d);
     }
@@ -438,16 +666,59 @@ fn push_local_clock_if_needed(state: &HubState, clock_cache: &mut LocalClockSync
     let _ = state.broadcast_widget_patch(&deltas);
 }
 
-async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &ActionContext) {
-    let has_gauge_cpu = scene_doc.has_widget("gauge_cpu");
-    let has_gauge_ram = scene_doc.has_widget("gauge_ram");
-    let has_bar_cpu = scene_doc.has_widget("bar_cpu");
-    let has_lbl_cpu = scene_doc.has_widget("lbl_cpu");
-    let has_bar_ram = scene_doc.has_widget("bar_ram");
-    let has_lbl_ram = scene_doc.has_widget("lbl_ram");
+fn push_active_target_if_needed(
+    state: &HubState,
+    scene_doc: &SceneDocument,
+    ctx: &ActionContext,
+    cache: &mut TelemetrySyncCache,
+) {
+    if cache.pushed_active_target.as_deref() == Some(ctx.target_id.as_str()) {
+        return;
+    }
+    state.update_live_state(|st| {
+        st.active_target = Some(ctx.target_id.clone());
+    });
+    let targets = scene_doc.targets_for_binding(&DataBinding::HostActiveTarget);
+    if !targets.is_empty() {
+        let deltas: Vec<WidgetDelta> = targets
+            .into_iter()
+            .map(|t| {
+                let mut d = empty_widget_delta(t.id.to_owned());
+                d.label = Some(ctx.target_id.clone());
+                d
+            })
+            .collect();
+        let _ = state.broadcast_widget_patch(&deltas);
+    }
+    cache.pushed_active_target = Some(ctx.target_id.clone());
+}
 
-    let needs_stats =
-        has_gauge_cpu || has_gauge_ram || has_bar_cpu || has_lbl_cpu || has_bar_ram || has_lbl_ram;
+fn upsert_delta_slot<'a>(
+    deltas: &'a mut Vec<WidgetDelta>,
+    index: &mut HashMap<String, usize>,
+    widget_id: &str,
+) -> &'a mut WidgetDelta {
+    if let Some(&pos) = index.get(widget_id) {
+        return &mut deltas[pos];
+    }
+    let pos = deltas.len();
+    index.insert(widget_id.to_owned(), pos);
+    deltas.push(empty_widget_delta(widget_id.to_owned()));
+    &mut deltas[pos]
+}
+
+async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &ActionContext) {
+    let cpu_pct_targets = scene_doc.targets_for_binding(&DataBinding::SysCpuPct);
+    let cpu_bar_targets = scene_doc.targets_for_binding(&DataBinding::SysCpuBar);
+    let ram_pct_targets = scene_doc.targets_for_binding(&DataBinding::SysRamPct);
+    let ram_bar_targets = scene_doc.targets_for_binding(&DataBinding::SysRamBar);
+    let ram_gb_targets = scene_doc.targets_for_binding(&DataBinding::SysRamUsedGb);
+
+    let needs_stats = !cpu_pct_targets.is_empty()
+        || !cpu_bar_targets.is_empty()
+        || !ram_pct_targets.is_empty()
+        || !ram_bar_targets.is_empty()
+        || !ram_gb_targets.is_empty();
 
     if !needs_stats {
         return;
@@ -467,7 +738,7 @@ async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &
     let cpu_val = ((cpu_pct * 10.0).round() as i32).clamp(0, 1000);
     let cpu_str = format!("{cpu_pct:.0}%");
 
-    let (ram_val, ram_str) = if host_stats.memory_total_bytes > 0 {
+    let (ram_val, ram_pct_u8, ram_str) = if host_stats.memory_total_bytes > 0 {
         let used_u128 = u128::from(host_stats.memory_used_bytes);
         let total_u128 = u128::from(host_stats.memory_total_bytes);
         let permille = (used_u128.saturating_mul(1000) + (total_u128 / 2))
@@ -475,45 +746,59 @@ async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &
             .unwrap_or(0)
             .min(1000);
         let ram_val = i32::try_from(permille).unwrap_or(1000).clamp(0, 1000);
-        let ram_pct = (ram_val + 5) / 10;
-        (ram_val, format!("{ram_pct}%"))
+        let ram_pct = ((ram_val + 5) / 10).clamp(0, 100) as u8;
+        (ram_val, ram_pct, format!("{ram_pct}%"))
     } else {
-        (0, "0%".to_owned())
+        (0, 0, "0%".to_owned())
     };
+    let ram_used_mib = u32::try_from(host_stats.memory_used_bytes / 1_048_576).unwrap_or(u32::MAX);
+    let ram_used_gb = (f64::from(ram_used_mib) / 1024.0) as f32;
+    let ram_gb_str = format!("{ram_used_gb:.1} GB");
+
+    state.update_live_state(|st| {
+        st.cpu_pct = Some(cpu_pct);
+        st.ram_pct = Some(ram_pct_u8);
+        st.ram_used_gb = Some(ram_used_gb);
+    });
 
     let mut deltas: Vec<WidgetDelta> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
 
-    if has_gauge_cpu {
-        let mut d = empty_widget_delta("gauge_cpu".to_owned());
-        d.sublabel = Some(cpu_str.clone());
+    for t in &cpu_pct_targets {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        if t.node.is_none() && t.widget.kind == WidgetKind::Gauge {
+            d.sublabel = Some(cpu_str.clone());
+            d.value.get_or_insert(cpu_val);
+        } else {
+            d.label = Some(cpu_str.clone());
+        }
+    }
+    for t in &cpu_bar_targets {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.value = Some(cpu_val);
-        deltas.push(d);
+        if t.node.is_none() && t.widget.kind == WidgetKind::Gauge && d.sublabel.is_none() {
+            d.sublabel = Some(cpu_str.clone());
+        }
     }
-    if has_gauge_ram {
-        let mut d = empty_widget_delta("gauge_ram".to_owned());
-        d.sublabel = Some(ram_str.clone());
+    for t in &ram_pct_targets {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        if t.node.is_none() && t.widget.kind == WidgetKind::Gauge {
+            d.sublabel = Some(ram_str.clone());
+            d.value.get_or_insert(ram_val);
+        } else {
+            d.label = Some(ram_str.clone());
+        }
+    }
+    for t in &ram_bar_targets {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.value = Some(ram_val);
-        deltas.push(d);
+        if t.node.is_none() && t.widget.kind == WidgetKind::Gauge && d.sublabel.is_none() {
+            d.sublabel = Some(ram_str.clone());
+        }
     }
-    if has_bar_cpu {
-        let mut d = empty_widget_delta("bar_cpu".to_owned());
-        d.value = Some(cpu_val);
-        deltas.push(d);
-    }
-    if has_lbl_cpu {
-        let mut d = empty_widget_delta("lbl_cpu".to_owned());
-        d.label = Some(cpu_str);
-        deltas.push(d);
-    }
-    if has_bar_ram {
-        let mut d = empty_widget_delta("bar_ram".to_owned());
-        d.value = Some(ram_val);
-        deltas.push(d);
-    }
-    if has_lbl_ram {
-        let mut d = empty_widget_delta("lbl_ram".to_owned());
-        d.label = Some(ram_str);
-        deltas.push(d);
+    for t in &ram_gb_targets {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.label = Some(ram_gb_str.clone());
     }
 
     if !deltas.is_empty() {
@@ -535,7 +820,18 @@ async fn poll_and_push_volume(
         return;
     };
 
+    state.update_live_state(|st| {
+        if let Some(level) = vol.level_0_to_1000 {
+            let pct = ((i32::from(level.min(1000)) + 5) / 10).clamp(0, 100) as u8;
+            st.volume_pct = Some(pct);
+        }
+        if let Some(m) = vol.muted {
+            st.muted = Some(m);
+        }
+    });
+
     let mut vol_deltas: Vec<WidgetDelta> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
 
     if let Some(level) = vol.level_0_to_1000 {
         let val = i32::from(level.min(1000));
@@ -546,16 +842,14 @@ async fn poll_and_push_volume(
         } else if cache.vol_permille != Some(val) {
             let pct = (val + 5) / 10;
             let pct_label = format!("{pct}%");
-            for widget_id in scene_doc.master_volume_widget_ids() {
-                let mut delta = empty_widget_delta(widget_id);
-                delta.sublabel = Some(pct_label.clone());
-                delta.value = Some(val);
-                vol_deltas.push(delta);
+            for t in scene_doc.targets_for_binding(&DataBinding::AudioVolumeLevel) {
+                let d = upsert_delta_slot(&mut vol_deltas, &mut index, t.id);
+                d.sublabel = Some(pct_label.clone());
+                d.value = Some(val);
             }
-            if scene_doc.has_widget("vol_pct") {
-                let mut delta = empty_widget_delta("vol_pct".to_owned());
-                delta.label = Some(pct_label);
-                vol_deltas.push(delta);
+            for t in scene_doc.targets_for_binding(&DataBinding::AudioVolumePct) {
+                let d = upsert_delta_slot(&mut vol_deltas, &mut index, t.id);
+                d.label = Some(pct_label.clone());
             }
             cache.vol_permille = Some(val);
         }
@@ -564,15 +858,9 @@ async fn poll_and_push_volume(
     if let Some(muted) = vol.muted
         && cache.muted != Some(muted)
     {
-        if scene_doc.has_widget("btn_mute") {
-            let mut mute_delta = empty_widget_delta("btn_mute".to_owned());
-            mute_delta.active = Some(muted);
-            vol_deltas.push(mute_delta);
-        }
-        if scene_doc.has_widget("btn_util_mute") {
-            let mut util_mute = empty_widget_delta("btn_util_mute".to_owned());
-            util_mute.active = Some(muted);
-            vol_deltas.push(util_mute);
+        for t in scene_doc.targets_for_binding(&DataBinding::AudioMuted) {
+            let d = upsert_delta_slot(&mut vol_deltas, &mut index, t.id);
+            d.active = Some(muted);
         }
         cache.muted = Some(muted);
     }
@@ -586,9 +874,10 @@ async fn transcode_album_art_cached(
     state: &Arc<HubState>,
     thumb_bytes: Vec<u8>,
     thumb_sha256: [u8; 32],
+    target_dim: u16,
     cache: &mut NowPlayingSyncCache,
 ) -> Option<[u8; 16]> {
-    if cache.thumb_sha256 == Some(thumb_sha256)
+    if cache.thumb_art_key == Some((thumb_sha256, target_dim))
         && let Some(hash16) = cache.thumb_hash16
         && state.assets().get_by_hash16(&hash16).is_some()
     {
@@ -603,8 +892,8 @@ async fn transcode_album_art_cached(
         assets.ingest(
             &thumb_bytes,
             &IngestAssetOptions {
-                max_width: ALBUM_ART_DIM,
-                max_height: ALBUM_ART_DIM,
+                max_width: target_dim,
+                max_height: target_dim,
                 mime: None,
                 format: Some(AssetFormat::Rgb565),
                 target: AssetTarget::Psram,
@@ -617,7 +906,7 @@ async fn transcode_album_art_cached(
     match ingested {
         Ok(Ok(meta)) => {
             if let Ok(hash16) = parse_hash16_hex(&meta.hash16_hex) {
-                cache.thumb_sha256 = Some(thumb_sha256);
+                cache.thumb_art_key = Some((thumb_sha256, target_dim));
                 cache.thumb_hash16 = Some(hash16);
                 return Some(hash16);
             }
@@ -637,85 +926,177 @@ async fn transcode_album_art_cached(
 struct NowPlayingPatch<'a> {
     title: &'a str,
     artist: &'a str,
+    album: &'a str,
     img_hash16: Option<[u8; 16]>,
-    fallback_art_hash16: Option<[u8; 16]>,
+    per_target_fallback_art: &'a HashMap<String, [u8; 16]>,
     progress_permille: i32,
+    time_elapsed: &'a str,
+    time_total: &'a str,
     is_playing: bool,
 }
 
 fn build_now_playing_deltas(
     scene_doc: &SceneDocument,
-    media_ids: Vec<String>,
     patch: &NowPlayingPatch<'_>,
 ) -> Vec<WidgetDelta> {
-    let mut deltas = Vec::with_capacity(media_ids.len() + 5);
-    for widget_id in media_ids {
-        let mut card = empty_widget_delta(widget_id);
-        card.label = Some(patch.title.to_owned());
-        card.sublabel = Some(patch.artist.to_owned());
-        card.img_hash16 = patch.img_hash16;
-        card.active = Some(patch.is_playing);
-        deltas.push(card);
-    }
-    if scene_doc.has_widget("media_title") {
-        let mut d = empty_widget_delta("media_title".to_owned());
+    let mut deltas = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaCard) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.label = Some(patch.title.to_owned());
-        deltas.push(d);
+        d.sublabel = Some(patch.artist.to_owned());
+        d.img_hash16 = match patch.img_hash16 {
+            Some(h) if h != CLEAR_IMG_HASH16 => Some(h),
+            Some(_) => t
+                .widget
+                .img_hash16
+                .as_deref()
+                .and_then(|s| parse_hash16_hex(s).ok())
+                .or(Some(CLEAR_IMG_HASH16)),
+            None => None,
+        };
+        d.active = Some(patch.is_playing);
     }
-    if scene_doc.has_widget("media_artist") {
-        let mut d = empty_widget_delta("media_artist".to_owned());
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaTitle) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.label = Some(patch.title.to_owned());
+    }
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaArtist) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.label = Some(patch.artist.to_owned());
-        deltas.push(d);
     }
-    if scene_doc.has_widget("media_art") {
-        let mut d = empty_widget_delta("media_art".to_owned());
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaAlbum) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.label = Some(patch.album.to_owned());
+    }
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaArt) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         let resolved_art = match patch.img_hash16 {
             Some(h) if h != CLEAR_IMG_HASH16 => Some(h),
-            _ => patch.fallback_art_hash16.or(Some(CLEAR_IMG_HASH16)),
+            _ => patch
+                .per_target_fallback_art
+                .get(t.id)
+                .copied()
+                .or(Some(CLEAR_IMG_HASH16)),
         };
         d.img_hash16 = resolved_art;
-        deltas.push(d);
     }
-    if scene_doc.has_widget("media_prog") {
-        let mut d = empty_widget_delta("media_prog".to_owned());
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaProgress) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.value = Some(patch.progress_permille.clamp(0, 1000));
         d.active = Some(patch.is_playing);
-        deltas.push(d);
     }
-    if scene_doc.has_widget("btn_play_pause") {
-        let mut play_btn = empty_widget_delta("btn_play_pause".to_owned());
-        play_btn.active = Some(patch.is_playing);
-        deltas.push(play_btn);
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaTimeElapsed) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.label = Some(patch.time_elapsed.to_owned());
+    }
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaTimeTotal) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.label = Some(patch.time_total.to_owned());
+    }
+    for t in scene_doc.targets_for_binding(&DataBinding::MediaIsPlaying) {
+        let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+        d.active = Some(patch.is_playing);
     }
     deltas
 }
 
-async fn resolve_fallback_media_art_icon(
+async fn resolve_per_target_fallback_art(
     state: &Arc<HubState>,
+    scene_doc: &SceneDocument,
     need_fallback_art: bool,
-) -> Option<[u8; 16]> {
+) -> HashMap<String, [u8; 16]> {
+    let mut map = HashMap::new();
     if !need_fallback_art {
-        return None;
+        return map;
     }
-    state
-        .resolve_icon_async("eighth-notes", 0x0064_748B, 40, 20)
-        .await
-        .ok()
-        .and_then(|meta| parse_hash16_hex(&meta.hash16_hex).ok())
+
+    let targets = scene_doc.targets_for_binding(&DataBinding::MediaArt);
+    for t in targets {
+        let (existing_hex, icon_spec, fallback_fg, fallback_size) = match t.node {
+            Some(node) => (
+                node.img_hash16.as_deref(),
+                node.icon.as_ref(),
+                node.fg_rgb.or(t.widget.fg_rgb).unwrap_or(0x0064_748B),
+                32u16,
+            ),
+            None => (
+                t.widget.img_hash16.as_deref(),
+                t.widget.icon.as_ref(),
+                t.widget.fg_rgb.unwrap_or(0x0064_748B),
+                36u16,
+            ),
+        };
+        if let Some(hex_str) = existing_hex
+            && let Ok(hash16) = parse_hash16_hex(hex_str)
+            && hash16 != CLEAR_IMG_HASH16
+            && state.assets().get_by_hash16(&hash16).is_some()
+        {
+            map.insert(t.id.to_owned(), hash16);
+            continue;
+        }
+        if let Some(spec) = icon_spec {
+            let color = spec.color_rgb.unwrap_or(fallback_fg) & MAX_RGB_COLOR;
+            let size = spec.size_px.unwrap_or(fallback_size);
+            let stroke = spec.stroke_width_x10.unwrap_or(20);
+            if let Ok(meta) = state
+                .resolve_icon_async(&spec.name, color, size, stroke)
+                .await
+                && let Ok(hash16) = parse_hash16_hex(&meta.hash16_hex)
+            {
+                map.insert(t.id.to_owned(), hash16);
+            }
+        }
+    }
+    map
+}
+
+fn scene_has_any_media_targets(scene_doc: &SceneDocument) -> bool {
+    !scene_doc
+        .targets_for_binding(&DataBinding::MediaCard)
+        .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaTitle)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaArtist)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaAlbum)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaArt)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaProgress)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaTimeElapsed)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaTimeTotal)
+            .is_empty()
+        || !scene_doc
+            .targets_for_binding(&DataBinding::MediaIsPlaying)
+            .is_empty()
 }
 
 fn push_interpolated_media_progress(state: &HubState, cache: &mut NowPlayingSyncCache) {
     let current_applied_sessions = state.active_applied_sessions();
     let scene_doc = state.scene_snapshot();
     let active_target = state.targets().active_target_id();
+    let prog_targets = scene_doc.targets_for_binding(&DataBinding::MediaProgress);
+    let elapsed_targets = scene_doc.targets_for_binding(&DataBinding::MediaTimeElapsed);
     if current_applied_sessions.is_empty()
         || current_applied_sessions != cache.applied_sessions
         || cache.scene_rev != Some(scene_doc.revision)
         || active_target.as_deref() != cache.target_id.as_deref()
-        || !scene_doc.has_widget("media_prog")
+        || (prog_targets.is_empty() && elapsed_targets.is_empty())
     {
         cache.anchored = None;
         cache.last_prog_permille = None;
+        cache.last_elapsed_str = None;
         return;
     }
     let Some((pos_ms, dur_ms, anchored_at, true)) = cache.anchored else {
@@ -727,16 +1108,44 @@ fn push_interpolated_media_progress(state: &HubState, cache: &mut NowPlayingSync
     let elapsed_ms = u64::try_from(anchored_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let interp_pos = pos_ms.saturating_add(elapsed_ms).min(dur_ms);
     let permille = compute_media_progress_permille(Some(interp_pos), Some(dur_ms), true);
-    let should_push = match cache.last_prog_permille {
-        None => true,
-        Some(prev) => (permille - prev).abs() >= 2 || (permille != prev && permille == 1000),
-    };
-    if should_push {
-        let mut d = empty_widget_delta("media_prog".to_owned());
-        d.value = Some(permille);
-        d.active = Some(true);
-        let _ = state.broadcast_widget_patch(&[d]);
+    let elapsed_str = format_media_mm_ss(Some(interp_pos));
+
+    state.update_live_state(|st| {
+        st.media.progress_permille = permille;
+        st.media.position_ms = Some(interp_pos);
+    });
+
+    let push_prog = !prog_targets.is_empty()
+        && match cache.last_prog_permille {
+            None => true,
+            Some(prev) => (permille - prev).abs() >= 2 || (permille != prev && permille == 1000),
+        };
+    let push_elapsed =
+        !elapsed_targets.is_empty() && cache.last_elapsed_str.as_deref() != Some(&elapsed_str);
+
+    if !push_prog && !push_elapsed {
+        return;
+    }
+
+    let mut deltas = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    if push_prog {
+        for t in &prog_targets {
+            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+            d.value = Some(permille);
+            d.active = Some(true);
+        }
         cache.last_prog_permille = Some(permille);
+    }
+    if push_elapsed {
+        for t in &elapsed_targets {
+            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+            d.label = Some(elapsed_str.clone());
+        }
+        cache.last_elapsed_str = Some(elapsed_str);
+    }
+    if !deltas.is_empty() {
+        let _ = state.broadcast_widget_patch(&deltas);
     }
 }
 
@@ -745,19 +1154,18 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     let current_applied_sessions = state.active_applied_sessions();
     if current_applied_sessions.is_empty() {
         cache.applied_sessions.clear();
+        cache.has_displayed_media = false;
+        cache.had_album_art = false;
         cache.anchored = None;
         cache.last_prog_permille = None;
+        cache.last_elapsed_str = None;
         return;
     }
     let scene_doc = state.scene_snapshot();
-    let media_ids = scene_doc.media_card_widget_ids();
-    let has_composite_media = scene_doc.has_widget("media_art")
-        || scene_doc.has_widget("media_title")
-        || scene_doc.has_widget("media_artist")
-        || scene_doc.has_widget("media_prog");
-    if media_ids.is_empty() && !has_composite_media {
+    if !scene_has_any_media_targets(&scene_doc) {
         cache.anchored = None;
         cache.last_prog_permille = None;
+        cache.last_elapsed_str = None;
         return;
     }
     let scene_rev = scene_doc.revision;
@@ -769,6 +1177,7 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     else {
         cache.anchored = None;
         cache.last_prog_permille = None;
+        cache.last_elapsed_str = None;
         return;
     };
     cache.sync_session_context(current_applied_sessions, &ctx.target_id, scene_rev);
@@ -780,6 +1189,7 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
     else {
         cache.anchored = None;
         cache.last_prog_permille = None;
+        cache.last_elapsed_str = None;
         return;
     };
 
@@ -790,13 +1200,13 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         } else {
             raw_title
         };
+        let album = sanitize_media_text(&np.album, MAX_LABEL_LEN);
         let raw_artist = sanitize_media_text(&np.artist, MAX_LABEL_LEN);
         let artist = if raw_artist.is_empty() {
-            let raw_album = sanitize_media_text(&np.album, MAX_LABEL_LEN);
-            if raw_album.is_empty() {
+            if album.is_empty() {
                 "Windows Media".to_owned()
             } else {
-                raw_album
+                album.clone()
             }
         } else {
             raw_artist
@@ -804,6 +1214,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
 
         let progress_permille =
             compute_media_progress_permille(np.position_ms, np.duration_ms, np.is_playing);
+        let time_elapsed = format_media_mm_ss(np.position_ms);
+        let time_total = format_media_mm_ss(np.duration_ms);
         cache.anchored = match np.duration_ms {
             Some(dur) if dur > 0 => Some((
                 np.position_ms.unwrap_or(0).min(dur),
@@ -818,24 +1230,49 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         let thumb_sha256 = thumb_bytes
             .as_ref()
             .map(|b| -> [u8; 32] { Sha256::digest(b).into() });
+        let target_dim = optimal_album_art_dim_for_scene(&scene_doc);
 
-        let key = (title.clone(), artist.clone(), np.is_playing, thumb_sha256);
+        let key = (
+            title.clone(),
+            artist.clone(),
+            album.clone(),
+            np.is_playing,
+            thumb_sha256,
+            target_dim,
+        );
         if cache.now_playing_key.as_ref() == Some(&key) {
-            if cache.last_prog_permille != Some(progress_permille)
-                && scene_doc.has_widget("media_prog")
-            {
-                let mut d = empty_widget_delta("media_prog".to_owned());
-                d.value = Some(progress_permille);
-                d.active = Some(np.is_playing);
-                let _ = state.broadcast_widget_patch(&[d]);
+            state.update_live_state(|st| {
+                st.media.progress_permille = progress_permille;
+                st.media.position_ms = np.position_ms;
+                st.media.duration_ms = np.duration_ms;
+            });
+
+            let mut deltas = Vec::new();
+            let mut index: HashMap<String, usize> = HashMap::new();
+            if cache.last_prog_permille != Some(progress_permille) {
+                for t in scene_doc.targets_for_binding(&DataBinding::MediaProgress) {
+                    let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+                    d.value = Some(progress_permille);
+                    d.active = Some(np.is_playing);
+                }
                 cache.last_prog_permille = Some(progress_permille);
+            }
+            if cache.last_elapsed_str.as_deref() != Some(&time_elapsed) {
+                for t in scene_doc.targets_for_binding(&DataBinding::MediaTimeElapsed) {
+                    let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+                    d.label = Some(time_elapsed.clone());
+                }
+                cache.last_elapsed_str = Some(time_elapsed);
+            }
+            if !deltas.is_empty() {
+                let _ = state.broadcast_widget_patch(&deltas);
             }
             return;
         }
 
         let transcoded_hash16 = match (thumb_bytes, thumb_sha256) {
             (Some(bytes), Some(digest)) => {
-                transcode_album_art_cached(state, bytes, digest, cache).await
+                transcode_album_art_cached(state, bytes, digest, target_dim, cache).await
             }
             _ => None,
         };
@@ -853,39 +1290,64 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
             None => None,
         };
 
-        let fallback_art_hash16 =
-            resolve_fallback_media_art_icon(state, transcoded_hash16.is_none()).await;
+        let per_target_fallback_art =
+            resolve_per_target_fallback_art(state, &scene_doc, transcoded_hash16.is_none()).await;
+
+        state.update_live_state(|st| {
+            st.media = LiveMediaState {
+                title: title.clone(),
+                artist: artist.clone(),
+                album: album.clone(),
+                is_playing: np.is_playing,
+                progress_permille,
+                position_ms: np.position_ms,
+                duration_ms: np.duration_ms,
+                art_hash16_hex: transcoded_hash16.map(hex::encode),
+            };
+        });
 
         let deltas = build_now_playing_deltas(
             &scene_doc,
-            media_ids,
             &NowPlayingPatch {
                 title: &title,
                 artist: &artist,
+                album: &album,
                 img_hash16,
-                fallback_art_hash16,
+                per_target_fallback_art: &per_target_fallback_art,
                 progress_permille,
+                time_elapsed: &time_elapsed,
+                time_total: &time_total,
                 is_playing: np.is_playing,
             },
         );
         let _ = state.broadcast_widget_patch(&deltas);
+        cache.has_displayed_media = true;
         cache.last_prog_permille = Some(progress_permille);
+        cache.last_elapsed_str = Some(time_elapsed);
         cache.now_playing_key = (!art_transcode_failed).then_some(key);
     } else {
         cache.anchored = None;
         cache.last_prog_permille = None;
-        if cache.now_playing_key.take().is_some() {
+        cache.last_elapsed_str = None;
+        state.update_live_state(|st| {
+            st.media = LiveMediaState::default();
+        });
+        if cache.now_playing_key.take().is_some() || cache.has_displayed_media {
+            cache.has_displayed_media = false;
             cache.had_album_art = false;
-            let fallback_art_hash16 = resolve_fallback_media_art_icon(state, true).await;
+            let per_target_fallback_art =
+                resolve_per_target_fallback_art(state, &scene_doc, true).await;
             let deltas = build_now_playing_deltas(
                 &scene_doc,
-                media_ids,
                 &NowPlayingPatch {
                     title: "Nothing Playing",
                     artist: "Windows Media",
+                    album: "",
                     img_hash16: Some(CLEAR_IMG_HASH16),
-                    fallback_art_hash16,
+                    per_target_fallback_art: &per_target_fallback_art,
                     progress_permille: 0,
+                    time_elapsed: "0:00",
+                    time_total: "0:00",
                     is_playing: false,
                 },
             );
@@ -950,6 +1412,7 @@ pub fn spawn_telemetry_patch_loop(
                 _ = stats_ticker.tick() => {
                     push_local_clock_if_needed(&state, &mut clock_cache);
                     if let Some((scene_doc, ctx)) = resolve_telemetry_context(&state, &mut cache) {
+                        push_active_target_if_needed(&state, &scene_doc, &ctx, &mut cache);
                         poll_and_push_stats(&state, &scene_doc, &ctx).await;
                     }
                 }
@@ -1159,17 +1622,21 @@ mod tests {
         let scene = default_phase1b_scene();
         let art_hash = [0xABu8; 16];
         let fallback_music = [0xCDu8; 16];
+        let mut per_target_fallback = HashMap::new();
+        per_target_fallback.insert("media_art".to_owned(), fallback_music);
 
         // 1. Track with artwork sets media_art to Some(art_hash) and media_prog to real permille
         let with_art = build_now_playing_deltas(
             &scene,
-            Vec::new(),
             &NowPlayingPatch {
                 title: "Song A",
                 artist: "Artist A",
+                album: "Album A",
                 img_hash16: Some(art_hash),
-                fallback_art_hash16: Some(fallback_music),
+                per_target_fallback_art: &per_target_fallback,
                 progress_permille: 425,
+                time_elapsed: "1:12",
+                time_total: "2:50",
                 is_playing: true,
             },
         );
@@ -1197,13 +1664,15 @@ mod tests {
         // 2. Artless track (img_hash16 = None) patches media_art to fallback_music instead of blank
         let artless = build_now_playing_deltas(
             &scene,
-            Vec::new(),
             &NowPlayingPatch {
                 title: "Song B",
                 artist: "Artist B",
+                album: "",
                 img_hash16: None,
-                fallback_art_hash16: Some(fallback_music),
+                per_target_fallback_art: &per_target_fallback,
                 progress_permille: 1000,
+                time_elapsed: "0:00",
+                time_total: "0:00",
                 is_playing: true,
             },
         );
@@ -1216,13 +1685,15 @@ mod tests {
         // 3. Playback stop (Some(CLEAR_IMG_HASH16)) patches media_art to fallback_music & prog=0
         let stopped = build_now_playing_deltas(
             &scene,
-            Vec::new(),
             &NowPlayingPatch {
                 title: "Nothing Playing",
                 artist: "Windows Media",
+                album: "",
                 img_hash16: Some(CLEAR_IMG_HASH16),
-                fallback_art_hash16: Some(fallback_music),
+                per_target_fallback_art: &per_target_fallback,
                 progress_permille: 0,
+                time_elapsed: "0:00",
+                time_total: "0:00",
                 is_playing: false,
             },
         );

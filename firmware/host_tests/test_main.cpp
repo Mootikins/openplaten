@@ -2262,6 +2262,366 @@ void test_provision_net_codec() noexcept {
     dec.reset();
 }
 
+// ============================================================================
+// 11. Phase 2 Composite Layout, Alignment, Image Fit & Styling Wire Tests
+// ============================================================================
+void test_phase2_layout_and_styling_wire() noexcept {
+    static cyd::WireSceneDocument doc_src{};
+    static cyd::WireSceneDocument doc_dec{};
+    static std::array<uint8_t, cyd::kMaxSceneBytes> encoded{};
+
+    CHECK(cyd::kMaxCompositeDepth == 6u);
+
+    auto make_minimal_scene = [&](cyd::WireSceneDocument& doc) noexcept {
+        doc.reset();
+        doc.schema_version = cyd::kWireSceneSchemaVersion;
+        doc.revision       = 10u;
+        doc.screen_w       = 1024u;
+        doc.screen_h       = 600u;
+        doc.long_press_ms  = 500u;
+
+        cyd::WireTab tab{};
+        CHECK(tab.id.assign("p2"));
+        CHECK(tab.title.assign("Phase2"));
+        tab.cols = 4u;
+        tab.rows = 3u;
+        CHECK(doc.tabs.push_back(tab));
+    };
+
+    // 11A. Depth-6 composite tree accepted; depth-7 rejected on encode & raw CBOR decode
+    {
+        make_minimal_scene(doc_src);
+        cyd::WireTab& tab = doc_src.tabs[0];
+        cyd::WireWidget comp{};
+        CHECK(comp.id.assign("comp_d6"));
+        comp.kind        = cyd::WireWidgetKind::Composite;
+        comp.col         = 0u;
+        comp.row         = 0u;
+        comp.col_span    = 4u;
+        comp.row_span    = 3u;
+        comp.bg_rgb      = 0x0F172Au;
+        comp.fg_rgb      = 0xF8FAFCu;
+        comp.node_offset = 0u;
+        comp.node_count  = 7u;  // depths 0..6
+
+        for (uint16_t i = 0; i < 7u; ++i) {
+            cyd::WireNode& n = tab.composite_nodes[i];
+            n.reset();
+            n.kind       = (i < 6u) ? ((i & 1u) == 0u ? cyd::WireNodeKind::Row : cyd::WireNodeKind::Col)
+                                    : cyd::WireNodeKind::Label;
+            n.parent_idx = static_cast<int16_t>(static_cast<int>(i) - 1);
+            if (i == 6u) {
+                CHECK(n.text.assign("Depth 6 Leaf"));
+            }
+        }
+        tab.composite_node_count = 7u;
+        CHECK(tab.widgets.push_back(comp));
+
+        size_t len = 0;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_wire_scene_document(std::span<const uint8_t>(encoded.data(), len),
+                                              doc_dec) == cyd::CborError::Ok);
+        CHECK(doc_dec.tabs[0].composite_node_count == 7u);
+        CHECK(doc_dec.tabs[0].composite_nodes[6].text.view() == "Depth 6 Leaf");
+
+        // Verify omitted optional styling keys decode to exact legacy defaults
+        const cyd::WireWidget& dw = doc_dec.tabs[0].widgets[0];
+        CHECK(dw.radius_px == cyd::kRadiusDefault &&
+              dw.border_px == cyd::kBorderDefault &&
+              dw.border_rgb == cyd::kBorderRgbDefault);
+        const cyd::WireNode& dn = doc_dec.tabs[0].composite_nodes[0];
+        CHECK(dn.align_main == 0u && dn.align_cross == 0u &&
+              dn.text_align == 0u && dn.image_fit == 0u &&
+              dn.radius_px == cyd::kRadiusDefault &&
+              dn.border_px == cyd::kBorderDefault &&
+              dn.border_rgb == cyd::kBorderRgbDefault &&
+              dn.pad_x_px == cyd::kPadAxisDefault &&
+              dn.pad_y_px == cyd::kPadAxisDefault &&
+              dn.layout_flags == 0u);
+
+        // Depth 7 (8 nodes chained) MUST fail encode
+        tab.composite_nodes[6].kind = cyd::WireNodeKind::Row;
+        tab.composite_nodes[7].reset();
+        tab.composite_nodes[7].kind       = cyd::WireNodeKind::Label;
+        tab.composite_nodes[7].parent_idx = 6;
+        tab.composite_node_count          = 8u;
+        tab.widgets[0].node_count         = 8u;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::OutOfRange);
+
+        // Hand-craft raw CBOR with depth-7 chain -> decode MUST reject with OutOfRange
+        cyd::CborWriter w(encoded, cyd::kMaxSceneBytes);
+        CHECK(w.write_map_header(6) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_uint(11) == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(1024) == cyd::CborError::Ok);
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(600) == cyd::CborError::Ok);
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_uint(500) == cyd::CborError::Ok);
+        CHECK(w.write_uint(5) == cyd::CborError::Ok && w.write_array_header(1) == cyd::CborError::Ok);
+        CHECK(w.write_map_header(5) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("t") == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_text("T") == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(4) == cyd::CborError::Ok);
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(3) == cyd::CborError::Ok);
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_array_header(1) == cyd::CborError::Ok);
+        CHECK(w.write_map_header(10) == cyd::CborError::Ok);
+        CHECK(w.write_uint(0) == cyd::CborError::Ok && w.write_text("d7") == cyd::CborError::Ok);
+        CHECK(w.write_uint(1) == cyd::CborError::Ok && w.write_uint(5) == cyd::CborError::Ok);
+        CHECK(w.write_uint(2) == cyd::CborError::Ok && w.write_uint(0) == cyd::CborError::Ok);
+        CHECK(w.write_uint(3) == cyd::CborError::Ok && w.write_uint(0) == cyd::CborError::Ok);
+        CHECK(w.write_uint(4) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(5) == cyd::CborError::Ok && w.write_uint(1) == cyd::CborError::Ok);
+        CHECK(w.write_uint(6) == cyd::CborError::Ok && w.write_text("") == cyd::CborError::Ok);
+        CHECK(w.write_uint(8) == cyd::CborError::Ok && w.write_uint(0x112233) == cyd::CborError::Ok);
+        CHECK(w.write_uint(9) == cyd::CborError::Ok && w.write_uint(0xFFFFFF) == cyd::CborError::Ok);
+        CHECK(w.write_uint(14) == cyd::CborError::Ok && w.write_array_header(8) == cyd::CborError::Ok);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(w.write_map_header(i == 0 ? 1u : 2u) == cyd::CborError::Ok);
+            CHECK(w.write_uint(0) == cyd::CborError::Ok &&
+                  w.write_uint(i < 7 ? 0u : 4u) == cyd::CborError::Ok);
+            if (i > 0) {
+                CHECK(w.write_uint(1) == cyd::CborError::Ok &&
+                      w.write_int(i - 1) == cyd::CborError::Ok);
+            }
+        }
+        CHECK(cyd::decode_wire_scene_document(w.written(), doc_dec) == cyd::CborError::OutOfRange);
+    }
+
+    // 11B. Full round-trip of wire_widget keys 15..17 and wire_node keys 17..26 (including boundaries)
+    {
+        make_minimal_scene(doc_src);
+        cyd::WireTab& tab = doc_src.tabs[0];
+
+        // Styled standard Button widget (widget keys 15..17 at boundaries: 0 / 0 / 0x000000)
+        cyd::WireWidget w_btn{};
+        CHECK(w_btn.id.assign("btn_flat"));
+        w_btn.kind       = cyd::WireWidgetKind::Button;
+        w_btn.col        = 0u;
+        w_btn.row        = 0u;
+        w_btn.col_span   = 1u;
+        w_btn.row_span   = 1u;
+        CHECK(w_btn.label.assign("Flat"));
+        w_btn.bg_rgb     = 0x1E293Bu;
+        w_btn.fg_rgb     = 0xF8FAFCu;
+        w_btn.radius_px  = 0u;
+        w_btn.border_px  = 0u;
+        w_btn.border_rgb = 0x000000u;
+        CHECK(tab.widgets.push_back(w_btn));
+
+        // Styled Composite widget (widget keys 15..17 at upper boundaries: 64 / 8 / 0x00FFFFFF)
+        cyd::WireWidget w_comp{};
+        CHECK(w_comp.id.assign("comp_styled"));
+        w_comp.kind        = cyd::WireWidgetKind::Composite;
+        w_comp.col         = 1u;
+        w_comp.row         = 0u;
+        w_comp.col_span    = 3u;
+        w_comp.row_span    = 3u;
+        w_comp.bg_rgb      = 0x0F172Au;
+        w_comp.fg_rgb      = 0xF8FAFCu;
+        w_comp.radius_px   = 64u;
+        w_comp.border_px   = 8u;
+        w_comp.border_rgb  = 0x00FFFFFFu;
+        w_comp.node_offset = 0u;
+        w_comp.node_count  = 4u;
+
+        // Node 0: Row with align_main=5 (space_around), align_cross=3 (stretch), pad_x=16, pad_y=8,
+        //         radius_px=24, border_px=2, border_rgb=0x38BDF8
+        cyd::WireNode& n0 = tab.composite_nodes[0];
+        n0.reset();
+        n0.kind        = cyd::WireNodeKind::Row;
+        n0.parent_idx  = -1;
+        n0.align_main  = 5u;
+        n0.align_cross = 3u;
+        n0.radius_px   = 24u;
+        n0.border_px   = 2u;
+        n0.border_rgb  = 0x38BDF8u;
+        n0.pad_x_px    = 16u;
+        n0.pad_y_px    = 8u;
+
+        // Node 1: Image with grow=1, image_fit=3 (cover), radius_px=64, border_px=0, square flag
+        cyd::WireNode& n1 = tab.composite_nodes[1];
+        n1.reset();
+        n1.kind         = cyd::WireNodeKind::Image;
+        n1.parent_idx   = 0;
+        CHECK(n1.id.assign("art_sq"));
+        n1.grow         = 1u;
+        n1.image_fit    = 3u;
+        n1.radius_px    = 64u;
+        n1.border_px    = 0u;
+        n1.border_rgb   = 0x10B981u;
+        n1.layout_flags = cyd::kLayoutFlagSquare;
+
+        // Node 2: Label with text_align=2 (right), scroll_text + max_lines_mode=2, pad_x=0, pad_y=64
+        cyd::WireNode& n2 = tab.composite_nodes[2];
+        n2.reset();
+        n2.kind         = cyd::WireNodeKind::Label;
+        n2.parent_idx   = 0;
+        CHECK(n2.id.assign("lbl_marquee"));
+        CHECK(n2.text.assign("Long Track Title Scrolling"));
+        n2.text_align   = 2u;
+        n2.pad_x_px     = 0u;
+        n2.pad_y_px     = 64u;
+        n2.layout_flags = static_cast<uint16_t>(cyd::kLayoutFlagScrollText | (2u << 2u));
+
+        // Node 3: Button with icon_pos=3 (bottom), align_main=3 (space_between), align_cross=2 (end)
+        cyd::WireNode& n3 = tab.composite_nodes[3];
+        n3.reset();
+        n3.kind         = cyd::WireNodeKind::Button;
+        n3.parent_idx   = 0;
+        CHECK(n3.id.assign("btn_icon_bot"));
+        CHECK(n3.text.assign("Play"));
+        n3.align_main   = 3u;
+        n3.align_cross  = 2u;
+        n3.text_align   = 1u;
+        n3.image_fit    = 1u;
+        n3.radius_px    = 64u;
+        n3.border_px    = 8u;
+        n3.border_rgb   = 0xF59E0Bu;
+        n3.layout_flags = static_cast<uint16_t>(cyd::kLayoutFlagSquare | (3u << 4u));
+
+        tab.composite_node_count = 4u;
+        CHECK(tab.widgets.push_back(w_comp));
+
+        size_t len = 0;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::Ok);
+        CHECK(cyd::decode_wire_scene_document(std::span<const uint8_t>(encoded.data(), len),
+                                              doc_dec) == cyd::CborError::Ok);
+
+        const cyd::WireWidget& db = doc_dec.tabs[0].widgets[0];
+        CHECK(db.radius_px == 0u && db.border_px == 0u && db.border_rgb == 0x000000u);
+
+        const cyd::WireWidget& dc = doc_dec.tabs[0].widgets[1];
+        CHECK(dc.radius_px == 64u && dc.border_px == 8u && dc.border_rgb == 0x00FFFFFFu);
+
+        const cyd::WireNode& d0 = doc_dec.tabs[0].composite_nodes[0];
+        CHECK(d0.align_main == 5u && d0.align_cross == 3u &&
+              d0.radius_px == 24u && d0.border_px == 2u && d0.border_rgb == 0x38BDF8u &&
+              d0.pad_x_px == 16u && d0.pad_y_px == 8u && d0.layout_flags == 0u);
+
+        const cyd::WireNode& d1 = doc_dec.tabs[0].composite_nodes[1];
+        CHECK(d1.image_fit == 3u && d1.radius_px == 64u && d1.border_px == 0u &&
+              d1.border_rgb == 0x10B981u && d1.layout_flags == cyd::kLayoutFlagSquare);
+
+        const cyd::WireNode& d2 = doc_dec.tabs[0].composite_nodes[2];
+        CHECK(d2.text_align == 2u && d2.pad_x_px == 0u && d2.pad_y_px == 64u &&
+              d2.layout_flags == static_cast<uint16_t>(cyd::kLayoutFlagScrollText | (2u << 2u)));
+
+        const cyd::WireNode& d3 = doc_dec.tabs[0].composite_nodes[3];
+        CHECK(d3.align_main == 3u && d3.align_cross == 2u && d3.text_align == 1u &&
+              d3.image_fit == 1u && d3.radius_px == 64u && d3.border_px == 8u &&
+              d3.border_rgb == 0xF59E0Bu &&
+              d3.layout_flags == static_cast<uint16_t>(cyd::kLayoutFlagSquare | (3u << 4u)));
+    }
+
+    // 11C. Out-of-range raw CBOR rejection for wire_node keys 17..26 and wire_widget keys 15..17
+    auto decode_with_bad_node_key = [&](uint64_t bad_key, uint64_t bad_val) noexcept -> cyd::CborError {
+        cyd::CborWriter w(encoded, cyd::kMaxSceneBytes);
+        if (w.write_map_header(6) != cyd::CborError::Ok) return cyd::CborError::BufferTooSmall;
+        (void)w.write_uint(0); (void)w.write_uint(1);
+        (void)w.write_uint(1); (void)w.write_uint(12);
+        (void)w.write_uint(2); (void)w.write_uint(1024);
+        (void)w.write_uint(3); (void)w.write_uint(600);
+        (void)w.write_uint(4); (void)w.write_uint(500);
+        (void)w.write_uint(5); (void)w.write_array_header(1);
+        (void)w.write_map_header(5);
+        (void)w.write_uint(0); (void)w.write_text("t");
+        (void)w.write_uint(1); (void)w.write_text("T");
+        (void)w.write_uint(2); (void)w.write_uint(4);
+        (void)w.write_uint(3); (void)w.write_uint(3);
+        (void)w.write_uint(4); (void)w.write_array_header(1);
+        (void)w.write_map_header(10);
+        (void)w.write_uint(0); (void)w.write_text("c");
+        (void)w.write_uint(1); (void)w.write_uint(5);
+        (void)w.write_uint(2); (void)w.write_uint(0);
+        (void)w.write_uint(3); (void)w.write_uint(0);
+        (void)w.write_uint(4); (void)w.write_uint(1);
+        (void)w.write_uint(5); (void)w.write_uint(1);
+        (void)w.write_uint(6); (void)w.write_text("");
+        (void)w.write_uint(8); (void)w.write_uint(0x112233);
+        (void)w.write_uint(9); (void)w.write_uint(0xFFFFFF);
+        (void)w.write_uint(14); (void)w.write_array_header(1);
+        (void)w.write_map_header(2);
+        (void)w.write_uint(0); (void)w.write_uint(0);  // Row
+        (void)w.write_uint(bad_key); (void)w.write_uint(bad_val);
+        return cyd::decode_wire_scene_document(w.written(), doc_dec);
+    };
+
+    auto decode_with_bad_widget_key = [&](uint64_t bad_key, uint64_t bad_val) noexcept -> cyd::CborError {
+        cyd::CborWriter w(encoded, cyd::kMaxSceneBytes);
+        if (w.write_map_header(6) != cyd::CborError::Ok) return cyd::CborError::BufferTooSmall;
+        (void)w.write_uint(0); (void)w.write_uint(1);
+        (void)w.write_uint(1); (void)w.write_uint(13);
+        (void)w.write_uint(2); (void)w.write_uint(1024);
+        (void)w.write_uint(3); (void)w.write_uint(600);
+        (void)w.write_uint(4); (void)w.write_uint(500);
+        (void)w.write_uint(5); (void)w.write_array_header(1);
+        (void)w.write_map_header(5);
+        (void)w.write_uint(0); (void)w.write_text("t");
+        (void)w.write_uint(1); (void)w.write_text("T");
+        (void)w.write_uint(2); (void)w.write_uint(4);
+        (void)w.write_uint(3); (void)w.write_uint(3);
+        (void)w.write_uint(4); (void)w.write_array_header(1);
+        (void)w.write_map_header(10);
+        (void)w.write_uint(0); (void)w.write_text("b");
+        (void)w.write_uint(1); (void)w.write_uint(0);
+        (void)w.write_uint(2); (void)w.write_uint(0);
+        (void)w.write_uint(3); (void)w.write_uint(0);
+        (void)w.write_uint(4); (void)w.write_uint(1);
+        (void)w.write_uint(5); (void)w.write_uint(1);
+        (void)w.write_uint(6); (void)w.write_text("B");
+        (void)w.write_uint(8); (void)w.write_uint(0x112233);
+        (void)w.write_uint(9); (void)w.write_uint(0xFFFFFF);
+        (void)w.write_uint(bad_key); (void)w.write_uint(bad_val);
+        return cyd::decode_wire_scene_document(w.written(), doc_dec);
+    };
+
+    // wire_node out-of-range checks (keys 17..26)
+    CHECK(decode_with_bad_node_key(17u, 6u) == cyd::CborError::OutOfRange);            // align_main > 5
+    CHECK(decode_with_bad_node_key(18u, 4u) == cyd::CborError::OutOfRange);            // align_cross > 3
+    CHECK(decode_with_bad_node_key(19u, 3u) == cyd::CborError::OutOfRange);            // text_align > 2
+    CHECK(decode_with_bad_node_key(20u, 4u) == cyd::CborError::OutOfRange);            // image_fit > 3
+    CHECK(decode_with_bad_node_key(21u, 65u) == cyd::CborError::OutOfRange);           // radius_px > 64
+    CHECK(decode_with_bad_node_key(21u, 0xFFu) == cyd::CborError::OutOfRange);         // sentinel rejected on wire
+    CHECK(decode_with_bad_node_key(22u, 9u) == cyd::CborError::OutOfRange);            // border_px > 8
+    CHECK(decode_with_bad_node_key(22u, 0xFFu) == cyd::CborError::OutOfRange);         // sentinel rejected on wire
+    CHECK(decode_with_bad_node_key(23u, 0x01000000u) == cyd::CborError::OutOfRange);   // border_rgb > 0xFFFFFF
+    CHECK(decode_with_bad_node_key(23u, 0xFF000000u) == cyd::CborError::OutOfRange);   // sentinel rejected on wire
+    CHECK(decode_with_bad_node_key(24u, 65u) == cyd::CborError::OutOfRange);           // pad_x_px > 64
+    CHECK(decode_with_bad_node_key(24u, 0xFFu) == cyd::CborError::OutOfRange);
+    CHECK(decode_with_bad_node_key(25u, 65u) == cyd::CborError::OutOfRange);           // pad_y_px > 64
+    CHECK(decode_with_bad_node_key(25u, 0xFFu) == cyd::CborError::OutOfRange);
+    CHECK(decode_with_bad_node_key(26u, 0x10000u) == cyd::CborError::OutOfRange);      // layout_flags > uint16_t
+
+    // wire_widget out-of-range checks (keys 15..17)
+    CHECK(decode_with_bad_widget_key(15u, 65u) == cyd::CborError::OutOfRange);         // radius_px > 64
+    CHECK(decode_with_bad_widget_key(15u, 0xFFu) == cyd::CborError::OutOfRange);
+    CHECK(decode_with_bad_widget_key(16u, 9u) == cyd::CborError::OutOfRange);          // border_px > 8
+    CHECK(decode_with_bad_widget_key(16u, 0xFFu) == cyd::CborError::OutOfRange);
+    CHECK(decode_with_bad_widget_key(17u, 0x01000000u) == cyd::CborError::OutOfRange); // border_rgb > 0xFFFFFF
+    CHECK(decode_with_bad_widget_key(17u, 0xFF000000u) == cyd::CborError::OutOfRange);
+
+    // Encode-side rejection of invalid in-memory values
+    {
+        make_minimal_scene(doc_src);
+        cyd::WireWidget w_bad{};
+        CHECK(w_bad.id.assign("wb"));
+        w_bad.kind       = cyd::WireWidgetKind::Button;
+        w_bad.bg_rgb     = 0x112233u;
+        w_bad.fg_rgb     = 0xFFFFFFu;
+        w_bad.radius_px  = 65u;
+        CHECK(doc_src.tabs[0].widgets.push_back(w_bad));
+        size_t len = 0;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::OutOfRange);
+
+        doc_src.tabs[0].widgets[0].radius_px  = cyd::kRadiusDefault;
+        doc_src.tabs[0].widgets[0].border_px  = 9u;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::OutOfRange);
+
+        doc_src.tabs[0].widgets[0].border_px  = cyd::kBorderDefault;
+        doc_src.tabs[0].widgets[0].border_rgb = 0x01000000u;
+        CHECK(cyd::encode_wire_scene_document(doc_src, encoded, len) == cyd::CborError::OutOfRange);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2275,6 +2635,7 @@ int main() {
     test_scene_store();
     test_asset_cache();
     test_provision_net_codec();
+    test_phase2_layout_and_styling_wire();
 
     std::printf("\nSummary: %d checks executed, %d failures.\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

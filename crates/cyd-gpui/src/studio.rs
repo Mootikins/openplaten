@@ -10,11 +10,15 @@ use gpui::{
 };
 use thiserror::Error;
 
+use crate::bindings::{
+    resolve_live_binding_active, resolve_live_binding_permille, resolve_live_binding_text,
+};
 use crate::hub_client::{
-    CompositeNode, CompositeNodeKind, IconSpec, MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB,
-    MAX_NODE_GAP_PX, MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX,
-    MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_WIDGET_ID_LEN, MetaWidgetSource,
-    MetaWidgetTemplate, SceneDocument, TabDef, WidgetDef, WidgetKind,
+    CompositeNode, CompositeNodeKind, DeviceSnapshot, IconSpec, LiveStateSnapshot,
+    MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB, MAX_NODE_GAP_PX, MAX_NODE_GROW,
+    MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR,
+    MAX_WIDGET_ID_LEN, MetaWidgetSource, MetaWidgetTemplate, SceneDocument, TabDef, WidgetDef,
+    WidgetKind,
 };
 use crate::icons::{HubIconAssetSource, render_lucide_icon};
 
@@ -111,7 +115,6 @@ pub struct StudioNodeDrag {
 }
 
 /// Drop insertion semantics for Studio tree & canvas drag-and-drop.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeDropMode {
     /// Drop inside a container node (`Row`/`Col`) as its last child (falls back to sibling `After` if leaf).
@@ -124,16 +127,6 @@ pub enum TreeDropMode {
 
 /// Supported font size presets matching `crates/cyd-hub/src/scene.rs`.
 pub const FONT_SIZE_PRESETS: [u8; 5] = [14, 16, 20, 24, 32];
-
-/// Quick flex-grow weight presets (`0..=4`).
-pub const GROW_PRESETS: [u8; 5] = [0, 1, 2, 3, 4];
-
-/// Quick `gap_px` / `pad_px` presets.
-pub const SPACING_PRESETS: [u16; 6] = [0, 4, 6, 8, 10, 12];
-
-/// Quick explicit pixel dimension presets (`None` = auto).
-pub const SIZE_PX_PRESETS: [Option<u16>; 6] =
-    [None, Some(8), Some(10), Some(36), Some(44), Some(96)];
 
 /// Curated dark-studio background RGB swatches.
 pub const STUDIO_BG_SWATCHES: [(&str, u32); 8] = [
@@ -157,149 +150,28 @@ pub const STUDIO_FG_SWATCHES: [(&str, u32); 6] = [
     ("Purple", 0x00A8_55F7),
 ];
 
-/// Curated template name & slug presets for quick Studio naming.
-pub const TEMPLATE_NAME_PRESETS: [(&str, &str); 5] = [
-    ("Custom Deck Card", "custom_deck_card"),
-    ("Audio Strip", "audio_strip"),
-    ("Media Bar", "media_bar"),
-    ("System HUD", "system_hud"),
-    ("Macro Pad", "macro_pad"),
-];
-
-/// Curated quick Hub action bindings matching `crates/cyd-hub/src/scene.rs::ButtonAction`.
+/// Curated quick Hub action presets used by Studio unit tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionPreset {
-    VolumeStepUp,
-    VolumeStepDown,
-    VolumeSliderMaster,
-    VolumeMuteToggle,
-    MediaPrev,
     MediaPlayPause,
-    MediaNext,
     CycleTarget,
-    ReleaseAll,
-    Clear,
 }
 
+#[cfg(test)]
 impl ActionPreset {
-    /// All action presets in inspector display order.
-    pub const ALL: [Self; 10] = [
-        Self::VolumeStepUp,
-        Self::VolumeStepDown,
-        Self::VolumeSliderMaster,
-        Self::VolumeMuteToggle,
-        Self::MediaPrev,
-        Self::MediaPlayPause,
-        Self::MediaNext,
-        Self::CycleTarget,
-        Self::ReleaseAll,
-        Self::Clear,
-    ];
-
-    /// Short pill label shown in the Studio Primitive Inspector.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn to_action_json(self) -> serde_json::Value {
         match self {
-            Self::VolumeStepUp => "Vol +50",
-            Self::VolumeStepDown => "Vol -50",
-            Self::VolumeSliderMaster => "Vol Slider",
-            Self::VolumeMuteToggle => "Mute Toggle",
-            Self::MediaPrev => "Media Prev",
-            Self::MediaPlayPause => "Play/Pause",
-            Self::MediaNext => "Media Next",
-            Self::CycleTarget => "Cycle Target",
-            Self::ReleaseAll => "Release All",
-            Self::Clear => "Clear",
-        }
-    }
-
-    /// JSON payload matching `cyd-hub`'s `ButtonAction` serde format verbatim (`None` for `Clear`).
-    #[must_use]
-    pub fn to_action_json(self) -> Option<serde_json::Value> {
-        match self {
-            Self::VolumeStepUp => Some(serde_json::json!({
-                "action": "agent",
-                "type": "volume_step",
-                "data": { "target": "master", "delta": 50 }
-            })),
-            Self::VolumeStepDown => Some(serde_json::json!({
-                "action": "agent",
-                "type": "volume_step",
-                "data": { "target": "master", "delta": -50 }
-            })),
-            Self::VolumeSliderMaster => Some(serde_json::json!({
-                "action": "volume_slider",
-                "target": "master"
-            })),
-            Self::VolumeMuteToggle => Some(serde_json::json!({
-                "action": "agent",
-                "type": "media",
-                "data": "mute_toggle"
-            })),
-            Self::MediaPrev => Some(serde_json::json!({
-                "action": "agent",
-                "type": "media",
-                "data": "previous"
-            })),
-            Self::MediaPlayPause => Some(serde_json::json!({
+            Self::MediaPlayPause => serde_json::json!({
                 "action": "agent",
                 "type": "media",
                 "data": "play_pause"
-            })),
-            Self::MediaNext => Some(serde_json::json!({
-                "action": "agent",
-                "type": "media",
-                "data": "next"
-            })),
-            Self::CycleTarget => Some(serde_json::json!({
+            }),
+            Self::CycleTarget => serde_json::json!({
                 "action": "cycle_target"
-            })),
-            Self::ReleaseAll => Some(serde_json::json!({
-                "action": "agent",
-                "type": "release_all"
-            })),
-            Self::Clear => None,
+            }),
         }
-    }
-}
-
-/// Label + optional ID quick templates tailored to each [`CompositeNodeKind`].
-#[must_use]
-pub fn label_id_presets_for_kind(
-    kind: CompositeNodeKind,
-) -> &'static [(&'static str, &'static str)] {
-    match kind {
-        CompositeNodeKind::Button => &[
-            ("Play / Pause", "btn_play_pause"),
-            ("<<", "btn_prev"),
-            (">>", "btn_next"),
-            ("MUTE", "btn_mute"),
-            ("+", "btn_vol_up"),
-            ("-", "btn_vol_down"),
-            ("Target", "btn_cycle_target"),
-            ("Release", "btn_release_all"),
-        ],
-        CompositeNodeKind::Label => &[
-            ("MASTER", "vol_title"),
-            ("50%", "vol_pct"),
-            ("CPU", "lbl_cpu"),
-            ("RAM", "lbl_ram"),
-            ("00:00", "clock_time"),
-            ("Now Playing", "media_title"),
-            ("Artist", "media_artist"),
-        ],
-        CompositeNodeKind::Slider => &[
-            ("Master", "slider_master"),
-            ("App Vol", "slider_app"),
-            ("Aux", "slider_aux"),
-        ],
-        CompositeNodeKind::Bar => &[
-            ("CPU", "bar_cpu"),
-            ("RAM", "bar_ram"),
-            ("Progress", "media_prog"),
-        ],
-        CompositeNodeKind::Image => &[("Album Art", "media_art"), ("Icon", "node_icon")],
-        CompositeNodeKind::Row | CompositeNodeKind::Col | CompositeNodeKind::Spacer => &[],
     }
 }
 
@@ -346,6 +218,12 @@ pub struct StudioState {
     pub dirty: bool,
     pub initialized_from_hub: bool,
     pub next_custom_seq: usize,
+    /// When opened from a placed Deck composite widget, tracks its widget ID for sync-back.
+    pub editing_instance_widget_id: Option<String>,
+    /// Pending library template switch awaiting confirmation when `dirty == true`.
+    pub pending_template_switch: Option<String>,
+    /// Template ID that was just saved so the 1-click "Sync N Placed Instance(s)" CTA appears.
+    pub last_saved_template_id: Option<String>,
     pub palette_scroll: ScrollHandle,
     pub library_scroll: ScrollHandle,
     pub node_tree_scroll: ScrollHandle,
@@ -363,8 +241,8 @@ impl StudioState {
     /// Construct a fresh [`StudioState`] seeded with an editable starter custom template.
     #[must_use]
     pub fn new() -> Self {
-        let mut seq = 1usize;
-        let starter = new_custom_template(&[], &mut seq);
+        let mut init_seq = 1usize;
+        let starter = new_custom_template(&[], &mut init_seq);
         Self {
             library: Vec::new(),
             selected_template_id: None,
@@ -372,7 +250,10 @@ impl StudioState {
             selected_node_idx: 0,
             dirty: false,
             initialized_from_hub: false,
-            next_custom_seq: seq,
+            next_custom_seq: 1,
+            editing_instance_widget_id: None,
+            pending_template_switch: None,
+            last_saved_template_id: None,
             palette_scroll: ScrollHandle::new(),
             library_scroll: ScrollHandle::new(),
             node_tree_scroll: ScrollHandle::new(),
@@ -409,6 +290,8 @@ impl StudioState {
         self.draft = found;
         self.selected_node_idx = 0;
         self.dirty = false;
+        self.pending_template_switch = None;
+        self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
         true
     }
@@ -421,6 +304,8 @@ impl StudioState {
         self.draft = tpl;
         self.selected_node_idx = 0;
         self.dirty = true;
+        self.pending_template_switch = None;
+        self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
     }
 
@@ -433,6 +318,8 @@ impl StudioState {
         self.draft = cloned;
         self.clamp_selected_node();
         self.dirty = true;
+        self.pending_template_switch = None;
+        self.editing_instance_widget_id = None;
         self.initialized_from_hub = true;
         new_id
     }
@@ -527,6 +414,8 @@ pub fn new_custom_template(existing_ids: &[String], seq: &mut usize) -> MetaWidg
         default_actions: BTreeMap::new(),
         source: MetaWidgetSource::User,
         lua_code: None,
+        revision: 0,
+        extra: BTreeMap::new(),
     }
 }
 
@@ -553,26 +442,30 @@ pub fn clone_template_as_user(
     };
     cloned.source = MetaWidgetSource::User;
     cloned.lua_code = None;
+    cloned.revision = 0;
     cloned
 }
 
 /// Allocate a valid unique template ID (`<= 64` ASCII bytes, never colliding with built-ins or `existing_ids`).
+///
+/// Always tries the clean bare slug first (e.g., `media_player_copy`) before falling back to
+/// numeric suffixes (`_2`, `_3`, ...), eliminating the off-by-one `_copy_2` bug.
 #[must_use]
 pub fn allocate_unique_template_id(base: &str, existing_ids: &[String], seq: &mut usize) -> String {
     let slug = sanitize_slug(base);
     let taken: HashSet<&str> = existing_ids.iter().map(String::as_str).collect();
-    for _ in 0..10_000 {
-        let candidate = if *seq <= 1 && !is_builtin_id(&slug) && !taken.contains(slug.as_str()) {
-            *seq = seq.saturating_add(1);
-            slug.clone()
-        } else {
-            let suffix = format!("_{}", *seq);
-            *seq = seq.saturating_add(1);
-            let max_prefix = MAX_WIDGET_ID_LEN.saturating_sub(suffix.len());
-            let prefix: String = slug.chars().take(max_prefix).collect();
-            format!("{prefix}{suffix}")
-        };
+    if !is_builtin_id(&slug) && !taken.contains(slug.as_str()) {
+        *seq = (*seq).max(1);
+        return slug;
+    }
+    let start = (*seq).max(2);
+    for n in start..start.saturating_add(10_000) {
+        let suffix = format!("_{n}");
+        let max_prefix = MAX_WIDGET_ID_LEN.saturating_sub(suffix.len());
+        let prefix: String = slug.chars().take(max_prefix).collect();
+        let candidate = format!("{prefix}{suffix}");
         if !is_builtin_id(&candidate) && !taken.contains(candidate.as_str()) {
+            *seq = n.saturating_add(1);
             return candidate;
         }
     }
@@ -1121,6 +1014,388 @@ fn collect_subtree(idx: usize, children: &[Vec<usize>], out: &mut HashSet<usize>
     }
 }
 
+/// Return the ancestor index chain from root (`0`) down to `idx` inclusive (for the Studio Breadcrumb Bar).
+#[must_use]
+pub fn node_ancestor_path(nodes: &[CompositeNode], idx: usize) -> Vec<usize> {
+    if nodes.is_empty() || idx >= nodes.len() {
+        return Vec::new();
+    }
+    let mut path = Vec::new();
+    let mut cur = idx;
+    let mut guard = 0usize;
+    while guard <= nodes.len() {
+        path.push(cur);
+        let Some(p) = nodes[cur].parent_idx else {
+            break;
+        };
+        let Ok(pu) = usize::try_from(p) else {
+            break;
+        };
+        if pu >= cur || pu >= nodes.len() {
+            break;
+        }
+        cur = pu;
+        guard += 1;
+    }
+    path.reverse();
+    path
+}
+
+/// Wrap node `idx` inside a new `Row` or `Col` container (even wrapping root `0` cleanly!).
+/// Enforces `MAX_NODES_PER_COMPOSITE` and `MAX_COMPOSITE_DEPTH`. Returns the new wrapper index.
+pub fn wrap_node_in_container(
+    nodes: &mut Vec<CompositeNode>,
+    idx: usize,
+    wrapper_kind: CompositeNodeKind,
+) -> Result<usize, StudioTreeError> {
+    if !wrapper_kind.is_container() {
+        return Err(StudioTreeError::RootNotContainer);
+    }
+    if idx >= nodes.len() {
+        return Err(StudioTreeError::InvalidNodeIndex);
+    }
+    if nodes.len() >= MAX_NODES_PER_COMPOSITE {
+        return Err(StudioTreeError::MaxNodesReached);
+    }
+    let depths = compute_node_depths(nodes);
+    let sub_depth = subtree_max_rel_depth(nodes, idx);
+    if depths[idx] + 1 + sub_depth > MAX_COMPOSITE_DEPTH {
+        return Err(StudioTreeError::MaxDepthExceeded);
+    }
+
+    let mut wrapper = CompositeNode::new(wrapper_kind, nodes[idx].parent_idx);
+    wrapper.gap_px = Some(6);
+    if idx == 0 {
+        fn visit_from(
+            old_idx: usize,
+            new_parent: Option<i16>,
+            nodes: &[CompositeNode],
+            children: &[Vec<usize>],
+            out: &mut Vec<CompositeNode>,
+            visited: &mut [bool],
+        ) {
+            if old_idx >= nodes.len() || visited[old_idx] {
+                return;
+            }
+            visited[old_idx] = true;
+            let new_idx = out.len();
+            let mut cloned = nodes[old_idx].clone();
+            cloned.parent_idx = new_parent;
+            out.push(cloned);
+            let child_parent = i16::try_from(new_idx).ok();
+            for &kid in &children[old_idx] {
+                visit_from(kid, child_parent, nodes, children, out, visited);
+            }
+        }
+        wrapper.pad_px = nodes[0].pad_px.take();
+        let mut children = compute_children_map(nodes);
+        let wrap_old = nodes.len();
+        nodes.push(wrapper);
+        children.push(vec![0]);
+
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut visited = vec![false; nodes.len()];
+        visit_from(wrap_old, None, nodes, &children, &mut out, &mut visited);
+        *nodes = out;
+        return Ok(0);
+    }
+
+    wrapper.grow = nodes[idx].grow;
+    let parent_idx = nodes[idx]
+        .parent_idx
+        .and_then(|p| usize::try_from(p).ok())
+        .filter(|&p| p < idx)
+        .unwrap_or(0);
+    let mut children = compute_children_map(nodes);
+    let wrap_old = nodes.len();
+    nodes.push(wrapper);
+    children.push(vec![idx]);
+    if let Some(slot) = children[parent_idx].iter_mut().find(|c| **c == idx) {
+        *slot = wrap_old;
+    } else {
+        children[parent_idx].push(wrap_old);
+    }
+    let (rebuilt, old_to_new) = rebuild_preorder(nodes, &children);
+    *nodes = rebuilt;
+    Ok(old_to_new[wrap_old].unwrap_or(0))
+}
+
+/// Flip a `Row` container to `Col` or `Col` to `Row`. Returns `true` if flipped.
+pub fn flip_container_direction(nodes: &mut [CompositeNode], idx: usize) -> bool {
+    let Some(node) = nodes.get_mut(idx) else {
+        return false;
+    };
+    match node.kind {
+        CompositeNodeKind::Row => {
+            node.kind = CompositeNodeKind::Col;
+            true
+        }
+        CompositeNodeKind::Col => {
+            node.kind = CompositeNodeKind::Row;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Unwrap a non-root container node by splicing its direct children into its parent container
+/// in place. Returns the index of the first promoted child (or the parent if empty).
+pub fn unwrap_container_node(
+    nodes: &mut Vec<CompositeNode>,
+    actions: &mut BTreeMap<String, serde_json::Value>,
+    idx: usize,
+) -> Result<usize, StudioTreeError> {
+    if idx >= nodes.len() {
+        return Err(StudioTreeError::InvalidNodeIndex);
+    }
+    if idx == 0 {
+        return Err(StudioTreeError::CannotDeleteRoot);
+    }
+    if !nodes[idx].kind.is_container() {
+        return Err(StudioTreeError::RootNotContainer);
+    }
+    let parent_idx = nodes[idx]
+        .parent_idx
+        .and_then(|p| usize::try_from(p).ok())
+        .filter(|&p| p < idx)
+        .unwrap_or(0);
+
+    if let Some(ref cid) = nodes[idx].id {
+        actions.remove(cid);
+    }
+
+    let mut children = compute_children_map(nodes);
+    let promoted = std::mem::take(&mut children[idx]);
+    let first_promoted = promoted.first().copied();
+    if let Some(pos) = children[parent_idx].iter().position(|&c| c == idx) {
+        children[parent_idx].splice(pos..=pos, promoted);
+    }
+    let (rebuilt, old_to_new) = rebuild_preorder(nodes, &children);
+    *nodes = rebuilt;
+    Ok(first_promoted
+        .and_then(|o| old_to_new[o])
+        .or_else(|| old_to_new[parent_idx])
+        .unwrap_or(0))
+}
+
+/// Duplicate a non-root node (and its entire subtree) right after itself in its parent container,
+/// assigning unique sub-node IDs and cloning any bound `default_actions`.
+pub fn duplicate_node_subtree(
+    nodes: &mut Vec<CompositeNode>,
+    actions: &mut BTreeMap<String, serde_json::Value>,
+    idx: usize,
+) -> Result<usize, StudioTreeError> {
+    fn collect_ordered(idx: usize, children: &[Vec<usize>], out: &mut Vec<usize>) {
+        out.push(idx);
+        for &kid in &children[idx] {
+            collect_ordered(kid, children, out);
+        }
+    }
+
+    if idx >= nodes.len() {
+        return Err(StudioTreeError::InvalidNodeIndex);
+    }
+    if idx == 0 {
+        return Err(StudioTreeError::CannotMoveRoot);
+    }
+    let mut children = compute_children_map(nodes);
+    let mut subtree_indices = Vec::new();
+    collect_ordered(idx, &children, &mut subtree_indices);
+
+    if nodes.len() + subtree_indices.len() > MAX_NODES_PER_COMPOSITE {
+        return Err(StudioTreeError::MaxNodesReached);
+    }
+
+    let parent_idx = nodes[idx]
+        .parent_idx
+        .and_then(|p| usize::try_from(p).ok())
+        .filter(|&p| p < idx)
+        .unwrap_or(0);
+
+    let mut used_ids: HashSet<String> = nodes.iter().filter_map(|n| n.id.clone()).collect();
+    let mut old_to_dup: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for &orig in &subtree_indices {
+        let mut cloned = nodes[orig].clone();
+        if let Some(ref orig_id) = cloned.id {
+            let new_id = allocate_unique_scene_id(orig_id, &mut used_ids);
+            if let Some(act) = actions.get(orig_id).cloned() {
+                actions.insert(new_id.clone(), act);
+            }
+            cloned.id = Some(new_id);
+        }
+        let dup_idx = nodes.len();
+        nodes.push(cloned);
+        children.push(Vec::new());
+        old_to_dup.insert(orig, dup_idx);
+    }
+
+    for &orig in &subtree_indices {
+        let dup_idx = old_to_dup[&orig];
+        let orig_kids = children[orig].clone();
+        for kid in orig_kids {
+            if let Some(&dup_kid) = old_to_dup.get(&kid) {
+                children[dup_idx].push(dup_kid);
+            }
+        }
+    }
+
+    let dup_root = old_to_dup[&idx];
+    if let Some(pos) = children[parent_idx].iter().position(|&c| c == idx) {
+        children[parent_idx].insert(pos + 1, dup_root);
+    } else {
+        children[parent_idx].push(dup_root);
+    }
+
+    let (rebuilt, old_to_new) = rebuild_preorder(nodes, &children);
+    *nodes = rebuilt;
+    Ok(old_to_new[dup_root].unwrap_or(0))
+}
+
+/// Exact LVGL hardware pixel constants (`firmware/cyd-deck`: 48px chrome, 12px pad, 10px gap).
+pub const HW_CHROME_H_PX: f32 = 48.0;
+pub const HW_GRID_PAD_PX: f32 = 12.0;
+pub const HW_GRID_GAP_PX: f32 = 10.0;
+
+/// Compute the real hardware card pixel dimensions `(width_px, height_px)` on the target panel
+/// (`screen_w × screen_h`) for a `(col_span, row_span)` widget inside a `(cols, rows)` tab grid.
+#[must_use]
+pub fn compute_real_card_pixels(
+    screen_w: u16,
+    screen_h: u16,
+    cols: u8,
+    rows: u8,
+    col_span: u8,
+    row_span: u8,
+) -> (u16, u16) {
+    let sw = f32::from(screen_w.max(160));
+    let sh = f32::from(screen_h.max(120));
+    let c = f32::from(cols.max(1));
+    let r = f32::from(rows.max(1));
+    let cs = f32::from(col_span.clamp(1, cols.max(1)));
+    let rs = f32::from(row_span.clamp(1, rows.max(1)));
+
+    let grid_w = (sw - HW_GRID_PAD_PX * 2.0).max(16.0);
+    let grid_h = (sh - HW_CHROME_H_PX - HW_GRID_PAD_PX * 2.0).max(16.0);
+    let cell_w = ((grid_w - HW_GRID_GAP_PX * (c - 1.0)) / c).max(8.0);
+    let cell_h = ((grid_h - HW_GRID_GAP_PX * (r - 1.0)) / r).max(8.0);
+
+    let card_w = (cell_w * cs + HW_GRID_GAP_PX * (cs - 1.0)).round().max(8.0);
+    let card_h = (cell_h * rs + HW_GRID_GAP_PX * (rs - 1.0)).round().max(8.0);
+    (card_w as u16, card_h as u16)
+}
+
+/// Detect whether fixed `w_px`/`h_px` + padding/gap budgets in `nodes` exceed `(card_w_px, card_h_px)`.
+/// Returns a concise human-readable warning string if overflow is detected.
+#[must_use]
+pub fn detect_card_overflow(
+    nodes: &[CompositeNode],
+    card_width_px: u16,
+    card_height_px: u16,
+) -> Option<String> {
+    fn min_size(nodes: &[CompositeNode], children: &[Vec<usize>], idx: usize) -> (u32, u32) {
+        let n = &nodes[idx];
+        let pad_x = u32::from(n.pad_x_px.map(u16::from).or(n.pad_px).unwrap_or(0)) * 2;
+        let pad_y = u32::from(n.pad_y_px.map(u16::from).or(n.pad_px).unwrap_or(0)) * 2;
+        let gap = u32::from(n.gap_px.unwrap_or(0));
+        let explicit_w = u32::from(n.w_px.unwrap_or(0));
+        let explicit_h = u32::from(n.h_px.unwrap_or(0));
+
+        match n.kind {
+            CompositeNodeKind::Row => {
+                let mut sum_w = 0u32;
+                let mut max_h = 0u32;
+                for (i, &kid) in children[idx].iter().enumerate() {
+                    let (kw, kh) = min_size(nodes, children, kid);
+                    sum_w = sum_w.saturating_add(kw);
+                    if i > 0 {
+                        sum_w = sum_w.saturating_add(gap);
+                    }
+                    max_h = max_h.max(kh);
+                }
+                (
+                    explicit_w.max(sum_w.saturating_add(pad_x)),
+                    explicit_h.max(max_h.saturating_add(pad_y)),
+                )
+            }
+            CompositeNodeKind::Col => {
+                let mut max_w = 0u32;
+                let mut sum_h = 0u32;
+                for (i, &kid) in children[idx].iter().enumerate() {
+                    let (kw, kh) = min_size(nodes, children, kid);
+                    max_w = max_w.max(kw);
+                    sum_h = sum_h.saturating_add(kh);
+                    if i > 0 {
+                        sum_h = sum_h.saturating_add(gap);
+                    }
+                }
+                (
+                    explicit_w.max(max_w.saturating_add(pad_x)),
+                    explicit_h.max(sum_h.saturating_add(pad_y)),
+                )
+            }
+            _ => {
+                let sq_w = if n.square == Some(true) {
+                    explicit_w.max(explicit_h)
+                } else {
+                    explicit_w
+                };
+                let sq_h = if n.square == Some(true) {
+                    explicit_w.max(explicit_h)
+                } else {
+                    explicit_h
+                };
+                (sq_w, sq_h)
+            }
+        }
+    }
+
+    if nodes.is_empty() {
+        return None;
+    }
+    let children = compute_children_map(nodes);
+
+    let (req_w, req_h) = min_size(nodes, &children, 0);
+    let over_w = req_w > u32::from(card_width_px);
+    let over_h = req_h > u32::from(card_height_px);
+    match (over_w, over_h) {
+        (true, true) => Some(format!(
+            "Fixed size {req_w}×{req_h}px exceeds {card_width_px}×{card_height_px}px card"
+        )),
+        (true, false) => Some(format!(
+            "Fixed width {req_w}px exceeds {card_width_px}px card width"
+        )),
+        (false, true) => Some(format!(
+            "Fixed height {req_h}px exceeds {card_height_px}px card height"
+        )),
+        (false, false) => None,
+    }
+}
+
+/// Inspect interactive `Button` / `Slider` nodes and report warnings for missing `id` or missing action.
+#[must_use]
+pub fn find_node_action_warnings(
+    nodes: &[CompositeNode],
+    actions: &BTreeMap<String, serde_json::Value>,
+) -> Vec<(usize, &'static str)> {
+    let mut warnings = Vec::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        if matches!(
+            n.kind,
+            CompositeNodeKind::Button | CompositeNodeKind::Slider
+        ) {
+            match n.id.as_deref() {
+                None | Some("") => warnings.push((idx, "Missing ID")),
+                Some(id) if !actions.contains_key(id) && n.bind.is_none() => {
+                    warnings.push((idx, "No action"));
+                }
+                _ => {}
+            }
+        }
+    }
+    warnings
+}
+
 /// Step a `Slider` or `Bar` node's value by `delta_pct` percent using overflow-safe `i64`/`i128` math.
 pub fn step_node_value(node: &mut CompositeNode, delta_pct: i32) -> bool {
     if !matches!(
@@ -1192,34 +1467,6 @@ pub fn set_node_h_px(node: &mut CompositeNode, h: Option<u16>) {
     node.h_px = h.map(|v| v.min(MAX_NODE_H_PX));
 }
 
-/// Step `w_px` by `delta` (`0..=1024`; stepping to `0` clears back to `None` / auto).
-pub fn step_node_w_px(node: &mut CompositeNode, delta: i16) {
-    let cur = i32::from(node.w_px.unwrap_or(0));
-    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_W_PX)) as u16;
-    node.w_px = if next == 0 { None } else { Some(next) };
-}
-
-/// Step `h_px` by `delta` (`0..=600`; stepping to `0` clears back to `None` / auto).
-pub fn step_node_h_px(node: &mut CompositeNode, delta: i16) {
-    let cur = i32::from(node.h_px.unwrap_or(0));
-    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_H_PX)) as u16;
-    node.h_px = if next == 0 { None } else { Some(next) };
-}
-
-/// Step `gap_px` by `delta` (`0..=64`).
-pub fn step_node_gap_px(node: &mut CompositeNode, delta: i16) {
-    let cur = i32::from(node.gap_px.unwrap_or(0));
-    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_GAP_PX)) as u16;
-    node.gap_px = Some(next);
-}
-
-/// Step `pad_px` by `delta` (`0..=64`).
-pub fn step_node_pad_px(node: &mut CompositeNode, delta: i16) {
-    let cur = i32::from(node.pad_px.unwrap_or(0));
-    let next = (cur + i32::from(delta)).clamp(0, i32::from(MAX_NODE_PAD_PX)) as u16;
-    node.pad_px = Some(next);
-}
-
 /// Check if a rectangle `(col, row, col_span, row_span)` fits inside `tab` without overlapping
 /// any widget other than `ignore_widget_id`.
 #[must_use]
@@ -1283,6 +1530,7 @@ pub fn instantiate_meta_widget_at(
     instantiate_meta_widget_impl(scene, tab_id, tpl, Some((col, row)))
 }
 
+#[allow(clippy::too_many_lines)]
 fn instantiate_meta_widget_impl(
     scene: &mut SceneDocument,
     tab_id: &str,
@@ -1365,13 +1613,11 @@ fn instantiate_meta_widget_impl(
         }
     }
 
-    // Wire default_actions into scene.actions with remapped sub-node IDs.
+    // Wire default_actions ONLY for sub-node IDs present in this template (skip orphaned/unmapped keys).
     for (action_key, action_val) in &tpl.default_actions {
-        let mapped_key = id_remap
-            .get(action_key)
-            .cloned()
-            .unwrap_or_else(|| action_key.clone());
-        scene.actions.insert(mapped_key, action_val.clone());
+        if let Some(mapped_key) = id_remap.get(action_key) {
+            scene.actions.insert(mapped_key.clone(), action_val.clone());
+        }
     }
 
     let widget = WidgetDef {
@@ -1395,8 +1641,15 @@ fn instantiate_meta_widget_impl(
         active_label: None,
         active_bg_rgb: None,
         active_fg_rgb: None,
+        bind: None,
+        radius_px: None,
+        border_px: None,
+        border_rgb: None,
         nodes: inst_nodes,
         template_id: Some(tpl.id.clone()),
+        template_revision: Some(tpl.revision),
+        template_node_ids: id_remap,
+        extra: BTreeMap::new(),
     };
 
     scene.tabs[tab_pos].widgets.push(widget);
@@ -1497,12 +1750,21 @@ const COMPOSITE_BG_TRACK: u32 = 0x1e_29_3b;
 const COMPOSITE_BG_SUBTLE: u32 = 0x0a_10_1a;
 
 /// Render a composite node tree natively in GPUI flexbox (non-interactive, used inside Deck Preview).
+/// Live preview context optionally threaded into composite tree rendering when Live Data is toggled on.
+#[derive(Clone, Copy)]
+pub struct LivePreviewContext<'a> {
+    pub live: &'a LiveStateSnapshot,
+    pub device: Option<&'a DeviceSnapshot>,
+}
+
+/// Render a composite node tree natively in GPUI flexbox (non-interactive, used inside Deck Preview).
 #[must_use]
 pub fn render_composite_tree_readonly(
     nodes: &[CompositeNode],
     scale: f32,
     default_fg: u32,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
 ) -> Div {
     if nodes.is_empty() {
@@ -1528,11 +1790,12 @@ pub fn render_composite_tree_readonly(
             scale,
             default_fg,
             preview_active,
+            live_ctx,
             asset_source,
         ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_node_readonly(
     nodes: &[CompositeNode],
     children: &[Vec<usize>],
@@ -1540,18 +1803,21 @@ fn render_node_readonly(
     scale: f32,
     default_fg: u32,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
 ) -> Div {
     let node = &nodes[idx];
+    let node_active = effective_node_is_active(node, preview_active, live_ctx);
     let mut el = apply_node_layout_styles(div(), node, idx == 0, scale);
-    let eff_bg = effective_node_bg(node, preview_active);
+    let eff_bg = effective_node_bg(node, node_active);
 
     match node.kind {
         CompositeNodeKind::Row => {
-            el = el.flex().flex_row().items_stretch();
+            el = apply_container_alignment(el.flex().flex_row(), node);
             if let Some(bg) = eff_bg {
-                el = el.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
+                el = el.bg(rgb(bg & MAX_RGB_COLOR));
             }
+            el = apply_node_border_and_radius(el, node, scale, eff_bg.is_some());
             for &kid in &children[idx] {
                 el = el.child(render_node_readonly(
                     nodes,
@@ -1560,15 +1826,17 @@ fn render_node_readonly(
                     scale,
                     default_fg,
                     preview_active,
+                    live_ctx,
                     asset_source,
                 ));
             }
         }
         CompositeNodeKind::Col => {
-            el = el.flex().flex_col().items_stretch();
+            el = apply_container_alignment(el.flex().flex_col(), node);
             if let Some(bg) = eff_bg {
-                el = el.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
+                el = el.bg(rgb(bg & MAX_RGB_COLOR));
             }
+            el = apply_node_border_and_radius(el, node, scale, eff_bg.is_some());
             for &kid in &children[idx] {
                 el = el.child(render_node_readonly(
                     nodes,
@@ -1577,24 +1845,49 @@ fn render_node_readonly(
                     scale,
                     default_fg,
                     preview_active,
+                    live_ctx,
                     asset_source,
                 ));
             }
         }
         CompositeNodeKind::Button => {
-            el = decorate_button_node(el, node, scale, default_fg, preview_active, asset_source);
+            el = decorate_button_node(
+                el,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
         }
         CompositeNodeKind::Slider => {
-            el = decorate_slider_node(el, node, scale, preview_active);
+            el = decorate_slider_node(el, node, scale, node_active, live_ctx);
         }
         CompositeNodeKind::Label => {
-            el = decorate_label_node(el, node, scale, default_fg, preview_active, asset_source);
+            el = decorate_label_node(
+                el,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
         }
         CompositeNodeKind::Image => {
-            el = decorate_image_node(el, node, scale, default_fg, preview_active, asset_source);
+            el = decorate_image_node(
+                el,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
         }
         CompositeNodeKind::Bar => {
-            el = decorate_bar_node(el, node, scale, preview_active);
+            el = decorate_bar_node(el, node, scale, node_active, live_ctx);
         }
         CompositeNodeKind::Spacer => {
             el = el.min_w(px(2.0)).min_h(px(2.0));
@@ -1627,6 +1920,7 @@ pub fn render_composite_tree_interactive<V: 'static>(
     default_fg: u32,
     selected_idx: usize,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
     callbacks: StudioCanvasCallbacks<V>,
     cx: &mut Context<V>,
@@ -1665,6 +1959,7 @@ pub fn render_composite_tree_interactive<V: 'static>(
             default_fg,
             selected_idx,
             preview_active,
+            live_ctx,
             asset_source,
             callbacks,
             cx,
@@ -1681,25 +1976,27 @@ fn render_node_interactive<V: 'static>(
     default_fg: u32,
     selected_idx: usize,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
     callbacks: StudioCanvasCallbacks<V>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let node = &nodes[idx];
     let is_selected = idx == selected_idx;
-    let eff_bg = effective_node_bg(node, preview_active);
+    let node_active = effective_node_is_active(node, preview_active, live_ctx);
+    let eff_bg = effective_node_bg(node, node_active);
 
     let mut base = apply_node_layout_styles(div(), node, idx == 0, scale).cursor_pointer();
 
     match node.kind {
         CompositeNodeKind::Row => {
-            base = base.flex().flex_row().items_stretch();
+            base = apply_container_alignment(base.flex().flex_row(), node);
             if let Some(bg) = eff_bg {
-                base = base.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
+                base = base.bg(rgb(bg & MAX_RGB_COLOR));
             }
+            base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
             if is_selected {
                 base = base
-                    .rounded_md()
                     .border_2()
                     .border_color(rgb(COMPOSITE_ACCENT))
                     .bg(rgba(0x38bd_f816));
@@ -1713,6 +2010,7 @@ fn render_node_interactive<V: 'static>(
                     default_fg,
                     selected_idx,
                     preview_active,
+                    live_ctx,
                     asset_source,
                     callbacks,
                     cx,
@@ -1720,13 +2018,13 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Col => {
-            base = base.flex().flex_col().items_stretch();
+            base = apply_container_alignment(base.flex().flex_col(), node);
             if let Some(bg) = eff_bg {
-                base = base.bg(rgb(bg & MAX_RGB_COLOR)).rounded_md();
+                base = base.bg(rgb(bg & MAX_RGB_COLOR));
             }
+            base = apply_node_border_and_radius(base, node, scale, eff_bg.is_some());
             if is_selected {
                 base = base
-                    .rounded_md()
                     .border_2()
                     .border_color(rgb(COMPOSITE_ACCENT))
                     .bg(rgba(0x38bd_f816));
@@ -1740,6 +2038,7 @@ fn render_node_interactive<V: 'static>(
                     default_fg,
                     selected_idx,
                     preview_active,
+                    live_ctx,
                     asset_source,
                     callbacks,
                     cx,
@@ -1747,14 +2046,21 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Button => {
-            base =
-                decorate_button_node(base, node, scale, default_fg, preview_active, asset_source);
+            base = decorate_button_node(
+                base,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
             if is_selected {
                 base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
             }
         }
         CompositeNodeKind::Slider => {
-            base = decorate_slider_node(base, node, scale, preview_active);
+            base = decorate_slider_node(base, node, scale, node_active, live_ctx);
             if is_selected {
                 base = base
                     .rounded_md()
@@ -1764,7 +2070,15 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Label => {
-            base = decorate_label_node(base, node, scale, default_fg, preview_active, asset_source);
+            base = decorate_label_node(
+                base,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
             if is_selected {
                 base = base
                     .rounded_sm()
@@ -1774,13 +2088,21 @@ fn render_node_interactive<V: 'static>(
             }
         }
         CompositeNodeKind::Image => {
-            base = decorate_image_node(base, node, scale, default_fg, preview_active, asset_source);
+            base = decorate_image_node(
+                base,
+                node,
+                scale,
+                default_fg,
+                node_active,
+                live_ctx,
+                asset_source,
+            );
             if is_selected {
                 base = base.border_2().border_color(rgb(COMPOSITE_ACCENT));
             }
         }
         CompositeNodeKind::Bar => {
-            base = decorate_bar_node(base, node, scale, preview_active);
+            base = decorate_bar_node(base, node, scale, node_active, live_ctx);
             if is_selected {
                 base = base.border_1().border_color(rgb(COMPOSITE_ACCENT));
             }
@@ -1855,6 +2177,22 @@ fn render_node_interactive<V: 'static>(
     interactive.into_any_element()
 }
 
+fn effective_node_is_active(
+    node: &CompositeNode,
+    preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
+) -> bool {
+    if preview_active {
+        return true;
+    }
+    if let (Some(ctx), Some(bind)) = (live_ctx, node.bind.as_deref())
+        && let Some(is_act) = resolve_live_binding_active(bind, ctx.live)
+    {
+        return is_act;
+    }
+    false
+}
+
 fn effective_node_bg(node: &CompositeNode, preview_active: bool) -> Option<u32> {
     if preview_active {
         node.active_bg_rgb.or(node.bg_rgb)
@@ -1879,12 +2217,71 @@ fn effective_node_icon(node: &CompositeNode, preview_active: bool) -> Option<&Ic
     }
 }
 
-fn effective_node_text(node: &CompositeNode, preview_active: bool) -> Option<String> {
+fn effective_node_text(
+    node: &CompositeNode,
+    preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
+) -> Option<String> {
+    if let (Some(ctx), Some(bind)) = (live_ctx, node.bind.as_deref())
+        && let Some(resolved) = resolve_live_binding_text(bind, ctx.live, ctx.device)
+    {
+        return Some(resolved);
+    }
     if preview_active {
         node.active_label.clone().or_else(|| node.text.clone())
     } else {
         node.text.clone()
     }
+}
+
+fn effective_node_ratio(node: &CompositeNode, live_ctx: Option<LivePreviewContext<'_>>) -> f32 {
+    if let (Some(ctx), Some(bind)) = (live_ctx, node.bind.as_deref())
+        && let Some(permille) = resolve_live_binding_permille(bind, ctx.live)
+    {
+        return (f32::from(permille.clamp(0, 1000) as u16) / 1000.0).clamp(0.0, 1.0);
+    }
+    compute_node_value_ratio(node)
+}
+
+/// Apply LVGL-matching container main-axis and cross-axis alignment!
+/// Default LVGL `align_cross` is `center` (`items_center`), matching firmware LVGL flex behavior.
+fn apply_container_alignment(mut el: Div, node: &CompositeNode) -> Div {
+    el = match node.align_main.as_deref() {
+        Some("center") => el.justify_center(),
+        Some("end") => el.justify_end(),
+        Some("space_between") => el.justify_between(),
+        Some("space_around" | "space_evenly") => el.justify_around(),
+        _ => el.justify_start(),
+    };
+    match node.align_cross.as_deref() {
+        Some("start") => el.items_start(),
+        Some("end") => el.items_end(),
+        Some("stretch") => el.items_stretch(),
+        _ => el.items_center(),
+    }
+}
+
+fn apply_node_border_and_radius(
+    mut el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    default_rounded: bool,
+) -> Div {
+    if let Some(r) = node.radius_px {
+        el = el.rounded(px((f32::from(r) * scale).max(0.0)));
+    } else if default_rounded {
+        el = el.rounded_md();
+    }
+    if let Some(b) = node.border_px {
+        if b > 0 {
+            el = el.border(px((f32::from(b) * scale).max(1.0)));
+            let bc = node.border_rgb.unwrap_or(COMPOSITE_BORDER) & MAX_RGB_COLOR;
+            el = el.border_color(rgb(bc));
+        }
+    } else if let Some(bc) = node.border_rgb {
+        el = el.border_1().border_color(rgb(bc & MAX_RGB_COLOR));
+    }
+    el
 }
 
 fn apply_node_layout_styles(mut el: Div, node: &CompositeNode, is_root: bool, scale: f32) -> Div {
@@ -1901,21 +2298,51 @@ fn apply_node_layout_styles(mut el: Div, node: &CompositeNode, is_root: bool, sc
         el = el.flex_shrink_0();
     }
 
-    if let Some(w) = node.w_px
+    let (eff_w, eff_h) = if node.square == Some(true) {
+        let side = node.w_px.or(node.h_px);
+        (side, side)
+    } else {
+        (node.w_px, node.h_px)
+    };
+
+    if let Some(w) = eff_w
         && w > 0
     {
-        el = el.w(px((f32::from(w) * scale).max(6.0)));
+        el = el.w(px((f32::from(w) * scale).max(4.0)));
     }
-    if let Some(h) = node.h_px
+    if let Some(h) = eff_h
         && h > 0
     {
-        el = el.h(px((f32::from(h) * scale).max(5.0)));
+        el = el.h(px((f32::from(h) * scale).max(4.0)));
     }
+    // Preserve exact 0px gap & 0px pad without clamping up to 1px!
     if let Some(gap) = node.gap_px {
-        el = el.gap(px((f32::from(gap) * scale).max(1.0)));
+        el = el.gap(px(if gap == 0 {
+            0.0
+        } else {
+            (f32::from(gap) * scale).max(1.0)
+        }));
     }
-    if let Some(pad) = node.pad_px {
-        el = el.p(px((f32::from(pad) * scale).max(1.0)));
+    if node.pad_x_px.is_some() || node.pad_y_px.is_some() {
+        let pad_horiz = node.pad_x_px.map(u16::from).or(node.pad_px).unwrap_or(0);
+        let pad_vert = node.pad_y_px.map(u16::from).or(node.pad_px).unwrap_or(0);
+        el = el
+            .px(px(if pad_horiz == 0 {
+                0.0
+            } else {
+                (f32::from(pad_horiz) * scale).max(1.0)
+            }))
+            .py(px(if pad_vert == 0 {
+                0.0
+            } else {
+                (f32::from(pad_vert) * scale).max(1.0)
+            }));
+    } else if let Some(pad) = node.pad_px {
+        el = el.p(px(if pad == 0 {
+            0.0
+        } else {
+            (f32::from(pad) * scale).max(1.0)
+        }));
     }
     el
 }
@@ -1934,12 +2361,13 @@ fn decorate_button_node(
     scale: f32,
     default_fg: u32,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
 ) -> Div {
     let bg = effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
     let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
     let icon_spec = effective_node_icon(node, preview_active);
-    let label = effective_node_text(node, preview_active)
+    let label = effective_node_text(node, preview_active, live_ctx)
         .or_else(|| {
             if icon_spec.is_some() {
                 None
@@ -1949,30 +2377,71 @@ fn decorate_button_node(
         })
         .unwrap_or_default();
     let fs = scaled_font_px(node.font_size, scale);
+    let icon_pos = node.icon_pos.as_deref().unwrap_or("left");
 
     let mut styled = el
         .flex()
         .items_center()
         .justify_center()
         .gap_1()
-        .px_1p5()
-        .py_0p5()
-        .rounded_md()
         .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(COMPOSITE_BORDER))
         .text_size(px(fs))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(fg))
-        .whitespace_nowrap();
+        .text_color(rgb(fg));
 
-    if let Some(spec) = icon_spec {
-        styled = styled.child(render_lucide_icon(spec, 20.0, scale, fg, asset_source));
+    if node.pad_px.is_none() && node.pad_x_px.is_none() && node.pad_y_px.is_none() {
+        styled = styled.px_1p5().py_0p5();
     }
-    if !label.is_empty() {
-        styled = styled.child(label);
-    } else if icon_spec.is_none() {
-        styled = styled.child("Btn");
+
+    styled = match icon_pos {
+        "top" | "bottom" => styled.flex_col(),
+        _ => styled.flex_row(),
+    };
+
+    if node.max_lines.unwrap_or(1) <= 1 {
+        styled = styled.whitespace_nowrap();
+    }
+
+    // Apply custom border/radius or clean default
+    let border_w = node.border_px.unwrap_or(1);
+    if border_w > 0 {
+        let bc = node.border_rgb.unwrap_or(COMPOSITE_BORDER) & MAX_RGB_COLOR;
+        styled = styled
+            .border(px((f32::from(border_w) * scale).max(1.0)))
+            .border_color(rgb(bc));
+    }
+    if let Some(r) = node.radius_px {
+        styled = styled.rounded(px(f32::from(r) * scale));
+    } else {
+        styled = styled.rounded_md();
+    }
+
+    let icon_el = icon_spec.map(|spec| render_lucide_icon(spec, 20.0, scale, fg, asset_source));
+    let text_content = if !label.is_empty() {
+        Some(label)
+    } else if icon_el.is_none() {
+        Some("Btn".to_owned())
+    } else {
+        None
+    };
+
+    match icon_pos {
+        "right" | "bottom" => {
+            if let Some(t) = text_content {
+                styled = styled.child(t);
+            }
+            if let Some(ic) = icon_el {
+                styled = styled.child(ic);
+            }
+        }
+        _ => {
+            if let Some(ic) = icon_el {
+                styled = styled.child(ic);
+            }
+            if let Some(t) = text_content {
+                styled = styled.child(t);
+            }
+        }
     }
     styled
 }
@@ -1983,14 +2452,16 @@ fn decorate_label_node(
     scale: f32,
     default_fg: u32,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
 ) -> Div {
     let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
     let icon_spec = effective_node_icon(node, preview_active);
-    let text = effective_node_text(node, preview_active)
+    let text = effective_node_text(node, preview_active, live_ctx)
         .or_else(|| node.id.clone())
         .unwrap_or_else(|| "Label".to_owned());
     let fs = scaled_font_px(node.font_size, scale);
+    let icon_pos = node.icon_pos.as_deref().unwrap_or("left");
 
     let mut styled = el
         .flex()
@@ -2002,26 +2473,58 @@ fn decorate_label_node(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(rgb(fg))
-        .whitespace_nowrap();
+        .text_color(rgb(fg));
 
-    if let Some(spec) = icon_spec {
-        styled = styled.child(render_lucide_icon(spec, 18.0, scale, fg, asset_source));
+    styled = match icon_pos {
+        "top" | "bottom" => styled.flex_col(),
+        _ => styled.flex_row(),
+    };
+
+    styled = match node.text_align.as_deref() {
+        Some("center") => styled.justify_center().text_center(),
+        Some("right") => styled.justify_end().text_right(),
+        _ => styled.justify_start().text_left(),
+    };
+
+    if node.max_lines.unwrap_or(1) <= 1 {
+        styled = styled.whitespace_nowrap();
     }
-    styled = styled.child(text);
+
+    let icon_el = icon_spec.map(|spec| render_lucide_icon(spec, 18.0, scale, fg, asset_source));
+    match icon_pos {
+        "right" | "bottom" => {
+            styled = styled.child(text);
+            if let Some(ic) = icon_el {
+                styled = styled.child(ic);
+            }
+        }
+        _ => {
+            if let Some(ic) = icon_el {
+                styled = styled.child(ic);
+            }
+            styled = styled.child(text);
+        }
+    }
 
     if let Some(bg) = effective_node_bg(node, preview_active) {
-        styled = styled.bg(rgb(bg & MAX_RGB_COLOR)).rounded_sm().px_1();
+        styled = styled.bg(rgb(bg & MAX_RGB_COLOR)).px_1();
+        styled = apply_node_border_and_radius(styled, node, scale, true);
     }
     styled
 }
 
-fn decorate_slider_node(el: Div, node: &CompositeNode, scale: f32, preview_active: bool) -> Div {
+fn decorate_slider_node(
+    el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
+) -> Div {
     let track_bg =
         effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
     let fill_fg =
         effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
-    let ratio = compute_node_value_ratio(node).clamp(0.05, 1.0);
+    let ratio = effective_node_ratio(node, live_ctx).clamp(0.05, 1.0);
     let is_vertical = node.vertical.unwrap_or(false);
 
     if is_vertical {
@@ -2062,22 +2565,43 @@ fn decorate_slider_node(el: Div, node: &CompositeNode, scale: f32, preview_activ
     }
 }
 
-fn decorate_bar_node(el: Div, node: &CompositeNode, scale: f32, preview_active: bool) -> Div {
+fn decorate_bar_node(
+    el: Div,
+    node: &CompositeNode,
+    scale: f32,
+    preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
+) -> Div {
     let track_bg =
         effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
     let fill_fg =
         effective_node_fg(node, preview_active).unwrap_or(COMPOSITE_ACCENT) & MAX_RGB_COLOR;
-    let ratio = compute_node_value_ratio(node).clamp(0.03, 1.0);
-    let h_px = (f32::from(node.h_px.unwrap_or(8)) * scale).clamp(5.0, 16.0);
+    let ratio = effective_node_ratio(node, live_ctx).clamp(0.03, 1.0);
+    let is_vertical = node.vertical.unwrap_or(false);
 
-    el.w_full()
-        .h(px(h_px))
-        .rounded_full()
-        .bg(rgb(track_bg))
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .child(div().h_full().w(relative(ratio)).bg(rgb(fill_fg)))
+    if is_vertical {
+        let w_px = (f32::from(node.w_px.unwrap_or(10)) * scale).clamp(5.0, 24.0);
+        el.w(px(w_px))
+            .h_full()
+            .min_h(px(16.0))
+            .rounded_full()
+            .bg(rgb(track_bg))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .child(div().w_full().h(relative(ratio)).bg(rgb(fill_fg)))
+    } else {
+        let h_px = (f32::from(node.h_px.unwrap_or(8)) * scale).clamp(5.0, 18.0);
+        el.w_full()
+            .h(px(h_px))
+            .rounded_full()
+            .bg(rgb(track_bg))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .child(div().h_full().w(relative(ratio)).bg(rgb(fill_fg)))
+    }
 }
 
 fn decorate_image_node(
@@ -2086,33 +2610,68 @@ fn decorate_image_node(
     scale: f32,
     default_fg: u32,
     preview_active: bool,
+    live_ctx: Option<LivePreviewContext<'_>>,
     asset_source: &HubIconAssetSource,
 ) -> Div {
     let bg = effective_node_bg(node, preview_active).unwrap_or(COMPOSITE_BG_TRACK) & MAX_RGB_COLOR;
     let fg = effective_node_fg(node, preview_active).unwrap_or(default_fg) & MAX_RGB_COLOR;
     let icon_spec = effective_node_icon(node, preview_active);
 
-    let base = el
+    // Accurate sizing: never force a 32px floor onto compact 16..24px icons or explicit smaller nodes!
+    let mut base = el
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap_0p5()
-        .rounded_md()
-        .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(COMPOSITE_BORDER))
-        .min_w(px((32.0 * scale).max(20.0)))
-        .min_h(px((32.0 * scale).max(20.0)));
+        .bg(rgb(bg));
 
-    if let Some(spec) = icon_spec {
-        return base.child(render_lucide_icon(spec, 32.0, scale, fg, asset_source));
+    let border_w = node.border_px.unwrap_or(1);
+    if border_w > 0 {
+        let bc = node.border_rgb.unwrap_or(COMPOSITE_BORDER) & MAX_RGB_COLOR;
+        base = base
+            .border(px((f32::from(border_w) * scale).max(1.0)))
+            .border_color(rgb(bc));
+    }
+    if let Some(r) = node.radius_px {
+        base = base.rounded(px(f32::from(r) * scale));
+    } else {
+        base = base.rounded_md();
     }
 
-    let badge = node
-        .id
-        .as_deref()
-        .map_or("IMG".to_owned(), |id| id.chars().take(10).collect());
+    if let Some(spec) = icon_spec {
+        let default_sz = node
+            .w_px
+            .or(node.h_px)
+            .map_or(24.0, |v| f32::from(v.min(64)));
+        return base.child(render_lucide_icon(
+            spec,
+            default_sz,
+            scale,
+            fg,
+            asset_source,
+        ));
+    }
+
+    if node.w_px.is_none() && node.h_px.is_none() {
+        base = base
+            .min_w(px((24.0 * scale).max(14.0)))
+            .min_h(px((24.0 * scale).max(14.0)));
+    }
+
+    let live_hint = live_ctx.and_then(|ctx| {
+        node.bind
+            .as_deref()
+            .and_then(|b| resolve_live_binding_text(b, ctx.live, ctx.device))
+    });
+
+    let badge = live_hint
+        .or_else(|| {
+            node.id
+                .as_deref()
+                .map(|id| id.chars().take(10).collect::<String>())
+        })
+        .unwrap_or_else(|| "IMG".to_owned());
 
     base.child(
         div()
@@ -2122,7 +2681,12 @@ fn decorate_image_node(
             .text_size(px((10.0 * scale).clamp(8.0, 11.0)))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(COMPOSITE_ACCENT))
-            .child("IMG"),
+            .child(
+                node.image_fit
+                    .as_deref()
+                    .unwrap_or("IMG")
+                    .to_ascii_uppercase(),
+            ),
     )
     .child(
         div()
@@ -2356,14 +2920,16 @@ mod tests {
         assert_eq!(nodes[3].parent_idx, Some(1));
         assert_strict_preorder(&nodes);
 
-        // Enforce MAX_COMPOSITE_DEPTH (4)
+        // Enforce MAX_COMPOSITE_DEPTH (6)
         let mut deep_nodes = vec![CompositeNode::new(CompositeNodeKind::Col, None)];
         let d1 = insert_node(&mut deep_nodes, 0, CompositeNodeKind::Row).expect("depth 1");
         let d2 = insert_node(&mut deep_nodes, d1, CompositeNodeKind::Col).expect("depth 2");
         let d3 = insert_node(&mut deep_nodes, d2, CompositeNodeKind::Row).expect("depth 3");
         let d4 = insert_node(&mut deep_nodes, d3, CompositeNodeKind::Col).expect("depth 4");
+        let d5 = insert_node(&mut deep_nodes, d4, CompositeNodeKind::Row).expect("depth 5");
+        let d6 = insert_node(&mut deep_nodes, d5, CompositeNodeKind::Col).expect("depth 6");
         assert_eq!(
-            insert_node(&mut deep_nodes, d4, CompositeNodeKind::Button),
+            insert_node(&mut deep_nodes, d6, CompositeNodeKind::Button),
             Err(StudioTreeError::MaxDepthExceeded)
         );
 
@@ -2447,11 +3013,11 @@ mod tests {
         let mut actions = BTreeMap::new();
         actions.insert(
             "btn_drop".to_owned(),
-            ActionPreset::MediaPlayPause.to_action_json().expect("json"),
+            ActionPreset::MediaPlayPause.to_action_json(),
         );
         actions.insert(
             "btn_keep".to_owned(),
-            ActionPreset::CycleTarget.to_action_json().expect("json"),
+            ActionPreset::CycleTarget.to_action_json(),
         );
 
         // Root cannot be deleted
@@ -2482,6 +3048,7 @@ mod tests {
             screen_h: 600,
             long_press_ms: 500,
             active_tab: "main".to_owned(),
+            theme: None,
             tabs: vec![TabDef {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
@@ -2489,14 +3056,21 @@ mod tests {
                 cols: 4,
                 rows: 2,
                 widgets: Vec::new(),
+                extra: BTreeMap::new(),
             }],
             actions: BTreeMap::new(),
+            extra: BTreeMap::new(),
         };
 
         let mut actions = BTreeMap::new();
         actions.insert(
             "btn_play".to_owned(),
-            ActionPreset::MediaPlayPause.to_action_json().expect("json"),
+            ActionPreset::MediaPlayPause.to_action_json(),
+        );
+        // Orphaned action key must be skipped cleanly (not leaked into scene.actions)
+        actions.insert(
+            "ghost_unmapped_btn".to_owned(),
+            ActionPreset::CycleTarget.to_action_json(),
         );
         let tpl = MetaWidgetTemplate {
             id: "mini_media".to_owned(),
@@ -2517,6 +3091,8 @@ mod tests {
             default_actions: actions,
             source: MetaWidgetSource::User,
             lua_code: None,
+            revision: 3,
+            extra: BTreeMap::new(),
         };
 
         // First placement at (0, 0) keeps canonical sub-node ID `btn_play`
@@ -2524,17 +3100,33 @@ mod tests {
         assert_eq!(wid1, "mw_mini_media");
         assert_eq!(scene.tabs[0].widgets[0].col, 0);
         assert_eq!(scene.tabs[0].widgets[0].row, 0);
+        assert_eq!(scene.tabs[0].widgets[0].template_revision, Some(3));
+        assert_eq!(
+            scene.tabs[0].widgets[0]
+                .template_node_ids
+                .get("btn_play")
+                .map(String::as_str),
+            Some("btn_play")
+        );
         assert_eq!(
             scene.tabs[0].widgets[0].nodes[1].id.as_deref(),
             Some("btn_play")
         );
         assert!(scene.actions.contains_key("btn_play"));
+        assert!(!scene.actions.contains_key("ghost_unmapped_btn"));
 
         // Second placement at (2, 0) disambiguates `btn_play` -> `btn_play_2` and remaps action!
         let wid2 = instantiate_meta_widget_into_scene(&mut scene, "main", &tpl).expect("place 2");
         assert_eq!(wid2, "mw_mini_media_2");
         assert_eq!(scene.tabs[0].widgets[1].col, 2);
         assert_eq!(scene.tabs[0].widgets[1].row, 0);
+        assert_eq!(
+            scene.tabs[0].widgets[1]
+                .template_node_ids
+                .get("btn_play")
+                .map(String::as_str),
+            Some("btn_play_2")
+        );
         assert_eq!(
             scene.tabs[0].widgets[1].nodes[1].id.as_deref(),
             Some("btn_play_2")
@@ -2568,12 +3160,37 @@ mod tests {
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::Builtin,
             lua_code: None,
+            revision: 1,
+            extra: BTreeMap::new(),
         };
         let existing = vec!["media_player".to_owned(), "media_player_copy".to_owned()];
         let cloned = clone_template_as_user(&builtin, &existing, &mut seq);
         assert_eq!(cloned.source, MetaWidgetSource::User);
         assert!(!is_builtin_id(&cloned.id));
         assert!(!existing.contains(&cloned.id));
+    }
+
+    #[test]
+    fn studio_state_first_clone_produces_clean_copy_suffix_not_copy_2() {
+        let mut st = StudioState::new();
+        let builtin = MetaWidgetTemplate {
+            id: "media_player".to_owned(),
+            name: "Media Player".to_owned(),
+            description: String::new(),
+            default_col_span: 2,
+            default_row_span: 2,
+            bg_rgb: None,
+            fg_rgb: None,
+            nodes: vec![CompositeNode::new(CompositeNodeKind::Col, None)],
+            default_actions: BTreeMap::new(),
+            source: MetaWidgetSource::Builtin,
+            lua_code: None,
+            revision: 1,
+            extra: BTreeMap::new(),
+        };
+        st.sync_library(vec![builtin]);
+        let first_id = st.clone_current_as_user();
+        assert_eq!(first_id, "media_player_copy");
     }
 
     #[test]
@@ -2698,24 +3315,26 @@ mod tests {
                     .expect("lbl_1")
         );
 
-        // Depth guard: dragging a subtree of rel-depth 1 into a depth-4 container exceeds MAX_COMPOSITE_DEPTH (4)
+        // Depth guard: dragging a subtree of rel-depth 1 into a depth-5 container exceeds MAX_COMPOSITE_DEPTH (6)
         let mut deep = vec![
             CompositeNode::new(CompositeNodeKind::Col, None), // 0 (d=0)
             CompositeNode::new(CompositeNodeKind::Row, Some(0)), // 1 (d=1)
             CompositeNode::new(CompositeNodeKind::Col, Some(1)), // 2 (d=2)
             CompositeNode::new(CompositeNodeKind::Row, Some(2)), // 3 (d=3)
             CompositeNode::new(CompositeNodeKind::Col, Some(3)), // 4 (d=4)
-            CompositeNode::new(CompositeNodeKind::Row, Some(0)), // 5 (d=1, subtree rel depth 1)
-            CompositeNode::new(CompositeNodeKind::Button, Some(5)), // 6 (d=2)
+            CompositeNode::new(CompositeNodeKind::Row, Some(4)), // 5 (d=5)
+            CompositeNode::new(CompositeNodeKind::Col, Some(5)), // 6 (d=6)
+            CompositeNode::new(CompositeNodeKind::Row, Some(0)), // 7 (d=1, subtree rel depth 1)
+            CompositeNode::new(CompositeNodeKind::Button, Some(7)), // 8 (d=2)
         ];
-        // Dropping subtree (5 -> 6) into depth-3 container (3) would put button at depth 5 -> rejected!
+        // Dropping subtree (7 -> 8) into depth-5 container (5) would put button at depth 7 -> rejected!
         assert_eq!(
-            reparent_or_reorder_node(&mut deep, 5, 3, TreeDropMode::Into),
+            reparent_or_reorder_node(&mut deep, 7, 5, TreeDropMode::Into),
             Err(StudioTreeError::MaxDepthExceeded)
         );
-        // Dropping leaf (6) into depth-3 container (3) lands at depth 4 -> allowed!
+        // Dropping leaf (8) into depth-5 container (5) lands at depth 6 -> allowed!
         let ok_leaf =
-            reparent_or_reorder_node(&mut deep, 6, 3, TreeDropMode::Into).expect("depth 4 ok");
+            reparent_or_reorder_node(&mut deep, 8, 5, TreeDropMode::Into).expect("depth 6 ok");
         assert_strict_preorder(&deep);
         assert_eq!(compute_node_depths(&deep)[ok_leaf], MAX_COMPOSITE_DEPTH);
     }
@@ -2729,6 +3348,7 @@ mod tests {
             screen_h: 600,
             long_press_ms: 500,
             active_tab: "main".to_owned(),
+            theme: None,
             tabs: vec![TabDef {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
@@ -2736,8 +3356,10 @@ mod tests {
                 cols: 6,
                 rows: 4,
                 widgets: Vec::new(),
+                extra: BTreeMap::new(),
             }],
             actions: BTreeMap::new(),
+            extra: BTreeMap::new(),
         };
 
         let tpl = MetaWidgetTemplate {
@@ -2752,6 +3374,8 @@ mod tests {
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
             lua_code: None,
+            revision: 1,
+            extra: BTreeMap::new(),
         };
 
         let wid = instantiate_meta_widget_at(&mut scene, "main", &tpl, 2, 1).expect("place at 2,1");
@@ -2813,5 +3437,114 @@ mod tests {
             assert!(h >= 1.0 && h <= tiny.max(1.0) + 1e-4);
             assert!(top + h <= tiny.max(1.0) + 1e-4);
         }
+    }
+
+    #[test]
+    fn wrap_flip_unwrap_duplicate_and_breadcrumbs_preserve_strict_preorder() {
+        let mut nodes = vec![
+            CompositeNode::new(CompositeNodeKind::Col, None),
+            CompositeNode {
+                id: Some("btn_a".to_owned()),
+                text: Some("A".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+        ];
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "btn_a".to_owned(),
+            ActionPreset::MediaPlayPause.to_action_json(),
+        );
+
+        // Wrap btn_a (1) in a Row
+        let wrap_idx =
+            wrap_node_in_container(&mut nodes, 1, CompositeNodeKind::Row).expect("wrap in row");
+        assert_eq!(wrap_idx, 1);
+        assert_eq!(nodes[1].kind, CompositeNodeKind::Row);
+        assert_eq!(nodes[2].id.as_deref(), Some("btn_a"));
+        assert_eq!(nodes[2].parent_idx, Some(1));
+        assert_strict_preorder(&nodes);
+
+        // Breadcrumb path for btn_a is [0, 1, 2]
+        assert_eq!(node_ancestor_path(&nodes, 2), vec![0, 1, 2]);
+
+        // Flip Row -> Col
+        assert!(flip_container_direction(&mut nodes, 1));
+        assert_eq!(nodes[1].kind, CompositeNodeKind::Col);
+
+        // Duplicate btn_a (2) -> creates btn_a_2 with cloned action!
+        let dup_idx = duplicate_node_subtree(&mut nodes, &mut actions, 2).expect("duplicate btn_a");
+        assert_eq!(dup_idx, 3);
+        assert_eq!(nodes[3].id.as_deref(), Some("btn_a_2"));
+        assert!(actions.contains_key("btn_a_2"));
+        assert_strict_preorder(&nodes);
+
+        // Unwrap Col (1) -> promotes btn_a and btn_a_2 directly under root (0)
+        let promoted = unwrap_container_node(&mut nodes, &mut actions, 1).expect("unwrap col");
+        assert_eq!(promoted, 1);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[1].id.as_deref(), Some("btn_a"));
+        assert_eq!(nodes[1].parent_idx, Some(0));
+        assert_eq!(nodes[2].id.as_deref(), Some("btn_a_2"));
+        assert_eq!(nodes[2].parent_idx, Some(0));
+        assert_strict_preorder(&nodes);
+    }
+
+    #[test]
+    fn real_card_pixels_and_overflow_detection_match_lvgl_hardware_grid_math() {
+        // 1024x600 panel, 9x5 grid, 4x5 span:
+        // grid_w = 1024 - 24 = 1000; cell_w = (1000 - 80)/9 = 102.222 -> 4*102.222 + 30 = 438.89 -> 439
+        // grid_h = 600 - 48 - 24 = 528; cell_h = (528 - 40)/5 = 97.6 -> 5*97.6 + 40 = 528
+        let (cw, ch) = compute_real_card_pixels(1024, 600, 9, 5, 4, 5);
+        assert!((438..=440).contains(&cw), "unexpected card_w: {cw}");
+        assert!((525..=530).contains(&ch), "unexpected card_h: {ch}");
+
+        // 1x1 card on 5x4 grid (~192x124 px)
+        let (w1, h1) = compute_real_card_pixels(1024, 600, 5, 4, 1, 1);
+        assert!((190..=194).contains(&w1), "unexpected 1x1 w: {w1}");
+        assert!((122..=126).contains(&h1), "unexpected 1x1 h: {h1}");
+
+        // Fixed children exceeding card width trigger overflow warning
+        let nodes = vec![
+            CompositeNode {
+                pad_px: Some(10),
+                gap_px: Some(10),
+                ..CompositeNode::new(CompositeNodeKind::Row, None)
+            },
+            CompositeNode {
+                w_px: Some(120),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+            CompositeNode {
+                w_px: Some(120),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+        ];
+        // Required width = 10*2 + 120 + 10 + 120 = 270 > 192
+        let warning = detect_card_overflow(&nodes, w1, h1);
+        assert!(warning.is_some(), "expected overflow warning");
+        assert!(detect_card_overflow(&nodes, 300, 200).is_none());
+    }
+
+    #[test]
+    fn find_node_action_warnings_flags_missing_id_and_unbound_interactive_nodes() {
+        let nodes = vec![
+            CompositeNode::new(CompositeNodeKind::Col, None),
+            CompositeNode::new(CompositeNodeKind::Button, Some(0)), // missing ID
+            CompositeNode {
+                id: Some("btn_unbound".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+            CompositeNode {
+                id: Some("btn_bound".to_owned()),
+                ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+            },
+        ];
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "btn_bound".to_owned(),
+            ActionPreset::CycleTarget.to_action_json(),
+        );
+        let warnings = find_node_action_warnings(&nodes, &actions);
+        assert_eq!(warnings, vec![(1, "Missing ID"), (2, "No action")]);
     }
 }

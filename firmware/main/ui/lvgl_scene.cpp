@@ -1,5 +1,6 @@
 #include "ui/lvgl_scene.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -41,6 +42,53 @@ const lv_font_t* font_for_size(uint8_t font_size) noexcept {
         case 16u:
         default:  return &lv_font_montserrat_16;
     }
+}
+
+lv_flex_align_t flex_align_main(uint8_t align_main) noexcept {
+    switch (align_main) {
+        case 1u: return LV_FLEX_ALIGN_CENTER;
+        case 2u: return LV_FLEX_ALIGN_END;
+        case 3u: return LV_FLEX_ALIGN_SPACE_BETWEEN;
+        case 4u: return LV_FLEX_ALIGN_SPACE_EVENLY;
+        case 5u: return LV_FLEX_ALIGN_SPACE_AROUND;
+        case 0u:
+        default: return LV_FLEX_ALIGN_START;
+    }
+}
+
+lv_flex_align_t flex_align_cross(uint8_t align_cross) noexcept {
+    switch (align_cross) {
+        case 1u: return LV_FLEX_ALIGN_START;
+        case 2u: return LV_FLEX_ALIGN_END;
+        case 3u: return LV_FLEX_ALIGN_START;  // Stretch: START on parent + lv_pct(100) on unsized children
+        case 0u:
+        default: return LV_FLEX_ALIGN_CENTER; // Legacy default
+    }
+}
+
+lv_text_align_t text_align_from_wire(uint8_t text_align) noexcept {
+    switch (text_align) {
+        case 1u: return LV_TEXT_ALIGN_CENTER;
+        case 2u: return LV_TEXT_ALIGN_RIGHT;
+        case 0u:
+        default: return LV_TEXT_ALIGN_LEFT;
+    }
+}
+
+int32_t resolve_radius(uint8_t radius_px, int32_t default_radius) noexcept {
+    if (radius_px == kRadiusDefault) return default_radius;
+    if (radius_px >= kMaxRadiusPx) return LV_RADIUS_CIRCLE;
+    return static_cast<int32_t>(radius_px);
+}
+
+int32_t resolve_pad_x(const WireNode& n, int32_t default_pad) noexcept {
+    if (n.pad_x_px != kPadAxisDefault) return static_cast<int32_t>(n.pad_x_px);
+    return default_pad;
+}
+
+int32_t resolve_pad_y(const WireNode& n, int32_t default_pad) noexcept {
+    if (n.pad_y_px != kPadAxisDefault) return static_cast<int32_t>(n.pad_y_px);
+    return default_pad;
 }
 
 void safe_widget_range(int32_t min_in, int32_t max_in, int32_t& out_min, int32_t& out_max) noexcept {
@@ -93,6 +141,34 @@ uint32_t brighten_rgb24(uint32_t rgb, int delta) noexcept {
     const int g = static_cast<int>((rgb >> 8u) & 0xFFu) + delta;
     const int b = static_cast<int>(rgb & 0xFFu) + delta;
     return (clamp8(r) << 16u) | (clamp8(g) << 8u) | clamp8(b);
+}
+
+void apply_card_border(lv_obj_t* card, const WireWidget& w) noexcept {
+    const int32_t active_w = (w.kind == WireWidgetKind::MediaCard) ? 3 : 2;
+    const int32_t idle_w   = (w.border_px != kBorderDefault)
+                                 ? static_cast<int32_t>(w.border_px)
+                                 : 1;
+    const uint32_t default_idle_col =
+        (w.kind == WireWidgetKind::Composite) ? kColCompositeBorder
+                                              : brighten_rgb24(w.bg_rgb, 24);
+    const uint32_t idle_col =
+        (w.border_rgb != kBorderRgbDefault) ? w.border_rgb : default_idle_col;
+    const int32_t eff_w    = w.active ? (idle_w > active_w ? idle_w : active_w) : idle_w;
+    const uint32_t eff_col = w.active ? kColBorderAccent : idle_col;
+    lv_obj_set_style_border_width(card, eff_w, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(eff_col), 0);
+}
+
+void apply_subbtn_border(lv_obj_t* btn, const WireNode& n, uint32_t bg) noexcept {
+    const int32_t idle_w = (n.border_px != kBorderDefault)
+                               ? static_cast<int32_t>(n.border_px)
+                               : 1;
+    const uint32_t idle_col =
+        (n.border_rgb != kBorderRgbDefault) ? n.border_rgb : brighten_rgb24(bg, 24);
+    const int32_t eff_w    = n.active ? (idle_w > 2 ? idle_w : 2) : idle_w;
+    const uint32_t eff_col = n.active ? kColBorderAccent : idle_col;
+    lv_obj_set_style_border_width(btn, eff_w, 0);
+    lv_obj_set_style_border_color(btn, lv_color_hex(eff_col), 0);
 }
 
 void copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexcept {
@@ -990,7 +1066,10 @@ void LvglSceneUi::sync_image_binding_locked(
     bool& has_pinned_asset,
     const std::optional<std::array<uint8_t, 16>>& target_hash,
     uint16_t box_w,
-    uint16_t box_h) noexcept {
+    uint16_t box_h,
+    uint8_t image_fit,
+    uint8_t radius_px,
+    bool visible) noexcept {
     if (image_obj == nullptr || asset_cache_ == nullptr || asset_mutex_ == nullptr) {
         return;
     }
@@ -1011,7 +1090,11 @@ void LvglSceneUi::sync_image_binding_locked(
     // Already pinned and bound to this exact hash16: idempotent (never double-pin!).
     if (has_pinned_asset &&
         std::memcmp(pinned_hash16.data(), target_hash->data(), 16u) == 0) {
-        lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+        if (visible) {
+            lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+        }
         return;
     }
 
@@ -1059,33 +1142,73 @@ void LvglSceneUi::sync_image_binding_locked(
     pinned_hash16    = *target_hash;
     has_pinned_asset = true;
 
-    // Never clip corners on transparent RGB565A8 stroke icons (e.g. square/monitor/shield-alert);
-    // preserve rounded corners for opaque RGB565 album art & photos.
-    if (hdr.cf == kLvglCfRgb565A8) {
+    // Apply explicit radius_px when provided; otherwise never clip corners on transparent
+    // RGB565A8 stroke icons, and preserve rounded corners on opaque RGB565 album art & photos.
+    if (radius_px != kRadiusDefault) {
+        const int32_t r = resolve_radius(radius_px, 8);
+        lv_obj_set_style_radius(image_obj, r, 0);
+        lv_obj_set_style_clip_corner(image_obj, (r > 0 || image_fit == 3u), 0);
+    } else if (hdr.cf == kLvglCfRgb565A8) {
         lv_obj_set_style_radius(image_obj, 0, 0);
-        lv_obj_set_style_clip_corner(image_obj, false, 0);
+        lv_obj_set_style_clip_corner(image_obj, (image_fit == 3u), 0);
     } else {
         lv_obj_set_style_radius(image_obj, 8, 0);
         lv_obj_set_style_clip_corner(image_obj, true, 0);
     }
 
-    // For fixed-size image boxes, center smaller placeholder icons at crisp 1:1 scale
-    // (explicitly resetting LVGL scale after ALIGN_CONTAIN -> ALIGN_CENTER switch),
-    // and scale down larger artwork with ALIGN_CONTAIN.
-    if (box_w > 0u || box_h > 0u) {
-        const bool smaller_than_box =
-            (box_w == 0u || hdr.width < box_w) &&
-            (box_h == 0u || hdr.height < box_h);
-        if (smaller_than_box) {
+    // Unhide BEFORE inner_align & lv_image_set_src so LVGL's update_align() -> lv_obj_update_layout()
+    // sees true non-zero flex dimensions for grow>0 images!
+    lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+
+    uint16_t eff_w = box_w;
+    uint16_t eff_h = box_h;
+    if (eff_w == 0u || eff_h == 0u) {
+        const int32_t obj_w = lv_obj_get_width(image_obj);
+        const int32_t obj_h = lv_obj_get_height(image_obj);
+        if (eff_w == 0u && obj_w > 0) eff_w = static_cast<uint16_t>(obj_w);
+        if (eff_h == 0u && obj_h > 0) eff_h = static_cast<uint16_t>(obj_h);
+    }
+    const bool has_box = (eff_w > 0u || eff_h > 0u);
+    const bool smaller_than_box =
+        !has_box ||
+        ((eff_w == 0u || hdr.width <= eff_w) &&
+         (eff_h == 0u || hdr.height <= eff_h));
+
+    if (image_fit == 1u) {
+        // 1 (Center): crisp 1:1 unscaled
+        lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CENTER);
+        lv_image_set_scale(image_obj, LV_SCALE_NONE);
+    } else if (image_fit == 2u) {
+        // 2 (Contain): aspect-preserved scale up or down to fit box
+        lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CONTAIN);
+    } else if (image_fit == 3u) {
+        // 3 (Cover): keep small transparent RGB565A8 placeholder icons crisp at 1:1;
+        // fill opaque RGB565 album art & oversized images full-bleed with COVER + clip.
+        if (hdr.cf == kLvglCfRgb565A8 && smaller_than_box) {
             lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CENTER);
             lv_image_set_scale(image_obj, LV_SCALE_NONE);
         } else {
+            lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_COVER);
+            lv_obj_set_style_clip_corner(image_obj, true, 0);
+        }
+    } else {
+        // 0 (Auto): keep transparent RGB565A8 icons crisp at 1:1 when smaller than box
+        // (or unsized); scale opaque RGB565 album art/photos & oversized images with CONTAIN.
+        if (hdr.cf == kLvglCfRgb565A8 && smaller_than_box) {
+            lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CENTER);
+            lv_image_set_scale(image_obj, LV_SCALE_NONE);
+        } else if (has_box) {
             lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CONTAIN);
+        } else {
+            lv_image_set_inner_align(image_obj, LV_IMAGE_ALIGN_CENTER);
+            lv_image_set_scale(image_obj, LV_SCALE_NONE);
         }
     }
 
     lv_image_set_src(image_obj, &image_dsc);
-    lv_obj_remove_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+    if (!visible) {
+        lv_obj_add_flag(image_obj, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void LvglSceneUi::unpin_widget_asset_locked(RenderedWidget& rw) noexcept {
@@ -1117,9 +1240,11 @@ void LvglSceneUi::sync_widget_image_locked(
 
 void LvglSceneUi::sync_subnode_image_locked(
     RenderedSubNode& sn,
-    const std::optional<std::array<uint8_t, 16>>& target_hash) noexcept {
+    const std::optional<std::array<uint8_t, 16>>& target_hash,
+    bool visible) noexcept {
     sync_image_binding_locked(sn.image_obj, sn.image_dsc, sn.pinned_slot, sn.pinned_hash16,
-                              sn.has_pinned_asset, target_hash, sn.box_w, sn.box_h);
+                              sn.has_pinned_asset, target_hash, sn.box_w, sn.box_h,
+                              sn.image_fit, sn.radius_px, visible);
 }
 
 void LvglSceneUi::apply_subnode_enabled_locked(RenderedSubNode& sn, bool enabled) noexcept {
@@ -1163,11 +1288,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                                                 const WireWidget& w,
                                                 uint8_t widget_index,
                                                 lv_obj_t* card) noexcept {
-    lv_obj_set_style_border_width(card, w.active ? 2 : 1, 0);
-    lv_obj_set_style_border_color(
-        card,
-        lv_color_hex(w.active ? kColBorderAccent : kColCompositeBorder),
-        0);
+    apply_card_border(card, w);
     lv_obj_set_style_clip_corner(card, true, 0);
     lv_obj_set_style_pad_all(card, 0, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
@@ -1182,22 +1303,41 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
         return;
     }
 
+    // Pre-scan which containers have direct children with grow>0 so containers inside a
+    // parent with align_cross=START/END keep cross-axis lv_pct(100) when their main axis
+    // needs a definite size for growing children.
+    bool container_has_growing_child[kMaxNodesPerComposite]{};
+    for (size_t local_idx = 1u; local_idx < static_cast<size_t>(w.node_count); ++local_idx) {
+        const WireNode& cn = tab.composite_nodes[static_cast<size_t>(w.node_offset) + local_idx];
+        if (cn.grow > 0u && cn.parent_idx >= 0 &&
+            static_cast<size_t>(cn.parent_idx) < local_idx) {
+            container_has_growing_child[static_cast<size_t>(cn.parent_idx)] = true;
+        }
+    }
+
     lv_obj_t* node_objs[kMaxNodesPerComposite]{};
     bool node_has_w[kMaxNodesPerComposite]{};
     bool node_has_h[kMaxNodesPerComposite]{};
     bool node_eff_enabled[kMaxNodesPerComposite]{};
+    bool node_flex_sized_image[kMaxNodesPerComposite]{};
     int16_t local_to_subnode[kMaxNodesPerComposite]{};
     for (size_t k = 0; k < kMaxNodesPerComposite; ++k) {
         local_to_subnode[k] = -1;
     }
+    bool needs_layout_pass = false;
 
     for (size_t local_idx = 0; local_idx < static_cast<size_t>(w.node_count); ++local_idx) {
         const uint16_t pool_idx = static_cast<uint16_t>(w.node_offset + local_idx);
         const WireNode& n       = tab.composite_nodes[pool_idx];
         const bool is_root      = (local_idx == 0u);
+        const bool is_square    = (n.layout_flags & kLayoutFlagSquare) != 0u;
+        if (is_square) {
+            needs_layout_pass = true;
+        }
 
         lv_obj_t* parent_obj      = card;
         bool parent_is_row        = false;
+        uint8_t parent_align_cross = 0u;
         bool parent_has_w         = true;
         bool parent_has_h         = true;
         bool parent_eff_enabled   = w.enabled;
@@ -1211,8 +1351,9 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
             if (parent_obj == nullptr) {
                 continue;
             }
-            parent_is_row      = (tab.composite_nodes[static_cast<size_t>(w.node_offset) + p_local].kind ==
-                                  WireNodeKind::Row);
+            const WireNode& pn = tab.composite_nodes[static_cast<size_t>(w.node_offset) + p_local];
+            parent_is_row      = (pn.kind == WireNodeKind::Row);
+            parent_align_cross = pn.align_cross;
             parent_has_w       = node_has_w[p_local];
             parent_has_h       = node_has_h[p_local];
             parent_eff_enabled = node_eff_enabled[p_local];
@@ -1253,28 +1394,49 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 obj = lv_obj_create(parent_obj);
                 lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
                 lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
-                lv_obj_set_style_border_width(obj, 0, 0);
+                const int32_t border_w =
+                    (n.border_px != kBorderDefault)
+                        ? static_cast<int32_t>(n.border_px)
+                        : ((n.border_rgb != kBorderRgbDefault) ? 1 : 0);
+                lv_obj_set_style_border_width(obj, border_w, 0);
+                if (border_w > 0) {
+                    lv_obj_set_style_border_color(
+                        obj,
+                        lv_color_hex(n.border_rgb != kBorderRgbDefault ? n.border_rgb
+                                                                       : kColBorderSubtle),
+                        0);
+                }
                 if (n.bg_rgb.has_value()) {
                     lv_obj_set_style_bg_color(obj, lv_color_hex(*n.bg_rgb), 0);
                     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-                    lv_obj_set_style_radius(obj, is_root ? 0 : 10, 0);
+                    lv_obj_set_style_radius(obj, resolve_radius(n.radius_px, is_root ? 0 : 10), 0);
                 } else {
                     lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
-                    lv_obj_set_style_radius(obj, 0, 0);
+                    const int32_t default_r = (border_w > 0 && !is_root) ? 10 : 0;
+                    lv_obj_set_style_radius(obj, resolve_radius(n.radius_px, default_r), 0);
                 }
-                lv_obj_set_style_pad_all(obj, n.pad_px, 0);
+                lv_obj_set_style_pad_hor(obj, resolve_pad_x(n, n.pad_px), 0);
+                lv_obj_set_style_pad_ver(obj, resolve_pad_y(n, n.pad_px), 0);
 
+                const lv_flex_align_t main_align  = flex_align_main(n.align_main);
+                const lv_flex_align_t cross_align = flex_align_cross(n.align_cross);
                 if (n.kind == WireNodeKind::Row) {
                     lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
                     lv_obj_set_style_pad_column(obj, n.gap_px, 0);
-                    lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START,
-                                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                    lv_obj_set_flex_align(obj, main_align, cross_align, cross_align);
                 } else {
                     lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
                     lv_obj_set_style_pad_row(obj, n.gap_px, 0);
-                    lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START,
-                                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                    lv_obj_set_flex_align(obj, main_align, cross_align, cross_align);
                 }
+
+                const bool cross_needs_grow =
+                    container_has_growing_child[local_idx] &&
+                    ((parent_is_row && n.kind == WireNodeKind::Col) ||
+                     (!parent_is_row && n.kind == WireNodeKind::Row));
+                const bool stretch_cross =
+                    (parent_align_cross == 0u || parent_align_cross == 3u ||
+                     cross_needs_grow || is_square);
 
                 if (is_root) {
                     lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : lv_pct(100));
@@ -1295,7 +1457,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                     if (n.h_px > 0u) {
                         lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
                         node_has_h[local_idx] = true;
-                    } else if (parent_has_h) {
+                    } else if (stretch_cross && parent_has_h) {
                         lv_obj_set_height(obj, lv_pct(100));
                         node_has_h[local_idx] = true;
                     } else {
@@ -1306,7 +1468,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                     if (n.w_px > 0u) {
                         lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
                         node_has_w[local_idx] = true;
-                    } else if (parent_has_w) {
+                    } else if (stretch_cross && parent_has_w) {
                         lv_obj_set_width(obj, lv_pct(100));
                         node_has_w[local_idx] = true;
                     } else {
@@ -1336,19 +1498,40 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 lv_obj_set_style_bg_color(obj, lv_color_hex(bg), 0);
                 lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
                 lv_obj_set_style_bg_color(obj, lv_color_hex(brighten_rgb24(bg, 28)), LV_STATE_PRESSED);
-                lv_obj_set_style_radius(obj, 10, 0);
-                lv_obj_set_style_border_width(obj, n.active ? 2 : 1, 0);
-                lv_obj_set_style_border_color(
-                    obj,
-                    lv_color_hex(n.active ? kColBorderAccent : brighten_rgb24(bg, 24)),
-                    0);
+                lv_obj_set_style_radius(obj, resolve_radius(n.radius_px, 10), 0);
+                apply_subbtn_border(obj, n, bg);
                 lv_obj_set_style_border_color(obj, lv_color_hex(kColBorderAccent), LV_STATE_PRESSED);
-                lv_obj_set_style_pad_hor(obj, n.pad_px > 0u ? n.pad_px : 10, 0);
-                lv_obj_set_style_pad_ver(obj, n.pad_px > 0u ? n.pad_px : 6, 0);
-                lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
+                lv_obj_set_style_pad_hor(
+                    obj, resolve_pad_x(n, n.pad_px > 0u ? static_cast<int32_t>(n.pad_px) : 10), 0);
+                lv_obj_set_style_pad_ver(
+                    obj, resolve_pad_y(n, n.pad_px > 0u ? static_cast<int32_t>(n.pad_px) : 6), 0);
+
+                const uint8_t icon_pos = static_cast<uint8_t>((n.layout_flags >> 4u) & 0x3u);
+                const int32_t btn_gap  = n.gap_px > 0u ? static_cast<int32_t>(n.gap_px) : 6;
+                switch (icon_pos) {
+                    case 1u:  // top
+                        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
+                        lv_obj_set_style_pad_row(obj, btn_gap, 0);
+                        break;
+                    case 2u:  // right
+                        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW_REVERSE);
+                        lv_obj_set_style_pad_column(obj, btn_gap, 0);
+                        break;
+                    case 3u:  // bottom
+                        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN_REVERSE);
+                        lv_obj_set_style_pad_row(obj, btn_gap, 0);
+                        break;
+                    case 0u:  // left (default)
+                    default:
+                        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_ROW);
+                        lv_obj_set_style_pad_column(obj, btn_gap, 0);
+                        break;
+                }
                 lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_CENTER,
                                       LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-                lv_obj_set_style_pad_column(obj, 6, 0);
+
+                const bool stretch_cross =
+                    (parent_align_cross == 0u || parent_align_cross == 3u || is_square);
 
                 if (is_root) {
                     lv_obj_set_width(obj, n.w_px > 0u ? static_cast<int32_t>(n.w_px) : lv_pct(100));
@@ -1363,7 +1546,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                     }
                     if (n.h_px > 0u) {
                         lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
-                    } else if (parent_has_h) {
+                    } else if (stretch_cross && parent_has_h) {
                         lv_obj_set_height(obj, lv_pct(100));
                     } else {
                         lv_obj_set_height(obj, LV_SIZE_CONTENT);
@@ -1371,7 +1554,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 } else {
                     if (n.w_px > 0u) {
                         lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
-                    } else if (parent_has_w) {
+                    } else if (stretch_cross && parent_has_w) {
                         lv_obj_set_width(obj, lv_pct(100));
                     } else {
                         lv_obj_set_width(obj, LV_SIZE_CONTENT);
@@ -1391,6 +1574,8 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 lv_obj_set_style_radius(img, 6, 0);
                 lv_obj_set_style_clip_corner(img, true, 0);
                 if (sn != nullptr) {
+                    sn->image_fit = n.image_fit;
+                    sn->radius_px = kRadiusDefault;
                     sn->image_obj = img;
                     sync_subnode_image_locked(*sn, n.img_hash16);
                 }
@@ -1401,6 +1586,9 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 lv_label_set_text(lbl, txt_buf);
                 lv_obj_set_style_text_font(lbl, font_for_size(n.font_size), 0);
                 lv_obj_set_style_text_color(lbl, lv_color_hex(fg), 0);
+                if (n.text_align != 0u) {
+                    lv_obj_set_style_text_align(lbl, text_align_from_wire(n.text_align), 0);
+                }
                 lv_obj_add_flag(lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
                 if (n.text.empty()) {
                     lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1510,12 +1698,38 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 lv_label_set_text(obj, txt_buf);
                 lv_obj_set_style_text_font(obj, font, 0);
                 lv_obj_set_style_text_color(obj, lv_color_hex(n.fg_rgb.value_or(w.fg_rgb)), 0);
+                lv_obj_set_style_text_align(obj, text_align_from_wire(n.text_align), 0);
+
+                int32_t lbl_pad_ver = 0;
                 if (n.bg_rgb.has_value()) {
+                    const int32_t px =
+                        resolve_pad_x(n, n.pad_px > 0u ? static_cast<int32_t>(n.pad_px) : 6);
+                    lbl_pad_ver =
+                        resolve_pad_y(n, n.pad_px > 0u ? static_cast<int32_t>(n.pad_px) : 2);
                     lv_obj_set_style_bg_color(obj, lv_color_hex(*n.bg_rgb), 0);
                     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-                    lv_obj_set_style_radius(obj, 6, 0);
-                    lv_obj_set_style_pad_hor(obj, 6, 0);
-                    lv_obj_set_style_pad_ver(obj, 2, 0);
+                    lv_obj_set_style_radius(obj, resolve_radius(n.radius_px, 6), 0);
+                    lv_obj_set_style_pad_hor(obj, px, 0);
+                    lv_obj_set_style_pad_ver(obj, lbl_pad_ver, 0);
+                } else if (n.pad_px > 0u || n.pad_x_px != kPadAxisDefault ||
+                           n.pad_y_px != kPadAxisDefault) {
+                    const int32_t px = resolve_pad_x(n, n.pad_px);
+                    lbl_pad_ver      = resolve_pad_y(n, n.pad_px);
+                    lv_obj_set_style_pad_hor(obj, px, 0);
+                    lv_obj_set_style_pad_ver(obj, lbl_pad_ver, 0);
+                }
+                int32_t lbl_border_w = 0;
+                if (n.border_px != kBorderDefault || n.border_rgb != kBorderRgbDefault) {
+                    lbl_border_w =
+                        (n.border_px != kBorderDefault) ? static_cast<int32_t>(n.border_px) : 1;
+                    lv_obj_set_style_border_width(obj, lbl_border_w, 0);
+                    if (lbl_border_w > 0) {
+                        lv_obj_set_style_border_color(
+                            obj,
+                            lv_color_hex(n.border_rgb != kBorderRgbDefault ? n.border_rgb
+                                                                           : kColBorderSubtle),
+                            0);
+                    }
                 }
 
                 bool bounded_w = false;
@@ -1535,64 +1749,132 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                     lv_obj_set_width(obj, LV_SIZE_CONTENT);
                 }
 
+                const bool scroll_text       = (n.layout_flags & kLayoutFlagScrollText) != 0u;
+                const uint8_t max_lines_mode = static_cast<uint8_t>((n.layout_flags >> 2u) & 0x3u);
+                const int32_t line_h         = lv_font_get_line_height(font);
+                const int32_t pad_v          = (lbl_pad_ver + lbl_border_w) * 2;
+
                 if (bounded_w) {
-                    lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_DOTS);
+                    if (scroll_text) {
+                        lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+                    } else if (max_lines_mode == 2u) {
+                        lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_WRAP);
+                    } else {
+                        lv_label_set_long_mode(obj, LV_LABEL_LONG_MODE_DOTS);
+                    }
                 }
+
                 if (!is_root && !parent_is_row && n.grow > 0u) {
                     lv_obj_set_flex_grow(obj, n.grow);
-                    if (bounded_w && n.h_px == 0u) {
-                        const int32_t line_h = lv_font_get_line_height(font);
-                        const int32_t pad_v  = n.bg_rgb.has_value() ? 4 : 0;
-                        lv_obj_set_style_max_height(obj, line_h * 2 + pad_v + 4, 0);
+                    if (n.h_px > 0u) {
+                        lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    } else if (bounded_w) {
+                        if (scroll_text) {
+                            lv_obj_set_style_max_height(obj, line_h + pad_v + 4, 0);
+                        } else if (max_lines_mode == 2u) {
+                            // Unconstrained multi-line wrap inside flex-grow slot
+                        } else {
+                            // Legacy default & max_lines_mode==1: 2-line wrap height
+                            lv_obj_set_style_max_height(obj, line_h * 2 + pad_v + 4, 0);
+                        }
                     }
                 } else if (n.h_px > 0u) {
                     lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
                 } else if (bounded_w) {
-                    // Cap single-line height so LV_LABEL_LONG_MODE_DOTS actually ellipsizes
-                    // with "..." instead of wrapping vertically and pushing siblings off-card.
-                    const int32_t line_h = lv_font_get_line_height(font);
-                    const int32_t pad_v  = n.bg_rgb.has_value() ? 4 : 0;
-                    lv_obj_set_style_max_height(obj, line_h + pad_v + 4, 0);
+                    if (scroll_text) {
+                        lv_obj_set_style_max_height(obj, line_h + pad_v + 4, 0);
+                    } else if (max_lines_mode == 1u) {
+                        lv_obj_set_style_max_height(obj, line_h * 2 + pad_v + 4, 0);
+                    } else if (max_lines_mode == 2u) {
+                        lv_obj_set_height(obj, LV_SIZE_CONTENT);
+                    } else {
+                        // Cap single-line height so LV_LABEL_LONG_MODE_DOTS actually ellipsizes
+                        // with "..." instead of wrapping vertically and pushing siblings off-card.
+                        lv_obj_set_style_max_height(obj, line_h + pad_v + 4, 0);
+                    }
                 }
                 break;
             }
             case WireNodeKind::Image: {
-                if (n.bg_rgb.has_value()) {
-                    // Wrap inside a rounded background box (radius=10, clip_corner=true) so
-                    // transparent RGB565A8 placeholder icons (e.g. 48x48 lucide:music) stay
-                    // unclipped & crisply centered inside the rounded box (e.g. 96x96 slate)
-                    // until live opaque RGB565 album art swaps in.
+                const int32_t img_border_w =
+                    (n.border_px != kBorderDefault)
+                        ? static_cast<int32_t>(n.border_px)
+                        : ((n.border_rgb != kBorderRgbDefault) ? 1 : 0);
+                const uint32_t img_border_col =
+                    (n.border_rgb != kBorderRgbDefault) ? n.border_rgb : kColBorderSubtle;
+                const int32_t img_radius = resolve_radius(n.radius_px, 10);
+                const bool stretch_cross =
+                    (parent_align_cross == 0u || parent_align_cross == 3u ||
+                     is_square || n.grow > 0u);
+                // Wrap in a clip_corner parent box whenever bg_rgb is set OR Cover fit is requested
+                // (LVGL 9.3 LV_IMAGE_ALIGN_COVER overflows obj->coords unless clipped by a parent).
+                const bool needs_clip_box = n.bg_rgb.has_value() || n.image_fit == 3u;
+
+                if (needs_clip_box) {
                     lv_obj_t* box = lv_obj_create(parent_obj);
                     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
                     lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
-                    lv_obj_set_style_border_width(box, 0, 0);
+                    lv_obj_set_style_border_width(box, img_border_w, 0);
+                    if (img_border_w > 0) {
+                        lv_obj_set_style_border_color(box, lv_color_hex(img_border_col), 0);
+                    }
                     lv_obj_set_style_pad_all(box, 0, 0);
-                    lv_obj_set_style_bg_color(box, lv_color_hex(*n.bg_rgb), 0);
-                    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-                    lv_obj_set_style_radius(box, 10, 0);
+                    if (n.bg_rgb.has_value()) {
+                        lv_obj_set_style_bg_color(box, lv_color_hex(*n.bg_rgb), 0);
+                        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+                    } else {
+                        lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+                    }
+                    lv_obj_set_style_radius(box, img_radius, 0);
                     lv_obj_set_style_clip_corner(box, true, 0);
+
+                    bool box_has_w = false;
+                    bool box_has_h = false;
+                    bool flex_w    = false;
+                    bool flex_h    = false;
+
                     if (n.w_px > 0u) {
                         lv_obj_set_width(box, static_cast<int32_t>(n.w_px));
-                    } else if (is_root || (!parent_is_row && parent_has_w)) {
+                        box_has_w = true;
+                    } else if (!is_root && parent_is_row && n.grow > 0u) {
+                        box_has_w = parent_has_w;
+                        flex_w    = true;
+                    } else if (is_root || (!parent_is_row && parent_has_w && stretch_cross)) {
                         lv_obj_set_width(box, lv_pct(100));
-                    } else if (n.grow == 0u) {
+                        box_has_w = true;
+                        flex_w    = true;
+                    } else {
                         lv_obj_set_width(box, LV_SIZE_CONTENT);
+                        box_has_w = false;
                     }
+
                     if (n.h_px > 0u) {
                         lv_obj_set_height(box, static_cast<int32_t>(n.h_px));
-                    } else if (is_root || (parent_is_row && parent_has_h)) {
+                        box_has_h = true;
+                    } else if (!is_root && !parent_is_row && n.grow > 0u) {
+                        box_has_h = parent_has_h;
+                        flex_h    = true;
+                    } else if (is_root || (parent_is_row && parent_has_h && stretch_cross)) {
                         lv_obj_set_height(box, lv_pct(100));
-                    } else if (n.grow == 0u) {
+                        box_has_h = true;
+                        flex_h    = true;
+                    } else {
                         lv_obj_set_height(box, LV_SIZE_CONTENT);
+                        box_has_h = false;
                     }
+
                     if (!is_root && n.grow > 0u) {
                         lv_obj_set_flex_grow(box, n.grow);
+                    }
+                    if ((flex_w && n.w_px == 0u) || (flex_h && n.h_px == 0u)) {
+                        node_flex_sized_image[local_idx] = true;
+                        needs_layout_pass                = true;
                     }
 
                     obj = lv_image_create(box);
                     lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
-                    lv_obj_set_width(obj, (n.w_px > 0u || n.grow > 0u) ? lv_pct(100) : LV_SIZE_CONTENT);
-                    lv_obj_set_height(obj, (n.h_px > 0u || n.grow > 0u) ? lv_pct(100) : LV_SIZE_CONTENT);
+                    lv_obj_set_width(obj, box_has_w ? lv_pct(100) : LV_SIZE_CONTENT);
+                    lv_obj_set_height(obj, box_has_h ? lv_pct(100) : LV_SIZE_CONTENT);
                     lv_obj_center(obj);
                     lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
                     lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
@@ -1604,24 +1886,51 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 } else {
                     obj = lv_image_create(parent_obj);
                     lv_image_set_inner_align(obj, LV_IMAGE_ALIGN_CONTAIN);
-                    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-                    lv_obj_set_style_radius(obj, 10, 0);
-                    lv_obj_set_style_clip_corner(obj, true, 0);
+                    lv_obj_set_style_radius(obj, img_radius, 0);
+                    lv_obj_set_style_clip_corner(obj, (img_radius > 0), 0);
+                    lv_obj_set_style_border_width(obj, img_border_w, 0);
+                    if (img_border_w > 0) {
+                        lv_obj_set_style_border_color(obj, lv_color_hex(img_border_col), 0);
+                    }
+
+                    bool flex_w = false;
+                    bool flex_h = false;
                     if (n.w_px > 0u) {
                         lv_obj_set_width(obj, static_cast<int32_t>(n.w_px));
+                    } else if (!is_root && parent_is_row && n.grow > 0u) {
+                        flex_w = true;
+                    } else if (is_root || (!parent_is_row && parent_has_w &&
+                                           (n.grow > 0u || is_square || parent_align_cross == 3u))) {
+                        lv_obj_set_width(obj, lv_pct(100));
+                        flex_w = true;
                     }
                     if (n.h_px > 0u) {
                         lv_obj_set_height(obj, static_cast<int32_t>(n.h_px));
+                    } else if (!is_root && !parent_is_row && n.grow > 0u) {
+                        flex_h = true;
+                    } else if (is_root || (parent_is_row && parent_has_h &&
+                                           (n.grow > 0u || is_square || parent_align_cross == 3u))) {
+                        lv_obj_set_height(obj, lv_pct(100));
+                        flex_h = true;
                     }
                     if (!is_root && n.grow > 0u) {
                         lv_obj_set_flex_grow(obj, n.grow);
+                    }
+                    if ((flex_w && n.w_px == 0u) || (flex_h && n.h_px == 0u)) {
+                        node_flex_sized_image[local_idx] = true;
+                        needs_layout_pass                = true;
+                    }
+                    // Keep visible until after optional layout pass so flex measures non-zero WxH!
+                    if (!needs_layout_pass) {
+                        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
                     }
                 }
                 if (sn != nullptr) {
                     sn->box_w     = n.w_px;
                     sn->box_h     = n.h_px;
+                    sn->image_fit = n.image_fit;
+                    sn->radius_px = n.radius_px;
                     sn->image_obj = obj;
-                    sync_subnode_image_locked(*sn, n.img_hash16);
                 }
                 break;
             }
@@ -1661,8 +1970,21 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 lv_obj_set_style_bg_color(
                     obj, lv_color_hex(n.fg_rgb.value_or(kColBorderAccent)), LV_PART_INDICATOR);
                 lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_INDICATOR);
-                lv_obj_set_style_radius(obj, 7, LV_PART_MAIN);
-                lv_obj_set_style_radius(obj, 7, LV_PART_INDICATOR);
+                const int32_t bar_r = resolve_radius(n.radius_px, 7);
+                lv_obj_set_style_radius(obj, bar_r, LV_PART_MAIN);
+                lv_obj_set_style_radius(obj, bar_r, LV_PART_INDICATOR);
+                if (n.border_px != kBorderDefault || n.border_rgb != kBorderRgbDefault) {
+                    const int32_t bw =
+                        (n.border_px != kBorderDefault) ? static_cast<int32_t>(n.border_px) : 1;
+                    lv_obj_set_style_border_width(obj, bw, LV_PART_MAIN);
+                    if (bw > 0) {
+                        lv_obj_set_style_border_color(
+                            obj,
+                            lv_color_hex(n.border_rgb != kBorderRgbDefault ? n.border_rgb
+                                                                           : kColBorderSubtle),
+                            LV_PART_MAIN);
+                    }
+                }
                 break;
             }
             case WireNodeKind::Spacer: {
@@ -1690,6 +2012,72 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                 apply_subnode_enabled_locked(*sn, eff_enabled);
             }
             node_objs[local_idx] = layout_target;
+        }
+    }
+
+    // Optional single layout pass for responsive square clamping (`layout_flags & 0x0001`)
+    // and flex-sized (grow > 0) Image nodes so `box_w`/`box_h` reflect true rendered geometry.
+    if (needs_layout_pass) {
+        lv_obj_update_layout(card);
+        for (size_t local_idx = 0; local_idx < static_cast<size_t>(w.node_count); ++local_idx) {
+            lv_obj_t* target = node_objs[local_idx];
+            if (target == nullptr) continue;
+            const WireNode& n =
+                tab.composite_nodes[static_cast<size_t>(w.node_offset) + local_idx];
+            const int16_t sn_i = local_to_subnode[local_idx];
+            RenderedSubNode* sn =
+                (sn_i >= 0 && static_cast<size_t>(sn_i) < rendered_subnode_count_)
+                    ? &rendered_subnodes_[static_cast<size_t>(sn_i)]
+                    : nullptr;
+
+            if ((n.layout_flags & kLayoutFlagSquare) != 0u) {
+                const int32_t side =
+                    std::min(lv_obj_get_width(target), lv_obj_get_height(target));
+                if (side > 0) {
+                    lv_obj_set_flex_grow(target, 0);
+                    lv_obj_set_size(target, side, side);
+                    int32_t inner_side = side;
+                    if (sn != nullptr && sn->container_obj != nullptr && sn->image_obj != nullptr) {
+                        const int32_t bw =
+                            (n.border_px != kBorderDefault)
+                                ? static_cast<int32_t>(n.border_px)
+                                : ((n.border_rgb != kBorderRgbDefault) ? 1 : 0);
+                        if (bw > 0 && side > 2 * bw) {
+                            inner_side = side - 2 * bw;
+                        }
+                        lv_obj_set_size(sn->image_obj, inner_side, inner_side);
+                    }
+                    if (sn != nullptr && sn->kind == WireNodeKind::Image) {
+                        sn->box_w = static_cast<uint16_t>(inner_side);
+                        sn->box_h = static_cast<uint16_t>(inner_side);
+                    }
+                }
+            } else if (n.kind == WireNodeKind::Image && node_flex_sized_image[local_idx] &&
+                       sn != nullptr) {
+                const int32_t lw = lv_obj_get_content_width(target);
+                const int32_t lh = lv_obj_get_content_height(target);
+                if (sn->box_w == 0u && lw > 0) sn->box_w = static_cast<uint16_t>(lw);
+                if (sn->box_h == 0u && lh > 0) sn->box_h = static_cast<uint16_t>(lh);
+            }
+        }
+    }
+
+    // Bind Image sub-node assets AFTER square clamp / layout pass so `sync_image_binding_locked`
+    // always receives exact `box_w`/`box_h` and `image_fit` semantics on first paint.
+    for (size_t local_idx = 0; local_idx < static_cast<size_t>(w.node_count); ++local_idx) {
+        const WireNode& n =
+            tab.composite_nodes[static_cast<size_t>(w.node_offset) + local_idx];
+        if (n.kind != WireNodeKind::Image) continue;
+        const int16_t sn_i = local_to_subnode[local_idx];
+        if (sn_i < 0 || static_cast<size_t>(sn_i) >= rendered_subnode_count_) continue;
+        RenderedSubNode& sn = rendered_subnodes_[static_cast<size_t>(sn_i)];
+        if (sn.image_obj != nullptr) {
+            lv_obj_add_flag(sn.image_obj, LV_OBJ_FLAG_HIDDEN);
+            const bool inner_visible = (sn.container_obj != nullptr) ? true : n.visible;
+            sync_subnode_image_locked(sn, n.img_hash16, inner_visible);
+        }
+        if (!n.visible && node_objs[local_idx] != nullptr) {
+            lv_obj_add_flag(node_objs[local_idx], LV_OBJ_FLAG_HIDDEN);
         }
     }
 }
@@ -1847,12 +2235,8 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                 lv_obj_set_size(card, cw, ch);
                 lv_obj_set_style_bg_color(card, lv_color_hex(w.bg_rgb), 0);
                 lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-                lv_obj_set_style_radius(card, 14, 0);
-                lv_obj_set_style_border_width(card, w.active ? 2 : 1, 0);
-                lv_obj_set_style_border_color(
-                    card,
-                    lv_color_hex(w.active ? kColBorderAccent : brighten_rgb24(w.bg_rgb, 24)),
-                    0);
+                lv_obj_set_style_radius(card, resolve_radius(w.radius_px, 14), 0);
+                apply_card_border(card, w);
                 lv_obj_set_style_pad_all(card, 10, 0);
                 if (!w.visible) {
                     lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);
@@ -2037,7 +2421,6 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         const bool spacious_media = (cw >= 360 && ch >= 200);
                         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
                         lv_obj_set_style_pad_all(card, spacious_media ? 16 : 10, 0);
-                        lv_obj_set_style_border_width(card, w.active ? 3 : 1, 0);
                         lv_obj_set_style_bg_color(
                             card, lv_color_hex(brighten_rgb24(w.bg_rgb, 24)), LV_STATE_PRESSED);
                         lv_obj_set_style_border_color(
@@ -2047,11 +2430,11 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
                         lv_obj_set_style_pad_column(card, spacious_media ? 16 : 12, 0);
 
-                        // Adaptive album art box (up to 96x96 on 2x2 / 3x2 cells, aspect-preserved)
+                        // Adaptive album art box (up to 256x256 on large cells, aspect-preserved)
                         int32_t art_px          = ch - (spacious_media ? 44 : 24);
                         const int32_t max_art_w = cw / 3;
                         if (art_px > max_art_w) art_px = max_art_w;
-                        if (art_px > 96) art_px = 96;
+                        if (art_px > 256) art_px = 256;
                         if (art_px < 48) art_px = 48;
 
                         lv_obj_t* art = lv_image_create(card);
@@ -2175,15 +2558,7 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                 // Live img_hash16 swap: pins new asset & unpins previous asset cleanly!
                 sync_widget_image_locked(rw, w->img_hash16);
             }
-            const int32_t active_border_w = (rw.kind == WireWidgetKind::MediaCard) ? 3 : 2;
-            const uint32_t idle_border_col =
-                (rw.kind == WireWidgetKind::Composite) ? kColCompositeBorder
-                                                       : brighten_rgb24(w->bg_rgb, 24);
-            lv_obj_set_style_border_width(rw.card, w->active ? active_border_w : 1, 0);
-            lv_obj_set_style_border_color(
-                rw.card,
-                lv_color_hex(w->active ? kColBorderAccent : idle_border_col),
-                0);
+            apply_card_border(rw.card, *w);
 
             if (rw.primary_label != nullptr && rw.kind != WireWidgetKind::Clock) {
                 char lbl_buf[kMaxLabelLen + 1]{};
@@ -2306,11 +2681,7 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                         lv_obj_set_style_bg_color(sn.obj, lv_color_hex(bg), 0);
                         lv_obj_set_style_bg_color(
                             sn.obj, lv_color_hex(brighten_rgb24(bg, 28)), LV_STATE_PRESSED);
-                        lv_obj_set_style_border_width(sn.obj, n.active ? 2 : 1, 0);
-                        lv_obj_set_style_border_color(
-                            sn.obj,
-                            lv_color_hex(n.active ? kColBorderAccent : brighten_rgb24(bg, 24)),
-                            0);
+                        apply_subbtn_border(sn.obj, n, bg);
                         sync_subnode_image_locked(sn, n.img_hash16);
                         if (sn.label_obj != nullptr) {
                             char txt_buf[kMaxLabelLen + 1]{};
@@ -2382,7 +2753,7 @@ void LvglSceneUi::apply_dirty_widgets_locked(uint64_t expected_rev) noexcept {
                                 lv_obj_set_style_bg_color(sn.obj, lv_color_hex(*n.bg_rgb), 0);
                                 lv_obj_set_style_bg_opa(sn.obj, LV_OPA_COVER, 0);
                             }
-                            sync_subnode_image_locked(sn, n.img_hash16);
+                            sync_subnode_image_locked(sn, n.img_hash16, n.visible);
                             if (!n.visible) {
                                 lv_obj_add_flag(sn.obj, LV_OBJ_FLAG_HIDDEN);
                             } else if (sn.has_pinned_asset) {

@@ -23,12 +23,24 @@ inline constexpr uint32_t kMaxSceneRgb24           = 0x00FFFFFFu;
 /// Composable Flexbox Composite widget bounds matching protocol/schema.cddl (`wire_node`).
 inline constexpr size_t   kMaxNodesPerComposite    = 24u;
 inline constexpr size_t   kMaxCompositeNodesPerTab = 96u;
-inline constexpr uint8_t  kMaxCompositeDepth       = 4u;
+inline constexpr uint8_t  kMaxCompositeDepth       = 6u;
 inline constexpr uint8_t  kMaxNodeGrow             = 16u;
 inline constexpr uint16_t kMaxNodeWidthPx          = 1024u;
 inline constexpr uint16_t kMaxNodeHeightPx         = 600u;
 inline constexpr uint8_t  kMaxNodeGapPx            = 64u;
 inline constexpr uint8_t  kMaxNodePadPx            = 64u;
+inline constexpr uint8_t  kMaxNodeAlignMain        = 5u;
+inline constexpr uint8_t  kMaxNodeAlignCross       = 3u;
+inline constexpr uint8_t  kMaxNodeTextAlign        = 2u;
+inline constexpr uint8_t  kMaxNodeImageFit         = 3u;
+inline constexpr uint8_t  kMaxRadiusPx             = 64u;
+inline constexpr uint8_t  kRadiusDefault           = 0xFFu;
+inline constexpr uint8_t  kMaxBorderPx             = 8u;
+inline constexpr uint8_t  kBorderDefault           = 0xFFu;
+inline constexpr uint32_t kBorderRgbDefault        = 0xFF000000u;
+inline constexpr uint8_t  kPadAxisDefault          = 0xFFu;
+inline constexpr uint16_t kLayoutFlagSquare        = 0x0001u;
+inline constexpr uint16_t kLayoutFlagScrollText    = 0x0002u;
 
 enum class WireWidgetKind : uint8_t {
     Button    = 0,
@@ -59,50 +71,70 @@ enum class WireNodeKind : uint8_t {
            font_size == 20u || font_size == 24u || font_size == 32u;
 }
 
-/// Compact POD node in a flat pre-order Flexbox tree (`wire_node` keys 0..16 in schema.cddl),
+/// Compact POD node in a flat pre-order Flexbox tree (`wire_node` keys 0..26 in schema.cddl),
 /// plus live patchable runtime state updated by `WidgetPatch`.
 struct WireNode {
     FixedString<kMaxWidgetIdLen> id{};     // Empty if non-interactive / unpatchable
     FixedString<kMaxLabelLen> text{};
     std::optional<uint32_t> bg_rgb;
     std::optional<uint32_t> fg_rgb;
-    int32_t value      = 0;
-    int32_t min_value  = 0;
-    int32_t max_value  = 1000;
-    int16_t parent_idx = -1;               // -1 for root (0); 0 <= parent_idx < local_idx
-    uint16_t w_px      = 0;                // 0..=1024
-    uint16_t h_px      = 0;                // 0..=600
-    WireNodeKind kind  = WireNodeKind::Row;
-    uint8_t grow       = 0;                // 0..=16
-    uint8_t gap_px     = 0;                // 0..=64
-    uint8_t pad_px     = 0;                // 0..=64
-    uint8_t font_size  = 0;                // 0, 14, 16, 20, 24, 32
-    bool vertical      = false;
-    bool active        = false;            // Mutable runtime state updated by WidgetPatch
-    bool visible       = true;             // Mutable runtime state updated by WidgetPatch
-    bool enabled       = true;             // Mutable runtime state updated by WidgetPatch
+    int32_t value         = 0;
+    int32_t min_value     = 0;
+    int32_t max_value     = 1000;
+    uint32_t border_rgb   = kBorderRgbDefault;  // key 23: <= 0x00FFFFFF (0xFF000000 = kind default)
+    int16_t parent_idx    = -1;                 // -1 for root (0); 0 <= parent_idx < local_idx
+    uint16_t w_px         = 0;                  // 0..=1024
+    uint16_t h_px         = 0;                  // 0..=600
+    uint16_t layout_flags = 0u;                 // key 26: bit0=square, bit1=scroll_text, bits2..3=max_lines_mode, bits4..5=icon_pos
+    WireNodeKind kind     = WireNodeKind::Row;
+    uint8_t grow          = 0;                  // 0..=16
+    uint8_t gap_px        = 0;                  // 0..=64
+    uint8_t pad_px        = 0;                  // 0..=64
+    uint8_t font_size     = 0;                  // 0, 14, 16, 20, 24, 32
+    uint8_t align_main    = 0u;                 // key 17: 0=start, 1=center, 2=end, 3=space_between, 4=space_evenly, 5=space_around
+    uint8_t align_cross   = 0u;                 // key 18: 0=center (legacy default), 1=start, 2=end, 3=stretch
+    uint8_t text_align    = 0u;                 // key 19: 0=left, 1=center, 2=right
+    uint8_t image_fit     = 0u;                 // key 20: 0=auto, 1=center, 2=contain, 3=cover
+    uint8_t radius_px     = kRadiusDefault;     // key 21: 0..=64 (0xFF = kind default)
+    uint8_t border_px     = kBorderDefault;     // key 22: 0..=8 (0xFF = kind default)
+    uint8_t pad_x_px      = kPadAxisDefault;    // key 24: 0..=64 (0xFF = use pad_px)
+    uint8_t pad_y_px      = kPadAxisDefault;    // key 25: 0..=64 (0xFF = use pad_px)
+    bool vertical         = false;
+    bool active           = false;              // Mutable runtime state updated by WidgetPatch
+    bool visible          = true;               // Mutable runtime state updated by WidgetPatch
+    bool enabled          = true;               // Mutable runtime state updated by WidgetPatch
     std::optional<std::array<uint8_t, 16>> img_hash16;
 
     void reset() noexcept {
-        id.len     = 0;
-        text.len   = 0;
+        id.len       = 0;
+        text.len     = 0;
         bg_rgb.reset();
         fg_rgb.reset();
-        value      = 0;
-        min_value  = 0;
-        max_value  = 1000;
-        parent_idx = -1;
-        w_px       = 0;
-        h_px       = 0;
-        kind       = WireNodeKind::Row;
-        grow       = 0;
-        gap_px     = 0;
-        pad_px     = 0;
-        font_size  = 0;
-        vertical   = false;
-        active     = false;
-        visible    = true;
-        enabled    = true;
+        value        = 0;
+        min_value    = 0;
+        max_value    = 1000;
+        border_rgb   = kBorderRgbDefault;
+        parent_idx   = -1;
+        w_px         = 0;
+        h_px         = 0;
+        layout_flags = 0u;
+        kind         = WireNodeKind::Row;
+        grow         = 0;
+        gap_px       = 0;
+        pad_px       = 0;
+        font_size    = 0;
+        align_main   = 0u;
+        align_cross  = 0u;
+        text_align   = 0u;
+        image_fit    = 0u;
+        radius_px    = kRadiusDefault;
+        border_px    = kBorderDefault;
+        pad_x_px     = kPadAxisDefault;
+        pad_y_px     = kPadAxisDefault;
+        vertical     = false;
+        active       = false;
+        visible      = true;
+        enabled      = true;
         img_hash16.reset();
     }
 };
@@ -110,7 +142,7 @@ struct WireNode {
 /// Visual widget descriptor matching `wire_widget` in protocol/schema.cddl,
 /// plus live patchable state updated by `WidgetPatch`.
 struct WireWidget {
-    // Wire fields (keys 0..14)
+    // Wire fields (keys 0..17)
     FixedString<kMaxWidgetIdLen> id{};
     WireWidgetKind kind = WireWidgetKind::Button;
     uint8_t col         = 0;
@@ -124,6 +156,9 @@ struct WireWidget {
     std::optional<int32_t> initial_value;
     std::optional<int32_t> min_value;
     std::optional<int32_t> max_value;
+    uint8_t radius_px   = kRadiusDefault;       // key 15: 0..=64 (0xFF = kind default)
+    uint8_t border_px   = kBorderDefault;       // key 16: 0..=8 (0xFF = kind default)
+    uint32_t border_rgb = kBorderRgbDefault;    // key 17: <= 0x00FFFFFF (0xFF000000 = kind default)
 
     // Composite flex tree slice into owning WireTab::composite_nodes (kind == Composite only)
     uint16_t node_offset = 0u;
@@ -150,6 +185,9 @@ struct WireWidget {
         initial_value.reset();
         min_value.reset();
         max_value.reset();
+        radius_px     = kRadiusDefault;
+        border_px     = kBorderDefault;
+        border_rgb    = kBorderRgbDefault;
         node_offset   = 0u;
         node_count    = 0u;
         sparkline_last.reset();

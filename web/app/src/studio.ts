@@ -5,24 +5,52 @@ import {
   type IconService,
 } from "./iconPicker.ts";
 import {
+  analyzeCompositeOverflow,
+  computeHardwareCardPixels,
   DEFAULT_BG_RGB,
   DEFAULT_FG_RGB,
+  DND_MIME_PRIMITIVE,
+  DND_MIME_STUDIO_NODE,
+  getActiveStudioDrag,
   hexToRgbU32,
+  hideStudioDropIntentPill,
+  isGridRectFree,
   parseDraggedPrimitiveKind,
   renderCompositeNodeTree,
   rgbU32ToHex,
+  setActiveStudioDrag,
+  type DropValidationResult,
+  type StudioDragPayload,
 } from "./scenePreview.ts";
 import { createSplitHandle } from "./splitter.ts";
 import {
+  buildBindingPicker,
+  buildColorFieldWithSwatches,
+  buildCustomAssetSection,
+  buildSharedActionEditor,
+  createContrastBadge,
+  createUiIcon,
+  isEditableElement,
+  isValidBindKey,
+  openContextMenu,
+  UndoStack,
+  type ContextMenuItem,
+} from "./ui.ts";
+import {
   BUILTIN_META_WIDGET_IDS,
+  DEFAULT_SCREEN_H,
+  DEFAULT_SCREEN_W,
   MAX_COLS_PER_TAB,
   MAX_COMPOSITE_DEPTH,
   MAX_COMPOSITE_NODES_PER_TAB,
   MAX_LABEL_LEN,
+  MAX_NODE_BORDER_PX,
   MAX_NODE_GAP_PX,
   MAX_NODE_GROW,
   MAX_NODE_H_PX,
+  MAX_NODE_MAX_LINES,
   MAX_NODE_PAD_PX,
+  MAX_NODE_RADIUS_PX,
   MAX_NODE_W_PX,
   MAX_NODES_PER_COMPOSITE,
   MAX_RGB_COLOR,
@@ -30,16 +58,23 @@ import {
   MAX_TEMPLATE_DESCRIPTION_LEN,
   MAX_WIDGET_ID_LEN,
   MAX_WIDGETS_PER_TAB,
+  type AlignCross,
+  type AlignMain,
   type AssetMetadata,
   type ButtonAction,
   type CompositeNode,
   type CompositeNodeKind,
+  type IconPos,
   type IconSpec,
-  type MediaCmd,
+  type ImageFit,
+  type LiveStateSnapshot,
   type MetaWidgetTemplate,
   type SceneDocument,
+  type SyncMetaWidgetInstancesRequest,
   type TabDef,
-  type VolumeTarget,
+  type TargetSummary,
+  type TextAlign,
+  type UploadAssetRequest,
   type WidgetDef,
 } from "./types.ts";
 
@@ -70,29 +105,19 @@ function sanitizeLuaComment(raw: string): string {
   let out = "";
   for (let i = 0; i < raw.length; i++) {
     const code = raw.charCodeAt(i);
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
-      out += " ";
-    } else {
-      out += raw[i] ?? "";
-    }
+    out += code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? " " : (raw[i] ?? "");
   }
   return out.replace(/\s+/g, " ").trim();
 }
 
 function truncateUtf8Bytes(raw: string, maxBytes: number): string {
-  if (maxBytes <= 0) {
-    return "";
-  }
-  if (utf8ByteLen(raw) <= maxBytes) {
-    return raw;
-  }
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLen(raw) <= maxBytes) return raw;
   let out = "";
   let usedBytes = 0;
   for (const ch of raw) {
     const chBytes = utf8Encoder.encode(ch).length;
-    if (usedBytes + chBytes > maxBytes) {
-      break;
-    }
+    if (usedBytes + chBytes > maxBytes) break;
     out += ch;
     usedBytes += chBytes;
   }
@@ -113,12 +138,8 @@ function el<K extends keyof HTMLElementTagNameMap>(
   text?: string
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== undefined) {
-    node.textContent = text;
-  }
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
   return node;
 }
 
@@ -144,73 +165,51 @@ export function cloneMetaWidgetTemplate(tpl: MetaWidgetTemplate): MetaWidgetTemp
   return JSON.parse(JSON.stringify(tpl)) as MetaWidgetTemplate;
 }
 
-/**
- * Strips undefined/null optional properties from a CompositeNode before sending over JSON,
- * matching Rust `skip_serializing_if = "Option::is_none"` cleanly.
- */
 export function normalizeCompositeNode(node: CompositeNode, isRoot: boolean): CompositeNode {
-  const out: CompositeNode = {
-    kind: node.kind,
-  };
-  if (!isRoot && typeof node.parent_idx === "number") {
-    out.parent_idx = node.parent_idx;
+  const out: CompositeNode = { kind: node.kind };
+  if (!isRoot && typeof node.parent_idx === "number") out.parent_idx = node.parent_idx;
+  if (typeof node.id === "string" && node.id.length > 0) out.id = node.id;
+  if (typeof node.text === "string" && node.text.length > 0) out.text = node.text;
+  if (typeof node.bind === "string" && node.bind.trim().length > 0) out.bind = node.bind.trim();
+  if (typeof node.bg_rgb === "number" && Number.isInteger(node.bg_rgb)) out.bg_rgb = node.bg_rgb;
+  if (typeof node.fg_rgb === "number" && Number.isInteger(node.fg_rgb)) out.fg_rgb = node.fg_rgb;
+  if (typeof node.grow === "number" && Number.isInteger(node.grow)) out.grow = node.grow;
+  if (typeof node.w_px === "number" && Number.isInteger(node.w_px)) out.w_px = node.w_px;
+  if (typeof node.h_px === "number" && Number.isInteger(node.h_px)) out.h_px = node.h_px;
+  if (typeof node.gap_px === "number" && Number.isInteger(node.gap_px)) out.gap_px = node.gap_px;
+  if (typeof node.pad_px === "number" && Number.isInteger(node.pad_px)) out.pad_px = node.pad_px;
+  if (typeof node.pad_x_px === "number" && Number.isInteger(node.pad_x_px)) out.pad_x_px = node.pad_x_px;
+  if (typeof node.pad_y_px === "number" && Number.isInteger(node.pad_y_px)) out.pad_y_px = node.pad_y_px;
+  if (node.align_main) out.align_main = node.align_main;
+  if (node.align_cross) out.align_cross = node.align_cross;
+  if (node.text_align) out.text_align = node.text_align;
+  if (node.image_fit && node.image_fit !== "auto") out.image_fit = node.image_fit;
+  if (typeof node.radius_px === "number" && Number.isInteger(node.radius_px)) out.radius_px = node.radius_px;
+  if (typeof node.border_px === "number" && Number.isInteger(node.border_px) && node.border_px > 0) {
+    out.border_px = node.border_px;
+    if (typeof node.border_rgb === "number" && Number.isInteger(node.border_rgb)) {
+      out.border_rgb = node.border_rgb;
+    }
   }
-  if (typeof node.id === "string" && node.id.length > 0) {
-    out.id = node.id;
+  if (node.square === true) out.square = true;
+  if (node.scroll_text === true) out.scroll_text = true;
+  if (typeof node.max_lines === "number" && Number.isInteger(node.max_lines) && node.max_lines >= 1) {
+    out.max_lines = node.max_lines;
   }
-  if (typeof node.text === "string" && node.text.length > 0) {
-    out.text = node.text;
-  }
-  if (typeof node.bg_rgb === "number" && Number.isInteger(node.bg_rgb)) {
-    out.bg_rgb = node.bg_rgb;
-  }
-  if (typeof node.fg_rgb === "number" && Number.isInteger(node.fg_rgb)) {
-    out.fg_rgb = node.fg_rgb;
-  }
-  if (typeof node.grow === "number" && Number.isInteger(node.grow)) {
-    out.grow = node.grow;
-  }
-  if (typeof node.w_px === "number" && Number.isInteger(node.w_px)) {
-    out.w_px = node.w_px;
-  }
-  if (typeof node.h_px === "number" && Number.isInteger(node.h_px)) {
-    out.h_px = node.h_px;
-  }
-  if (typeof node.gap_px === "number" && Number.isInteger(node.gap_px)) {
-    out.gap_px = node.gap_px;
-  }
-  if (typeof node.pad_px === "number" && Number.isInteger(node.pad_px)) {
-    out.pad_px = node.pad_px;
-  }
+  if (node.icon_pos && node.icon_pos !== "left") out.icon_pos = node.icon_pos;
   if (typeof node.font_size === "number" && Number.isInteger(node.font_size) && node.font_size > 0) {
     out.font_size = node.font_size;
   }
-  if (typeof node.vertical === "boolean" && node.vertical) {
-    out.vertical = true;
-  }
-  if (typeof node.value === "number" && Number.isInteger(node.value)) {
-    out.value = node.value;
-  }
-  if (typeof node.min_value === "number" && Number.isInteger(node.min_value)) {
-    out.min_value = node.min_value;
-  }
-  if (typeof node.max_value === "number" && Number.isInteger(node.max_value)) {
-    out.max_value = node.max_value;
-  }
-  if (typeof node.img_hash16 === "string" && node.img_hash16.length > 0) {
-    out.img_hash16 = node.img_hash16;
-  }
+  if (node.vertical === true) out.vertical = true;
+  if (typeof node.value === "number" && Number.isInteger(node.value)) out.value = node.value;
+  if (typeof node.min_value === "number" && Number.isInteger(node.min_value)) out.min_value = node.min_value;
+  if (typeof node.max_value === "number" && Number.isInteger(node.max_value)) out.max_value = node.max_value;
+  if (typeof node.img_hash16 === "string" && node.img_hash16.length > 0) out.img_hash16 = node.img_hash16;
   const cleanIcon = normalizeIconSpec(node.icon);
-  if (cleanIcon) {
-    out.icon = cleanIcon;
-  }
+  if (cleanIcon) out.icon = cleanIcon;
   const cleanActiveIcon = normalizeIconSpec(node.active_icon);
-  if (cleanActiveIcon) {
-    out.active_icon = cleanActiveIcon;
-  }
-  if (typeof node.active_label === "string" && node.active_label.length > 0) {
-    out.active_label = node.active_label;
-  }
+  if (cleanActiveIcon) out.active_icon = cleanActiveIcon;
+  if (typeof node.active_label === "string" && node.active_label.length > 0) out.active_label = node.active_label;
   if (typeof node.active_bg_rgb === "number" && Number.isInteger(node.active_bg_rgb)) {
     out.active_bg_rgb = node.active_bg_rgb;
   }
@@ -222,10 +221,14 @@ export function normalizeCompositeNode(node: CompositeNode, isRoot: boolean): Co
 
 export function prepareTemplateForPut(tpl: MetaWidgetTemplate): MetaWidgetTemplate {
   const normalizedNodes = tpl.nodes.map((n, idx) => normalizeCompositeNode(n, idx === 0));
+  const validNodeIds = new Set<string>();
+  for (const n of normalizedNodes) {
+    if (n.id) validNodeIds.add(n.id);
+  }
   const cleanActions: Record<string, ButtonAction> = {};
   if (tpl.default_actions) {
     for (const [k, act] of Object.entries(tpl.default_actions)) {
-      if (k.length > 0) {
+      if (k.length > 0 && validNodeIds.has(k)) {
         cleanActions[k] = JSON.parse(JSON.stringify(act)) as ButtonAction;
       }
     }
@@ -241,12 +244,13 @@ export function prepareTemplateForPut(tpl: MetaWidgetTemplate): MetaWidgetTempla
     nodes: normalizedNodes,
     ...(Object.keys(cleanActions).length > 0 ? { default_actions: cleanActions } : {}),
     source: "user",
+    ...(typeof tpl.revision === "number" ? { revision: tpl.revision } : {}),
   };
   out.lua_code = generateLuaCode(out);
   return out;
 }
 
-// --- Client-Side Validation Matching `crates/cyd-hub/src/scene.rs` & `meta_widgets.rs` ---
+// --- Client-Side Validation ---
 
 export function validateCompositeNodesClient(
   nodes: readonly CompositeNode[],
@@ -263,9 +267,7 @@ export function validateCompositeNodesClient(
 
   for (let idx = 0; idx < nodes.length; idx++) {
     const n = nodes[idx];
-    if (!n) {
-      continue;
-    }
+    if (!n) continue;
     let depth = 0;
     if (idx === 0) {
       if (n.parent_idx !== undefined && n.parent_idx !== null && n.parent_idx !== -1) {
@@ -302,6 +304,13 @@ export function validateCompositeNodesClient(
       }
     }
 
+    if (n.bind !== undefined && n.bind !== null && n.bind.length > 0) {
+      if (!isValidBindKey(n.bind)) {
+        errors.push(
+          `${prefix} node #${idx} bind "${n.bind}" must be a built-in binding key or lua:<key> (1..=64 [a-z0-9._:-]).`
+        );
+      }
+    }
     if (n.text !== undefined && n.text !== null) {
       if (utf8ByteLen(n.text) > MAX_LABEL_LEN || containsNul(n.text)) {
         errors.push(`${prefix} node #${idx} text exceeds ${MAX_LABEL_LEN} bytes or contains NUL.`);
@@ -312,6 +321,9 @@ export function validateCompositeNodesClient(
     }
     if (typeof n.fg_rgb === "number" && (n.fg_rgb < 0 || n.fg_rgb > MAX_RGB_COLOR)) {
       errors.push(`${prefix} node #${idx} fg_rgb exceeds 0x00FFFFFF.`);
+    }
+    if (typeof n.border_rgb === "number" && (n.border_rgb < 0 || n.border_rgb > MAX_RGB_COLOR)) {
+      errors.push(`${prefix} node #${idx} border_rgb exceeds 0x00FFFFFF.`);
     }
     if (typeof n.grow === "number" && (!Number.isInteger(n.grow) || n.grow < 0 || n.grow > MAX_NODE_GROW)) {
       errors.push(`${prefix} node #${idx} grow must be in 0..=${MAX_NODE_GROW}.`);
@@ -328,6 +340,21 @@ export function validateCompositeNodesClient(
     if (typeof n.pad_px === "number" && (!Number.isInteger(n.pad_px) || n.pad_px < 0 || n.pad_px > MAX_NODE_PAD_PX)) {
       errors.push(`${prefix} node #${idx} pad_px must be in 0..=${MAX_NODE_PAD_PX}.`);
     }
+    if (typeof n.pad_x_px === "number" && (!Number.isInteger(n.pad_x_px) || n.pad_x_px < 0 || n.pad_x_px > MAX_NODE_PAD_PX)) {
+      errors.push(`${prefix} node #${idx} pad_x_px must be in 0..=${MAX_NODE_PAD_PX}.`);
+    }
+    if (typeof n.pad_y_px === "number" && (!Number.isInteger(n.pad_y_px) || n.pad_y_px < 0 || n.pad_y_px > MAX_NODE_PAD_PX)) {
+      errors.push(`${prefix} node #${idx} pad_y_px must be in 0..=${MAX_NODE_PAD_PX}.`);
+    }
+    if (typeof n.radius_px === "number" && (!Number.isInteger(n.radius_px) || n.radius_px < 0 || n.radius_px > MAX_NODE_RADIUS_PX)) {
+      errors.push(`${prefix} node #${idx} radius_px must be in 0..=${MAX_NODE_RADIUS_PX}.`);
+    }
+    if (typeof n.border_px === "number" && (!Number.isInteger(n.border_px) || n.border_px < 0 || n.border_px > MAX_NODE_BORDER_PX)) {
+      errors.push(`${prefix} node #${idx} border_px must be in 0..=${MAX_NODE_BORDER_PX}.`);
+    }
+    if (typeof n.max_lines === "number" && (!Number.isInteger(n.max_lines) || n.max_lines < 1 || n.max_lines > MAX_NODE_MAX_LINES)) {
+      errors.push(`${prefix} node #${idx} max_lines must be in 1..=${MAX_NODE_MAX_LINES}.`);
+    }
     if (typeof n.font_size === "number" && !ALLOWED_FONT_SIZES.has(n.font_size)) {
       errors.push(`${prefix} node #${idx} font_size must be one of 0, 14, 16, 20, 24, 32.`);
     }
@@ -340,39 +367,21 @@ export function validateCompositeNodesClient(
     if (typeof n.max_value === "number" && !isValidI32(n.max_value)) {
       errors.push(`${prefix} node #${idx} max_value out of i32 range.`);
     }
-    if (
-      typeof n.min_value === "number" &&
-      typeof n.max_value === "number" &&
-      n.min_value > n.max_value
-    ) {
+    if (typeof n.min_value === "number" && typeof n.max_value === "number" && n.min_value > n.max_value) {
       errors.push(`${prefix} node #${idx} min_value (${n.min_value}) > max_value (${n.max_value}).`);
     }
-    if (
-      typeof n.img_hash16 === "string" &&
-      n.img_hash16.length > 0 &&
-      !/^[0-9a-fA-F]{32}$/.test(n.img_hash16)
-    ) {
+    if (typeof n.img_hash16 === "string" && n.img_hash16.length > 0 && !/^[0-9a-fA-F]{32}$/.test(n.img_hash16)) {
       errors.push(`${prefix} node #${idx} img_hash16 must be 32 hex characters.`);
     }
     errors.push(...validateIconSpecClient(n.icon, `${prefix} node #${idx} icon`));
     errors.push(...validateIconSpecClient(n.active_icon, `${prefix} node #${idx} active_icon`));
-    if (typeof n.active_label === "string") {
-      if (utf8ByteLen(n.active_label) > MAX_LABEL_LEN || containsNul(n.active_label)) {
-        errors.push(
-          `${prefix} node #${idx} active_label exceeds ${MAX_LABEL_LEN} bytes or contains NUL.`
-        );
-      }
+    if (typeof n.active_label === "string" && (utf8ByteLen(n.active_label) > MAX_LABEL_LEN || containsNul(n.active_label))) {
+      errors.push(`${prefix} node #${idx} active_label exceeds ${MAX_LABEL_LEN} bytes or contains NUL.`);
     }
-    if (
-      typeof n.active_bg_rgb === "number" &&
-      (n.active_bg_rgb < 0 || n.active_bg_rgb > MAX_RGB_COLOR)
-    ) {
+    if (typeof n.active_bg_rgb === "number" && (n.active_bg_rgb < 0 || n.active_bg_rgb > MAX_RGB_COLOR)) {
       errors.push(`${prefix} node #${idx} active_bg_rgb exceeds 0x00FFFFFF.`);
     }
-    if (
-      typeof n.active_fg_rgb === "number" &&
-      (n.active_fg_rgb < 0 || n.active_fg_rgb > MAX_RGB_COLOR)
-    ) {
+    if (typeof n.active_fg_rgb === "number" && (n.active_fg_rgb < 0 || n.active_fg_rgb > MAX_RGB_COLOR)) {
       errors.push(`${prefix} node #${idx} active_fg_rgb exceeds 0x00FFFFFF.`);
     }
   }
@@ -391,25 +400,15 @@ export function validateMetaWidgetTemplateClient(tpl: MetaWidgetTemplate): strin
   }
 
   if (!tpl.name.trim() || utf8ByteLen(tpl.name) > MAX_LABEL_LEN || hasControlChars(tpl.name)) {
-    errors.push(
-      `Template name must be 1..=${MAX_LABEL_LEN} bytes without control characters.`
-    );
+    errors.push(`Template name must be 1..=${MAX_LABEL_LEN} bytes without control characters.`);
   }
   if (utf8ByteLen(tpl.description) > MAX_TEMPLATE_DESCRIPTION_LEN || containsNul(tpl.description)) {
     errors.push(`Description must be <= ${MAX_TEMPLATE_DESCRIPTION_LEN} bytes without NUL.`);
   }
-  if (
-    !Number.isInteger(tpl.default_col_span) ||
-    tpl.default_col_span < 1 ||
-    tpl.default_col_span > MAX_COLS_PER_TAB
-  ) {
+  if (!Number.isInteger(tpl.default_col_span) || tpl.default_col_span < 1 || tpl.default_col_span > MAX_COLS_PER_TAB) {
     errors.push(`default_col_span must be in 1..=${MAX_COLS_PER_TAB}.`);
   }
-  if (
-    !Number.isInteger(tpl.default_row_span) ||
-    tpl.default_row_span < 1 ||
-    tpl.default_row_span > MAX_ROWS_PER_TAB
-  ) {
+  if (!Number.isInteger(tpl.default_row_span) || tpl.default_row_span < 1 || tpl.default_row_span > MAX_ROWS_PER_TAB) {
     errors.push(`default_row_span must be in 1..=${MAX_ROWS_PER_TAB}.`);
   }
   if (typeof tpl.bg_rgb === "number" && (tpl.bg_rgb < 0 || tpl.bg_rgb > MAX_RGB_COLOR)) {
@@ -427,9 +426,7 @@ export function validateMetaWidgetTemplateClient(tpl: MetaWidgetTemplate): strin
       if (!key || utf8ByteLen(key) > MAX_WIDGET_ID_LEN || containsNul(key)) {
         errors.push(`default_actions key "${key}" is invalid or out of bounds.`);
       } else if (!seenIds.has(key)) {
-        errors.push(
-          `default_actions key "${key}" does not match any node ID in this template.`
-        );
+        errors.push(`default_actions key "${key}" does not match any node ID in this template.`);
       }
     }
   }
@@ -437,28 +434,20 @@ export function validateMetaWidgetTemplateClient(tpl: MetaWidgetTemplate): strin
   return errors;
 }
 
-// --- Lua 5.4 Code Generator (matching `crates/cyd-hub/src/meta_widgets.rs` 100% verbatim) ---
+// --- Lua 5.4 Code Generator ---
 
 function luaQuote(raw: string): string {
   let out = '"';
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i] ?? "";
     const code = raw.charCodeAt(i);
-    if (ch === "\\") {
-      out += "\\\\";
-    } else if (ch === '"') {
-      out += '\\"';
-    } else if (ch === "\n") {
-      out += "\\n";
-    } else if (ch === "\r") {
-      out += "\\r";
-    } else if (ch === "\t") {
-      out += "\\t";
-    } else if (code < 0x20 || code === 0x7f) {
-      out += `\\${String(code).padStart(3, "0")}`;
-    } else {
-      out += ch;
-    }
+    if (ch === "\\") out += "\\\\";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code < 0x20 || code === 0x7f) out += `\\${String(code).padStart(3, "0")}`;
+    else out += ch;
   }
   out += '"';
   return out;
@@ -471,102 +460,68 @@ function hexRgbLua(rgb: number): string {
 
 function formatIconSpecLua(spec: IconSpec): string {
   const parts: string[] = [`name = ${luaQuote(spec.name)}`];
-  if (typeof spec.color_rgb === "number") {
-    parts.push(`color_rgb = ${hexRgbLua(spec.color_rgb)}`);
-  }
-  if (typeof spec.size_px === "number") {
-    parts.push(`size_px = ${spec.size_px}`);
-  }
-  if (typeof spec.stroke_width_x10 === "number") {
-    parts.push(`stroke_width_x10 = ${spec.stroke_width_x10}`);
-  }
+  if (typeof spec.color_rgb === "number") parts.push(`color_rgb = ${hexRgbLua(spec.color_rgb)}`);
+  if (typeof spec.size_px === "number") parts.push(`size_px = ${spec.size_px}`);
+  if (typeof spec.stroke_width_x10 === "number") parts.push(`stroke_width_x10 = ${spec.stroke_width_x10}`);
   return `{ ${parts.join(", ")} }`;
 }
 
 function formatNodeOptsLua(node: CompositeNode): string {
   const fields: string[] = [];
-  if (typeof node.id === "string" && node.id.length > 0) {
-    fields.push(`id = ${luaQuote(node.id)}`);
+  if (typeof node.id === "string" && node.id.length > 0) fields.push(`id = ${luaQuote(node.id)}`);
+  if (typeof node.text === "string" && node.text.length > 0) fields.push(`text = ${luaQuote(node.text)}`);
+  if (typeof node.bind === "string" && node.bind.length > 0) fields.push(`bind = ${luaQuote(node.bind)}`);
+  if (typeof node.grow === "number") fields.push(`grow = ${node.grow}`);
+  if (typeof node.w_px === "number") fields.push(`w_px = ${node.w_px}`);
+  if (typeof node.h_px === "number") fields.push(`h_px = ${node.h_px}`);
+  if (typeof node.gap_px === "number") fields.push(`gap_px = ${node.gap_px}`);
+  if (typeof node.pad_px === "number") fields.push(`pad_px = ${node.pad_px}`);
+  if (typeof node.pad_x_px === "number") fields.push(`pad_x_px = ${node.pad_x_px}`);
+  if (typeof node.pad_y_px === "number") fields.push(`pad_y_px = ${node.pad_y_px}`);
+  if (node.align_main) fields.push(`align_main = ${luaQuote(node.align_main)}`);
+  if (node.align_cross) fields.push(`align_cross = ${luaQuote(node.align_cross)}`);
+  if (node.text_align) fields.push(`text_align = ${luaQuote(node.text_align)}`);
+  if (node.image_fit && node.image_fit !== "auto") fields.push(`image_fit = ${luaQuote(node.image_fit)}`);
+  if (typeof node.radius_px === "number") fields.push(`radius_px = ${node.radius_px}`);
+  if (typeof node.border_px === "number" && node.border_px > 0) {
+    fields.push(`border_px = ${node.border_px}`);
+    if (typeof node.border_rgb === "number") fields.push(`border_rgb = ${hexRgbLua(node.border_rgb)}`);
   }
-  if (typeof node.text === "string" && node.text.length > 0) {
-    fields.push(`text = ${luaQuote(node.text)}`);
-  }
-  if (typeof node.grow === "number") {
-    fields.push(`grow = ${node.grow}`);
-  }
-  if (typeof node.w_px === "number") {
-    fields.push(`w_px = ${node.w_px}`);
-  }
-  if (typeof node.h_px === "number") {
-    fields.push(`h_px = ${node.h_px}`);
-  }
-  if (typeof node.gap_px === "number") {
-    fields.push(`gap_px = ${node.gap_px}`);
-  }
-  if (typeof node.pad_px === "number") {
-    fields.push(`pad_px = ${node.pad_px}`);
-  }
-  if (typeof node.font_size === "number" && node.font_size > 0) {
-    fields.push(`font_size = ${node.font_size}`);
-  }
-  if (typeof node.vertical === "boolean") {
-    fields.push(`vertical = ${node.vertical ? "true" : "false"}`);
-  }
-  if (typeof node.bg_rgb === "number") {
-    fields.push(`bg_rgb = ${hexRgbLua(node.bg_rgb)}`);
-  }
-  if (typeof node.fg_rgb === "number") {
-    fields.push(`fg_rgb = ${hexRgbLua(node.fg_rgb)}`);
-  }
-  if (typeof node.value === "number") {
-    fields.push(`value = ${node.value}`);
-  }
-  if (typeof node.min_value === "number") {
-    fields.push(`min_value = ${node.min_value}`);
-  }
-  if (typeof node.max_value === "number") {
-    fields.push(`max_value = ${node.max_value}`);
-  }
+  if (node.square === true) fields.push("square = true");
+  if (node.scroll_text === true) fields.push("scroll_text = true");
+  if (typeof node.max_lines === "number" && node.max_lines >= 1) fields.push(`max_lines = ${node.max_lines}`);
+  if (node.icon_pos && node.icon_pos !== "left") fields.push(`icon_pos = ${luaQuote(node.icon_pos)}`);
+  if (typeof node.font_size === "number" && node.font_size > 0) fields.push(`font_size = ${node.font_size}`);
+  if (node.vertical === true) fields.push("vertical = true");
+  if (typeof node.bg_rgb === "number") fields.push(`bg_rgb = ${hexRgbLua(node.bg_rgb)}`);
+  if (typeof node.fg_rgb === "number") fields.push(`fg_rgb = ${hexRgbLua(node.fg_rgb)}`);
+  if (typeof node.value === "number") fields.push(`value = ${node.value}`);
+  if (typeof node.min_value === "number") fields.push(`min_value = ${node.min_value}`);
+  if (typeof node.max_value === "number") fields.push(`max_value = ${node.max_value}`);
   if (typeof node.img_hash16 === "string" && node.img_hash16.length > 0) {
     fields.push(`img_hash16 = ${luaQuote(node.img_hash16)}`);
   }
-  if (node.icon && node.icon.name) {
-    fields.push(`icon = ${formatIconSpecLua(node.icon)}`);
-  }
-  if (node.active_icon && node.active_icon.name) {
-    fields.push(`active_icon = ${formatIconSpecLua(node.active_icon)}`);
-  }
+  if (node.icon?.name) fields.push(`icon = ${formatIconSpecLua(node.icon)}`);
+  if (node.active_icon?.name) fields.push(`active_icon = ${formatIconSpecLua(node.active_icon)}`);
   if (typeof node.active_label === "string" && node.active_label.length > 0) {
     fields.push(`active_label = ${luaQuote(node.active_label)}`);
   }
-  if (typeof node.active_bg_rgb === "number") {
-    fields.push(`active_bg_rgb = ${hexRgbLua(node.active_bg_rgb)}`);
-  }
-  if (typeof node.active_fg_rgb === "number") {
-    fields.push(`active_fg_rgb = ${hexRgbLua(node.active_fg_rgb)}`);
-  }
+  if (typeof node.active_bg_rgb === "number") fields.push(`active_bg_rgb = ${hexRgbLua(node.active_bg_rgb)}`);
+  if (typeof node.active_fg_rgb === "number") fields.push(`active_fg_rgb = ${hexRgbLua(node.active_fg_rgb)}`);
 
   return fields.length === 0 ? "{}" : `{ ${fields.join(", ")} }`;
 }
 
 function luaCtorForKind(kind: CompositeNodeKind): string {
   switch (kind) {
-    case "row":
-      return "ui.row";
-    case "col":
-      return "ui.col";
-    case "button":
-      return "ui.button";
-    case "slider":
-      return "ui.slider";
-    case "label":
-      return "ui.label";
-    case "image":
-      return "ui.image";
-    case "bar":
-      return "ui.bar";
-    case "spacer":
-      return "ui.spacer";
+    case "row": return "ui.row";
+    case "col": return "ui.col";
+    case "button": return "ui.button";
+    case "slider": return "ui.slider";
+    case "label": return "ui.label";
+    case "image": return "ui.image";
+    case "bar": return "ui.bar";
+    case "spacer": return "ui.spacer";
   }
 }
 
@@ -575,17 +530,11 @@ export function generateLuaCode(tpl: MetaWidgetTemplate): string {
   lines.push(`-- cyd-deck meta-widget: ${sanitizeLuaComment(tpl.name)}`);
   lines.push(`deck:define_widget(${luaQuote(tpl.id)}, {`);
   lines.push(`  name = ${luaQuote(tpl.name)},`);
-  if (tpl.description.length > 0) {
-    lines.push(`  description = ${luaQuote(tpl.description)},`);
-  }
+  if (tpl.description.length > 0) lines.push(`  description = ${luaQuote(tpl.description)},`);
   lines.push(`  col_span = ${tpl.default_col_span},`);
   lines.push(`  row_span = ${tpl.default_row_span},`);
-  if (typeof tpl.bg_rgb === "number") {
-    lines.push(`  bg_rgb = ${hexRgbLua(tpl.bg_rgb)},`);
-  }
-  if (typeof tpl.fg_rgb === "number") {
-    lines.push(`  fg_rgb = ${hexRgbLua(tpl.fg_rgb)},`);
-  }
+  if (typeof tpl.bg_rgb === "number") lines.push(`  bg_rgb = ${hexRgbLua(tpl.bg_rgb)},`);
+  if (typeof tpl.fg_rgb === "number") lines.push(`  fg_rgb = ${hexRgbLua(tpl.fg_rgb)},`);
   lines.push("}, function(props)");
 
   if (tpl.nodes.length === 0) {
@@ -598,12 +547,9 @@ export function generateLuaCode(tpl: MetaWidgetTemplate): string {
         children[p]?.push(idx);
       }
     }
-
     const renderNode = (idx: number, indent: number): string => {
       const node = tpl.nodes[idx];
-      if (!node) {
-        return "ui.spacer({})";
-      }
+      if (!node) return "ui.spacer({})";
       const ctor = luaCtorForKind(node.kind);
       const opts = formatNodeOptsLua(node);
       const kids = children[idx] ?? [];
@@ -615,7 +561,6 @@ export function generateLuaCode(tpl: MetaWidgetTemplate): string {
       }
       return `${ctor}(${opts})`;
     };
-
     lines.push(`  return ${renderNode(0, 1)}`);
   }
 
@@ -623,7 +568,7 @@ export function generateLuaCode(tpl: MetaWidgetTemplate): string {
   return `${lines.join("\n")}\n`;
 }
 
-// --- Offline Built-in Fallback Templates (mirroring `meta_widgets.rs`) ---
+// --- Offline Built-in Fallback Templates (matching `crates/cyd-hub/src/meta_widgets.rs` with Lucide icons & `bind`!) ---
 
 export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
   const mediaPlayer: MetaWidgetTemplate = {
@@ -635,19 +580,88 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    revision: 1,
     nodes: [
       { kind: "col", gap_px: 8, pad_px: 10 },
       { kind: "row", parent_idx: 0, gap_px: 10, grow: 1 },
-      { kind: "image", parent_idx: 1, id: "media_art", w_px: 96, h_px: 96, bg_rgb: 0x001e_293b },
-      { kind: "col", parent_idx: 1, gap_px: 4, grow: 1 },
-      { kind: "label", parent_idx: 3, id: "media_title", text: "Nothing Playing", font_size: 20, fg_rgb: 0x00f8_fafc },
-      { kind: "label", parent_idx: 3, id: "media_artist", text: "Windows Media", font_size: 14, fg_rgb: 0x0094_a3b8 },
+      {
+        kind: "image",
+        parent_idx: 1,
+        id: "media_art",
+        bind: "media.art",
+        w_px: 96,
+        h_px: 96,
+        square: true,
+        image_fit: "cover",
+        bg_rgb: 0x001e_293b,
+        icon: { name: "music", color_rgb: 0x0094_a3b8, size_px: 36 },
+      },
+      { kind: "col", parent_idx: 1, gap_px: 4, grow: 1, align_cross: "stretch" },
+      {
+        kind: "label",
+        parent_idx: 3,
+        id: "media_title",
+        bind: "media.title",
+        text: "Nothing Playing",
+        font_size: 20,
+        fg_rgb: 0x00f8_fafc,
+        scroll_text: true,
+      },
+      {
+        kind: "label",
+        parent_idx: 3,
+        id: "media_artist",
+        bind: "media.artist",
+        text: "Windows Media",
+        font_size: 14,
+        fg_rgb: 0x0094_a3b8,
+      },
       { kind: "spacer", parent_idx: 3, grow: 1 },
-      { kind: "bar", parent_idx: 3, id: "media_prog", h_px: 8, bg_rgb: 0x001e_293b, fg_rgb: 0x0038_bdf8, value: 0, min_value: 0, max_value: 1000 },
-      { kind: "row", parent_idx: 0, gap_px: 8, h_px: 44 },
-      { kind: "button", parent_idx: 8, id: "btn_prev", text: "<<", grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x00f8_fafc, font_size: 16 },
-      { kind: "button", parent_idx: 8, id: "btn_play_pause", text: "Play / Pause", grow: 2, bg_rgb: 0x0025_63eb, fg_rgb: 0x00f8_fafc, font_size: 16 },
-      { kind: "button", parent_idx: 8, id: "btn_next", text: ">>", grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x00f8_fafc, font_size: 16 },
+      {
+        kind: "bar",
+        parent_idx: 3,
+        id: "media_prog",
+        bind: "media.progress",
+        h_px: 8,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x0038_bdf8,
+        value: 0,
+        min_value: 0,
+        max_value: 1000,
+      },
+      { kind: "row", parent_idx: 0, gap_px: 8, h_px: 44, align_cross: "stretch" },
+      {
+        kind: "button",
+        parent_idx: 8,
+        id: "btn_prev",
+        grow: 1,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 16,
+        icon: { name: "skip-back", color_rgb: 0x00e2_e8f0, size_px: 24 },
+      },
+      {
+        kind: "button",
+        parent_idx: 8,
+        id: "btn_play_pause",
+        bind: "media.is_playing",
+        grow: 2,
+        bg_rgb: 0x0025_63eb,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 16,
+        icon: { name: "play", color_rgb: 0x00f8_fafc, size_px: 26 },
+        active_icon: { name: "pause", color_rgb: 0x00f8_fafc, size_px: 26 },
+      },
+      {
+        kind: "button",
+        parent_idx: 8,
+        id: "btn_next",
+        grow: 1,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 16,
+        icon: { name: "skip-forward", color_rgb: 0x00e2_e8f0, size_px: 24 },
+      },
     ],
     default_actions: {
       btn_prev: { action: "agent", type: "media", data: "previous" },
@@ -666,20 +680,89 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    revision: 1,
     nodes: [
       { kind: "row", gap_px: 12, pad_px: 10 },
-      { kind: "col", parent_idx: 0, gap_px: 2, grow: 1 },
-      { kind: "label", parent_idx: 1, id: "clock_time", text: "00:00", font_size: 32, fg_rgb: 0x00f8_fafc },
-      { kind: "label", parent_idx: 1, id: "clock_date", text: "--- · --- --", font_size: 14, fg_rgb: 0x0094_a3b8 },
-      { kind: "col", parent_idx: 0, gap_px: 6, grow: 1 },
+      { kind: "col", parent_idx: 0, gap_px: 2, grow: 1, align_cross: "start" },
+      {
+        kind: "label",
+        parent_idx: 1,
+        id: "clock_time",
+        bind: "clock.time",
+        text: "00:00",
+        font_size: 32,
+        fg_rgb: 0x00f8_fafc,
+      },
+      {
+        kind: "label",
+        parent_idx: 1,
+        id: "clock_date",
+        bind: "clock.date",
+        text: "---, --- --",
+        font_size: 14,
+        fg_rgb: 0x0094_a3b8,
+      },
+      { kind: "col", parent_idx: 0, gap_px: 6, grow: 1, align_cross: "stretch" },
       { kind: "row", parent_idx: 4, gap_px: 4 },
+      {
+        kind: "image",
+        parent_idx: 5,
+        w_px: 20,
+        h_px: 20,
+        icon: { name: "cpu", color_rgb: 0x0038_bdf8, size_px: 20 },
+      },
       { kind: "label", parent_idx: 5, text: "CPU", font_size: 14, fg_rgb: 0x0094_a3b8, grow: 1 },
-      { kind: "label", parent_idx: 5, id: "lbl_cpu", text: "0%", font_size: 14, fg_rgb: 0x0022_c55e },
-      { kind: "bar", parent_idx: 4, id: "bar_cpu", h_px: 10, bg_rgb: 0x001e_293b, fg_rgb: 0x0022_c55e, value: 0, min_value: 0, max_value: 1000 },
+      {
+        kind: "label",
+        parent_idx: 5,
+        id: "lbl_cpu",
+        bind: "sys.cpu_pct",
+        text: "0%",
+        font_size: 14,
+        fg_rgb: 0x0022_c55e,
+      },
+      {
+        kind: "bar",
+        parent_idx: 4,
+        id: "bar_cpu",
+        bind: "sys.cpu_bar",
+        h_px: 10,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x0022_c55e,
+        value: 0,
+        min_value: 0,
+        max_value: 1000,
+      },
       { kind: "row", parent_idx: 4, gap_px: 4 },
-      { kind: "label", parent_idx: 9, text: "RAM", font_size: 14, fg_rgb: 0x0094_a3b8, grow: 1 },
-      { kind: "label", parent_idx: 9, id: "lbl_ram", text: "0%", font_size: 14, fg_rgb: 0x00a8_55f7 },
-      { kind: "bar", parent_idx: 4, id: "bar_ram", h_px: 10, bg_rgb: 0x001e_293b, fg_rgb: 0x00a8_55f7, value: 0, min_value: 0, max_value: 1000 },
+      {
+        kind: "image",
+        parent_idx: 10,
+        w_px: 20,
+        h_px: 20,
+        icon: { name: "memory-stick", color_rgb: 0x00a8_55f7, size_px: 20 },
+      },
+      { kind: "label", parent_idx: 10, text: "RAM", font_size: 14, fg_rgb: 0x0094_a3b8, grow: 1 },
+      {
+        kind: "label",
+        parent_idx: 10,
+        id: "lbl_ram",
+        bind: "sys.ram_pct",
+        text: "0%",
+        font_size: 14,
+        fg_rgb: 0x00a8_55f7,
+      },
+      {
+        kind: "bar",
+        parent_idx: 4,
+        id: "bar_ram",
+        bind: "sys.ram_bar",
+        h_px: 10,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x00a8_55f7,
+        value: 0,
+        min_value: 0,
+        max_value: 1000,
+      },
     ],
     default_actions: {},
   };
@@ -694,16 +777,59 @@ export function createBuiltinMetaWidgetTemplates(): MetaWidgetTemplate[] {
     bg_rgb: 0x000f_172a,
     fg_rgb: 0x00f8_fafc,
     source: "builtin",
+    revision: 1,
     nodes: [
-      { kind: "col", gap_px: 6, pad_px: 8 },
+      { kind: "col", gap_px: 6, pad_px: 8, align_cross: "stretch" },
       { kind: "row", parent_idx: 0, gap_px: 4 },
       { kind: "label", parent_idx: 1, id: "vol_title", text: "MASTER", font_size: 14, fg_rgb: 0x0094_a3b8, grow: 1 },
-      { kind: "label", parent_idx: 1, id: "vol_pct", text: "50%", font_size: 14, fg_rgb: 0x0038_bdf8 },
-      { kind: "slider", parent_idx: 0, id: "slider_master", vertical: true, grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x0038_bdf8, value: 500, min_value: 0, max_value: 1000 },
-      { kind: "row", parent_idx: 0, gap_px: 6, h_px: 36 },
-      { kind: "button", parent_idx: 5, id: "btn_vol_down", text: "-", grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x00f8_fafc, font_size: 20 },
-      { kind: "button", parent_idx: 5, id: "btn_vol_up", text: "+", grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x00f8_fafc, font_size: 20 },
-      { kind: "button", parent_idx: 0, id: "btn_mute", text: "MUTE", h_px: 34, bg_rgb: 0x00b4_5309, fg_rgb: 0x00f8_fafc, font_size: 14 },
+      { kind: "label", parent_idx: 1, id: "vol_pct", bind: "audio.volume_pct", text: "50%", font_size: 14, fg_rgb: 0x0038_bdf8 },
+      {
+        kind: "slider",
+        parent_idx: 0,
+        id: "slider_master",
+        bind: "audio.volume_level",
+        vertical: true,
+        grow: 1,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x0038_bdf8,
+        value: 500,
+        min_value: 0,
+        max_value: 1000,
+      },
+      { kind: "row", parent_idx: 0, gap_px: 6, h_px: 36, align_cross: "stretch" },
+      {
+        kind: "button",
+        parent_idx: 5,
+        id: "btn_vol_down",
+        grow: 1,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 20,
+        icon: { name: "minus", color_rgb: 0x00e2_e8f0, size_px: 22 },
+      },
+      {
+        kind: "button",
+        parent_idx: 5,
+        id: "btn_vol_up",
+        grow: 1,
+        bg_rgb: 0x001e_293b,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 20,
+        icon: { name: "plus", color_rgb: 0x00e2_e8f0, size_px: 22 },
+      },
+      {
+        kind: "button",
+        parent_idx: 0,
+        id: "btn_mute",
+        bind: "audio.muted",
+        h_px: 34,
+        bg_rgb: 0x00b4_5309,
+        fg_rgb: 0x00f8_fafc,
+        font_size: 14,
+        icon: { name: "volume-2", color_rgb: 0x00e2_e8f0, size_px: 22 },
+        active_icon: { name: "volume-x", color_rgb: 0x00f8_fafc, size_px: 22 },
+        active_bg_rgb: 0x0099_1b1b,
+      },
     ],
     default_actions: {
       slider_master: { action: "volume_slider", target: "master" },
@@ -738,9 +864,9 @@ export function createBlankMetaWidgetTemplate(existingIds: ReadonlySet<string>):
     fg_rgb: 0x00f8_fafc,
     source: "user",
     nodes: [
-      { kind: "col", gap_px: 8, pad_px: 10 },
+      { kind: "col", gap_px: 8, pad_px: 10, align_cross: "stretch" },
       { kind: "label", parent_idx: 0, id: "title_lbl", text: "Custom Card", font_size: 16, fg_rgb: 0x00f8_fafc },
-      { kind: "row", parent_idx: 0, gap_px: 8, grow: 1 },
+      { kind: "row", parent_idx: 0, gap_px: 8, grow: 1, align_cross: "stretch" },
       { kind: "button", parent_idx: 2, id: "btn_action_1", text: "Action 1", grow: 1, bg_rgb: 0x0025_63eb, fg_rgb: 0x00f8_fafc, font_size: 16 },
       { kind: "button", parent_idx: 2, id: "btn_action_2", text: "Action 2", grow: 1, bg_rgb: 0x001e_293b, fg_rgb: 0x00f8_fafc, font_size: 16 },
     ],
@@ -769,6 +895,7 @@ export function cloneTemplateAsCustom(
   cloned.id = nextId;
   cloned.name = truncateUtf8Bytes(`${sanitizeLuaComment(sourceTpl.name)} (Custom)`, MAX_LABEL_LEN);
   cloned.source = "user";
+  delete cloned.revision;
   cloned.lua_code = generateLuaCode(cloned);
   return cloned;
 }
@@ -830,9 +957,7 @@ function collectAllSceneWidgetIds(scene: SceneDocument): Set<string> {
       used.add(w.id);
       if (w.nodes) {
         for (const n of w.nodes) {
-          if (n.id) {
-            used.add(n.id);
-          }
+          if (n.id) used.add(n.id);
         }
       }
     }
@@ -863,13 +988,19 @@ function makeUniqueSuffixedId(base: string, used: Set<string>): string {
   return fallback;
 }
 
+/**
+ * Finds the first free rectangle of `(rowSpan × colSpan)` cells on `tab`, or returns `null` if no free space fits.
+ */
 export function findFirstFreeRect(
   tab: TabDef,
   rowSpan: number,
   colSpan: number
-): { row: number; col: number } {
+): { row: number; col: number } | null {
   const rows = Math.max(1, tab.rows);
   const cols = Math.max(1, tab.cols);
+  if (rowSpan > rows || colSpan > cols) {
+    return null;
+  }
   const occupied: boolean[][] = Array.from({ length: rows }, () =>
     Array.from({ length: cols }, () => false)
   );
@@ -878,9 +1009,7 @@ export function findFirstFreeRect(
       const rowArr = occupied[r];
       if (!rowArr) continue;
       for (let c = w.col; c < w.col + w.col_span; c++) {
-        if (c >= 0 && c < cols) {
-          rowArr[c] = true;
-        }
+        if (c >= 0 && c < cols) rowArr[c] = true;
       }
     }
   }
@@ -902,7 +1031,7 @@ export function findFirstFreeRect(
       }
     }
   }
-  return { row: 0, col: 0 };
+  return null;
 }
 
 export function instantiateMetaWidgetForScene(
@@ -946,10 +1075,24 @@ export function instantiateMetaWidgetForScene(
       }
     : findFirstFreeRect(activeTab, rowSpan, colSpan);
 
+  if (!cell) {
+    return {
+      ok: false,
+      error: "No free space on this tab — resize or free cells first.",
+    };
+  }
+  if (targetCell && !isGridRectFree(activeTab, cell.col, cell.row, colSpan, rowSpan)) {
+    return {
+      ok: false,
+      error: `Cell c${cell.col},r${cell.row} (${colSpan}×${rowSpan}) is occupied — free space or drop on an empty area.`,
+    };
+  }
+
   const usedIds = collectAllSceneWidgetIds(scene);
   const widgetId = makeUniqueSuffixedId(tpl.id, usedIds);
 
   const idRemap = new Map<string, string>();
+  const templateNodeIds: Record<string, string> = {};
   const clonedNodes: CompositeNode[] = tpl.nodes.map((rawNode, idx) => {
     const clean = normalizeCompositeNode(rawNode, idx === 0);
     if (clean.id) {
@@ -957,6 +1100,7 @@ export function instantiateMetaWidgetForScene(
       const uniqueSubId = makeUniqueSuffixedId(origId, usedIds);
       clean.id = uniqueSubId;
       idRemap.set(origId, uniqueSubId);
+      templateNodeIds[origId] = uniqueSubId;
     }
     return clean;
   });
@@ -965,9 +1109,7 @@ export function instantiateMetaWidgetForScene(
     const validTabIds = new Set(scene.tabs.map((t) => t.id));
     for (const [origKey, act] of Object.entries(tpl.default_actions)) {
       const mappedKey = idRemap.get(origKey);
-      if (!mappedKey) {
-        continue;
-      }
+      if (!mappedKey) continue;
       const clonedAct = JSON.parse(JSON.stringify(act)) as ButtonAction;
       if (clonedAct.action === "switch_tab" && !validTabIds.has(clonedAct.tab_id)) {
         clonedAct.tab_id = scene.tabs[0]?.id ?? activeTab.id;
@@ -993,13 +1135,15 @@ export function instantiateMetaWidgetForScene(
     long_press_ms: null,
     nodes: clonedNodes,
     template_id: tpl.id,
+    template_revision: tpl.revision ?? 1,
+    ...(Object.keys(templateNodeIds).length > 0 ? { template_node_ids: templateNodeIds } : {}),
   };
 
   activeTab.widgets.push(widget);
   return { ok: true, widget };
 }
 
-// --- Tree Unflatten / Re-Flatten Engine (Guarantees Valid Flat Pre-Order Invariants) ---
+// --- Tree Unflatten / Re-Flatten Engine (Preserves Node Object Identity for Action Map!) ---
 
 interface TreeEntry {
   readonly node: CompositeNode;
@@ -1008,18 +1152,14 @@ interface TreeEntry {
 }
 
 function unflattenNodes(nodes: readonly CompositeNode[]): TreeEntry | null {
-  if (nodes.length === 0) {
-    return null;
-  }
+  if (nodes.length === 0) return null;
   const entries: TreeEntry[] = nodes.map((n, idx) => ({
     node: n,
     origIdx: idx,
     children: [],
   }));
   const root = entries[0];
-  if (!root) {
-    return null;
-  }
+  if (!root) return null;
   for (let i = 1; i < entries.length; i++) {
     const entry = entries[i];
     if (!entry) continue;
@@ -1042,16 +1182,14 @@ function flattenTree(
 
   const visit = (entry: TreeEntry, parentFlatIdx: number | null): void => {
     const myIdx = out.length;
-    if (entry === trackedEntry) {
-      trackedNewIdx = myIdx;
-    }
-    const copy: CompositeNode = { ...entry.node };
+    if (entry === trackedEntry) trackedNewIdx = myIdx;
+    // Mutate parent_idx in place so WeakMap<CompositeNode, ButtonAction> identity survives!
     if (parentFlatIdx === null) {
-      delete copy.parent_idx;
+      delete entry.node.parent_idx;
     } else {
-      copy.parent_idx = parentFlatIdx;
+      entry.node.parent_idx = parentFlatIdx;
     }
-    out.push(copy);
+    out.push(entry.node);
     for (const child of entry.children) {
       visit(child, myIdx);
     }
@@ -1079,9 +1217,7 @@ function computeDepths(nodes: readonly CompositeNode[]): number[] {
 }
 
 function subtreeMaxHeight(entry: TreeEntry): number {
-  if (entry.children.length === 0) {
-    return 0;
-  }
+  if (entry.children.length === 0) return 0;
   let best = 0;
   for (const child of entry.children) {
     best = Math.max(best, 1 + subtreeMaxHeight(child));
@@ -1089,10 +1225,16 @@ function subtreeMaxHeight(entry: TreeEntry): number {
   return best;
 }
 
-function findEntryByOrigIdx(root: TreeEntry, origIdx: number): TreeEntry | null {
-  if (root.origIdx === origIdx) {
-    return root;
+function countSubtreeNodes(entry: TreeEntry): number {
+  let total = 1;
+  for (const child of entry.children) {
+    total += countSubtreeNodes(child);
   }
+  return total;
+}
+
+function findEntryByOrigIdx(root: TreeEntry, origIdx: number): TreeEntry | null {
+  if (root.origIdx === origIdx) return root;
   for (const c of root.children) {
     const found = findEntryByOrigIdx(c, origIdx);
     if (found) return found;
@@ -1102,9 +1244,7 @@ function findEntryByOrigIdx(root: TreeEntry, origIdx: number): TreeEntry | null 
 
 function findParentOfEntry(root: TreeEntry, target: TreeEntry): TreeEntry | null {
   for (const c of root.children) {
-    if (c === target) {
-      return root;
-    }
+    if (c === target) return root;
     const nested = findParentOfEntry(c, target);
     if (nested) return nested;
   }
@@ -1117,15 +1257,6 @@ function isDescendantOrSelf(ancestor: TreeEntry, candidate: TreeEntry): boolean 
     if (isDescendantOrSelf(c, candidate)) return true;
   }
   return false;
-}
-
-function collectSubtreeIds(entry: TreeEntry, out: Set<string>): void {
-  if (entry.node.id) {
-    out.add(entry.node.id);
-  }
-  for (const c of entry.children) {
-    collectSubtreeIds(c, out);
-  }
 }
 
 function defaultNodeForKind(kind: CompositeNodeKind, usedIds: ReadonlySet<string>): CompositeNode {
@@ -1196,8 +1327,6 @@ function defaultNodeForKind(kind: CompositeNodeKind, usedIds: ReadonlySet<string
   }
 }
 
-// --- Primitive Palette & Action Metadata ---
-
 interface PaletteSpec {
   readonly kind: CompositeNodeKind;
   readonly label: string;
@@ -1225,156 +1354,81 @@ const SPAN_PRESETS: ReadonlyArray<readonly [number, number, string]> = [
   [2, 3, "2×3"],
   [3, 1, "3×1"],
   [3, 2, "3×2"],
-  [3, 3, "3×3"],
   [4, 2, "4×2"],
 ];
 
-type StudioActionKind =
-  | "none"
-  | "media"
-  | "volume_slider"
-  | "volume_step"
-  | "volume_set"
-  | "volume_mute_toggle"
-  | "named_hotkey"
-  | "switch_tab"
-  | "cycle_target"
-  | "release_all"
-  | "custom";
-
-const STUDIO_MEDIA_OPTIONS: ReadonlyArray<readonly [MediaCmd, string]> = [
-  ["play_pause", "Play / Pause"],
-  ["play", "Play"],
-  ["pause", "Pause"],
-  ["stop", "Stop"],
-  ["next", "Next Track"],
-  ["previous", "Previous Track"],
-  ["mute_toggle", "Mute Toggle"],
-];
-
-const STUDIO_HOTKEY_PRESETS: readonly string[] = [
-  "edit.copy",
-  "edit.paste",
-  "edit.undo",
-  "edit.save",
-  "obs.toggle_mute",
-  "obs.toggle_record",
-];
-
-function classifyStudioAction(action: ButtonAction | undefined): StudioActionKind {
-  if (!action) return "none";
-  switch (action.action) {
-    case "volume_slider":
-      return "volume_slider";
-    case "switch_tab":
-      return "switch_tab";
-    case "cycle_target":
-      return "cycle_target";
-    case "agent":
-      switch (action.type) {
-        case "media":
-          return action.data === "mute_toggle" ? "volume_mute_toggle" : "media";
-        case "volume_step":
-          return "volume_step";
-        case "volume_set":
-          return "volume_set";
-        case "named_hotkey":
-          return "named_hotkey";
-        case "release_all":
-          return "release_all";
-        default:
-          return "custom";
-      }
-    default:
-      return "custom";
-  }
+interface StudioSnapshot {
+  readonly template: MetaWidgetTemplate;
+  readonly nodeActionsByIndex: ReadonlyArray<readonly [number, ButtonAction]>;
+  readonly selectedNodeIdx: number;
 }
 
-function defaultStudioAction(
-  kind: StudioActionKind,
-  sceneTabs: readonly TabDef[]
-): ButtonAction | undefined {
-  switch (kind) {
-    case "none":
-      return undefined;
-    case "media":
-      return { action: "agent", type: "media", data: "play_pause" };
-    case "volume_slider":
-      return { action: "volume_slider", target: "master" };
-    case "volume_step":
-      return { action: "agent", type: "volume_step", data: { target: "master", delta: 50 } };
-    case "volume_set":
-      return {
-        action: "agent",
-        type: "volume_set",
-        data: { target: "master", level_0_to_1000: 500 },
-      };
-    case "volume_mute_toggle":
-      return { action: "agent", type: "media", data: "mute_toggle" };
-    case "named_hotkey":
-      return {
-        action: "agent",
-        type: "named_hotkey",
-        data: { id: "edit.copy", press_or_tap: "tap" },
-      };
-    case "switch_tab":
-      return { action: "switch_tab", tab_id: sceneTabs[0]?.id ?? "main" };
-    case "cycle_target":
-      return { action: "cycle_target" };
-    case "release_all":
-      return { action: "agent", type: "release_all" };
-    case "custom":
-      return undefined;
-  }
+interface CopiedSubtree {
+  readonly nodes: CompositeNode[];
+  readonly actionsByIndex: ReadonlyArray<readonly [number, ButtonAction]>;
 }
 
-function volumeTargetKind(t: VolumeTarget): "master" | "app" {
-  return t === "master" ? "master" : "app";
+export interface EditingDeckWidgetRef {
+  readonly tabId: string;
+  readonly widgetId: string;
+  readonly templateId: string | null;
 }
-
-function volumeTargetApp(t: VolumeTarget): string {
-  return t === "master" ? "" : t.app;
-}
-
-// --- Meta-Widget Studio View ---
 
 export interface MetaWidgetStudioCallbacks {
   readonly onSaveMetaWidget: (id: string, template: MetaWidgetTemplate) => Promise<MetaWidgetTemplate>;
   readonly onDeleteMetaWidget: (id: string) => Promise<void>;
   readonly onAddToActiveDeckTab: (template: MetaWidgetTemplate) => void;
+  readonly onSyncInstances: (id: string, req: SyncMetaWidgetInstancesRequest) => Promise<void>;
+  readonly onUploadAsset: (req: UploadAssetRequest) => Promise<AssetMetadata>;
+  readonly onNotify: (variant: "info" | "ok" | "warn" | "error", text: string) => void;
   readonly onDirtyStateChanged?: (dirty: boolean) => void;
+  readonly onBackToDeck?: () => void;
 }
 
 export interface MetaWidgetStudioProps {
+  readonly isActivePage: boolean;
   readonly templates: readonly MetaWidgetTemplate[];
   readonly assets: readonly AssetMetadata[];
   readonly sceneTabs: readonly TabDef[];
+  readonly activeTab: TabDef;
+  readonly screenW: number;
+  readonly screenH: number;
+  readonly targets: readonly TargetSummary[];
+  readonly liveState: LiveStateSnapshot | null;
   readonly connected: boolean;
   readonly saveBusy: boolean;
+  readonly syncBusy: boolean;
+  readonly uploadBusy: boolean;
   readonly deleteBusyId: string | null;
+  readonly editingDeckWidgetRef: EditingDeckWidgetRef | null;
   readonly iconService: IconService;
 }
 
-const CELL_STAGE_W = 148;
-const CELL_STAGE_H = 114;
+type StageZoomMode = "fit" | "100" | "75";
 
 export class MetaWidgetStudioView {
   private readonly callbacks: MetaWidgetStudioCallbacks;
   private props: MetaWidgetStudioProps;
 
   private draft: MetaWidgetTemplate;
+  /** Tracks each node's bound action by CompositeNode object identity — NEVER deleted mid-keystroke! */
+  private nodeActions = new WeakMap<CompositeNode, ButtonAction>();
   private baselineJson: string;
   private draftGen = 0;
   private selectedNodeIdx = 0;
   private previewActiveState = false;
+  private previewLiveData = false;
+  private stageZoomMode: StageZoomMode = "fit";
   private studioError: string | null = null;
-  private studioNotice: string | null = null;
+  private justSavedTemplateId: string | null = null;
+  private copiedSubtree: CopiedSubtree | null = null;
+  private readonly history: UndoStack<StudioSnapshot>;
 
   // Split pane sizes (px)
   private leftPaneW = 248;
-  private rightPaneW = 356;
-  private treePaneH = 210;
-  private luaPaneH = 190;
+  private rightPaneW = 368;
+  private treePaneH = 205;
+  private luaPaneH = 180;
 
   // Persistent DOM mounts
   private readonly layoutEl: HTMLDivElement;
@@ -1382,9 +1436,13 @@ export class MetaWidgetStudioView {
   private readonly paletteMount: HTMLDivElement;
   private readonly libraryMount: HTMLDivElement;
   private readonly topbarMount: HTMLDivElement;
+  private readonly syncBannerMount: HTMLDivElement;
   private readonly errorMount: HTMLDivElement;
+  private readonly breadcrumbMount: HTMLDivElement;
   private readonly stageMount: HTMLDivElement;
   private readonly activePreviewBtn: HTMLButtonElement;
+  private readonly liveDataBtn: HTMLButtonElement;
+  private readonly zoomSelect: HTMLSelectElement;
   private readonly treePanelEl: HTMLElement;
   private readonly treeMount: HTMLDivElement;
   private readonly inspectorMount: HTMLElement;
@@ -1392,9 +1450,10 @@ export class MetaWidgetStudioView {
   private readonly luaCodeEl: HTMLElement;
   private readonly luaCopyBtn: HTMLButtonElement;
 
-  // Live-updated header badges (updated on keystroke without losing input focus)
   private nodeCountBadge: HTMLSpanElement | null = null;
   private saveBtnEl: HTMLButtonElement | null = null;
+  private undoBtnEl: HTMLButtonElement | null = null;
+  private redoBtnEl: HTMLButtonElement | null = null;
 
   constructor(
     container: HTMLElement,
@@ -1408,10 +1467,10 @@ export class MetaWidgetStudioView {
     this.draft = initialTpl
       ? cloneMetaWidgetTemplate(initialTpl)
       : createBlankMetaWidgetTemplate(new Set());
-    if (!this.draft.default_actions) {
-      this.draft.default_actions = {};
-    }
-    this.baselineJson = JSON.stringify(this.draft);
+    this.hydrateNodeActionsFromTemplate(this.draft);
+    this.projectNodeActionsToDraft();
+    this.baselineJson = this.serializeCanonicalDraft();
+    this.history = new UndoStack<StudioSnapshot>(this.captureSnapshot(), 50);
 
     const root = el("div", "studio-root");
     const layout = el("div", "studio-layout");
@@ -1423,14 +1482,14 @@ export class MetaWidgetStudioView {
     };
     applyHorizontalColumns();
 
-    // --- Left Pane (scrollable: Primitive Palette + Meta-Widget Library) ---
+    // --- Left Pane ---
     this.leftPane = el("aside", "studio-left-pane studio-scroll-pane");
     this.leftPane.setAttribute("aria-label", "Primitive Palette and Meta-Widget Library");
 
     const paletteCard = el("section", "studio-card");
     const palHead = el("div", "studio-card-head");
     palHead.append(
-      el("span", "inspector-section-title", "Primitive Palette"),
+      el("span", "inspector-section-title", "Primitives"),
       el("span", "studio-hint-pill", "Drag / Click")
     );
     this.paletteMount = el("div", "studio-palette-grid");
@@ -1439,9 +1498,11 @@ export class MetaWidgetStudioView {
     const libCard = el("section", "studio-card");
     const libHead = el("div", "studio-card-head");
     libHead.appendChild(el("span", "inspector-section-title", "Library"));
-    const newBtn = el("button", "btn btn-xs btn-primary", "+ New");
+    const newBtn = el("button", "btn btn-xs btn-primary");
     newBtn.type = "button";
+    newBtn.append(createUiIcon("plus", 12), el("span", undefined, "New"));
     newBtn.addEventListener("click", () => {
+      if (!this.confirmDiscardIfDirty("create a new blank template")) return;
       const existingIds = new Set(this.props.templates.map((t) => t.id));
       this.loadTemplateIntoDraft(createBlankMetaWidgetTemplate(existingIds), false);
     });
@@ -1451,10 +1512,10 @@ export class MetaWidgetStudioView {
 
     this.leftPane.append(paletteCard, libCard);
 
-    // --- Center Column (Topbar + Live Interactive Flexbox Preview Stage + Splitter + Scrollable Node Tree) ---
+    // --- Center Pane ---
     const centerPane = el("div", "studio-center-pane");
-
     this.topbarMount = el("div", "studio-topbar");
+    this.syncBannerMount = el("div", "studio-sync-mount");
     this.errorMount = el("div", "studio-error-mount");
 
     const centerSplitBody = el("div", "studio-center-split");
@@ -1462,33 +1523,69 @@ export class MetaWidgetStudioView {
     const stagePanel = el("section", "studio-stage-panel");
     const stageHead = el("div", "studio-subpanel-head");
     const stageHeadLeft = el("div", "studio-subpanel-head-left");
-    stageHeadLeft.append(
-      el("span", "inspector-section-title", "Live Flexbox Stage"),
-      el("span", "mono-label studio-stage-hint", "Drag nodes to reorder · Drop primitives onto containers")
-    );
-    this.activePreviewBtn = el("button", "btn btn-xs btn-ghost active-state-toggle", "Preview Active State");
+    stageHeadLeft.appendChild(el("span", "inspector-section-title", "Hardware Stage"));
+
+    const stageHeadRight = el("div", "studio-subpanel-head-right");
+
+    this.zoomSelect = el("select", "compact-select compact-select-xs studio-zoom-select");
+    this.zoomSelect.setAttribute("aria-label", "Stage zoom");
+    const zoomOpts: ReadonlyArray<readonly [StageZoomMode, string]> = [
+      ["fit", "Zoom: Fit"],
+      ["100", "Zoom: 100%"],
+      ["75", "Zoom: 75%"],
+    ];
+    zoomOpts.forEach(([v, l]) => {
+      const o = el("option", undefined, l);
+      o.value = v;
+      o.selected = this.stageZoomMode === v;
+      this.zoomSelect.appendChild(o);
+    });
+    this.zoomSelect.addEventListener("change", () => {
+      this.stageZoomMode = this.zoomSelect.value as StageZoomMode;
+      this.renderStage();
+    });
+
+    this.liveDataBtn = el("button", "btn btn-xs btn-ghost active-state-toggle");
+    this.liveDataBtn.type = "button";
+    this.liveDataBtn.setAttribute("aria-pressed", "false");
+    this.liveDataBtn.append(createUiIcon("radio", 12), el("span", undefined, "Live Data"));
+    this.liveDataBtn.title = "Preview live bound values from cyd-hub (/api/v1/live-state)";
+    this.liveDataBtn.addEventListener("click", () => {
+      this.previewLiveData = !this.previewLiveData;
+      this.liveDataBtn.setAttribute("aria-pressed", this.previewLiveData ? "true" : "false");
+      this.liveDataBtn.classList.toggle("active", this.previewLiveData);
+      this.renderStage();
+    });
+
+    this.activePreviewBtn = el("button", "btn btn-xs btn-ghost active-state-toggle");
     this.activePreviewBtn.type = "button";
     this.activePreviewBtn.setAttribute("aria-pressed", "false");
-    this.activePreviewBtn.title = "Toggle preview between Default and Active icons/labels/colors";
+    this.activePreviewBtn.append(createUiIcon("eye", 12), el("span", undefined, "Active State"));
+    this.activePreviewBtn.title = "Preview active_icon / active_label / active_bg_rgb overrides";
     this.activePreviewBtn.addEventListener("click", () => {
       this.previewActiveState = !this.previewActiveState;
       this.activePreviewBtn.setAttribute("aria-pressed", this.previewActiveState ? "true" : "false");
       this.activePreviewBtn.classList.toggle("active", this.previewActiveState);
-      this.activePreviewBtn.textContent = this.previewActiveState
-        ? "Active State: ON"
-        : "Preview Active State";
       this.renderStage();
     });
-    stageHead.append(stageHeadLeft, this.activePreviewBtn);
+
+    stageHeadRight.append(this.zoomSelect, this.liveDataBtn, this.activePreviewBtn);
+    stageHead.append(stageHeadLeft, stageHeadRight);
+
+    this.breadcrumbMount = el("div", "studio-breadcrumb-bar");
     this.stageMount = el("div", "studio-stage-wrap studio-scroll-pane");
-    stagePanel.append(stageHead, this.stageMount);
+    stagePanel.append(stageHead, this.breadcrumbMount, this.stageMount);
 
     this.treePanelEl = el("section", "studio-tree-card");
     this.treePanelEl.style.height = `${this.treePaneH}px`;
     const treeHead = el("div", "studio-subpanel-head");
     treeHead.append(
-      el("span", "inspector-section-title", "Composite Node Tree"),
-      el("span", "mono-label studio-stage-hint", "Drag to reorder/reparent · max 24 nodes · depth 4")
+      el("span", "inspector-section-title", "Composite Tree"),
+      el(
+        "span",
+        "mono-label studio-stage-hint",
+        `Drag Canvas <-> Tree · max ${MAX_NODES_PER_COMPOSITE} nodes · depth ${MAX_COMPOSITE_DEPTH}`
+      )
     );
     this.treeMount = el("div", "studio-tree-panel studio-scroll-pane");
     this.treePanelEl.append(treeHead, this.treeMount);
@@ -1497,20 +1594,21 @@ export class MetaWidgetStudioView {
       orientation: "horizontal",
       direction: -1,
       minPx: 110,
-      maxPx: () => Math.max(110, centerSplitBody.clientHeight - 248),
-      defaultPx: 210,
+      maxPx: () => Math.max(110, centerSplitBody.clientHeight - 230),
+      defaultPx: 205,
       getSize: () => this.treePaneH,
       setSize: (px) => {
         this.treePaneH = px;
         this.treePanelEl.style.height = `${px}px`;
+        this.renderStage();
       },
       ariaLabel: "Resize Studio Stage and Node Tree",
     });
 
     centerSplitBody.append(stagePanel, centerHSplit, this.treePanelEl);
-    centerPane.append(this.topbarMount, this.errorMount, centerSplitBody);
+    centerPane.append(this.topbarMount, this.syncBannerMount, this.errorMount, centerSplitBody);
 
-    // --- Right Pane (Selected Primitive Inspector + Splitter + Generated Lua 5.4 Preview) ---
+    // --- Right Pane ---
     const rightPane = el("aside", "studio-right-pane");
     rightPane.setAttribute("aria-label", "Primitive Inspector and Lua 5.4 Code Generator");
 
@@ -1519,15 +1617,13 @@ export class MetaWidgetStudioView {
     this.luaCardEl = el("section", "studio-card studio-lua-card");
     this.luaCardEl.style.height = `${this.luaPaneH}px`;
     const luaHead = el("div", "studio-card-head");
-    luaHead.appendChild(el("span", "inspector-section-title", "Generated Lua 5.4 Preview"));
-    this.luaCopyBtn = el("button", "btn btn-xs btn-ghost", "Copy Lua");
+    luaHead.appendChild(el("span", "inspector-section-title", "Lua 5.4 Output"));
+    this.luaCopyBtn = el("button", "btn btn-xs btn-ghost");
     this.luaCopyBtn.type = "button";
+    this.luaCopyBtn.append(createUiIcon("copy", 12), el("span", undefined, "Copy"));
     this.luaCopyBtn.addEventListener("click", () => {
       void copyToClipboard(generateLuaCode(this.draft)).then((ok) => {
-        this.luaCopyBtn.textContent = ok ? "Copied!" : "Copy failed";
-        window.setTimeout(() => {
-          this.luaCopyBtn.textContent = "Copy Lua";
-        }, 1600);
+        this.callbacks.onNotify(ok ? "ok" : "error", ok ? "Lua 5.4 code copied to clipboard." : "Copy to clipboard failed.");
       });
     });
     luaHead.appendChild(this.luaCopyBtn);
@@ -1540,9 +1636,9 @@ export class MetaWidgetStudioView {
     const rightHSplit = createSplitHandle({
       orientation: "horizontal",
       direction: -1,
-      minPx: 120,
-      maxPx: () => Math.max(120, rightPane.clientHeight - 168),
-      defaultPx: 190,
+      minPx: 110,
+      maxPx: () => Math.max(110, rightPane.clientHeight - 168),
+      defaultPx: 180,
       getSize: () => this.luaPaneH,
       setSize: (px) => {
         this.luaPaneH = px;
@@ -1570,9 +1666,9 @@ export class MetaWidgetStudioView {
     const rightVSplit = createSplitHandle({
       orientation: "vertical",
       direction: -1,
-      minPx: 280,
-      maxPx: () => Math.max(280, this.layoutEl.clientWidth - this.leftPaneW - 360 - 16),
-      defaultPx: 356,
+      minPx: 300,
+      maxPx: () => Math.max(300, this.layoutEl.clientWidth - this.leftPaneW - 360 - 16),
+      defaultPx: 368,
       getSize: () => this.rightPaneW,
       setSize: (px) => {
         this.rightPaneW = px;
@@ -1586,22 +1682,18 @@ export class MetaWidgetStudioView {
     container.replaceChildren(root);
 
     if (typeof ResizeObserver !== "undefined") {
-      const clampOnResize = (): void => {
+      const ro = new ResizeObserver(() => {
         const w = this.layoutEl.clientWidth;
         if (w > 0) {
           const maxLeft = Math.max(190, w - this.rightPaneW - 360 - 16);
-          if (this.leftPaneW > maxLeft) {
-            this.leftPaneW = maxLeft;
-          }
-          const maxRight = Math.max(280, w - this.leftPaneW - 360 - 16);
-          if (this.rightPaneW > maxRight) {
-            this.rightPaneW = maxRight;
-          }
+          if (this.leftPaneW > maxLeft) this.leftPaneW = maxLeft;
+          const maxRight = Math.max(300, w - this.leftPaneW - 360 - 16);
+          if (this.rightPaneW > maxRight) this.rightPaneW = maxRight;
           applyHorizontalColumns();
         }
         const centerH = centerSplitBody.clientHeight;
         if (centerH > 0) {
-          const maxTree = Math.max(110, centerH - 248);
+          const maxTree = Math.max(110, centerH - 230);
           if (this.treePaneH > maxTree) {
             this.treePaneH = maxTree;
             this.treePanelEl.style.height = `${this.treePaneH}px`;
@@ -1609,88 +1701,277 @@ export class MetaWidgetStudioView {
         }
         const rightH = rightPane.clientHeight;
         if (rightH > 0) {
-          const maxLua = Math.max(120, rightH - 168);
+          const maxLua = Math.max(110, rightH - 168);
           if (this.luaPaneH > maxLua) {
             this.luaPaneH = maxLua;
             this.luaCardEl.style.height = `${this.luaPaneH}px`;
           }
         }
-      };
-      const ro = new ResizeObserver(clampOnResize);
+        if (this.stageZoomMode === "fit" && this.props.isActivePage) {
+          this.renderStage();
+        }
+      });
       ro.observe(this.layoutEl);
       ro.observe(centerSplitBody);
       ro.observe(rightPane);
+      ro.observe(this.stageMount);
     }
+
+    // Keyboard shortcuts for Studio
+    document.addEventListener("keydown", (evt) => this.handleKeyDown(evt));
 
     this.renderPalette();
     this.renderAll();
   }
 
-  isDirty(): boolean {
-    return JSON.stringify(this.draft) !== this.baselineJson;
+  // --- Object-Identity Node Action Management (Zero Data Loss Mid-Keystroke!) ---
+
+  private hydrateNodeActionsFromTemplate(tpl: MetaWidgetTemplate): void {
+    this.nodeActions = new WeakMap<CompositeNode, ButtonAction>();
+    if (!tpl.default_actions) return;
+    for (const node of tpl.nodes) {
+      if (node.id && Object.prototype.hasOwnProperty.call(tpl.default_actions, node.id)) {
+        const act = tpl.default_actions[node.id];
+        if (act) {
+          this.nodeActions.set(node, JSON.parse(JSON.stringify(act)) as ButtonAction);
+        }
+      }
+    }
   }
 
-  /**
-   * Updates props from HubConsoleApp (library list, cached assets, scene tabs, busy flags)
-   * without overwriting the user's unsaved studio draft.
-   */
+  private projectNodeActionsToDraft(): void {
+    const out: Record<string, ButtonAction> = {};
+    for (const node of this.draft.nodes) {
+      const act = this.nodeActions.get(node);
+      if (act && node.id && node.id.trim().length > 0) {
+        out[node.id.trim()] = JSON.parse(JSON.stringify(act)) as ButtonAction;
+      }
+    }
+    this.draft.default_actions = out;
+  }
+
+  private getNodeAction(node: CompositeNode): ButtonAction | undefined {
+    return this.nodeActions.get(node);
+  }
+
+  private setNodeAction(node: CompositeNode, action: ButtonAction | undefined): void {
+    if (action) {
+      this.nodeActions.set(node, action);
+    } else {
+      this.nodeActions.delete(node);
+    }
+    this.projectNodeActionsToDraft();
+  }
+
+  private captureSnapshot(): StudioSnapshot {
+    const actionsByIndex: Array<readonly [number, ButtonAction]> = [];
+    this.draft.nodes.forEach((n, idx) => {
+      const act = this.nodeActions.get(n);
+      if (act) {
+        actionsByIndex.push([idx, JSON.parse(JSON.stringify(act)) as ButtonAction]);
+      }
+    });
+    this.projectNodeActionsToDraft();
+    return {
+      template: cloneMetaWidgetTemplate(this.draft),
+      nodeActionsByIndex: actionsByIndex,
+      selectedNodeIdx: this.selectedNodeIdx,
+    };
+  }
+
+  private restoreSnapshot(snap: StudioSnapshot): void {
+    this.draftGen++;
+    this.draft = cloneMetaWidgetTemplate(snap.template);
+    this.nodeActions = new WeakMap<CompositeNode, ButtonAction>();
+    for (const [idx, act] of snap.nodeActionsByIndex) {
+      const node = this.draft.nodes[idx];
+      if (node) {
+        this.nodeActions.set(node, JSON.parse(JSON.stringify(act)) as ButtonAction);
+      }
+    }
+    this.projectNodeActionsToDraft();
+    this.selectedNodeIdx = Math.max(0, Math.min(this.draft.nodes.length - 1, snap.selectedNodeIdx));
+    this.callbacks.onDirtyStateChanged?.(this.isDirty());
+    this.renderAll();
+  }
+
+  private recordHistory(coalesce = false): void {
+    this.history.record(this.captureSnapshot(), coalesce);
+    this.syncUndoRedoButtons();
+  }
+
+  private serializeCanonicalDraft(): string {
+    this.projectNodeActionsToDraft();
+    const actions: Array<readonly [number, ButtonAction]> = [];
+    this.draft.nodes.forEach((n, i) => {
+      const act = this.nodeActions.get(n);
+      if (act) actions.push([i, act]);
+    });
+    return JSON.stringify({ d: this.draft, a: actions });
+  }
+
+  isDirty(): boolean {
+    return this.serializeCanonicalDraft() !== this.baselineJson;
+  }
+
+  private confirmDiscardIfDirty(actionDesc: string): boolean {
+    if (!this.isDirty()) return true;
+    return window.confirm(
+      `You have unsaved changes to "${this.draft.name || this.draft.id}". Discard them and ${actionDesc}?`
+    );
+  }
+
+  private handleKeyDown(evt: KeyboardEvent): void {
+    if (!this.props.isActivePage) return;
+    if (document.querySelector(".icon-modal-backdrop")) return;
+
+    const mod = evt.ctrlKey || evt.metaKey;
+
+    if (mod && evt.key.toLowerCase() === "s") {
+      evt.preventDefault();
+      if (!isBuiltinMetaWidgetId(this.draft.id.trim()) && this.props.connected && !this.props.saveBusy) {
+        void this.handleSaveDraft();
+      }
+      return;
+    }
+
+    if (isEditableElement(evt.target)) return;
+
+    if (mod && evt.key.toLowerCase() === "z") {
+      evt.preventDefault();
+      if (evt.shiftKey) this.performRedo();
+      else this.performUndo();
+      return;
+    }
+    if (mod && evt.key.toLowerCase() === "y") {
+      evt.preventDefault();
+      this.performRedo();
+      return;
+    }
+    if (mod && evt.key.toLowerCase() === "d") {
+      evt.preventDefault();
+      if (this.selectedNodeIdx > 0) this.duplicateNode(this.selectedNodeIdx);
+      return;
+    }
+    if (mod && evt.key.toLowerCase() === "c") {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      if (this.selectedNodeIdx > 0) {
+        evt.preventDefault();
+        this.copyNodeSubtree(this.selectedNodeIdx);
+      }
+      return;
+    }
+    if (mod && evt.key.toLowerCase() === "v") {
+      if (this.copiedSubtree) {
+        evt.preventDefault();
+        this.pasteCopiedSubtree();
+      }
+      return;
+    }
+    if (evt.key === "Delete" || evt.key === "Backspace") {
+      if (this.selectedNodeIdx > 0) {
+        evt.preventDefault();
+        this.deleteNodeSubtree(this.selectedNodeIdx);
+      }
+      return;
+    }
+    if (evt.key === "Escape") {
+      const cur = this.draft.nodes[this.selectedNodeIdx];
+      if (cur && typeof cur.parent_idx === "number" && cur.parent_idx >= 0) {
+        evt.preventDefault();
+        this.selectedNodeIdx = cur.parent_idx;
+        this.renderBreadcrumb();
+        this.renderStage();
+        this.renderTree();
+        this.renderInspector();
+      }
+    }
+  }
+
+  private performUndo(): void {
+    const prev = this.history.undo();
+    if (prev) {
+      this.restoreSnapshot(prev);
+      this.callbacks.onNotify("info", "Undid last Studio change.");
+    }
+  }
+
+  private performRedo(): void {
+    const next = this.history.redo();
+    if (next) {
+      this.restoreSnapshot(next);
+      this.callbacks.onNotify("info", "Redid Studio change.");
+    }
+  }
+
   updateProps(nextProps: MetaWidgetStudioProps): void {
     const prevTemplates = this.props.templates;
     const prevConnected = this.props.connected;
+    const prevLive = this.props.liveState;
+    const prevActivePage = this.props.isActivePage;
+    const prevTab = this.props.activeTab;
     const connectedChanged = prevConnected !== nextProps.connected;
     const templatesChanged = prevTemplates !== nextProps.templates;
     const assetsChanged = this.props.assets !== nextProps.assets;
     const tabsChanged = this.props.sceneTabs !== nextProps.sceneTabs;
+    const uploadChanged = this.props.uploadBusy !== nextProps.uploadBusy;
+    const syncChanged = this.props.syncBusy !== nextProps.syncBusy;
     this.props = nextProps;
+
     let draftReplaced = false;
-    // If studio was clean and Hub templates arrived/changed (even if count stays 3), sync matching template
     if (!this.isDirty() && (templatesChanged || (connectedChanged && nextProps.connected))) {
       const match = nextProps.templates.find((t) => t.id === this.draft.id);
       if (match && JSON.stringify(match) !== JSON.stringify(this.draft)) {
         this.draftGen++;
         this.draft = cloneMetaWidgetTemplate(match);
-        if (!this.draft.default_actions) this.draft.default_actions = {};
-        this.baselineJson = JSON.stringify(this.draft);
-        this.selectedNodeIdx = Math.min(
-          this.selectedNodeIdx,
-          Math.max(0, this.draft.nodes.length - 1)
-        );
+        this.hydrateNodeActionsFromTemplate(this.draft);
+        this.projectNodeActionsToDraft();
+        this.baselineJson = this.serializeCanonicalDraft();
+        this.selectedNodeIdx = Math.min(this.selectedNodeIdx, Math.max(0, this.draft.nodes.length - 1));
+        this.history.reset(this.captureSnapshot());
         draftReplaced = true;
       }
     }
+
     this.renderLibrary();
     if (draftReplaced) {
       this.renderAll();
     } else {
       this.updateTopbarBadgesOnly();
+      this.renderSyncBanner();
       this.renderErrorBanner();
+      if (
+        (!prevActivePage && nextProps.isActivePage) ||
+        prevTab.cols !== nextProps.activeTab.cols ||
+        prevTab.rows !== nextProps.activeTab.rows ||
+        (this.previewLiveData && prevLive !== nextProps.liveState)
+      ) {
+        this.renderStage();
+      }
       if (connectedChanged && nextProps.connected) {
         this.props.iconService.clearFailedIcons();
         this.renderStage();
         this.renderInspector();
-      } else if (assetsChanged || tabsChanged || connectedChanged) {
+      } else if (assetsChanged || tabsChanged || connectedChanged || uploadChanged || syncChanged) {
         this.renderInspector();
       }
     }
   }
 
-  /**
-   * Loads an arbitrary MetaWidgetTemplate into the Studio editor (e.g. from "Edit in Studio"
-   * in the Deck Editor or cloning a library item).
-   */
   loadTemplateIntoDraft(tpl: MetaWidgetTemplate, markAsSavedBaseline: boolean): void {
     this.draftGen++;
     this.draft = cloneMetaWidgetTemplate(tpl);
-    if (!this.draft.default_actions) {
-      this.draft.default_actions = {};
-    }
     if (this.draft.nodes.length === 0) {
       this.draft.nodes = [{ kind: "col", gap_px: 8, pad_px: 10 }];
     }
+    this.hydrateNodeActionsFromTemplate(this.draft);
+    this.projectNodeActionsToDraft();
     this.selectedNodeIdx = 0;
     this.studioError = null;
-    this.studioNotice = null;
-    this.baselineJson = markAsSavedBaseline ? JSON.stringify(this.draft) : "";
+    this.justSavedTemplateId = null;
+    this.baselineJson = markAsSavedBaseline ? this.serializeCanonicalDraft() : "";
+    this.history.reset(this.captureSnapshot());
     this.callbacks.onDirtyStateChanged?.(this.isDirty());
     this.renderAll();
   }
@@ -1698,28 +1979,43 @@ export class MetaWidgetStudioView {
   private renderAll(): void {
     this.renderLibrary();
     this.renderTopbar();
+    this.renderSyncBanner();
     this.renderErrorBanner();
+    this.renderBreadcrumb();
     this.renderStage();
     this.renderTree();
     this.renderInspector();
     this.renderLuaPreview();
   }
 
-  /**
-   * Lightweight update while typing inside inspector or topbar inputs so keyboard focus stays intact.
-   */
   private notifyLightEdit(): void {
     this.draftGen++;
-    this.studioNotice = null;
+    this.projectNodeActionsToDraft();
+    this.recordHistory(true);
     this.callbacks.onDirtyStateChanged?.(this.isDirty());
     this.updateTopbarBadgesOnly();
     this.renderErrorBanner();
+    this.renderBreadcrumb();
     this.renderStage();
     this.renderTree();
     this.renderLuaPreview();
   }
 
+  private notifyStructuralEdit(): void {
+    this.draftGen++;
+    this.projectNodeActionsToDraft();
+    this.recordHistory(false);
+    this.callbacks.onDirtyStateChanged?.(this.isDirty());
+    this.renderAll();
+  }
+
+  private syncUndoRedoButtons(): void {
+    if (this.undoBtnEl) this.undoBtnEl.disabled = !this.history.canUndo();
+    if (this.redoBtnEl) this.redoBtnEl.disabled = !this.history.canRedo();
+  }
+
   private updateTopbarBadgesOnly(): void {
+    this.syncUndoRedoButtons();
     if (this.nodeCountBadge) {
       const count = this.draft.nodes.length;
       this.nodeCountBadge.textContent = `${count} / ${MAX_NODES_PER_COMPOSITE} nodes`;
@@ -1733,12 +2029,91 @@ export class MetaWidgetStudioView {
     if (this.saveBtnEl) {
       const isBuiltin = isBuiltinMetaWidgetId(this.draft.id.trim());
       this.saveBtnEl.disabled = this.props.saveBusy || !this.props.connected || isBuiltin;
-      this.saveBtnEl.textContent = this.props.saveBusy
-        ? "Saving…"
-        : isBuiltin
-          ? "Built-in (Clone to Save)"
-          : "Save Meta-Widget";
+      this.saveBtnEl.textContent = this.props.saveBusy ? "Saving…" : "Save Template";
     }
+  }
+
+  // --- Placed Instance Counting & Sync Banner ---
+
+  private findPlacedInstancesForTemplate(templateId: string): WidgetDef[] {
+    const out: WidgetDef[] = [];
+    for (const tab of this.props.sceneTabs) {
+      for (const w of tab.widgets) {
+        if (w.kind === "composite" && w.template_id === templateId) {
+          out.push(w);
+        }
+      }
+    }
+    return out;
+  }
+
+  private renderSyncBanner(): void {
+    this.syncBannerMount.replaceChildren();
+    const tid = this.draft.id.trim();
+    const placed = tid ? this.findPlacedInstancesForTemplate(tid) : [];
+    const savedTpl = this.props.templates.find((t) => t.id === tid);
+    const savedRev = savedTpl?.revision ?? 0;
+    const outdatedCount = placed.filter((w) => (w.template_revision ?? 0) < savedRev).length;
+    const showSync =
+      (this.justSavedTemplateId === tid && placed.length > 0) ||
+      (outdatedCount > 0 && !this.isDirty());
+    const fromDeckRef = this.props.editingDeckWidgetRef;
+
+    if (!showSync && !fromDeckRef) {
+      return;
+    }
+
+    const bar = el("div", `studio-sync-banner${showSync ? " highlight" : ""}`);
+    const left = el("div", "studio-sync-left");
+
+    if (showSync) {
+      left.append(
+        createUiIcon("refresh", 14),
+        el(
+          "span",
+          undefined,
+          `${placed.length} placed instance${placed.length === 1 ? "" : "s"} of "${tid}" on Deck${outdatedCount > 0 ? ` (${outdatedCount} behind rev ${savedRev})` : ""}.`
+        )
+      );
+    } else if (fromDeckRef) {
+      left.append(
+        createUiIcon("layers", 14),
+        el("span", undefined, `Editing from Deck widget "${fromDeckRef.widgetId}"`)
+      );
+    }
+
+    const actions = el("div", "studio-sync-actions");
+    if (showSync && placed.length > 0) {
+      const syncBtn = el(
+        "button",
+        "btn btn-xs btn-primary",
+        this.props.syncBusy
+          ? "Syncing…"
+          : `Sync ${placed.length} Placed Instance${placed.length === 1 ? "" : "s"}`
+      );
+      syncBtn.type = "button";
+      syncBtn.disabled = this.props.syncBusy || !this.props.connected;
+      syncBtn.addEventListener("click", () => {
+        void this.callbacks
+          .onSyncInstances(tid, { preserve_span: true, preserve_custom_actions: true })
+          .then(() => {
+            this.justSavedTemplateId = null;
+            this.renderSyncBanner();
+          });
+      });
+      actions.appendChild(syncBtn);
+    }
+
+    if (fromDeckRef && this.callbacks.onBackToDeck) {
+      const backBtn = el("button", "btn btn-xs btn-ghost");
+      backBtn.type = "button";
+      backBtn.append(createUiIcon("chevron-left", 12), el("span", undefined, "Back to Deck"));
+      backBtn.addEventListener("click", () => this.callbacks.onBackToDeck?.());
+      actions.appendChild(backBtn);
+    }
+
+    bar.append(left, actions);
+    this.syncBannerMount.appendChild(bar);
   }
 
   // --- Left Pane: Primitive Palette ---
@@ -1750,7 +2125,7 @@ export class MetaWidgetStudioView {
       const btn = el("button", `studio-palette-item cat-${spec.category.toLowerCase()}`);
       btn.type = "button";
       btn.draggable = true;
-      btn.title = `Click to add ${spec.label} into selected container, or drag onto a Row/Col container`;
+      btn.title = `Click to add ${spec.label} into selected container, or drag onto Stage/Tree`;
 
       const badge = el("span", "studio-prim-badge", spec.badge);
       const textWrap = el("div", "studio-prim-meta");
@@ -1761,14 +2136,16 @@ export class MetaWidgetStudioView {
       btn.append(badge, textWrap);
 
       btn.addEventListener("dragstart", (evt) => {
+        setActiveStudioDrag({ type: "primitive", kind: spec.kind });
         if (evt.dataTransfer) {
           evt.dataTransfer.effectAllowed = "copy";
-          evt.dataTransfer.setData("application/x-cyd-primitive", spec.kind);
+          evt.dataTransfer.setData(DND_MIME_PRIMITIVE, spec.kind);
           evt.dataTransfer.setData("text/plain", spec.kind);
         }
         btn.classList.add("dragging");
       });
       btn.addEventListener("dragend", () => {
+        setActiveStudioDrag(null);
         btn.classList.remove("dragging");
       });
 
@@ -1783,14 +2160,10 @@ export class MetaWidgetStudioView {
 
   private resolveTargetContainerIdx(): number {
     const selected = this.draft.nodes[this.selectedNodeIdx];
-    if (selected && (selected.kind === "row" || selected.kind === "col")) {
-      return this.selectedNodeIdx;
-    }
+    if (selected && (selected.kind === "row" || selected.kind === "col")) return this.selectedNodeIdx;
     if (selected && typeof selected.parent_idx === "number" && selected.parent_idx >= 0) {
       const parent = this.draft.nodes[selected.parent_idx];
-      if (parent && (parent.kind === "row" || parent.kind === "col")) {
-        return selected.parent_idx;
-      }
+      if (parent && (parent.kind === "row" || parent.kind === "col")) return selected.parent_idx;
     }
     return 0;
   }
@@ -1799,11 +2172,8 @@ export class MetaWidgetStudioView {
 
   private renderLibrary(): void {
     this.libraryMount.replaceChildren();
-
     if (this.props.templates.length === 0) {
-      this.libraryMount.appendChild(
-        el("div", "empty-state", "No meta-widget templates loaded yet.")
-      );
+      this.libraryMount.appendChild(el("div", "empty-state", "No meta-widget templates loaded yet."));
       return;
     }
 
@@ -1816,6 +2186,8 @@ export class MetaWidgetStudioView {
       const mainBtn = el("button", "studio-lib-select-btn");
       mainBtn.type = "button";
       mainBtn.addEventListener("click", () => {
+        if (tpl.id === this.draft.id && !this.isDirty()) return;
+        if (!this.confirmDiscardIfDirty(`open "${tpl.name}"`)) return;
         this.loadTemplateIntoDraft(tpl, true);
       });
 
@@ -1823,17 +2195,16 @@ export class MetaWidgetStudioView {
       headRow.appendChild(el("span", "studio-lib-name", tpl.name));
 
       const pills = el("div", "studio-lib-pills");
-      const srcClass =
-        tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
-      const srcLabel =
-        tpl.source === "builtin" ? "BUILTIN" : tpl.source === "lua" ? "LUA" : "USER";
+      const srcClass = tpl.source === "builtin" ? "usb" : tpl.source === "lua" ? "wifi" : "ok";
+      const srcLabel = tpl.source === "builtin" ? "BUILTIN" : tpl.source === "lua" ? "LUA" : "USER";
       pills.append(
         el("span", `tag ${srcClass}`, srcLabel),
         el("span", "tag", `${tpl.default_col_span}×${tpl.default_row_span}`)
       );
       headRow.appendChild(pills);
 
-      const idLine = el("div", "studio-lib-id mono-val", `${tpl.id} · ${tpl.nodes.length} nodes`);
+      const revStr = typeof tpl.revision === "number" ? ` · r${tpl.revision}` : "";
+      const idLine = el("div", "studio-lib-id mono-val", `${tpl.id} · ${tpl.nodes.length} nodes${revStr}`);
       mainBtn.append(headRow, idLine);
       if (tpl.description) {
         mainBtn.appendChild(el("div", "studio-lib-desc", tpl.description));
@@ -1841,30 +2212,29 @@ export class MetaWidgetStudioView {
 
       const actionsRow = el("div", "studio-lib-actions");
 
-      const cloneBtn = el("button", "btn btn-xs btn-ghost", "Clone as Custom");
-      cloneBtn.type = "button";
-      cloneBtn.title = `Fork "${tpl.name}" into an editable custom template`;
-      cloneBtn.addEventListener("click", (evt) => {
+      const forkBtn = el("button", "btn btn-xs btn-ghost");
+      forkBtn.type = "button";
+      forkBtn.append(createUiIcon("git-fork", 11), el("span", undefined, "Fork"));
+      forkBtn.title = `Fork "${tpl.name}" into an editable custom template`;
+      forkBtn.addEventListener("click", (evt) => {
         evt.stopPropagation();
+        if (!this.confirmDiscardIfDirty(`fork "${tpl.name}"`)) return;
         const forked = cloneTemplateAsCustom(tpl, existingIds);
         this.loadTemplateIntoDraft(forked, false);
-        this.studioNotice = `Cloned "${tpl.id}" as editable custom template "${forked.id}".`;
-        this.renderErrorBanner();
+        this.callbacks.onNotify("ok", `Forked "${tpl.id}" as editable custom template "${forked.id}".`);
       });
-      actionsRow.appendChild(cloneBtn);
+      actionsRow.appendChild(forkBtn);
 
       if (tpl.source === "user") {
         const isDeleting = this.props.deleteBusyId === tpl.id;
-        const delBtn = el(
-          "button",
-          "btn btn-xs btn-danger",
-          isDeleting ? "Deleting…" : "Delete"
-        );
+        const delBtn = el("button", "btn btn-xs btn-danger");
         delBtn.type = "button";
         delBtn.disabled = isDeleting || !this.props.connected;
+        delBtn.append(createUiIcon("trash", 11), el("span", undefined, isDeleting ? "Deleting…" : "Delete"));
         delBtn.title = `DELETE /api/v1/meta-widgets/${tpl.id}`;
         delBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
+          if (!window.confirm(`Delete custom meta-widget "${tpl.name}" (${tpl.id})?`)) return;
           void this.callbacks.onDeleteMetaWidget(tpl.id);
         });
         actionsRow.appendChild(delBtn);
@@ -1883,7 +2253,27 @@ export class MetaWidgetStudioView {
 
     const row1 = el("div", "studio-topbar-row");
 
-    // Template ID
+    // Undo / Redo cluster
+    const histGroup = el("div", "btn-icon-group");
+    const undoBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
+    undoBtn.type = "button";
+    undoBtn.title = "Undo (Ctrl+Z)";
+    undoBtn.setAttribute("aria-label", "Undo");
+    undoBtn.disabled = !this.history.canUndo();
+    undoBtn.appendChild(createUiIcon("undo", 13));
+    undoBtn.addEventListener("click", () => this.performUndo());
+    this.undoBtnEl = undoBtn;
+
+    const redoBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
+    redoBtn.type = "button";
+    redoBtn.title = "Redo (Ctrl+Y)";
+    redoBtn.setAttribute("aria-label", "Redo");
+    redoBtn.disabled = !this.history.canRedo();
+    redoBtn.appendChild(createUiIcon("redo", 13));
+    redoBtn.addEventListener("click", () => this.performRedo());
+    this.redoBtnEl = redoBtn;
+    histGroup.append(undoBtn, redoBtn);
+
     const idWrap = el("label", "inline-field");
     idWrap.appendChild(el("span", "inline-field-label", "ID"));
     const idInput = el("input", "studio-id-input");
@@ -1892,13 +2282,13 @@ export class MetaWidgetStudioView {
     idInput.value = this.draft.id;
     idInput.placeholder = "my_widget_id";
     idInput.spellcheck = false;
+    idInput.readOnly = isBuiltin;
     idInput.addEventListener("input", () => {
       this.draft.id = idInput.value;
       this.notifyLightEdit();
     });
     idWrap.appendChild(idInput);
 
-    // Template Name
     const nameWrap = el("label", "inline-field");
     nameWrap.appendChild(el("span", "inline-field-label", "Name"));
     const nameInput = el("input", "studio-name-input");
@@ -1912,7 +2302,6 @@ export class MetaWidgetStudioView {
     });
     nameWrap.appendChild(nameInput);
 
-    // Node count badge
     const count = this.draft.nodes.length;
     const countBadge = el(
       "span",
@@ -1921,47 +2310,39 @@ export class MetaWidgetStudioView {
     );
     this.nodeCountBadge = countBadge;
 
-    // Granular span steppers (1..=MAX_COLS_PER_TAB × 1..=MAX_ROWS_PER_TAB) + rich quick presets
     const spanBar = el("div", "studio-span-bar");
-
-    const makeSpanStepper = (
-      label: string,
-      val: number,
-      maxVal: number,
-      onApply: (n: number) => void
-    ): HTMLElement => {
+    const makeSpanStepper = (label: string, val: number, maxVal: number, onApply: (n: number) => void): HTMLElement => {
       const wrap = el("div", "inline-field");
       wrap.appendChild(el("span", "inline-field-label", label));
       const st = el("div", "num-stepper num-stepper-xs");
-      const minus = el("button", "stepper-btn", "−");
+      const minus = el("button", "stepper-btn");
       minus.type = "button";
+      minus.appendChild(createUiIcon("minus", 11));
       minus.disabled = val <= 1;
       const inp = el("input", "stepper-input");
       inp.type = "number";
       inp.min = "1";
       inp.max = String(maxVal);
       inp.value = String(val);
-      const plus = el("button", "stepper-btn", "+");
+      const plus = el("button", "stepper-btn");
       plus.type = "button";
+      plus.appendChild(createUiIcon("plus", 11));
       plus.disabled = val >= maxVal;
 
-      const readCurrent = (): number => {
-        const parsed = Number.parseInt(inp.value, 10);
-        return Number.isInteger(parsed) ? parsed : val;
+      const readCur = (): number => {
+        const p = Number.parseInt(inp.value, 10);
+        return Number.isInteger(p) ? p : val;
       };
-      minus.addEventListener("click", () => onApply(Math.max(1, readCurrent() - 1)));
-      plus.addEventListener("click", () => onApply(Math.min(maxVal, readCurrent() + 1)));
+      minus.addEventListener("click", () => onApply(Math.max(1, readCur() - 1)));
+      plus.addEventListener("click", () => onApply(Math.min(maxVal, readCur() + 1)));
       inp.addEventListener("input", () => {
-        const parsed = Number.parseInt(inp.value, 10);
-        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= maxVal) {
-          minus.disabled = parsed <= 1;
-          plus.disabled = parsed >= maxVal;
-          this.draftGen++;
-          if (label === "C") this.draft.default_col_span = parsed;
-          else this.draft.default_row_span = parsed;
-          this.callbacks.onDirtyStateChanged?.(this.isDirty());
-          this.renderStage();
-          this.renderLuaPreview();
+        const p = Number.parseInt(inp.value, 10);
+        if (Number.isInteger(p) && p >= 1 && p <= maxVal) {
+          minus.disabled = p <= 1;
+          plus.disabled = p >= maxVal;
+          if (label === "C") this.draft.default_col_span = p;
+          else this.draft.default_row_span = p;
+          this.notifyLightEdit();
         }
       });
       st.append(minus, inp, plus);
@@ -1971,47 +2352,32 @@ export class MetaWidgetStudioView {
 
     spanBar.append(
       makeSpanStepper("C", this.draft.default_col_span, MAX_COLS_PER_TAB, (n) => {
-        this.draftGen++;
         this.draft.default_col_span = n;
-        this.callbacks.onDirtyStateChanged?.(this.isDirty());
-        this.renderTopbar();
-        this.renderStage();
-        this.renderLuaPreview();
+        this.notifyStructuralEdit();
       }),
       makeSpanStepper("R", this.draft.default_row_span, MAX_ROWS_PER_TAB, (n) => {
-        this.draftGen++;
         this.draft.default_row_span = n;
-        this.callbacks.onDirtyStateChanged?.(this.isDirty());
-        this.renderTopbar();
-        this.renderStage();
-        this.renderLuaPreview();
+        this.notifyStructuralEdit();
       })
     );
 
     const spanGroup = el("div", "preset-chips studio-span-presets");
-    spanGroup.setAttribute("role", "group");
-    spanGroup.setAttribute("aria-label", "Meta-widget span presets");
     SPAN_PRESETS.forEach(([c, r, lbl]) => {
       const active = this.draft.default_col_span === c && this.draft.default_row_span === r;
       const btn = el("button", `preset-chip${active ? " active" : ""}`, lbl);
       btn.type = "button";
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
       btn.addEventListener("click", () => {
-        this.draftGen++;
         this.draft.default_col_span = c;
         this.draft.default_row_span = r;
-        this.callbacks.onDirtyStateChanged?.(this.isDirty());
-        this.renderTopbar();
-        this.renderStage();
-        this.renderLuaPreview();
+        this.notifyStructuralEdit();
       });
       spanGroup.appendChild(btn);
     });
     spanBar.appendChild(spanGroup);
 
-    row1.append(idWrap, nameWrap, countBadge, spanBar);
+    row1.append(histGroup, idWrap, nameWrap, countBadge, spanBar);
 
-    // Row 2: Description + Card Colors + Primary Actions
+    // Row 2
     const row2 = el("div", "studio-topbar-row");
 
     const descWrap = el("label", "inline-field studio-desc-field");
@@ -2027,9 +2393,8 @@ export class MetaWidgetStudioView {
     });
     descWrap.appendChild(descInput);
 
-    // Compact Card BG / FG color pickers
     const cardBgWrap = el("label", "inline-field");
-    cardBgWrap.appendChild(el("span", "inline-field-label", "Card BG"));
+    cardBgWrap.appendChild(el("span", "inline-field-label", "BG"));
     const cardBgPicker = el("input", "color-picker-xs");
     cardBgPicker.type = "color";
     cardBgPicker.value = rgbU32ToHex(this.draft.bg_rgb, 0x000f_172a);
@@ -2043,7 +2408,7 @@ export class MetaWidgetStudioView {
     cardBgWrap.appendChild(cardBgPicker);
 
     const cardFgWrap = el("label", "inline-field");
-    cardFgWrap.appendChild(el("span", "inline-field-label", "Card FG"));
+    cardFgWrap.appendChild(el("span", "inline-field-label", "FG"));
     const cardFgPicker = el("input", "color-picker-xs");
     cardFgPicker.type = "color";
     cardFgPicker.value = rgbU32ToHex(this.draft.fg_rgb, DEFAULT_FG_RGB);
@@ -2059,44 +2424,39 @@ export class MetaWidgetStudioView {
     const actionBtns = el("div", "studio-topbar-actions");
 
     if (isBuiltin) {
-      const forkBtn = el("button", "btn btn-sm btn-warn", "Clone as Custom");
+      const roBadge = el("span", "tag warn");
+      roBadge.append(createUiIcon("lock", 11), el("span", undefined, "Read-Only Built-in"));
+      actionBtns.appendChild(roBadge);
+
+      const forkBtn = el("button", "btn btn-sm btn-primary");
       forkBtn.type = "button";
-      forkBtn.title = "Built-in templates are immutable; clone to save your changes";
+      forkBtn.append(createUiIcon("git-fork", 13), el("span", undefined, "Fork to Customize"));
+      forkBtn.title = "Create an editable custom copy of this built-in template";
       forkBtn.addEventListener("click", () => {
         const existingIds = new Set(this.props.templates.map((t) => t.id));
         const forked = cloneTemplateAsCustom(this.draft, existingIds);
         this.loadTemplateIntoDraft(forked, false);
-        this.studioNotice = `Forked built-in as "${forked.id}" — ready to save.`;
-        this.renderErrorBanner();
+        this.callbacks.onNotify("ok", `Forked built-in as "${forked.id}" — ready to customize and save.`);
       });
       actionBtns.appendChild(forkBtn);
+      this.saveBtnEl = null;
+    } else {
+      const saveBtn = el("button", "btn btn-sm btn-primary", this.props.saveBusy ? "Saving…" : "Save Template");
+      saveBtn.type = "button";
+      saveBtn.disabled = this.props.saveBusy || !this.props.connected;
+      saveBtn.title = this.props.connected
+        ? `Save via PUT /api/v1/meta-widgets/${this.draft.id.trim()} (Ctrl+S)`
+        : "Connect to cyd-hub to save meta-widgets";
+      saveBtn.addEventListener("click", () => void this.handleSaveDraft());
+      this.saveBtnEl = saveBtn;
+      actionBtns.appendChild(saveBtn);
     }
 
-    const saveBtn = el(
-      "button",
-      "btn btn-sm btn-primary",
-      this.props.saveBusy
-        ? "Saving…"
-        : isBuiltin
-          ? "Built-in (Clone to Save)"
-          : "Save Meta-Widget"
-    );
-    saveBtn.type = "button";
-    saveBtn.disabled = this.props.saveBusy || !this.props.connected || isBuiltin;
-    saveBtn.title = isBuiltin
-      ? "Built-in template IDs cannot be overwritten; change ID or click Clone as Custom"
-      : !this.props.connected
-        ? "Connect to cyd-hub to save meta-widgets"
-        : `PUT /api/v1/meta-widgets/${this.draft.id.trim()}`;
-    saveBtn.addEventListener("click", () => {
-      void this.handleSaveDraft();
-    });
-    this.saveBtnEl = saveBtn;
-
-    const addToDeckBtn = el("button", "btn btn-sm btn-success", "Add to Active Deck Tab");
+    const addToDeckBtn = el("button", "btn btn-sm btn-success", "Add to Active Tab");
     addToDeckBtn.type = "button";
     addToDeckBtn.title = "Place this meta-widget onto the active Deck Editor tab";
     addToDeckBtn.addEventListener("click", () => {
+      this.projectNodeActionsToDraft();
       const errs = validateMetaWidgetTemplateClient(this.draft);
       if (errs.length > 0) {
         this.studioError = errs.join(" · ");
@@ -2104,21 +2464,11 @@ export class MetaWidgetStudioView {
         return;
       }
       this.studioError = null;
-      this.callbacks.onAddToActiveDeckTab(prepareTemplateForPut(this.draft));
+      const prepared = isBuiltin ? cloneMetaWidgetTemplate(this.draft) : prepareTemplateForPut(this.draft);
+      this.callbacks.onAddToActiveDeckTab(prepared);
     });
 
-    const copyLuaTopBtn = el("button", "btn btn-sm btn-ghost", "Copy Lua");
-    copyLuaTopBtn.type = "button";
-    copyLuaTopBtn.addEventListener("click", () => {
-      void copyToClipboard(generateLuaCode(this.draft)).then((ok) => {
-        copyLuaTopBtn.textContent = ok ? "Copied!" : "Copy failed";
-        window.setTimeout(() => {
-          copyLuaTopBtn.textContent = "Copy Lua";
-        }, 1600);
-      });
-    });
-
-    actionBtns.append(saveBtn, addToDeckBtn, copyLuaTopBtn);
+    actionBtns.append(addToDeckBtn);
     row2.append(descWrap, cardBgWrap, cardFgWrap, actionBtns);
 
     this.topbarMount.append(row1, row2);
@@ -2127,10 +2477,10 @@ export class MetaWidgetStudioView {
   private async handleSaveDraft(): Promise<void> {
     const trimmedId = this.draft.id.trim();
     if (isBuiltinMetaWidgetId(trimmedId)) {
-      this.studioError = `Cannot overwrite built-in template "${trimmedId}". Click "Clone as Custom" or pick a custom ID.`;
-      this.renderErrorBanner();
+      this.callbacks.onNotify("warn", `Built-in template "${trimmedId}" is read-only. Click "Fork to Customize" first.`);
       return;
     }
+    this.projectNodeActionsToDraft();
     const errs = validateMetaWidgetTemplateClient(this.draft);
     if (errs.length > 0) {
       this.studioError = errs.join(" · ");
@@ -2138,24 +2488,23 @@ export class MetaWidgetStudioView {
       return;
     }
     this.studioError = null;
-    this.studioNotice = null;
     const savedGen = this.draftGen;
     try {
       const payload = prepareTemplateForPut(this.draft);
       const saved = await this.callbacks.onSaveMetaWidget(payload.id, payload);
+      this.justSavedTemplateId = saved.id;
       if (this.draftGen === savedGen) {
         this.draft = cloneMetaWidgetTemplate(saved);
-        if (!this.draft.default_actions) this.draft.default_actions = {};
-        this.baselineJson = JSON.stringify(this.draft);
-        this.studioNotice = `Saved meta-widget "${saved.id}" to cyd-hub.`;
+        this.hydrateNodeActionsFromTemplate(this.draft);
+        this.projectNodeActionsToDraft();
+        this.baselineJson = this.serializeCanonicalDraft();
         this.callbacks.onDirtyStateChanged?.(false);
         this.renderAll();
       } else {
-        this.baselineJson = JSON.stringify(saved);
-        this.studioNotice = `Saved "${saved.id}" to cyd-hub. Newer local edits were preserved — click "Save Meta-Widget" again to save them.`;
+        this.baselineJson = JSON.stringify({ d: saved, a: [] });
         this.callbacks.onDirtyStateChanged?.(this.isDirty());
         this.renderLibrary();
-        this.renderErrorBanner();
+        this.renderSyncBanner();
         this.updateTopbarBadgesOnly();
       }
     } catch (err) {
@@ -2166,6 +2515,7 @@ export class MetaWidgetStudioView {
 
   private renderErrorBanner(): void {
     this.errorMount.replaceChildren();
+    this.projectNodeActionsToDraft();
     const clientErrors = validateMetaWidgetTemplateClient(this.draft);
 
     if (this.studioError || clientErrors.length > 0) {
@@ -2178,123 +2528,351 @@ export class MetaWidgetStudioView {
       }
       if (clientErrors.length > 0) {
         const line = el("div", "editor-validation-line");
-        line.append(
-          el("strong", undefined, "Template checks: "),
-          el("span", undefined, clientErrors.join(" · "))
-        );
+        line.append(el("strong", undefined, "Template checks: "), el("span", undefined, clientErrors.join(" · ")));
         box.appendChild(line);
       }
       this.errorMount.appendChild(box);
     }
-
-    if (this.studioNotice) {
-      const note = el("div", "studio-notice-banner", this.studioNotice);
-      note.setAttribute("role", "status");
-      this.errorMount.appendChild(note);
-    }
   }
 
-  // --- Center Stage: Live Interactive Flexbox Preview ---
+  // --- Clickable Node Breadcrumb Bar ---
+
+  private renderBreadcrumb(): void {
+    this.breadcrumbMount.replaceChildren();
+    const nodes = this.draft.nodes;
+    if (nodes.length === 0) return;
+
+    const chain: number[] = [];
+    let cursor: number | null | undefined = this.selectedNodeIdx;
+    let guard = 0;
+    while (typeof cursor === "number" && cursor >= 0 && cursor < nodes.length && guard < 16) {
+      chain.unshift(cursor);
+      cursor = cursor === 0 ? null : nodes[cursor]?.parent_idx;
+      guard++;
+    }
+
+    chain.forEach((nIdx, i) => {
+      if (i > 0) {
+        const sep = el("span", "breadcrumb-sep");
+        sep.appendChild(createUiIcon("chevron-right", 11));
+        this.breadcrumbMount.appendChild(sep);
+      }
+      const node = nodes[nIdx];
+      const label = node
+        ? `#${nIdx} ${node.kind.toUpperCase()}${node.id ? ` (${node.id})` : ""}`
+        : `#${nIdx}`;
+      const isCurrent = nIdx === this.selectedNodeIdx;
+      const btn = el("button", `breadcrumb-btn mono-val${isCurrent ? " active" : ""}`, label);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        this.selectedNodeIdx = nIdx;
+        this.renderBreadcrumb();
+        this.renderStage();
+        this.renderTree();
+        this.renderInspector();
+      });
+      this.breadcrumbMount.appendChild(btn);
+    });
+  }
+
+  // --- Unified Drag Validation (Canvas <-> Tree, Zero False Green!) ---
+
+  private validateStudioDrop(
+    source: StudioDragPayload,
+    targetIdx: number,
+    mode: "into" | "before" | "after"
+  ): DropValidationResult {
+    const targetNode = this.draft.nodes[targetIdx];
+    if (!targetNode) {
+      return { valid: false, label: "Invalid target" };
+    }
+    const isContainer = targetNode.kind === "row" || targetNode.kind === "col";
+    const depths = computeDepths(this.draft.nodes);
+
+    if (source.type === "primitive") {
+      if (this.draft.nodes.length >= MAX_NODES_PER_COMPOSITE) {
+        return { valid: false, label: `Max ${MAX_NODES_PER_COMPOSITE} nodes` };
+      }
+      const parentIdx = mode === "into" && isContainer ? targetIdx : (targetNode.parent_idx ?? 0);
+      const newDepth = (depths[parentIdx] ?? 0) + 1;
+      if (newDepth > MAX_COMPOSITE_DEPTH) {
+        return { valid: false, label: `Max depth ${MAX_COMPOSITE_DEPTH}` };
+      }
+      const verb =
+        mode === "into" && isContainer
+          ? `Drop ${source.kind.toUpperCase()} into #${targetIdx} ${targetNode.kind.toUpperCase()}`
+          : `Insert ${source.kind.toUpperCase()} ${mode} #${targetIdx}`;
+      return { valid: true, label: verb };
+    }
+
+    // Moving existing node
+    const fromIdx = source.idx;
+    if (fromIdx <= 0 || fromIdx === targetIdx) {
+      return { valid: false, label: "Cannot move here" };
+    }
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return { valid: false, label: "Invalid tree" };
+    const moving = findEntryByOrigIdx(root, fromIdx);
+    const target = findEntryByOrigIdx(root, targetIdx);
+    if (!moving || !target) return { valid: false, label: "Node not found" };
+    if (isDescendantOrSelf(moving, target)) {
+      return { valid: false, label: "Cannot drop into descendant" };
+    }
+
+    const destParentIdx =
+      mode === "into" && isContainer ? targetIdx : (targetNode.parent_idx ?? 0);
+    const destParentNode = this.draft.nodes[destParentIdx];
+    if (!destParentNode || (destParentNode.kind !== "row" && destParentNode.kind !== "col")) {
+      return { valid: false, label: "Target must be Row or Col" };
+    }
+    const destDepth = depths[destParentIdx] ?? 0;
+    const movingHeight = subtreeMaxHeight(moving);
+    if (destDepth + 1 + movingHeight > MAX_COMPOSITE_DEPTH) {
+      return { valid: false, label: `Max depth ${MAX_COMPOSITE_DEPTH}` };
+    }
+
+    const label =
+      mode === "into" && isContainer
+        ? `Drop #${fromIdx} into #${targetIdx} ${targetNode.kind.toUpperCase()}`
+        : `Move #${fromIdx} ${mode} #${targetIdx}`;
+    return { valid: true, label };
+  }
+
+  // --- Center Stage: Real Active-Tab Hardware 1:1 Canvas + Overflow Analyzer ---
 
   private renderStage(): void {
     this.stageMount.replaceChildren();
 
-    const widthPx = Math.max(1, this.draft.default_col_span) * CELL_STAGE_W;
-    const heightPx = Math.max(1, this.draft.default_row_span) * CELL_STAGE_H;
+    const tab = this.props.activeTab;
+    const hw = computeHardwareCardPixels(
+      this.props.screenW || DEFAULT_SCREEN_W,
+      this.props.screenH || DEFAULT_SCREEN_H,
+      tab.cols,
+      tab.rows,
+      this.draft.default_col_span,
+      this.draft.default_row_span
+    );
+    const overflowIssues = analyzeCompositeOverflow(this.draft.nodes, hw.cardW, hw.cardH);
+
+    // Compute clean viewport fit scale while rendering internals at true 1:1 logical pixels!
+    const availStageW = Math.max(220, this.stageMount.clientWidth - 40);
+    const availStageH = Math.max(160, this.stageMount.clientHeight - 56);
+    const fitZoom = Math.min(1.0, availStageW / hw.cardW, availStageH / hw.cardH);
+    const appliedZoom =
+      this.stageZoomMode === "100"
+        ? 1.0
+        : this.stageZoomMode === "75"
+          ? 0.75
+          : Math.max(0.35, Math.min(1.0, fitZoom));
 
     const frame = el("div", "studio-preview-frame");
+
+    const metaRow = el("div", "studio-preview-meta-row");
     const sizeLabel = el(
-      "div",
+      "span",
       "studio-preview-dims mono-val",
-      `${this.draft.default_col_span}×${this.draft.default_row_span} cells · ${widthPx}×${heightPx} px preview`
+      `${hw.cardW}×${hw.cardH} px on ${tab.title || tab.id} ${tab.cols}×${tab.rows} · ${Math.round(appliedZoom * 100)}%`
     );
+    metaRow.appendChild(sizeLabel);
+
+    if (overflowIssues.length > 0) {
+      const severity = overflowIssues.some((i) => i.requiredPx > i.availablePx + 16) ? "danger" : "warn";
+      const warnBadge = el("span", `tag ${severity} studio-overflow-badge`);
+      warnBadge.append(
+        createUiIcon("alert-triangle", 11),
+        el("span", undefined, `Overflow (${overflowIssues.length})`)
+      );
+      warnBadge.title = overflowIssues.map((i) => i.message).join("\n");
+      metaRow.appendChild(warnBadge);
+    }
+
+    const zoomBox = el("div", "studio-zoom-box");
+    zoomBox.style.width = `${Math.round(hw.cardW * appliedZoom)}px`;
+    zoomBox.style.height = `${Math.round(hw.cardH * appliedZoom)}px`;
 
     const card = el("div", "studio-preview-card");
-    card.style.width = `${widthPx}px`;
-    card.style.height = `${heightPx}px`;
+    card.style.width = `${hw.cardW}px`;
+    card.style.height = `${hw.cardH}px`;
+    card.style.transform = `scale(${appliedZoom})`;
+    card.style.transformOrigin = "top left";
     card.style.backgroundColor = rgbU32ToHex(this.draft.bg_rgb, 0x000f_172a);
     card.style.color = rgbU32ToHex(this.draft.fg_rgb, DEFAULT_FG_RGB);
 
-    // Allow dropping onto the card background as fallback to root container (0)
     card.addEventListener("dragover", (evt) => {
-      const types = evt.dataTransfer?.types;
-      if (!types) return;
-      if (
-        Array.from(types).includes("application/x-cyd-primitive") ||
-        Array.from(types).includes("text/plain")
-      ) {
-        evt.preventDefault();
-        if (evt.dataTransfer) evt.dataTransfer.dropEffect = "copy";
-        card.classList.add("drop-hover");
+      const drag = getActiveStudioDrag();
+      if (!drag) return;
+      const val = this.validateStudioDrop(drag, 0, "into");
+      evt.preventDefault();
+      if (evt.dataTransfer) {
+        evt.dataTransfer.dropEffect = val.valid ? (drag.type === "node" ? "move" : "copy") : "none";
       }
+      card.classList.toggle("drop-hover", val.valid);
+      card.classList.toggle("drop-invalid", !val.valid);
     });
     card.addEventListener("dragleave", (evt) => {
-      if (evt.relatedTarget instanceof Node && card.contains(evt.relatedTarget)) {
-        return;
-      }
-      card.classList.remove("drop-hover");
+      if (evt.relatedTarget instanceof Node && card.contains(evt.relatedTarget)) return;
+      card.classList.remove("drop-hover", "drop-invalid");
+      hideStudioDropIntentPill();
     });
     card.addEventListener("drop", (evt) => {
       evt.preventDefault();
-      card.classList.remove("drop-hover");
-      const kind = parseDraggedPrimitiveKind(evt.dataTransfer);
-      if (kind) {
+      card.classList.remove("drop-hover", "drop-invalid");
+      const drag = getActiveStudioDrag();
+      setActiveStudioDrag(null);
+      if (drag?.type === "node") {
+        if (this.validateStudioDrop(drag, 0, "into").valid) {
+          this.reparentNode(drag.idx, 0);
+        }
+        return;
+      }
+      const kind = drag?.type === "primitive" ? drag.kind : parseDraggedPrimitiveKind(evt.dataTransfer);
+      if (kind && this.validateStudioDrop({ type: "primitive", kind }, 0, "into").valid) {
         this.insertPrimitiveIntoContainer(0, kind);
       }
     });
 
     const host = el("div", "studio-composite-host");
     renderCompositeNodeTree(host, this.draft.nodes, {
-      scale: 0.9,
+      scale: 1.0,
       interactive: true,
       selectedNodeIdx: this.selectedNodeIdx,
       defaultFgRgb: this.draft.fg_rgb,
-      actions: this.draft.default_actions,
+      hasNodeAction: (node) => this.nodeActions.has(node),
       iconService: this.props.iconService,
+      liveState: this.props.liveState,
+      previewLiveData: this.previewLiveData,
       previewActiveState: this.previewActiveState,
+      validateDrop: (src, targetIdx, mode) => this.validateStudioDrop(src, targetIdx, mode),
       onSelectNode: (idx) => {
         this.selectedNodeIdx = idx;
+        this.renderBreadcrumb();
         this.renderStage();
         this.renderTree();
         this.renderInspector();
       },
-      onDropPrimitive: (containerIdx, kind) => {
-        this.insertPrimitiveIntoContainer(containerIdx, kind);
-      },
-      onDropPrimitiveRelative: (targetIdx, position, kind) => {
-        this.insertPrimitiveRelative(targetIdx, position, kind);
-      },
-      onMoveNodeInto: (fromIdx, containerIdx) => {
-        this.reparentNode(fromIdx, containerIdx);
-      },
-      onMoveNodeRelative: (fromIdx, targetIdx, position) => {
-        this.reorderNodeRelative(fromIdx, targetIdx, position);
-      },
+      onContextMenuNode: (idx, evt) => this.openNodeContextMenu(idx, evt),
+      onDropPrimitive: (containerIdx, kind) => this.insertPrimitiveIntoContainer(containerIdx, kind),
+      onDropPrimitiveRelative: (targetIdx, pos, kind) => this.insertPrimitiveRelative(targetIdx, pos, kind),
+      onMoveNodeInto: (fromIdx, containerIdx) => this.reparentNode(fromIdx, containerIdx),
+      onMoveNodeRelative: (fromIdx, targetIdx, pos) => this.reorderNodeRelative(fromIdx, targetIdx, pos),
     });
 
     card.appendChild(host);
-    frame.append(sizeLabel, card);
+    zoomBox.appendChild(card);
+    frame.append(metaRow, zoomBox);
     this.stageMount.appendChild(frame);
   }
 
-  // --- Center Bottom: Scrollable Node Tree Panel ---
+  // --- Right-Click Context Menu for Studio Nodes (Stage & Tree) ---
+
+  private openNodeContextMenu(idx: number, evt: MouseEvent): void {
+    const node = this.draft.nodes[idx];
+    if (!node) return;
+    this.selectedNodeIdx = idx;
+    this.renderBreadcrumb();
+    this.renderStage();
+    this.renderTree();
+    this.renderInspector();
+
+    const isRoot = idx === 0;
+    const isContainer = node.kind === "row" || node.kind === "col";
+    const items: ContextMenuItem[] = [];
+
+    if (!isRoot) {
+      items.push({
+        label: "Duplicate Node",
+        icon: "copy",
+        shortcut: "Ctrl+D",
+        onSelect: () => this.duplicateNode(idx),
+      });
+    }
+
+    if (!isRoot) {
+      items.push(
+        {
+          label: "Wrap in Row",
+          icon: "columns",
+          onSelect: () => this.wrapNodeInContainer(idx, "row"),
+        },
+        {
+          label: "Wrap in Column",
+          icon: "rows",
+          onSelect: () => this.wrapNodeInContainer(idx, "col"),
+        }
+      );
+    }
+
+    if (isContainer) {
+      items.push({
+        label: node.kind === "row" ? "Flip Row -> Column" : "Flip Column -> Row",
+        icon: "swap",
+        onSelect: () => {
+          node.kind = node.kind === "row" ? "col" : "row";
+          this.notifyStructuralEdit();
+        },
+      });
+    }
+
+    if (!isRoot && isContainer) {
+      items.push({
+        label: "Unwrap Container",
+        icon: "unwrap",
+        onSelect: () => this.unwrapContainerNode(idx),
+      });
+    }
+
+    if (!isRoot) {
+      items.push(
+        { separator: true },
+        {
+          label: "Copy Subtree",
+          icon: "copy",
+          shortcut: "Ctrl+C",
+          onSelect: () => this.copyNodeSubtree(idx),
+        }
+      );
+    }
+    if (this.copiedSubtree) {
+      items.push({
+        label: isContainer ? "Paste Inside" : "Paste After",
+        icon: "layers",
+        shortcut: "Ctrl+V",
+        onSelect: () => this.pasteCopiedSubtree(),
+      });
+    }
+
+    if (!isRoot) {
+      items.push(
+        { separator: true },
+        {
+          label: isContainer ? "Delete Container & Children" : "Delete Node",
+          icon: "trash",
+          shortcut: "Del",
+          danger: true,
+          onSelect: () => this.deleteNodeSubtree(idx),
+        }
+      );
+    }
+
+    if (items.length > 0) {
+      openContextMenu(evt.clientX, evt.clientY, items);
+    }
+  }
+
+  // --- Center Bottom: Unified Scrollable Node Tree ---
 
   private renderTree(): void {
     this.treeMount.replaceChildren();
     const nodes = this.draft.nodes;
     const depths = computeDepths(nodes);
 
-    // Precompute sibling lists per parent so we know up/down eligibility
     const siblingsByParent = new Map<number, number[]>();
     for (let i = 1; i < nodes.length; i++) {
       const p = nodes[i]?.parent_idx;
       if (typeof p === "number" && p >= 0) {
         const list = siblingsByParent.get(p);
-        if (list) {
-          list.push(i);
-        } else {
-          siblingsByParent.set(p, [i]);
-        }
+        if (list) list.push(i);
+        else siblingsByParent.set(p, [i]);
       }
     }
 
@@ -2303,31 +2881,37 @@ export class MetaWidgetStudioView {
       const isRoot = idx === 0;
       const isContainer = node.kind === "row" || node.kind === "col";
       const isSelected = idx === this.selectedNodeIdx;
-      const hasAction =
-        Boolean(node.id) &&
-        this.draft.default_actions !== undefined &&
-        Object.prototype.hasOwnProperty.call(this.draft.default_actions, node.id as string);
+      const isInteractive = node.kind === "button" || node.kind === "slider";
+      const hasAction = this.nodeActions.has(node);
+      const missingIdOrAction = isInteractive && (!node.id || !hasAction);
 
       const row = el("div", `studio-tree-row${isSelected ? " selected" : ""}`);
-      row.style.paddingLeft = `${8 + depth * 18}px`;
+      row.style.paddingLeft = `${8 + depth * 16}px`;
       row.draggable = !isRoot;
+
+      row.addEventListener("contextmenu", (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        this.openNodeContextMenu(idx, evt);
+      });
 
       if (!isRoot) {
         row.addEventListener("dragstart", (evt) => {
+          setActiveStudioDrag({ type: "node", idx });
           if (evt.dataTransfer) {
             evt.dataTransfer.effectAllowed = "move";
-            evt.dataTransfer.setData("application/x-cyd-tree-node", String(idx));
+            evt.dataTransfer.setData(DND_MIME_STUDIO_NODE, String(idx));
           }
           row.classList.add("dragging");
         });
         row.addEventListener("dragend", () => {
+          setActiveStudioDrag(null);
           row.classList.remove("dragging");
         });
       }
 
-      // Accept palette drops OR tree-node drags with 3-zone intent (before / into / after)
       const clearTreeDropClasses = (): void => {
-        row.classList.remove("tree-drop-target", "tree-drop-before", "tree-drop-after");
+        row.classList.remove("tree-drop-target", "tree-drop-before", "tree-drop-after", "tree-drop-invalid");
       };
       const computeTreeDropZone = (evt: DragEvent): "before" | "into" | "after" => {
         if (isRoot) return "into";
@@ -2342,58 +2926,67 @@ export class MetaWidgetStudioView {
       };
 
       row.addEventListener("dragover", (evt) => {
-        const types = Array.from(evt.dataTransfer?.types ?? []);
-        const isPalette =
-          types.includes("application/x-cyd-primitive") || types.includes("text/plain");
-        const isTreeMove = types.includes("application/x-cyd-tree-node");
-        if (!isPalette && !isTreeMove) {
-          return;
-        }
+        const drag = getActiveStudioDrag();
+        if (!drag) return;
+        if (drag.type === "node" && drag.idx === idx) return;
+
         evt.preventDefault();
         evt.stopPropagation();
-        if (evt.dataTransfer) {
-          evt.dataTransfer.dropEffect = isTreeMove ? "move" : "copy";
-        }
-        clearTreeDropClasses();
         const zone = computeTreeDropZone(evt);
-        if (zone === "into") row.classList.add("tree-drop-target");
-        else if (zone === "before") row.classList.add("tree-drop-before");
-        else row.classList.add("tree-drop-after");
-      });
-      row.addEventListener("dragleave", (evt) => {
-        if (evt.relatedTarget instanceof Node && row.contains(evt.relatedTarget)) {
-          return;
+        const val = this.validateStudioDrop(drag, idx, zone);
+        if (evt.dataTransfer) {
+          evt.dataTransfer.dropEffect = !val.valid
+            ? "none"
+            : drag.type === "node"
+              ? "move"
+              : "copy";
         }
         clearTreeDropClasses();
+        if (!val.valid) {
+          row.classList.add("tree-drop-invalid");
+        } else if (zone === "into") {
+          row.classList.add("tree-drop-target");
+        } else if (zone === "before") {
+          row.classList.add("tree-drop-before");
+        } else {
+          row.classList.add("tree-drop-after");
+        }
       });
+
+      row.addEventListener("dragleave", (evt) => {
+        if (evt.relatedTarget instanceof Node && row.contains(evt.relatedTarget)) return;
+        clearTreeDropClasses();
+      });
+
       row.addEventListener("drop", (evt) => {
         evt.preventDefault();
         evt.stopPropagation();
         const zone = computeTreeDropZone(evt);
         clearTreeDropClasses();
 
-        const draggedTreeRaw = evt.dataTransfer?.getData("application/x-cyd-tree-node");
-        if (draggedTreeRaw) {
-          const fromIdx = Number.parseInt(draggedTreeRaw, 10);
-          if (Number.isInteger(fromIdx) && fromIdx > 0 && fromIdx !== idx) {
-            if (zone === "into" && isContainer) {
-              this.reparentNode(fromIdx, idx);
-            } else if (!isRoot) {
-              this.reorderNodeRelative(fromIdx, idx, zone === "after" ? "after" : "before");
-            }
-          }
+        const drag = getActiveStudioDrag();
+        const rawIdx = evt.dataTransfer?.getData(DND_MIME_STUDIO_NODE);
+        const fromIdx =
+          drag?.type === "node"
+            ? drag.idx
+            : rawIdx && /^\d+$/.test(rawIdx)
+              ? Number.parseInt(rawIdx, 10)
+              : null;
+        const droppedKind =
+          drag?.type === "primitive" ? drag.kind : parseDraggedPrimitiveKind(evt.dataTransfer);
+        setActiveStudioDrag(null);
+
+        if (fromIdx !== null && fromIdx > 0 && fromIdx !== idx) {
+          if (!this.validateStudioDrop({ type: "node", idx: fromIdx }, idx, zone).valid) return;
+          if (zone === "into" && isContainer) this.reparentNode(fromIdx, idx);
+          else if (!isRoot) this.reorderNodeRelative(fromIdx, idx, zone === "after" ? "after" : "before");
           return;
         }
-
-        const droppedKind = parseDraggedPrimitiveKind(evt.dataTransfer);
         if (droppedKind) {
-          if (zone === "into" && isContainer) {
-            this.insertPrimitiveIntoContainer(idx, droppedKind);
-          } else if (!isRoot) {
-            this.insertPrimitiveRelative(idx, zone === "after" ? "after" : "before", droppedKind);
-          } else if (isContainer) {
-            this.insertPrimitiveIntoContainer(idx, droppedKind);
-          }
+          if (!this.validateStudioDrop({ type: "primitive", kind: droppedKind }, idx, zone).valid) return;
+          if (zone === "into" && isContainer) this.insertPrimitiveIntoContainer(idx, droppedKind);
+          else if (!isRoot) this.insertPrimitiveRelative(idx, zone === "after" ? "after" : "before", droppedKind);
+          else if (isContainer) this.insertPrimitiveIntoContainer(idx, droppedKind);
         }
       });
 
@@ -2401,6 +2994,7 @@ export class MetaWidgetStudioView {
       selectBtn.type = "button";
       selectBtn.addEventListener("click", () => {
         this.selectedNodeIdx = idx;
+        this.renderBreadcrumb();
         this.renderStage();
         this.renderTree();
         this.renderInspector();
@@ -2412,51 +3006,61 @@ export class MetaWidgetStudioView {
       const summaryParts: string[] = [];
       if (node.id) summaryParts.push(`#${node.id}`);
       if (node.text) summaryParts.push(`"${node.text}"`);
-      if (node.grow && node.grow > 0) summaryParts.push(`grow:${node.grow}`);
+      if (node.bind) summaryParts.push(`bind:${node.bind}`);
+      if (node.grow && node.grow > 0) summaryParts.push(`fill:${node.grow}`);
       if (node.vertical) summaryParts.push("vert");
       const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : isRoot ? "(root)" : "";
       const summaryEl = el("span", "studio-tree-summary", summaryText);
 
       selectBtn.append(idxLabel, kindPill, summaryEl);
-      if (hasAction) {
+
+      if (hasAction && node.id) {
         const actTag = el("span", "studio-tree-act-badge", "ACT");
-        actTag.title = `Bound action on ${node.id ?? ""}`;
+        actTag.title = `Bound action on ${node.id}`;
         selectBtn.appendChild(actTag);
+      } else if (missingIdOrAction) {
+        const warnTag = el("span", "studio-tree-warn-badge");
+        warnTag.appendChild(createUiIcon("alert-triangle", 10));
+        warnTag.appendChild(el("span", undefined, !node.id ? "NO ID" : "NO ACT"));
+        warnTag.title = !node.id
+          ? "Interactive node needs a Node ID to receive events"
+          : "Interactive node has no bound action";
+        selectBtn.appendChild(warnTag);
       }
 
       const controls = el("div", "studio-tree-controls");
-
       if (!isRoot && typeof node.parent_idx === "number") {
         const sibs = siblingsByParent.get(node.parent_idx) ?? [];
         const pos = sibs.indexOf(idx);
 
-        const upBtn = el("button", "tree-ctrl-btn", "↑");
+        const upBtn = el("button", "tree-ctrl-btn");
         upBtn.type = "button";
         upBtn.title = "Move up within parent";
         upBtn.disabled = pos <= 0;
+        upBtn.appendChild(createUiIcon("arrow-up", 11));
         upBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
           this.moveNodeWithinParent(idx, -1);
         });
 
-        const downBtn = el("button", "tree-ctrl-btn", "↓");
+        const downBtn = el("button", "tree-ctrl-btn");
         downBtn.type = "button";
         downBtn.title = "Move down within parent";
         downBtn.disabled = pos === -1 || pos >= sibs.length - 1;
+        downBtn.appendChild(createUiIcon("arrow-down", 11));
         downBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
           this.moveNodeWithinParent(idx, 1);
         });
-
         controls.append(upBtn, downBtn);
       }
 
       if (isContainer) {
-        const addBtn = el("button", "tree-ctrl-btn add", "+");
+        const addBtn = el("button", "tree-ctrl-btn add");
         addBtn.type = "button";
         addBtn.title = `Add child Button into ${node.kind.toUpperCase()} #${idx}`;
-        addBtn.disabled =
-          nodes.length >= MAX_NODES_PER_COMPOSITE || depth >= MAX_COMPOSITE_DEPTH;
+        addBtn.disabled = nodes.length >= MAX_NODES_PER_COMPOSITE || depth >= MAX_COMPOSITE_DEPTH;
+        addBtn.appendChild(createUiIcon("plus", 11));
         addBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
           this.insertPrimitiveIntoContainer(idx, "button");
@@ -2465,11 +3069,10 @@ export class MetaWidgetStudioView {
       }
 
       if (!isRoot) {
-        const delBtn = el("button", "tree-ctrl-btn del", "×");
+        const delBtn = el("button", "tree-ctrl-btn del");
         delBtn.type = "button";
-        delBtn.title = isContainer
-          ? `Delete ${node.kind.toUpperCase()} #${idx} and its subtree`
-          : `Delete node #${idx}`;
+        delBtn.title = isContainer ? `Delete ${node.kind.toUpperCase()} #${idx} and children` : `Delete node #${idx}`;
+        delBtn.appendChild(createUiIcon("x", 11));
         delBtn.addEventListener("click", (evt) => {
           evt.stopPropagation();
           this.deleteNodeSubtree(idx);
@@ -2482,161 +3085,35 @@ export class MetaWidgetStudioView {
     });
   }
 
-  // --- Node Tree Mutations (Pre-Order Safe) ---
+  // --- Tree Mutations (Pre-Order Safe + Preserves Node Object Identity) ---
 
   private insertPrimitiveIntoContainer(containerIdx: number, kind: CompositeNodeKind): void {
     if (this.draft.nodes.length >= MAX_NODES_PER_COMPOSITE) {
-      this.studioError = `Cannot add node: maximum ${MAX_NODES_PER_COMPOSITE} nodes per composite reached.`;
-      this.renderErrorBanner();
+      this.callbacks.onNotify("warn", `Maximum ${MAX_NODES_PER_COMPOSITE} nodes per composite reached.`);
       return;
     }
-
     const root = unflattenNodes(this.draft.nodes);
     if (!root) return;
-
     const targetEntry = findEntryByOrigIdx(root, containerIdx);
-    if (
-      !targetEntry ||
-      (targetEntry.node.kind !== "row" && targetEntry.node.kind !== "col")
-    ) {
-      this.studioError = "Target must be a Row or Column container.";
-      this.renderErrorBanner();
-      return;
-    }
+    if (!targetEntry || (targetEntry.node.kind !== "row" && targetEntry.node.kind !== "col")) return;
 
     const depths = computeDepths(this.draft.nodes);
-    const targetDepth = depths[containerIdx] ?? 0;
-    if (targetDepth + 1 > MAX_COMPOSITE_DEPTH) {
-      this.studioError = `Cannot nest deeper than depth ${MAX_COMPOSITE_DEPTH}.`;
-      this.renderErrorBanner();
+    if ((depths[containerIdx] ?? 0) + 1 > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot nest deeper than depth ${MAX_COMPOSITE_DEPTH}.`);
       return;
     }
 
     const usedIds = new Set<string>();
-    for (const n of this.draft.nodes) {
-      if (n.id) usedIds.add(n.id);
-    }
-
+    for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
     const newNode = defaultNodeForKind(kind, usedIds);
     const newEntry: TreeEntry = { node: newNode, origIdx: -1, children: [] };
     targetEntry.children.push(newEntry);
 
     const flat = flattenTree(root, newEntry);
-    this.draftGen++;
     this.draft.nodes = flat.nodes;
     this.selectedNodeIdx = flat.trackedNewIdx;
     this.studioError = null;
-    this.studioNotice = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
-  }
-
-  private deleteNodeSubtree(targetIdx: number): void {
-    if (targetIdx <= 0 || targetIdx >= this.draft.nodes.length) {
-      return;
-    }
-    const root = unflattenNodes(this.draft.nodes);
-    if (!root) return;
-
-    const targetEntry = findEntryByOrigIdx(root, targetIdx);
-    if (!targetEntry) return;
-
-    const parent = findParentOfEntry(root, targetEntry);
-    if (!parent) return;
-
-    // Collect deleted sub-node IDs so we clean up orphaned default_actions cleanly
-    const removedIds = new Set<string>();
-    collectSubtreeIds(targetEntry, removedIds);
-
-    const pos = parent.children.indexOf(targetEntry);
-    if (pos !== -1) {
-      parent.children.splice(pos, 1);
-    }
-
-    if (this.draft.default_actions) {
-      for (const id of removedIds) {
-        delete this.draft.default_actions[id];
-      }
-    }
-
-    // Track either the previous sibling or parent as the new selection
-    const nextSelectedEntry = parent.children[Math.max(0, pos - 1)] ?? parent;
-    const flat = flattenTree(root, nextSelectedEntry);
-    this.draftGen++;
-    this.draft.nodes = flat.nodes;
-    this.selectedNodeIdx = flat.trackedNewIdx;
-    this.studioError = null;
-    this.studioNotice = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
-  }
-
-  private moveNodeWithinParent(targetIdx: number, delta: -1 | 1): void {
-    if (targetIdx <= 0) return;
-    const root = unflattenNodes(this.draft.nodes);
-    if (!root) return;
-
-    const targetEntry = findEntryByOrigIdx(root, targetIdx);
-    if (!targetEntry) return;
-    const parent = findParentOfEntry(root, targetEntry);
-    if (!parent) return;
-
-    const pos = parent.children.indexOf(targetEntry);
-    const nextPos = pos + delta;
-    if (pos < 0 || nextPos < 0 || nextPos >= parent.children.length) {
-      return;
-    }
-
-    const other = parent.children[nextPos];
-    if (!other) return;
-    parent.children[nextPos] = targetEntry;
-    parent.children[pos] = other;
-
-    const selectedEntry = findEntryByOrigIdx(root, this.selectedNodeIdx) ?? targetEntry;
-    const flat = flattenTree(root, selectedEntry);
-    this.draftGen++;
-    this.draft.nodes = flat.nodes;
-    this.selectedNodeIdx = flat.trackedNewIdx;
-    this.studioError = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
-  }
-
-  private reparentNode(fromIdx: number, newParentIdx: number): void {
-    if (fromIdx <= 0 || fromIdx === newParentIdx) return;
-    const root = unflattenNodes(this.draft.nodes);
-    if (!root) return;
-
-    const moving = findEntryByOrigIdx(root, fromIdx);
-    const dest = findEntryByOrigIdx(root, newParentIdx);
-    if (!moving || !dest) return;
-    if (dest.node.kind !== "row" && dest.node.kind !== "col") return;
-    if (isDescendantOrSelf(moving, dest)) return;
-
-    const depths = computeDepths(this.draft.nodes);
-    const destDepth = depths[newParentIdx] ?? 0;
-    const movingHeight = subtreeMaxHeight(moving);
-    if (destDepth + 1 + movingHeight > MAX_COMPOSITE_DEPTH) {
-      this.studioError = `Cannot move subtree into #${newParentIdx}: would exceed max depth ${MAX_COMPOSITE_DEPTH}.`;
-      this.renderErrorBanner();
-      return;
-    }
-
-    const oldParent = findParentOfEntry(root, moving);
-    if (!oldParent) return;
-    const oldPos = oldParent.children.indexOf(moving);
-    if (oldPos !== -1) {
-      oldParent.children.splice(oldPos, 1);
-    }
-    dest.children.push(moving);
-
-    const flat = flattenTree(root, moving);
-    this.draftGen++;
-    this.draft.nodes = flat.nodes;
-    this.selectedNodeIdx = flat.trackedNewIdx;
-    this.studioError = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
+    this.notifyStructuralEdit();
   }
 
   private insertPrimitiveRelative(
@@ -2645,8 +3122,7 @@ export class MetaWidgetStudioView {
     kind: CompositeNodeKind
   ): void {
     if (this.draft.nodes.length >= MAX_NODES_PER_COMPOSITE) {
-      this.studioError = `Cannot add node: maximum ${MAX_NODES_PER_COMPOSITE} nodes per composite reached.`;
-      this.renderErrorBanner();
+      this.callbacks.onNotify("warn", `Maximum ${MAX_NODES_PER_COMPOSITE} nodes per composite reached.`);
       return;
     }
     if (targetIdx <= 0) {
@@ -2655,42 +3131,283 @@ export class MetaWidgetStudioView {
     }
     const root = unflattenNodes(this.draft.nodes);
     if (!root) return;
-
     const targetEntry = findEntryByOrigIdx(root, targetIdx);
     if (!targetEntry) return;
     const parent = findParentOfEntry(root, targetEntry);
     if (!parent) return;
 
     const depths = computeDepths(this.draft.nodes);
-    const parentDepth = depths[parent.origIdx] ?? 0;
-    if (parentDepth + 1 > MAX_COMPOSITE_DEPTH) {
-      this.studioError = `Cannot nest deeper than depth ${MAX_COMPOSITE_DEPTH}.`;
-      this.renderErrorBanner();
+    if ((depths[parent.origIdx] ?? 0) + 1 > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot nest deeper than depth ${MAX_COMPOSITE_DEPTH}.`);
       return;
     }
 
     const usedIds = new Set<string>();
-    for (const n of this.draft.nodes) {
-      if (n.id) usedIds.add(n.id);
-    }
-
+    for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
     const newNode = defaultNodeForKind(kind, usedIds);
     const newEntry: TreeEntry = { node: newNode, origIdx: -1, children: [] };
     const pos = parent.children.indexOf(targetEntry);
-    if (pos === -1) {
-      parent.children.push(newEntry);
-    } else {
-      parent.children.splice(position === "after" ? pos + 1 : pos, 0, newEntry);
-    }
+    if (pos === -1) parent.children.push(newEntry);
+    else parent.children.splice(position === "after" ? pos + 1 : pos, 0, newEntry);
 
     const flat = flattenTree(root, newEntry);
-    this.draftGen++;
     this.draft.nodes = flat.nodes;
     this.selectedNodeIdx = flat.trackedNewIdx;
     this.studioError = null;
-    this.studioNotice = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
+    this.notifyStructuralEdit();
+  }
+
+  private deleteNodeSubtree(targetIdx: number): void {
+    if (targetIdx <= 0 || targetIdx >= this.draft.nodes.length) return;
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const targetEntry = findEntryByOrigIdx(root, targetIdx);
+    if (!targetEntry) return;
+    const parent = findParentOfEntry(root, targetEntry);
+    if (!parent) return;
+
+    const pos = parent.children.indexOf(targetEntry);
+    if (pos !== -1) parent.children.splice(pos, 1);
+
+    const nextSelected = parent.children[Math.max(0, pos - 1)] ?? parent;
+    const flat = flattenTree(root, nextSelected);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.studioError = null;
+    this.notifyStructuralEdit();
+  }
+
+  private duplicateNode(targetIdx: number): void {
+    if (targetIdx <= 0) return;
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const targetEntry = findEntryByOrigIdx(root, targetIdx);
+    if (!targetEntry) return;
+    const parent = findParentOfEntry(root, targetEntry);
+    if (!parent) return;
+
+    const subtreeSize = countSubtreeNodes(targetEntry);
+    if (this.draft.nodes.length + subtreeSize > MAX_NODES_PER_COMPOSITE) {
+      this.callbacks.onNotify("warn", `Cannot duplicate: exceeds ${MAX_NODES_PER_COMPOSITE} node limit.`);
+      return;
+    }
+
+    const usedIds = new Set<string>();
+    for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
+
+    const cloneEntry = (src: TreeEntry): TreeEntry => {
+      const clonedNode = JSON.parse(JSON.stringify(src.node)) as CompositeNode;
+      if (clonedNode.id) {
+        clonedNode.id = makeUniqueSuffixedId(clonedNode.id, usedIds);
+      }
+      const existingAct = this.nodeActions.get(src.node);
+      if (existingAct) {
+        this.nodeActions.set(clonedNode, JSON.parse(JSON.stringify(existingAct)) as ButtonAction);
+      }
+      return {
+        node: clonedNode,
+        origIdx: -1,
+        children: src.children.map(cloneEntry),
+      };
+    };
+
+    const duplicated = cloneEntry(targetEntry);
+    const pos = parent.children.indexOf(targetEntry);
+    parent.children.splice(pos + 1, 0, duplicated);
+
+    const flat = flattenTree(root, duplicated);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
+  }
+
+  private wrapNodeInContainer(targetIdx: number, containerKind: "row" | "col"): void {
+    if (targetIdx <= 0) return;
+    if (this.draft.nodes.length >= MAX_NODES_PER_COMPOSITE) {
+      this.callbacks.onNotify("warn", `Cannot wrap: maximum ${MAX_NODES_PER_COMPOSITE} nodes reached.`);
+      return;
+    }
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const targetEntry = findEntryByOrigIdx(root, targetIdx);
+    if (!targetEntry) return;
+    const parent = findParentOfEntry(root, targetEntry);
+    if (!parent) return;
+
+    const depths = computeDepths(this.draft.nodes);
+    const targetDepth = depths[targetIdx] ?? 1;
+    const height = subtreeMaxHeight(targetEntry);
+    if (targetDepth + 1 + height > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot wrap: would exceed max depth ${MAX_COMPOSITE_DEPTH}.`);
+      return;
+    }
+
+    const wrapperNode: CompositeNode = {
+      kind: containerKind,
+      gap_px: 6,
+      ...(typeof targetEntry.node.grow === "number" && targetEntry.node.grow > 0
+        ? { grow: targetEntry.node.grow }
+        : {}),
+    };
+    const wrapperEntry: TreeEntry = {
+      node: wrapperNode,
+      origIdx: -1,
+      children: [targetEntry],
+    };
+
+    const pos = parent.children.indexOf(targetEntry);
+    if (pos !== -1) {
+      parent.children.splice(pos, 1, wrapperEntry);
+    }
+
+    const flat = flattenTree(root, wrapperEntry);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
+  }
+
+  private unwrapContainerNode(targetIdx: number): void {
+    if (targetIdx <= 0) return;
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const targetEntry = findEntryByOrigIdx(root, targetIdx);
+    if (!targetEntry || (targetEntry.node.kind !== "row" && targetEntry.node.kind !== "col")) return;
+    const parent = findParentOfEntry(root, targetEntry);
+    if (!parent) return;
+
+    const pos = parent.children.indexOf(targetEntry);
+    if (pos === -1) return;
+    const hoisted = targetEntry.children;
+    parent.children.splice(pos, 1, ...hoisted);
+
+    const nextSelected = hoisted[0] ?? parent;
+    const flat = flattenTree(root, nextSelected);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
+  }
+
+  private copyNodeSubtree(targetIdx: number): void {
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const entry = findEntryByOrigIdx(root, targetIdx);
+    if (!entry) return;
+
+    const flatNodes: CompositeNode[] = [];
+    const actions: Array<readonly [number, ButtonAction]> = [];
+    const visit = (e: TreeEntry, parentFlatIdx: number | null): void => {
+      const myIdx = flatNodes.length;
+      const copy = JSON.parse(JSON.stringify(e.node)) as CompositeNode;
+      if (parentFlatIdx === null) delete copy.parent_idx;
+      else copy.parent_idx = parentFlatIdx;
+      flatNodes.push(copy);
+      const act = this.nodeActions.get(e.node);
+      if (act) actions.push([myIdx, JSON.parse(JSON.stringify(act)) as ButtonAction]);
+      for (const c of e.children) visit(c, myIdx);
+    };
+    visit(entry, null);
+    this.copiedSubtree = { nodes: flatNodes, actionsByIndex: actions };
+    this.callbacks.onNotify("info", `Copied #${targetIdx} (${flatNodes.length} node${flatNodes.length === 1 ? "" : "s"}).`);
+  }
+
+  private pasteCopiedSubtree(): void {
+    const copied = this.copiedSubtree;
+    if (!copied || copied.nodes.length === 0) return;
+    if (this.draft.nodes.length + copied.nodes.length > MAX_NODES_PER_COMPOSITE) {
+      this.callbacks.onNotify("warn", `Cannot paste: exceeds ${MAX_NODES_PER_COMPOSITE} node limit.`);
+      return;
+    }
+
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const selEntry = findEntryByOrigIdx(root, this.selectedNodeIdx) ?? root;
+    const isSelContainer = selEntry.node.kind === "row" || selEntry.node.kind === "col";
+    const destParent = isSelContainer ? selEntry : (findParentOfEntry(root, selEntry) ?? root);
+
+    const copiedRoot = unflattenNodes(copied.nodes);
+    if (!copiedRoot) return;
+    const depths = computeDepths(this.draft.nodes);
+    const destDepth = depths[destParent.origIdx] ?? 0;
+    if (destDepth + 1 + subtreeMaxHeight(copiedRoot) > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot paste here: exceeds max depth ${MAX_COMPOSITE_DEPTH}.`);
+      return;
+    }
+
+    const usedIds = new Set<string>();
+    for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
+    const actMap = new Map<number, ButtonAction>(copied.actionsByIndex);
+
+    const cloneEntry = (e: TreeEntry): TreeEntry => {
+      const clonedNode = JSON.parse(JSON.stringify(e.node)) as CompositeNode;
+      if (clonedNode.id) clonedNode.id = makeUniqueSuffixedId(clonedNode.id, usedIds);
+      const act = actMap.get(e.origIdx);
+      if (act) this.nodeActions.set(clonedNode, JSON.parse(JSON.stringify(act)) as ButtonAction);
+      return { node: clonedNode, origIdx: -1, children: e.children.map(cloneEntry) };
+    };
+
+    const pastedEntry = cloneEntry(copiedRoot);
+    if (isSelContainer) {
+      destParent.children.push(pastedEntry);
+    } else {
+      const pos = destParent.children.indexOf(selEntry);
+      destParent.children.splice(pos + 1, 0, pastedEntry);
+    }
+
+    const flat = flattenTree(root, pastedEntry);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
+  }
+
+  private moveNodeWithinParent(targetIdx: number, delta: -1 | 1): void {
+    if (targetIdx <= 0) return;
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const targetEntry = findEntryByOrigIdx(root, targetIdx);
+    if (!targetEntry) return;
+    const parent = findParentOfEntry(root, targetEntry);
+    if (!parent) return;
+
+    const pos = parent.children.indexOf(targetEntry);
+    const nextPos = pos + delta;
+    if (pos < 0 || nextPos < 0 || nextPos >= parent.children.length) return;
+    const other = parent.children[nextPos];
+    if (!other) return;
+    parent.children[nextPos] = targetEntry;
+    parent.children[pos] = other;
+
+    const selectedEntry = findEntryByOrigIdx(root, this.selectedNodeIdx) ?? targetEntry;
+    const flat = flattenTree(root, selectedEntry);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
+  }
+
+  private reparentNode(fromIdx: number, newParentIdx: number): void {
+    if (fromIdx <= 0 || fromIdx === newParentIdx) return;
+    const root = unflattenNodes(this.draft.nodes);
+    if (!root) return;
+    const moving = findEntryByOrigIdx(root, fromIdx);
+    const dest = findEntryByOrigIdx(root, newParentIdx);
+    if (!moving || !dest || (dest.node.kind !== "row" && dest.node.kind !== "col")) return;
+    if (isDescendantOrSelf(moving, dest)) return;
+
+    const depths = computeDepths(this.draft.nodes);
+    if ((depths[newParentIdx] ?? 0) + 1 + subtreeMaxHeight(moving) > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot move subtree into #${newParentIdx}: exceeds max depth ${MAX_COMPOSITE_DEPTH}.`);
+      return;
+    }
+
+    const oldParent = findParentOfEntry(root, moving);
+    if (!oldParent) return;
+    const oldPos = oldParent.children.indexOf(moving);
+    if (oldPos !== -1) oldParent.children.splice(oldPos, 1);
+    dest.children.push(moving);
+
+    const flat = flattenTree(root, moving);
+    this.draft.nodes = flat.nodes;
+    this.selectedNodeIdx = flat.trackedNewIdx;
+    this.notifyStructuralEdit();
   }
 
   private reorderNodeRelative(
@@ -2701,46 +3418,33 @@ export class MetaWidgetStudioView {
     if (fromIdx <= 0 || targetIdx <= 0 || fromIdx === targetIdx) return;
     const root = unflattenNodes(this.draft.nodes);
     if (!root) return;
-
     const moving = findEntryByOrigIdx(root, fromIdx);
     const target = findEntryByOrigIdx(root, targetIdx);
-    if (!moving || !target) return;
-    if (isDescendantOrSelf(moving, target)) return;
+    if (!moving || !target || isDescendantOrSelf(moving, target)) return;
 
     const oldParent = findParentOfEntry(root, moving);
     const destParent = findParentOfEntry(root, target);
     if (!oldParent || !destParent) return;
 
     const depths = computeDepths(this.draft.nodes);
-    const destParentDepth = depths[destParent.origIdx] ?? 0;
-    const movingHeight = subtreeMaxHeight(moving);
-    if (destParentDepth + 1 + movingHeight > MAX_COMPOSITE_DEPTH) {
-      this.studioError = `Cannot move subtree here: would exceed max depth ${MAX_COMPOSITE_DEPTH}.`;
-      this.renderErrorBanner();
+    if ((depths[destParent.origIdx] ?? 0) + 1 + subtreeMaxHeight(moving) > MAX_COMPOSITE_DEPTH) {
+      this.callbacks.onNotify("warn", `Cannot move subtree here: exceeds max depth ${MAX_COMPOSITE_DEPTH}.`);
       return;
     }
 
     const oldPos = oldParent.children.indexOf(moving);
-    if (oldPos !== -1) {
-      oldParent.children.splice(oldPos, 1);
-    }
+    if (oldPos !== -1) oldParent.children.splice(oldPos, 1);
     const targetPos = destParent.children.indexOf(target);
-    if (targetPos === -1) {
-      destParent.children.push(moving);
-    } else {
-      destParent.children.splice(position === "after" ? targetPos + 1 : targetPos, 0, moving);
-    }
+    if (targetPos === -1) destParent.children.push(moving);
+    else destParent.children.splice(position === "after" ? targetPos + 1 : targetPos, 0, moving);
 
     const flat = flattenTree(root, moving);
-    this.draftGen++;
     this.draft.nodes = flat.nodes;
     this.selectedNodeIdx = flat.trackedNewIdx;
-    this.studioError = null;
-    this.callbacks.onDirtyStateChanged?.(this.isDirty());
-    this.renderAll();
+    this.notifyStructuralEdit();
   }
 
-  // --- Right Pane: Selected Primitive Inspector ---
+  // --- Right Pane: Figma-Style Selected Primitive Inspector ---
 
   private renderInspector(): void {
     this.inspectorMount.replaceChildren();
@@ -2750,113 +3454,65 @@ export class MetaWidgetStudioView {
 
     const head = el("div", "studio-card-head");
     const headLeft = el("div", "studio-insp-head-left");
-    headLeft.appendChild(el("span", "inspector-section-title", "Selected Primitive"));
     if (node) {
-      headLeft.appendChild(
-        el(
-          "span",
-          `studio-kind-pill kind-${node.kind}`,
-          `#${this.selectedNodeIdx} ${node.kind.toUpperCase()}`
-        )
+      headLeft.append(
+        el("span", `studio-kind-pill kind-${node.kind}`, `#${this.selectedNodeIdx} ${node.kind.toUpperCase()}`),
+        el("span", "tag", `depth ${depth}/${MAX_COMPOSITE_DEPTH}`)
       );
-      headLeft.appendChild(el("span", "tag", `depth ${depth}/${MAX_COMPOSITE_DEPTH}`));
+    } else {
+      headLeft.appendChild(el("span", "inspector-section-title", "Inspector"));
     }
     head.appendChild(headLeft);
 
     if (node && this.selectedNodeIdx > 0) {
-      const delBtn = el("button", "btn btn-xs btn-danger", "Delete Node");
+      const headBtns = el("div", "btn-icon-group");
+      const dupBtn = el("button", "btn btn-xs btn-ghost btn-icon-only");
+      dupBtn.type = "button";
+      dupBtn.title = "Duplicate Node (Ctrl+D)";
+      dupBtn.appendChild(createUiIcon("copy", 12));
+      dupBtn.addEventListener("click", () => this.duplicateNode(this.selectedNodeIdx));
+
+      const delBtn = el("button", "btn btn-xs btn-danger btn-icon-only");
       delBtn.type = "button";
+      delBtn.title = "Delete Node (Del)";
+      delBtn.appendChild(createUiIcon("trash", 12));
       delBtn.addEventListener("click", () => this.deleteNodeSubtree(this.selectedNodeIdx));
-      head.appendChild(delBtn);
+
+      headBtns.append(dupBtn, delBtn);
+      head.appendChild(headBtns);
     }
     this.inspectorMount.appendChild(head);
 
     if (!node) {
       this.inspectorMount.appendChild(
-        el("p", "inspector-empty", "Select a node from the Live Stage or Node Tree to inspect its properties.")
+        el("p", "inspector-empty", "Select a node from the Stage or Tree to edit layout, styling, live bindings, and actions.")
       );
       return;
     }
 
-    // Track this node's owned action key for safe live renaming
-    let ownedActionKey: string | null = node.id && node.id.length > 0 ? node.id : null;
-    const isIdUsedElsewhere = (candidate: string): boolean =>
-      this.draft.nodes.some((other, i) => i !== this.selectedNodeIdx && other.id === candidate);
+    const parentNode =
+      this.selectedNodeIdx > 0 && typeof node.parent_idx === "number"
+        ? this.draft.nodes[node.parent_idx]
+        : null;
+    const parentAxis: "row" | "col" = parentNode?.kind === "row" ? "row" : "col";
+    const isContainer = node.kind === "row" || node.kind === "col";
+    const isInteractiveKind = node.kind === "button" || node.kind === "slider";
 
     const form = el("div", "inspector-form");
 
-    // Root container orientation quick-switch (row <-> col)
-    if (node.kind === "row" || node.kind === "col") {
-      const dirField = el("div", "field");
-      dirField.appendChild(el("label", undefined, "Flex Direction"));
-      const dirSel = el("select", "inspector-select");
-      const opts: ReadonlyArray<readonly ["row" | "col", string]> = [
-        ["row", "Row (Horizontal)"],
-        ["col", "Column (Vertical)"],
-      ];
-      opts.forEach(([k, lbl]) => {
-        const opt = el("option", undefined, lbl);
-        opt.value = k;
-        opt.selected = node.kind === k;
-        dirSel.appendChild(opt);
-      });
-      dirSel.addEventListener("change", () => {
-        this.draftGen++;
-        node.kind = dirSel.value === "row" ? "row" : "col";
-        this.callbacks.onDirtyStateChanged?.(this.isDirty());
-        this.renderAll();
-      });
-      dirField.appendChild(dirSel);
-      form.appendChild(dirField);
-    }
-
-    // Sub-node ID + Text
-    const actionSectionMount = el("div");
-    let refreshActionSection = (): void => {};
-
+    // 1. Identity & Text (object-identity action preservation!)
     const idField = el("div", "field");
-    idField.appendChild(el("label", undefined, "Node ID (for Events / Patch)"));
+    idField.appendChild(el("label", undefined, "Node ID"));
     const idInput = el("input");
     idInput.type = "text";
     idInput.maxLength = MAX_WIDGET_ID_LEN;
     idInput.value = node.id ?? "";
-    idInput.placeholder = "Optional (e.g. btn_play)";
+    idInput.placeholder = isInteractiveKind ? "Required for action" : "Optional";
     idInput.spellcheck = false;
     idInput.addEventListener("input", () => {
       const nextId = idInput.value.trim();
       node.id = nextId.length > 0 ? nextId : null;
-
-      if (
-        nextId.length > 0 &&
-        nextId !== ownedActionKey &&
-        !isIdUsedElsewhere(nextId) &&
-        this.draft.default_actions
-      ) {
-        if (
-          ownedActionKey !== null &&
-          Object.prototype.hasOwnProperty.call(this.draft.default_actions, ownedActionKey) &&
-          !Object.prototype.hasOwnProperty.call(this.draft.default_actions, nextId)
-        ) {
-          const existing = this.draft.default_actions[ownedActionKey];
-          if (existing) {
-            this.draft.default_actions[nextId] = existing;
-          }
-          delete this.draft.default_actions[ownedActionKey];
-        }
-        ownedActionKey = nextId;
-        refreshActionSection();
-      } else if (nextId.length === 0) {
-        if (
-          ownedActionKey !== null &&
-          this.draft.default_actions &&
-          !isIdUsedElsewhere(ownedActionKey)
-        ) {
-          delete this.draft.default_actions[ownedActionKey];
-        }
-        ownedActionKey = null;
-        refreshActionSection();
-      }
-
+      // nodeActions WeakMap keeps the action safely attached to `node` even if id is temporarily empty!
       this.notifyLightEdit();
     });
     idField.appendChild(idInput);
@@ -2874,7 +3530,6 @@ export class MetaWidgetStudioView {
         this.notifyLightEdit();
       });
       textField.appendChild(textInput);
-
       const pair = el("div", "field-pair");
       pair.append(idField, textField);
       form.appendChild(pair);
@@ -2882,8 +3537,22 @@ export class MetaWidgetStudioView {
       form.appendChild(idField);
     }
 
-    // Granular Numeric Stepper Helper (-/+ buttons + number input, Shift for fine 1px step)
-    const addGranularStepper = (
+    // 2. Live Data Binding Picker (`bind`)
+    if (node.kind !== "spacer" && !isContainer) {
+      form.appendChild(
+        buildBindingPicker({
+          value: node.bind,
+          liveState: this.props.liveState,
+          onChange: (nextBind) => {
+            node.bind = nextBind;
+            this.notifyLightEdit();
+          },
+        })
+      );
+    }
+
+    // Helper: Granular Numeric Stepper
+    const addStepper = (
       parent: HTMLElement,
       label: string,
       value: number | null | undefined,
@@ -2891,15 +3560,14 @@ export class MetaWidgetStudioView {
       max: number,
       step: number,
       zeroMeansAuto: boolean,
-      onChange: (n: number | null) => void,
-      quickPresets?: readonly number[]
+      onChange: (n: number | null) => void
     ): void => {
       const f = el("div", "field");
       f.appendChild(el("label", undefined, label));
-
-      const stepper = el("div", "num-stepper");
-      const minusBtn = el("button", "stepper-btn", "−");
-      minusBtn.type = "button";
+      const st = el("div", "num-stepper");
+      const minus = el("button", "stepper-btn");
+      minus.type = "button";
+      minus.appendChild(createUiIcon("minus", 11));
       const inp = el("input", "stepper-input");
       inp.type = "number";
       inp.min = String(min);
@@ -2907,8 +3575,9 @@ export class MetaWidgetStudioView {
       inp.step = "1";
       inp.value = typeof value === "number" ? String(value) : "";
       inp.placeholder = zeroMeansAuto ? "auto" : "0";
-      const plusBtn = el("button", "stepper-btn", "+");
-      plusBtn.type = "button";
+      const plus = el("button", "stepper-btn");
+      plus.type = "button";
+      plus.appendChild(createUiIcon("plus", 11));
 
       const applyVal = (next: number | null): void => {
         if (next === null || (zeroMeansAuto && next <= 0)) {
@@ -2922,14 +3591,13 @@ export class MetaWidgetStudioView {
         this.notifyLightEdit();
       };
 
-      minusBtn.addEventListener("click", (evt) => {
+      minus.addEventListener("click", (evt) => {
         const delta = evt.shiftKey ? 1 : step;
-        const cur = typeof Number.parseInt(inp.value, 10) === "number" && !Number.isNaN(Number.parseInt(inp.value, 10))
-          ? Number.parseInt(inp.value, 10)
-          : 0;
+        const parsed = Number.parseInt(inp.value, 10);
+        const cur = Number.isInteger(parsed) ? parsed : 0;
         applyVal(Math.max(min, cur - delta));
       });
-      plusBtn.addEventListener("click", (evt) => {
+      plus.addEventListener("click", (evt) => {
         const delta = evt.shiftKey ? 1 : step;
         const parsed = Number.parseInt(inp.value, 10);
         const cur = Number.isInteger(parsed) ? parsed : 0;
@@ -2937,9 +3605,8 @@ export class MetaWidgetStudioView {
       });
       inp.addEventListener("input", () => {
         const raw = inp.value.trim();
-        if (raw === "") {
-          onChange(null);
-        } else {
+        if (raw === "") onChange(null);
+        else {
           const parsed = Number.parseInt(raw, 10);
           if (Number.isInteger(parsed)) {
             const clamped = Math.max(min, Math.min(max, parsed));
@@ -2948,79 +3615,230 @@ export class MetaWidgetStudioView {
         }
         this.notifyLightEdit();
       });
-
-      stepper.append(minusBtn, inp, plusBtn);
-      f.appendChild(stepper);
-
-      if (quickPresets && quickPresets.length > 0) {
-        const chips = el("div", "preset-chips preset-chips-tight");
-        quickPresets.forEach((pv) => {
-          const chip = el("button", "preset-chip", pv === 0 ? "Auto" : String(pv));
-          chip.type = "button";
-          chip.addEventListener("click", () => applyVal(pv === 0 ? null : pv));
-          chips.appendChild(chip);
-        });
-        f.appendChild(chips);
-      }
-
+      st.append(minus, inp, plus);
+      f.appendChild(st);
       parent.appendChild(f);
     };
 
-    // Flex Grow (0..=16) + Width (0..=1024) + Height (0..=600)
-    const growRow = el("div", "field-triple");
-    addGranularStepper(growRow, `Grow (0..${MAX_NODE_GROW})`, node.grow, 0, MAX_NODE_GROW, 1, false, (v) => {
-      node.grow = v;
-    });
-    addGranularStepper(
-      growRow,
-      "Width (px)",
-      node.w_px,
-      0,
-      MAX_NODE_W_PX,
-      4,
-      true,
-      (v) => {
-        node.w_px = v;
-      }
-    );
-    addGranularStepper(
-      growRow,
-      "Height (px)",
-      node.h_px,
-      0,
-      MAX_NODE_H_PX,
-      4,
-      true,
-      (v) => {
-        node.h_px = v;
-      }
-    );
-    form.appendChild(growRow);
+    // 3. Figma-Style Layout Section (Container Direction/Alignment OR Sizing Mode Hug|Fill|Fixed)
+    const layoutSec = el("div", "inspector-section");
+    layoutSec.appendChild(el("span", "inspector-section-title", "Layout & Sizing"));
 
-    // Container gap_px (0..=64) & pad_px (0..=64)
-    if (node.kind === "row" || node.kind === "col") {
-      const boxRow = el("div", "field-pair");
-      addGranularStepper(boxRow, `Gap (0..${MAX_NODE_GAP_PX})`, node.gap_px, 0, MAX_NODE_GAP_PX, 2, false, (v) => {
+    if (isContainer) {
+      const dirField = el("div", "field");
+      dirField.appendChild(el("label", undefined, "Direction"));
+      const dirSeg = el("div", "segmented-group segmented-group-xs");
+      (["row", "col"] as const).forEach((k) => {
+        const b = el("button", "segmented-btn segmented-btn-xs");
+        b.type = "button";
+        b.setAttribute("aria-pressed", node.kind === k ? "true" : "false");
+        b.append(createUiIcon(k === "row" ? "columns" : "rows", 12), el("span", undefined, k === "row" ? "Row" : "Column"));
+        b.addEventListener("click", () => {
+          node.kind = k;
+          this.notifyStructuralEdit();
+        });
+        dirSeg.appendChild(b);
+      });
+      dirField.appendChild(dirSeg);
+      layoutSec.appendChild(dirField);
+
+      // Alignment Controls (`align_main` & `align_cross`)
+      const alignPair = el("div", "field-pair");
+      const mainF = el("div", "field");
+      mainF.appendChild(el("label", undefined, "Main Axis"));
+      const mainSel = el("select", "inspector-select");
+      const mainOpts: ReadonlyArray<readonly [AlignMain, string]> = [
+        ["start", "Start"],
+        ["center", "Center"],
+        ["end", "End"],
+        ["space_between", "Space Between"],
+        ["space_evenly", "Space Evenly"],
+        ["space_around", "Space Around"],
+      ];
+      mainOpts.forEach(([v, l]) => {
+        const o = el("option", undefined, l);
+        o.value = v;
+        o.selected = (node.align_main ?? "start") === v;
+        mainSel.appendChild(o);
+      });
+      mainSel.addEventListener("change", () => {
+        node.align_main = mainSel.value === "start" ? null : (mainSel.value as AlignMain);
+        this.notifyLightEdit();
+      });
+      mainF.appendChild(mainSel);
+
+      const crossF = el("div", "field");
+      crossF.appendChild(el("label", undefined, "Cross Axis"));
+      const crossSel = el("select", "inspector-select");
+      const crossOpts: ReadonlyArray<readonly [AlignCross, string]> = [
+        ["center", "Center (LVGL Default)"],
+        ["start", "Start"],
+        ["end", "End"],
+        ["stretch", "Stretch"],
+      ];
+      crossOpts.forEach(([v, l]) => {
+        const o = el("option", undefined, l);
+        o.value = v;
+        o.selected = (node.align_cross ?? "center") === v;
+        crossSel.appendChild(o);
+      });
+      crossSel.addEventListener("change", () => {
+        node.align_cross = crossSel.value === "center" ? null : (crossSel.value as AlignCross);
+        this.notifyLightEdit();
+      });
+      crossF.appendChild(crossSel);
+      alignPair.append(mainF, crossF);
+      layoutSec.appendChild(alignPair);
+
+      // Gap + Per-Axis Padding (pad_x_px / pad_y_px)
+      const spacingRow = el("div", "field-triple");
+      addStepper(spacingRow, "Gap (px)", node.gap_px, 0, MAX_NODE_GAP_PX, 2, false, (v) => {
         node.gap_px = v;
       });
-      addGranularStepper(boxRow, `Pad (0..${MAX_NODE_PAD_PX})`, node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
-        node.pad_px = v;
+      addStepper(spacingRow, "Pad X", node.pad_x_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
+        const curY = node.pad_y_px ?? node.pad_px ?? null;
+        if (v === null) {
+          delete node.pad_x_px;
+          delete node.pad_px;
+          if (curY !== null) {
+            node.pad_y_px = curY;
+          }
+        } else if (curY !== null && v === curY) {
+          node.pad_px = v;
+          delete node.pad_x_px;
+          delete node.pad_y_px;
+        } else {
+          node.pad_x_px = v;
+          if (curY !== null) node.pad_y_px = curY;
+          delete node.pad_px;
+        }
       });
-      form.appendChild(boxRow);
+      addStepper(spacingRow, "Pad Y", node.pad_y_px ?? node.pad_px, 0, MAX_NODE_PAD_PX, 2, false, (v) => {
+        const curX = node.pad_x_px ?? node.pad_px ?? null;
+        if (v === null) {
+          delete node.pad_y_px;
+          delete node.pad_px;
+          if (curX !== null) {
+            node.pad_x_px = curX;
+          }
+        } else if (curX !== null && v === curX) {
+          node.pad_px = v;
+          delete node.pad_x_px;
+          delete node.pad_y_px;
+        } else {
+          node.pad_y_px = v;
+          if (curX !== null) node.pad_x_px = curX;
+          delete node.pad_px;
+        }
+      });
+      layoutSec.appendChild(spacingRow);
     }
 
-    // Font Size (for label / button) — 1-click segmented pills
+    // Sizing Mode (Hug | Fill | Fixed) for non-root nodes
+    if (this.selectedNodeIdx > 0) {
+      type SizeMode = "hug" | "fill" | "fixed";
+      const isMainW = parentAxis === "row";
+      const wMode: SizeMode =
+        typeof node.w_px === "number" && node.w_px > 0
+          ? "fixed"
+          : isMainW && (node.grow ?? 0) > 0
+            ? "fill"
+            : "hug";
+      const hMode: SizeMode =
+        typeof node.h_px === "number" && node.h_px > 0
+          ? "fixed"
+          : !isMainW && (node.grow ?? 0) > 0
+            ? "fill"
+            : "hug";
+
+      const buildAxisModeControl = (axis: "w" | "h", curMode: SizeMode, canFill: boolean): HTMLElement => {
+        const f = el("div", "field");
+        f.appendChild(el("label", undefined, axis === "w" ? "Width Mode" : "Height Mode"));
+        const seg = el("div", "segmented-group segmented-group-xs");
+        const modes: readonly SizeMode[] = canFill ? ["hug", "fill", "fixed"] : ["hug", "fixed"];
+        modes.forEach((m) => {
+          const b = el("button", "segmented-btn segmented-btn-xs", m === "hug" ? "Hug" : m === "fill" ? "Fill" : "Fixed");
+          b.type = "button";
+          b.setAttribute("aria-pressed", curMode === m ? "true" : "false");
+          b.addEventListener("click", () => {
+            if (axis === "w") {
+              if (m === "hug") {
+                node.w_px = null;
+                if (isMainW) node.grow = 0;
+              } else if (m === "fill") {
+                node.w_px = null;
+                node.grow = Math.max(1, node.grow ?? 1);
+              } else {
+                node.w_px = node.w_px && node.w_px > 0 ? node.w_px : 80;
+                if (isMainW) node.grow = 0;
+              }
+            } else {
+              if (m === "hug") {
+                node.h_px = null;
+                if (!isMainW) node.grow = 0;
+              } else if (m === "fill") {
+                node.h_px = null;
+                node.grow = Math.max(1, node.grow ?? 1);
+              } else {
+                node.h_px = node.h_px && node.h_px > 0 ? node.h_px : 40;
+                if (!isMainW) node.grow = 0;
+              }
+            }
+            this.notifyStructuralEdit();
+          });
+          seg.appendChild(b);
+        });
+        f.appendChild(seg);
+        return f;
+      };
+
+      const modePair = el("div", "field-pair");
+      modePair.append(
+        buildAxisModeControl("w", wMode, isMainW),
+        buildAxisModeControl("h", hMode, !isMainW)
+      );
+      layoutSec.appendChild(modePair);
+
+      const dimsRow = el("div", "field-triple");
+      if (wMode === "fixed") {
+        addStepper(dimsRow, "Width (px)", node.w_px, 4, MAX_NODE_W_PX, 4, false, (v) => {
+          node.w_px = v;
+        });
+      }
+      if (hMode === "fixed") {
+        addStepper(dimsRow, "Height (px)", node.h_px, 4, MAX_NODE_H_PX, 4, false, (v) => {
+          node.h_px = v;
+        });
+      }
+      if (wMode === "fill" || hMode === "fill") {
+        addStepper(dimsRow, `Fill Weight (1..${MAX_NODE_GROW})`, node.grow ?? 1, 1, MAX_NODE_GROW, 1, false, (v) => {
+          node.grow = v ?? 1;
+        });
+      }
+      if (dimsRow.childElementCount > 0) {
+        layoutSec.appendChild(dimsRow);
+      }
+
+      // Square 1:1 toggle
+      const sqLabel = el("label", "mod-check");
+      const sqCb = el("input");
+      sqCb.type = "checkbox";
+      sqCb.checked = node.square === true;
+      sqCb.addEventListener("change", () => {
+        node.square = sqCb.checked ? true : null;
+        this.notifyLightEdit();
+      });
+      sqLabel.append(sqCb, createUiIcon("square", 12), document.createTextNode("Square 1:1 aspect ratio"));
+      layoutSec.appendChild(sqLabel);
+    }
+
+    // 4. Typography & Content Controls (for label / button / image / slider / bar)
     if (node.kind === "label" || node.kind === "button") {
       const fsField = el("div", "field");
       fsField.appendChild(el("label", undefined, "Font Size (px)"));
       const fsPills = el("div", "segmented-group segmented-group-xs");
       const fsOpts: ReadonlyArray<readonly [number, string]> = [
-        [0, "Auto"],
-        [14, "14"],
-        [16, "16"],
-        [20, "20"],
-        [24, "24"],
-        [32, "32"],
+        [0, "Auto"], [14, "14"], [16, "16"], [20, "20"], [24, "24"], [32, "32"],
       ];
       const curFs = node.font_size ?? 0;
       fsOpts.forEach(([sz, lbl]) => {
@@ -3037,10 +3855,103 @@ export class MetaWidgetStudioView {
         fsPills.appendChild(btn);
       });
       fsField.appendChild(fsPills);
-      form.appendChild(fsField);
+      layoutSec.appendChild(fsField);
+
+      const textPair = el("div", "field-pair");
+      // Text Align
+      const taField = el("div", "field");
+      taField.appendChild(el("label", undefined, "Text Align"));
+      const taSeg = el("div", "segmented-group segmented-group-xs");
+      (["left", "center", "right"] as const).forEach((al: TextAlign) => {
+        const b = el("button", "segmented-btn segmented-btn-xs", al[0]!.toUpperCase() + al.slice(1));
+        b.type = "button";
+        b.setAttribute("aria-pressed", (node.text_align ?? (node.kind === "button" ? "center" : "left")) === al ? "true" : "false");
+        b.addEventListener("click", () => {
+          node.text_align = al;
+          taSeg.querySelectorAll<HTMLButtonElement>(".segmented-btn").forEach((x) => {
+            x.setAttribute("aria-pressed", x === b ? "true" : "false");
+          });
+          this.notifyLightEdit();
+        });
+        taSeg.appendChild(b);
+      });
+      taField.appendChild(taSeg);
+
+      // Icon Position
+      const ipField = el("div", "field");
+      ipField.appendChild(el("label", undefined, "Icon Position"));
+      const ipSel = el("select", "inspector-select");
+      (["left", "top", "right", "bottom"] as const).forEach((pos: IconPos) => {
+        const o = el("option", undefined, pos[0]!.toUpperCase() + pos.slice(1));
+        o.value = pos;
+        o.selected = (node.icon_pos ?? "left") === pos;
+        ipSel.appendChild(o);
+      });
+      ipSel.addEventListener("change", () => {
+        node.icon_pos = ipSel.value === "left" ? null : (ipSel.value as IconPos);
+        this.notifyLightEdit();
+      });
+      ipField.appendChild(ipSel);
+      textPair.append(taField, ipField);
+      layoutSec.appendChild(textPair);
+
+      // Scroll Marquee + Max Lines (for label)
+      const textExtraRow = el("div", "field-pair");
+      const scWrap = el("label", "mod-check");
+      const scCb = el("input");
+      scCb.type = "checkbox";
+      scCb.checked = node.scroll_text === true;
+      scCb.addEventListener("change", () => {
+        node.scroll_text = scCb.checked ? true : null;
+        this.notifyLightEdit();
+      });
+      scWrap.append(scCb, document.createTextNode("Scroll marquee"));
+      textExtraRow.appendChild(scWrap);
+
+      if (node.kind === "label") {
+        const mlF = el("div", "field");
+        mlF.appendChild(el("label", undefined, "Max Lines"));
+        const mlSeg = el("div", "segmented-group segmented-group-xs");
+        ([1, 2, 3] as const).forEach((ml) => {
+          const b = el("button", "segmented-btn segmented-btn-xs", String(ml));
+          b.type = "button";
+          b.setAttribute("aria-pressed", (node.max_lines ?? 1) === ml ? "true" : "false");
+          b.addEventListener("click", () => {
+            node.max_lines = ml === 1 ? null : ml;
+            mlSeg.querySelectorAll<HTMLButtonElement>(".segmented-btn").forEach((x) => {
+              x.setAttribute("aria-pressed", x === b ? "true" : "false");
+            });
+            this.notifyLightEdit();
+          });
+          mlSeg.appendChild(b);
+        });
+        mlF.appendChild(mlSeg);
+        textExtraRow.appendChild(mlF);
+      }
+      layoutSec.appendChild(textExtraRow);
     }
 
-    // Slider / Bar value controls + vertical checkbox
+    if (node.kind === "image") {
+      const fitField = el("div", "field");
+      fitField.appendChild(el("label", undefined, "Image Fit"));
+      const fitSeg = el("div", "segmented-group segmented-group-xs");
+      (["auto", "center", "contain", "cover"] as const).forEach((fit: ImageFit) => {
+        const b = el("button", "segmented-btn segmented-btn-xs", fit[0]!.toUpperCase() + fit.slice(1));
+        b.type = "button";
+        b.setAttribute("aria-pressed", (node.image_fit ?? "auto") === fit ? "true" : "false");
+        b.addEventListener("click", () => {
+          node.image_fit = fit === "auto" ? null : fit;
+          fitSeg.querySelectorAll<HTMLButtonElement>(".segmented-btn").forEach((x) => {
+            x.setAttribute("aria-pressed", x === b ? "true" : "false");
+          });
+          this.notifyLightEdit();
+        });
+        fitSeg.appendChild(b);
+      });
+      fitField.appendChild(fitSeg);
+      layoutSec.appendChild(fitField);
+    }
+
     if (node.kind === "slider" || node.kind === "bar") {
       const vertWrap = el("label", "mod-check");
       const vertCheck = el("input");
@@ -3051,69 +3962,101 @@ export class MetaWidgetStudioView {
         this.notifyLightEdit();
       });
       vertWrap.append(vertCheck, document.createTextNode("Vertical orientation"));
-      form.appendChild(vertWrap);
+      layoutSec.appendChild(vertWrap);
 
       const valRow = el("div", "field-triple");
-      addGranularStepper(valRow, "Value", node.value, MIN_I32, MAX_I32, 50, false, (v) => {
-        node.value = v;
-      });
-      addGranularStepper(valRow, "Min", node.min_value, MIN_I32, MAX_I32, 50, false, (v) => {
-        node.min_value = v;
-      });
-      addGranularStepper(valRow, "Max", node.max_value, MIN_I32, MAX_I32, 50, false, (v) => {
-        node.max_value = v;
-      });
-      form.appendChild(valRow);
+      addStepper(valRow, "Value", node.value, MIN_I32, MAX_I32, 50, false, (v) => { node.value = v; });
+      addStepper(valRow, "Min", node.min_value, MIN_I32, MAX_I32, 50, false, (v) => { node.min_value = v; });
+      addStepper(valRow, "Max", node.max_value, MIN_I32, MAX_I32, 50, false, (v) => { node.max_value = v; });
+      layoutSec.appendChild(valRow);
     }
 
-    // bg_rgb & fg_rgb Color Pickers (with Clear/Inherit reset)
+    // 5. Appearance Section (Colors with Swatches + Contrast Check + Radius + Border)
+    const styleSec = el("div", "inspector-section");
+    const styleHead = el("div", "inspector-section-head");
+    styleHead.appendChild(el("span", "inspector-section-title", "Appearance"));
+    const effBg = node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB;
+    const effFg = node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB;
+    const contrastHost = el("div");
+    const refreshContrast = (): void => {
+      contrastHost.replaceChildren(
+        createContrastBadge(
+          node.fg_rgb ?? this.draft.fg_rgb ?? DEFAULT_FG_RGB,
+          node.bg_rgb ?? this.draft.bg_rgb ?? DEFAULT_BG_RGB
+        )
+      );
+    };
+    refreshContrast();
+    styleHead.appendChild(contrastHost);
+    styleSec.appendChild(styleHead);
+
     const colorPair = el("div", "field-pair");
     colorPair.append(
-      this.buildOptionalColorField("BG Color (bg_rgb)", node.bg_rgb, DEFAULT_BG_RGB, (rgb) => {
-        node.bg_rgb = rgb;
-        this.notifyLightEdit();
+      buildColorFieldWithSwatches({
+        label: "BG Color",
+        value: node.bg_rgb,
+        fallback: effBg,
+        optional: true,
+        onChange: (rgb) => {
+          node.bg_rgb = rgb;
+          refreshContrast();
+          this.notifyLightEdit();
+        },
       }),
-      this.buildOptionalColorField("FG Color (fg_rgb)", node.fg_rgb, DEFAULT_FG_RGB, (rgb) => {
-        node.fg_rgb = rgb;
-        this.notifyLightEdit();
+      buildColorFieldWithSwatches({
+        label: "FG Color",
+        value: node.fg_rgb,
+        fallback: effFg,
+        optional: true,
+        onChange: (rgb) => {
+          node.fg_rgb = rgb;
+          refreshContrast();
+          this.notifyLightEdit();
+        },
       })
     );
-    form.appendChild(colorPair);
+    styleSec.appendChild(colorPair);
 
-    this.inspectorMount.appendChild(form);
+    const borderRow = el("div", "field-triple");
+    addStepper(borderRow, "Radius (px)", node.radius_px, 0, MAX_NODE_RADIUS_PX, 2, false, (v) => {
+      node.radius_px = v;
+    });
+    addStepper(borderRow, "Border (px)", node.border_px, 0, MAX_NODE_BORDER_PX, 1, false, (v) => {
+      node.border_px = v;
+    });
+    borderRow.appendChild(
+      buildColorFieldWithSwatches({
+        label: "Border RGB",
+        value: node.border_rgb,
+        fallback: 0x0047_5569,
+        optional: true,
+        onChange: (rgb) => {
+          node.border_rgb = rgb;
+          this.notifyLightEdit();
+        },
+      })
+    );
+    styleSec.appendChild(borderRow);
 
-    // --- Icons & Active State Section (Lucide Picker + Optional Asset Tab + Active State Overrides) ---
-    if (node.kind !== "spacer") {
+    this.inspectorMount.append(form, layoutSec, styleSec);
+
+    // 6. Icons & Custom Asset Upload Section (directly inside Studio!)
+    if (node.kind !== "spacer" && !isContainer) {
       let customAssetTab: HTMLElement | undefined;
       if (node.kind === "image" || node.kind === "button") {
-        const imgField = el("div", "field");
-        imgField.appendChild(el("label", undefined, "Cached Hub LVGL Asset (img_hash16)"));
-        const imgSel = el("select", "inspector-select");
-        const noneOpt = el(
-          "option",
-          undefined,
-          this.props.assets.length > 0 ? "— None —" : "— No cached assets on Hub —"
-        );
-        noneOpt.value = "";
-        noneOpt.selected = !node.img_hash16;
-        imgSel.appendChild(noneOpt);
-
-        this.props.assets.forEach((asset) => {
-          const opt = el(
-            "option",
-            undefined,
-            `${asset.hash16.slice(0, 12)}… · ${asset.width}×${asset.height} ${asset.format}`
-          );
-          opt.value = asset.hash16;
-          opt.selected = node.img_hash16 === asset.hash16;
-          imgSel.appendChild(opt);
+        customAssetTab = buildCustomAssetSection({
+          currentHash: node.img_hash16,
+          assets: this.props.assets,
+          connected: this.props.connected,
+          uploadBusy: this.props.uploadBusy,
+          defaultDimPx: node.w_px && node.w_px >= 96 ? 128 : 96,
+          onSelectHash: (hash) => {
+            node.img_hash16 = hash;
+            this.notifyStructuralEdit();
+          },
+          onUploadAsset: (req) => this.callbacks.onUploadAsset(req),
+          onError: (msg) => this.callbacks.onNotify("error", msg),
         });
-        imgSel.addEventListener("change", () => {
-          node.img_hash16 = imgSel.value ? imgSel.value : null;
-          this.notifyLightEdit();
-        });
-        imgField.appendChild(imgSel);
-        customAssetTab = imgField;
       }
 
       this.inspectorMount.appendChild(
@@ -3126,426 +4069,46 @@ export class MetaWidgetStudioView {
           customAssetTabContent: customAssetTab,
           hasCustomAsset: Boolean(node.img_hash16),
           onLightChange: () => this.notifyLightEdit(),
-          onStructuralChange: () => {
-            this.draftGen++;
-            this.callbacks.onDirtyStateChanged?.(this.isDirty());
-            this.renderStage();
-            this.renderTree();
-            this.renderInspector();
-            this.renderLuaPreview();
-          },
+          onStructuralChange: () => this.notifyStructuralEdit(),
         })
       );
     }
 
-    // --- Action Binding Section (`default_actions[node.id]`) ---
-    const ensureActionKey = (): string => {
-      if (ownedActionKey && ownedActionKey.length > 0) {
-        return ownedActionKey;
-      }
-      const usedIds = new Set<string>();
-      for (const n of this.draft.nodes) {
-        if (n.id) usedIds.add(n.id);
-      }
-      const prefix = node.kind === "slider" ? "slider" : node.kind === "button" ? "btn" : "node";
-      let generated = `${prefix}_1`;
-      for (let i = 1; i < 1000; i++) {
-        const cand = `${prefix}_${i}`;
-        if (!usedIds.has(cand)) {
-          generated = cand;
-          break;
-        }
-      }
-      node.id = generated;
-      ownedActionKey = generated;
-      idInput.value = generated;
-      return generated;
-    };
+    // 7. Complete Shared Action Editor (supports hotkey recorder, type_text, run_process, run_shell, etc.)
+    const currentAct = this.getNodeAction(node);
+    const missingWarn =
+      isInteractiveKind && !node.id
+        ? "Assign a Node ID above so this control can receive deck events."
+        : isInteractiveKind && !currentAct
+          ? "No action bound yet — pick an action below."
+          : null;
 
-    refreshActionSection = (): void => {
-      actionSectionMount.replaceChildren(
-        this.buildStudioActionSection(() => ownedActionKey, ensureActionKey)
-      );
-    };
-    refreshActionSection();
-    this.inspectorMount.appendChild(actionSectionMount);
-  }
-
-  private buildOptionalColorField(
-    labelText: string,
-    currentRgb: number | null | undefined,
-    fallbackRgb: number,
-    onChange: (rgb: number | null) => void
-  ): HTMLElement {
-    const field = el("div", "field");
-    const head = el("div", "studio-color-head");
-    head.appendChild(el("label", undefined, labelText));
-    const clearBtn = el("button", "btn btn-ghost btn-xxs", "Clear");
-    clearBtn.type = "button";
-    clearBtn.title = "Clear explicit color (inherit default)";
-    clearBtn.disabled = currentRgb == null;
-    head.appendChild(clearBtn);
-    field.appendChild(head);
-
-    const row = el("div", "color-input-row");
-    const hexStr = rgbU32ToHex(currentRgb, fallbackRgb);
-
-    const picker = el("input", "color-picker-native");
-    picker.type = "color";
-    picker.value = hexStr;
-
-    const hexInput = el("input", "color-hex-input");
-    hexInput.type = "text";
-    hexInput.maxLength = 7;
-    hexInput.value = currentRgb != null ? hexStr : "";
-    hexInput.placeholder = "inherit";
-    hexInput.spellcheck = false;
-
-    picker.addEventListener("input", () => {
-      const rgb = hexToRgbU32(picker.value);
-      if (rgb !== null) {
-        hexInput.value = rgbU32ToHex(rgb, fallbackRgb);
-        clearBtn.disabled = false;
-        onChange(rgb);
-      }
-    });
-
-    hexInput.addEventListener("input", () => {
-      const raw = hexInput.value.trim();
-      if (raw === "") {
-        clearBtn.disabled = true;
-        onChange(null);
-        return;
-      }
-      const rgb = hexToRgbU32(raw);
-      if (rgb !== null) {
-        picker.value = rgbU32ToHex(rgb, fallbackRgb);
-        clearBtn.disabled = false;
-        onChange(rgb);
-      }
-    });
-
-    clearBtn.addEventListener("click", () => {
-      hexInput.value = "";
-      picker.value = rgbU32ToHex(null, fallbackRgb);
-      clearBtn.disabled = true;
-      onChange(null);
-    });
-
-    row.append(picker, hexInput);
-    field.appendChild(row);
-    return field;
-  }
-
-  private buildStudioActionSection(
-    getActionKey: () => string | null,
-    ensureActionKey: () => string
-  ): HTMLElement {
-    const actionsMap = this.draft.default_actions ?? (this.draft.default_actions = {});
-    const initialKey = getActionKey();
-    const currentAction = initialKey ? actionsMap[initialKey] : undefined;
-    const currentKind = classifyStudioAction(currentAction);
-
-    const box = el("div", "inspector-section");
-    const head = el("div", "inspector-section-head");
-    head.appendChild(el("span", "inspector-section-title", "Default Action Binding"));
-    if (initialKey) {
-      head.appendChild(el("span", "mono-val studio-act-key", `default_actions["${initialKey}"]`));
-    }
-    box.appendChild(head);
-
-    const catField = el("div", "field");
-    catField.appendChild(el("label", undefined, "Action Binding"));
-    const catSel = el("select", "inspector-select");
-    const catOpts: ReadonlyArray<readonly [StudioActionKind, string]> = [
-      ["none", "None"],
-      ["media", "MediaControl (Play/Pause/Next/Prev/Stop)"],
-      ["volume_slider", "VolumeSlider (0..1000)"],
-      ["volume_step", "VolumeStep (+/- Delta)"],
-      ["volume_set", "VolumeSet (Absolute 0..1000)"],
-      ["volume_mute_toggle", "VolumeMuteToggle"],
-      ["named_hotkey", "NamedHotkey"],
-      ["switch_tab", "SwitchTab"],
-      ["cycle_target", "CycleTarget"],
-      ["release_all", "ReleaseAll"],
-    ];
-    catOpts.forEach(([k, lbl]) => {
-      const opt = el("option", undefined, lbl);
-      opt.value = k;
-      opt.selected = currentKind === k;
-      catSel.appendChild(opt);
-    });
-    if (currentKind === "custom") {
-      const cOpt = el("option", undefined, "Custom Action (Preserved)");
-      cOpt.value = "custom";
-      cOpt.selected = true;
-      catSel.appendChild(cOpt);
-    }
-
-    catSel.addEventListener("change", () => {
-      const nextKind = catSel.value as StudioActionKind;
-      if (nextKind === "custom") return;
-
-      this.draftGen++;
-      if (nextKind === "none") {
-        const key = getActionKey();
-        if (key) {
-          delete actionsMap[key];
-        }
-      } else {
-        const key = ensureActionKey();
-        const nextAct = defaultStudioAction(nextKind, this.props.sceneTabs);
-        if (nextAct) {
-          actionsMap[key] = nextAct;
-        }
-      }
-      this.callbacks.onDirtyStateChanged?.(this.isDirty());
-      this.renderStage();
-      this.renderTree();
-      this.renderInspector();
-      this.renderLuaPreview();
-    });
-
-    catField.appendChild(catSel);
-    box.appendChild(catField);
-
-    if (currentAction) {
-      const details = el("div", "action-details");
-      this.populateStudioActionDetails(details, ensureActionKey, currentAction);
-      box.appendChild(details);
-    }
-
-    return box;
-  }
-
-  private populateStudioActionDetails(
-    container: HTMLElement,
-    ensureActionKey: () => string,
-    action: ButtonAction
-  ): void {
-    const actionsMap = this.draft.default_actions ?? (this.draft.default_actions = {});
-
-    const setAction = (next: ButtonAction, rebuildInspector = false): void => {
-      const key = ensureActionKey();
-      actionsMap[key] = next;
-      if (rebuildInspector) {
-        this.draftGen++;
-        this.callbacks.onDirtyStateChanged?.(this.isDirty());
-        this.renderInspector();
-        this.renderStage();
-        this.renderTree();
-      } else {
-        this.notifyLightEdit();
-      }
-    };
-
-    const appendVolTarget = (
-      target: VolumeTarget,
-      onTarget: (t: VolumeTarget, rebuild: boolean) => void
-    ): void => {
-      const kind = volumeTargetKind(target);
-      const f = el("div", "field");
-      f.appendChild(el("label", undefined, "Audio Target"));
-      const sel = el("select", "inspector-select");
-      const mOpt = el("option", undefined, "Master Volume");
-      mOpt.value = "master";
-      mOpt.selected = kind === "master";
-      const aOpt = el("option", undefined, "Per-App Volume");
-      aOpt.value = "app";
-      aOpt.selected = kind === "app";
-      sel.append(mOpt, aOpt);
-      sel.addEventListener("change", () => {
-        onTarget(sel.value === "master" ? "master" : { app: volumeTargetApp(target) || "Spotify" }, true);
-      });
-      f.appendChild(sel);
-      container.appendChild(f);
-
-      if (kind === "app") {
-        const appF = el("div", "field");
-        appF.appendChild(el("label", undefined, "App Name"));
-        const inp = el("input");
-        inp.type = "text";
-        inp.value = volumeTargetApp(target);
-        inp.placeholder = "e.g. Spotify.exe";
-        inp.addEventListener("input", () => onTarget({ app: inp.value }, false));
-        appF.appendChild(inp);
-        container.appendChild(appF);
-      }
-    };
-
-    if (action.action === "agent" && action.type === "media") {
-      if (action.data === "mute_toggle") {
-        container.appendChild(el("p", "inspector-note", "Toggles system audio mute (media.mute_toggle)."));
-        return;
-      }
-      const f = el("div", "field");
-      f.appendChild(el("label", undefined, "Media Command"));
-      const sel = el("select", "inspector-select");
-      STUDIO_MEDIA_OPTIONS.forEach(([cmd, lbl]) => {
-        const opt = el("option", undefined, lbl);
-        opt.value = cmd;
-        opt.selected = action.data === cmd;
-        sel.appendChild(opt);
-      });
-      sel.addEventListener("change", () => {
-        setAction({ action: "agent", type: "media", data: sel.value as MediaCmd });
-      });
-      f.appendChild(sel);
-      container.appendChild(f);
-      return;
-    }
-
-    if (action.action === "volume_slider") {
-      appendVolTarget(action.target, (nextTarget, rebuild) => {
-        setAction({ action: "volume_slider", target: nextTarget }, rebuild);
-      });
-      return;
-    }
-
-    if (action.action === "agent" && action.type === "volume_step") {
-      appendVolTarget(action.data.target, (nextTarget, rebuild) => {
-        setAction(
-          { action: "agent", type: "volume_step", data: { target: nextTarget, delta: action.data.delta } },
-          rebuild
-        );
-      });
-      const df = el("div", "field");
-      df.appendChild(el("label", undefined, "Step Delta (-1000..1000)"));
-      const inp = el("input");
-      inp.type = "number";
-      inp.min = "-1000";
-      inp.max = "1000";
-      inp.step = "10";
-      inp.value = String(action.data.delta);
-      inp.addEventListener("input", () => {
-        const parsed = Number.parseInt(inp.value, 10);
-        if (Number.isInteger(parsed)) {
-          action.data.delta = Math.max(-1000, Math.min(1000, parsed));
-          this.notifyLightEdit();
-        }
-      });
-      df.appendChild(inp);
-      container.appendChild(df);
-      return;
-    }
-
-    if (action.action === "agent" && action.type === "volume_set") {
-      appendVolTarget(action.data.target, (nextTarget, rebuild) => {
-        setAction(
-          {
-            action: "agent",
-            type: "volume_set",
-            data: { target: nextTarget, level_0_to_1000: action.data.level_0_to_1000 },
-          },
-          rebuild
-        );
-      });
-      const lf = el("div", "field");
-      lf.appendChild(el("label", undefined, "Level (0..1000)"));
-      const inp = el("input");
-      inp.type = "number";
-      inp.min = "0";
-      inp.max = "1000";
-      inp.step = "10";
-      inp.value = String(action.data.level_0_to_1000);
-      inp.addEventListener("input", () => {
-        const parsed = Number.parseInt(inp.value, 10);
-        if (Number.isInteger(parsed)) {
-          action.data.level_0_to_1000 = Math.max(0, Math.min(1000, parsed));
-          this.notifyLightEdit();
-        }
-      });
-      lf.appendChild(inp);
-      container.appendChild(lf);
-      return;
-    }
-
-    if (action.action === "agent" && action.type === "named_hotkey") {
-      const hf = el("div", "field");
-      hf.appendChild(el("label", undefined, "Allowlisted Hotkey ID"));
-      const inp = el("input");
-      inp.type = "text";
-      inp.value = action.data.id;
-      inp.placeholder = "e.g. edit.copy";
-      inp.spellcheck = false;
-      inp.addEventListener("input", () => {
-        action.data.id = inp.value;
-        this.notifyLightEdit();
-      });
-      hf.appendChild(inp);
-
-      const chips = el("div", "preset-chips");
-      STUDIO_HOTKEY_PRESETS.forEach((preset) => {
-        const chip = el("button", "preset-chip", preset);
-        chip.type = "button";
-        chip.addEventListener("click", () => {
-          action.data.id = preset;
-          inp.value = preset;
-          this.notifyLightEdit();
-        });
-        chips.appendChild(chip);
-      });
-      container.append(hf, chips);
-      return;
-    }
-
-    if (action.action === "switch_tab") {
-      const tf = el("div", "field");
-      tf.appendChild(el("label", undefined, "Destination Tab ID"));
-      if (this.props.sceneTabs.length > 0) {
-        const sel = el("select", "inspector-select");
-        let matched = false;
-        this.props.sceneTabs.forEach((t) => {
-          const opt = el("option", undefined, `${t.title} (${t.id})`);
-          opt.value = t.id;
-          if (t.id === action.tab_id) {
-            opt.selected = true;
-            matched = true;
+    this.inspectorMount.appendChild(
+      buildSharedActionEditor({
+        title: "Default Action Binding",
+        keyBadgeText: node.id ? `default_actions["${node.id}"]` : undefined,
+        currentAction: currentAct,
+        sceneTabs: this.props.sceneTabs,
+        targets: this.props.targets,
+        warnMissingAction: missingWarn,
+        onSetAction: (nextAct, structural) => {
+          if (nextAct && (!node.id || node.id.trim().length === 0)) {
+            const usedIds = new Set<string>();
+            for (const n of this.draft.nodes) if (n.id) usedIds.add(n.id);
+            const prefix = node.kind === "slider" ? "slider" : node.kind === "button" ? "btn" : "node";
+            node.id = makeUniqueSuffixedId(prefix, usedIds);
+            idInput.value = node.id;
           }
-          sel.appendChild(opt);
-        });
-        if (!matched && action.tab_id) {
-          const extra = el("option", undefined, action.tab_id);
-          extra.value = action.tab_id;
-          extra.selected = true;
-          sel.appendChild(extra);
-        }
-        sel.addEventListener("change", () => {
-          action.tab_id = sel.value;
-          this.notifyLightEdit();
-        });
-        tf.appendChild(sel);
-      } else {
-        const inp = el("input");
-        inp.type = "text";
-        inp.value = action.tab_id;
-        inp.addEventListener("input", () => {
-          action.tab_id = inp.value;
-          this.notifyLightEdit();
-        });
-        tf.appendChild(inp);
-      }
-      container.appendChild(tf);
-      return;
-    }
-
-    if (action.action === "cycle_target") {
-      container.appendChild(el("p", "inspector-note", "Cycles active_target to the next registered computer."));
-      return;
-    }
-
-    if (action.action === "agent" && action.type === "release_all") {
-      container.appendChild(el("p", "inspector-note", "Immediately releases all held keyboard leases (stuck-key safety)."));
-      return;
-    }
-
-    const pre = el("pre", "action-json-preview", JSON.stringify(action, null, 2));
-    container.appendChild(pre);
+          this.setNodeAction(node, nextAct);
+          if (structural) this.notifyStructuralEdit();
+          else this.notifyLightEdit();
+        },
+      })
+    );
   }
-
-  // --- Right Pane Bottom: Generated Lua 5.4 Preview ---
 
   private renderLuaPreview(): void {
+    this.projectNodeActionsToDraft();
     this.luaCodeEl.textContent = generateLuaCode(this.draft);
   }
 }

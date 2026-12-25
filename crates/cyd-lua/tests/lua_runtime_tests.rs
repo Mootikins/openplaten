@@ -2075,7 +2075,30 @@ async fn define_widget_ui_sandbox_rejects_excess_nodes_depth_dag_metatables_and_
         Err(LuaRuntimeError::InitError { .. })
     ));
 
-    // 2. Depth > 4 rejected (root=0 -> 1 -> 2 -> 3 -> 4 -> 5)
+    // 2. Depth == 6 accepted, Depth > 6 rejected (root=0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7)
+    let depth_6_ok = r#"
+        deck:define_widget("depth_six", function()
+            return ui.col({}, {
+                ui.row({}, {
+                    ui.col({}, {
+                        ui.row({}, {
+                            ui.col({}, {
+                                ui.row({}, {
+                                    ui.label({ text = "depth6" })
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        end)
+    "#;
+    assert!(
+        sup.load_or_reload_script("s_depth6_ok", depth_6_ok)
+            .await
+            .is_ok()
+    );
+
     let too_deep = r#"
         deck:define_widget("too_deep", function()
             return ui.col({}, {
@@ -2083,7 +2106,11 @@ async fn define_widget_ui_sandbox_rejects_excess_nodes_depth_dag_metatables_and_
                     ui.col({}, {
                         ui.row({}, {
                             ui.col({}, {
-                                ui.label({ text = "depth5" })
+                                ui.row({}, {
+                                    ui.col({}, {
+                                        ui.label({ text = "depth7" })
+                                    })
+                                })
                             })
                         })
                     })
@@ -2365,6 +2392,153 @@ async fn ui_builder_and_patch_accept_lucide_icon_specs_and_reject_invalid_names(
                 Err(LuaRuntimeError::InitError { .. })
             ),
             "expected bad icon script #{idx} to fail"
+        );
+    }
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn define_widget_supports_layout_style_bind_and_default_actions() {
+    use cyd_lua::{DataBinding, FlexAlignCross, FlexAlignMain, IconPos, ImageFit, TextAlign};
+
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let src = r#"
+        deck:define_widget("styled_player", {
+            name = "Styled Player",
+            col_span = 4,
+            row_span = 5,
+            default_actions = {
+                btn_play = { action = "agent", type = "media", data = "play_pause" },
+            },
+        }, function()
+            return ui.col({
+                align_main = "space_between",
+                align_cross = "stretch",
+                pad_x_px = 12,
+                pad_y_px = 10,
+                radius_px = 16,
+                border_px = 2,
+                border_rgb = 0x334155,
+            }, {
+                ui.image({
+                    id = "art",
+                    image_fit = "cover",
+                    square = true,
+                    radius_px = 12,
+                    bind = "media.art",
+                }),
+                ui.label({
+                    id = "title",
+                    text = "Track",
+                    text_align = "center",
+                    scroll_text = true,
+                    max_lines = 2,
+                    bind = "media.title",
+                }),
+                ui.label({
+                    id = "pomo_lbl",
+                    text = "25:00",
+                    bind = "lua:pomo.time",
+                }),
+                ui.button({
+                    id = "btn_play",
+                    text = "Play",
+                    icon = "play",
+                    icon_pos = "top",
+                    bind = "media.is_playing",
+                }),
+                ui.button({
+                    id = "btn_next",
+                    text = "Next",
+                    action = { action = "agent", type = "media", data = "next" },
+                }),
+            })
+        end)
+
+        deck:on("btn_pomo", function(ctx)
+            local ok, err = ctx:ui():patch("lua:pomo.time", { label = "24:59" })
+            assert(ok == true and err == nil)
+            local ok_nul_id, err_nul_id = ctx:ui():patch("bad\0id", { label = "x" })
+            assert(ok_nul_id == nil and err_nul_id ~= nil and err_nul_id.code == "script_error")
+            local ok_nul_lbl, err_nul_lbl = ctx:ui():patch("lua:pomo.time", { label = "bad\0lbl" })
+            assert(ok_nul_lbl == nil and err_nul_lbl ~= nil and err_nul_lbl.code == "script_error")
+            local ok_nul_sub, err_nul_sub = ctx:ui():patch("lua:pomo.time", { sublabel = "bad\0sub" })
+            assert(ok_nul_sub == nil and err_nul_sub ~= nil and err_nul_sub.code == "script_error")
+        end)
+    "#;
+
+    let report = sup
+        .load_or_reload_script("styled_script", src.to_owned())
+        .await
+        .expect("styled template must load");
+    assert_eq!(report.widget_templates.len(), 1);
+    let tpl = &report.widget_templates[0];
+    assert_eq!(tpl.nodes[0].align_main, Some(FlexAlignMain::SpaceBetween));
+    assert_eq!(tpl.nodes[0].align_cross, Some(FlexAlignCross::Stretch));
+    assert_eq!(tpl.nodes[0].pad_x_px, Some(12));
+    assert_eq!(tpl.nodes[0].pad_y_px, Some(10));
+    assert_eq!(tpl.nodes[0].radius_px, Some(16));
+    assert_eq!(tpl.nodes[0].border_px, Some(2));
+    assert_eq!(tpl.nodes[0].border_rgb, Some(0x0033_4155));
+    assert_eq!(tpl.nodes[1].image_fit, Some(ImageFit::Cover));
+    assert_eq!(tpl.nodes[1].square, Some(true));
+    assert_eq!(tpl.nodes[1].bind, Some(DataBinding::MediaArt));
+    assert_eq!(tpl.nodes[2].text_align, Some(TextAlign::Center));
+    assert_eq!(tpl.nodes[2].scroll_text, Some(true));
+    assert_eq!(tpl.nodes[2].max_lines, Some(2));
+    assert_eq!(tpl.nodes[2].bind, Some(DataBinding::MediaTitle));
+    assert_eq!(
+        tpl.nodes[3].bind,
+        Some(DataBinding::LuaState("pomo.time".to_owned()))
+    );
+    assert_eq!(tpl.nodes[4].icon_pos, Some(IconPos::Top));
+    assert_eq!(tpl.default_actions.len(), 2);
+    assert_eq!(tpl.default_actions["btn_play"]["data"], "play_pause");
+    assert_eq!(tpl.default_actions["btn_next"]["data"], "next");
+
+    // Verify `ctx:ui():patch("lua:pomo.time", ...)` reaches bridge cleanly
+    let outcome = sup
+        .invoke_widget_event(
+            "styled_script",
+            "btn_pomo",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("invoke");
+    assert!(outcome.is_ok(), "btn_pomo failed: {:?}", outcome.error);
+    let patches = bridge.ui_patches();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].widget_id, "lua:pomo.time");
+    assert_eq!(patches[0].patch["label"], "24:59");
+
+    // Reject invalid values (radius > 64, border > 8, max_lines 0/4, bad bind, action on label)
+    let invalid_cases = [
+        r#"deck:define_widget("x", function() return ui.label({ radius_px = 65 }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ border_px = 9 }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ max_lines = 0 }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ max_lines = 4 }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ bind = "bad.binding" }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ bind = "lua:BAD_UPPER" }) end)"#,
+        r#"deck:define_widget("x", function() return ui.label({ id = "l", action = { action = "cycle_target" } }) end)"#,
+        r#"deck:define_widget("x", function() return ui.button({ action = { action = "cycle_target" } }) end)"#,
+    ];
+    for (idx, bad) in invalid_cases.iter().enumerate() {
+        assert!(
+            matches!(
+                sup.load_or_reload_script(&format!("bad_style_{idx}"), (*bad).to_owned())
+                    .await,
+                Err(LuaRuntimeError::InitError { .. })
+            ),
+            "expected bad style script #{idx} to fail"
         );
     }
 

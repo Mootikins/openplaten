@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AssetSource, Context, FocusHandle, ScrollHandle, SharedString, div, px, rgb, rgba,
-    svg,
+    AnyElement, AssetSource, Context, ScrollHandle, SharedString, Svg, div, px, rgb, rgba, svg,
 };
+use gpui_component::{IconName, IconNamed as _};
+use gpui_kit_assets::Assets as KitAssets;
 
 use crate::hub_client::{
     HubClient, HubClientError, IconCatalogItem, IconSpec, MAX_RGB_COLOR, MetaWidgetTemplate,
@@ -155,12 +156,6 @@ impl HubIconAssetSource {
         }
     }
 
-    /// Number of icons currently cached in memory.
-    #[must_use]
-    pub fn cached_count(&self) -> usize {
-        self.cache.read().map_or(0, |guard| guard.len())
-    }
-
     /// Clear permanent failure markers (e.g. after manual Refresh or Hub reconnect).
     pub fn clear_failed(&self) {
         if let Ok(mut guard) = self.failed.lock() {
@@ -286,6 +281,51 @@ impl AssetSource for HubIconAssetSource {
     }
 }
 
+/// Combined [`gpui::AssetSource`] routing `"lucide/..."` requests to [`HubIconAssetSource`] and
+/// all other paths (`"icons/..."`) to `gpui-kit-assets`'s bundled Lucide icon pack.
+#[derive(Clone)]
+pub struct CombinedAssetSource {
+    hub: HubIconAssetSource,
+}
+
+impl CombinedAssetSource {
+    /// Wrap a [`HubIconAssetSource`] together with `gpui-kit-assets`'s bundled UI icons.
+    #[must_use]
+    pub const fn new(hub: HubIconAssetSource) -> Self {
+        Self { hub }
+    }
+}
+
+impl AssetSource for CombinedAssetSource {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("lucide/") {
+            return self.hub.load(path);
+        }
+        match KitAssets.load(path) {
+            Ok(found) => Ok(found),
+            Err(_) => self.hub.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut items = KitAssets.list(path).unwrap_or_default();
+        if let Ok(mut hub_items) = self.hub.list(path) {
+            items.append(&mut hub_items);
+        }
+        Ok(items)
+    }
+}
+
+/// Render a crisp bundled Lucide UI icon (from `gpui-kit-assets`) at `size_px` tinted with `color_rgb`.
+#[must_use]
+pub fn ui_icon(name: IconName, size_px: f32, color_rgb: u32) -> Svg {
+    svg()
+        .path(name.path())
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color_rgb & MAX_RGB_COLOR))
+}
+
 fn looks_like_svg(bytes: &[u8]) -> bool {
     let prefix_len = bytes.len().min(256);
     let head = String::from_utf8_lossy(&bytes[..prefix_len]);
@@ -401,7 +441,6 @@ pub struct IconPickerState {
     pub query: String,
     pub category: String,
     pub visible_limit: usize,
-    pub search_focus: FocusHandle,
     pub grid_scroll: ScrollHandle,
 }
 
@@ -409,7 +448,7 @@ impl IconPickerState {
     /// Construct a fresh [`IconPickerState`] seeded with a compact built-in fallback catalog
     /// until `GET /api/v1/icons?limit=2500` completes.
     #[must_use]
-    pub fn new<V: 'static>(cx: &mut Context<V>) -> Self {
+    pub fn new<V: 'static>(_cx: &mut Context<V>) -> Self {
         Self {
             open: false,
             slot: IconSlot::Default,
@@ -419,7 +458,6 @@ impl IconPickerState {
             query: String::new(),
             category: "All".to_owned(),
             visible_limit: ICON_PICKER_PAGE_STEP,
-            search_focus: cx.focus_handle(),
             grid_scroll: ScrollHandle::new(),
         }
     }
@@ -789,6 +827,7 @@ mod tests {
             screen_h: 600,
             long_press_ms: 500,
             active_tab: "main".to_owned(),
+            theme: None,
             tabs: vec![TabDef {
                 id: "main".to_owned(),
                 title: "Main".to_owned(),
@@ -816,11 +855,20 @@ mod tests {
                     active_label: Some("Muted".to_owned()),
                     active_bg_rgb: None,
                     active_fg_rgb: None,
+                    bind: None,
+                    radius_px: None,
+                    border_px: None,
+                    border_rgb: None,
                     nodes: vec![comp_node.clone()],
                     template_id: None,
+                    template_revision: None,
+                    template_node_ids: BTreeMap::new(),
+                    extra: BTreeMap::new(),
                 }],
+                extra: BTreeMap::new(),
             }],
             actions: BTreeMap::new(),
+            extra: BTreeMap::new(),
         };
 
         let mut studio_node = CompositeNode::new(CompositeNodeKind::Button, Some(0));
@@ -841,6 +889,8 @@ mod tests {
             default_actions: BTreeMap::new(),
             source: MetaWidgetSource::User,
             lua_code: None,
+            revision: 0,
+            extra: BTreeMap::new(),
         };
 
         let names = collect_referenced_icon_names(Some(&scene), &draft);
