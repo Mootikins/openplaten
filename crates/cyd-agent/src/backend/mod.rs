@@ -14,6 +14,7 @@ use crate::actions::{
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
 
 pub mod stub;
+pub mod unix;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -21,9 +22,9 @@ pub mod windows;
 #[cfg(target_os = "windows")]
 pub type NativeBackend = windows::WindowsBackend;
 
-/// Platform-native backend type for non-Windows targets (Phase 5 implements macOS/Linux).
+/// Platform-native backend type for non-Windows targets (live `sysinfo` health telemetry).
 #[cfg(not(target_os = "windows"))]
-pub type NativeBackend = stub::StubBackend;
+pub type NativeBackend = unix::UnixBackend;
 
 /// Synchronous OS backend trait invoked by [`crate::AgentExecutor`] off the async reactor
 /// (via `tokio::task::spawn_blocking`) so blocking Win32/COM/sysinfo calls never stall Tokio.
