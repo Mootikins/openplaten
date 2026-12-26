@@ -28,34 +28,36 @@
 
 ## Quick Start
 
-### 1. Build the Hub & Desktop App
+### Single-Binary Desktop App (`platen`)
+
+Desktop releases ship **one unified binary** (`platen` / `platen.exe`) bundling the native GPUI
+studio, embedded Hub daemon, local OS Agent, ESP32-S3 flasher, and CLI.
+
+```bash
+# Just run it (or double-click platen.exe)!
+# Auto-generates hub-config.json, attaches to a running Hub if present, or embeds one automatically.
+./platen
+
+# Run headless / system-tray Hub mode (no GPU window)
+./platen hub --standalone-preset --tray
+
+# Manage the Hub from any terminal (auto-reads hub-config.json, zero env vars needed)
+./platen cli status
+```
+
+### Build from Source
 
 Requires [Rust](https://rustup.rs/) (stable, edition 2024).
 
 ```bash
-# Build the hub daemon and remote agent
-cargo build --release --bin platen-hub --bin platen-agent
-
-# Build the native GPUI desktop console
+# Build the unified desktop binary (GUI + embedded Hub + CLI)
 cargo build --release --manifest-path crates/openplaten-gpui/Cargo.toml --bin platen
+
+# Optional: build lean zero-GUI binaries for headless Linux servers / remote computers
+cargo build --release --bin platen-hub --bin platen-agent --bin platen-cli
 ```
 
-### 2. Start the Hub & Open the Desktop App
-
-```bash
-# Start local hub (standalone mode controls this PC out of the box)
-export PLATEN_HUB_API_TOKEN="$(openssl rand -hex 32)"
-./target/release/platen-hub \
-  --mode standalone \
-  --standalone-preset \
-  --wss-bind 0.0.0.0:4171 \
-  --scripts-dir scripts
-
-# In another terminal, launch the desktop app
-./crates/openplaten-gpui/target/release/platen --hub-url http://127.0.0.1:4170
-```
-
-> On Windows PowerShell, set `$env:PLATEN_HUB_API_TOKEN = "<64-char-hex>"` before launching both binaries.
+*(Pass `--no-embedded-hub` to `platen` when connecting strictly to a separately managed Hub.)*
 
 ### 3. Flash & Pair an ESP32-S3 Board
 
@@ -111,9 +113,9 @@ Then flash directly from the **OpenPlaten** desktop app (or `idf.py -B build_pha
 
 | Path | Description |
 |---|---|
-| `crates/openplaten-gpui` | Native GPUI desktop app (`platen`), Widget Studio, Lua editor, and pure-Rust `espflash` flasher |
-| `crates/openplaten-hub` | Core hub daemon (`platen-hub`), USB/WSS transports, scene/asset sync, Control API |
-| `crates/openplaten-cli` | Headless CLI (`platen-cli`) for SSH / non-graphical hub management & scripting |
+| `crates/openplaten-gpui` | Unified native `platen` desktop binary (GPUI studio, embedded Hub, CLI, and `espflash` flasher) |
+| `crates/openplaten-hub` | Core Hub library & zero-GUI `platen-hub` daemon for headless servers |
+| `crates/openplaten-cli` | CLI library & zero-GUI `platen-cli` binary for SSH / headless management & scripting |
 | `crates/openplaten-agent` | Cross-platform OS control & telemetry agent (`platen-agent`) for Windows / Linux / macOS |
 | `crates/openplaten-lua` | Sandboxed async Lua 5.4 runtime (`init.lua` + `components/`) and meta-widget evaluator |
 | `crates/openplaten-assets` | Image transcoder (RGB565 / RGB565A8) and bundled Lucide icon pack |

@@ -15,10 +15,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $NormalizedInstall = $InstallDir.TrimEnd("\")
+$PlatenExe = Join-Path $InstallDir "platen.exe"
 $HubExe = Join-Path $InstallDir "platen-hub.exe"
 
-# Remove login auto-start registration via platen-hub first, with a direct Registry fallback.
-if (Test-Path $HubExe) {
+# Remove login auto-start registration via platen / platen-hub first, with a direct Registry fallback.
+if (Test-Path $PlatenExe) {
+    & $PlatenExe hub --uninstall-autostart | Out-Null
+} elseif (Test-Path $HubExe) {
     & $HubExe --uninstall-autostart | Out-Null
 }
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"

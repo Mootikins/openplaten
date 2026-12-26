@@ -11,6 +11,7 @@ pub mod meta_widgets;
 pub mod platform_integration;
 pub mod remote_agent;
 pub mod router;
+pub mod runner;
 pub mod scene;
 pub mod serial;
 pub mod session;

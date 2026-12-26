@@ -14,14 +14,43 @@ pub const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\
 /// Registry value name under [`AUTOSTART_RUN_KEY`] owned by `platen-hub`.
 pub const AUTOSTART_VALUE_NAME: &str = "OpenPlatenHub";
 
-/// Default CLI flags persisted when registering Windows login auto-start.
+/// Default CLI flags persisted when registering login auto-start for `exe_name`.
+///
+/// - Unified `platen` / `platen.exe`: launches `hub --standalone-preset [--tray] --wss-bind 0.0.0.0:4171`.
+/// - Standalone `platen-hub` / `platen-hub.exe`: launches `--standalone-preset [--tray]`.
 #[must_use]
-pub fn default_autostart_args(with_tray: bool) -> Vec<&'static str> {
-    if with_tray {
+pub fn default_autostart_args_for_exe_name(exe_name: &str, with_tray: bool) -> Vec<&'static str> {
+    let is_unified_platen = Path::new(exe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("platen"));
+
+    if is_unified_platen {
+        if with_tray {
+            vec![
+                "hub",
+                "--standalone-preset",
+                "--tray",
+                "--wss-bind",
+                "0.0.0.0:4171",
+            ]
+        } else {
+            vec!["hub", "--standalone-preset", "--wss-bind", "0.0.0.0:4171"]
+        }
+    } else if with_tray {
         vec!["--standalone-preset", "--tray"]
     } else {
         vec!["--standalone-preset"]
     }
+}
+
+/// Default CLI flags persisted when registering login auto-start for the current executable.
+#[must_use]
+pub fn default_autostart_args(with_tray: bool) -> Vec<&'static str> {
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    default_autostart_args_for_exe_name(exe_name.as_deref().unwrap_or("platen-hub"), with_tray)
 }
 
 /// Quotes a single Windows command-line argument using standard `CommandLineToArgvW` rules.
@@ -522,6 +551,15 @@ mod win32_impl {
         candidate.is_file().then_some(candidate)
     }
 
+    fn current_exe_if_unified_platen() -> Option<PathBuf> {
+        let current = std::env::current_exe().ok()?;
+        let is_platen = current
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("platen"));
+        is_platen.then_some(current)
+    }
+
     fn open_or_focus_platen() {
         // SAFETY: Pure window title lookup to focus an existing Platen window if running.
         let existing = unsafe { FindWindowW(None, w!("Platen")) }.ok();
@@ -538,7 +576,7 @@ mod win32_impl {
             }
             return;
         }
-        if let Some(exe) = sibling_platen_exe() {
+        if let Some(exe) = current_exe_if_unified_platen().or_else(sibling_platen_exe) {
             if let Err(err) = Command::new(&exe).spawn() {
                 tracing::warn!(path = %exe.display(), error = %err, "failed to launch platen.exe");
             }
@@ -855,11 +893,50 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn autostart_args_detect_unified_platen_vs_standalone_hub() {
+        assert_eq!(
+            default_autostart_args_for_exe_name("platen.exe", true),
+            vec![
+                "hub",
+                "--standalone-preset",
+                "--tray",
+                "--wss-bind",
+                "0.0.0.0:4171"
+            ]
+        );
+        assert_eq!(
+            default_autostart_args_for_exe_name("PLATEN.EXE", false),
+            vec!["hub", "--standalone-preset", "--wss-bind", "0.0.0.0:4171"]
+        );
+        assert_eq!(
+            default_autostart_args_for_exe_name("platen", true),
+            vec![
+                "hub",
+                "--standalone-preset",
+                "--tray",
+                "--wss-bind",
+                "0.0.0.0:4171"
+            ]
+        );
+        assert_eq!(
+            default_autostart_args_for_exe_name("platen-hub.exe", true),
+            vec!["--standalone-preset", "--tray"]
+        );
+        assert_eq!(
+            default_autostart_args_for_exe_name("platen-hub", false),
+            vec!["--standalone-preset"]
+        );
+    }
+
+    #[test]
     fn autostart_command_quotes_spaces_and_special_args_safely() {
         let exe =
             PathBuf::from(r"C:\Users\Jane Doe\AppData\Local\Programs\OpenPlaten\platen-hub.exe");
-        let cmd = format_autostart_command(&exe, &default_autostart_args(true))
-            .expect("format autostart cmd");
+        let cmd = format_autostart_command(
+            &exe,
+            &default_autostart_args_for_exe_name("platen-hub.exe", true),
+        )
+        .expect("format autostart cmd");
         assert_eq!(
             cmd,
             r#""C:\Users\Jane Doe\AppData\Local\Programs\OpenPlaten\platen-hub.exe" --standalone-preset --tray"#

@@ -5,7 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/platen-hub --standalone-preset
+# Default: unified single-binary desktop install.
+# For headless servers using openplaten-headless-linux-x86_64.tar.gz, install.sh rewrites this to:
+#   ExecStart=%h/.local/bin/platen-hub --standalone-preset
+ExecStart=%h/.local/bin/platen hub --standalone-preset --wss-bind 0.0.0.0:4171
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

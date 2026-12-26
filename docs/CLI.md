@@ -1,10 +1,18 @@
-# OpenPlaten Headless CLI (`platen-cli`)
+# OpenPlaten CLI (`platen cli` / `platen-cli`)
 
-`platen-cli` is a lightweight, zero-GUI Rust CLI for managing a running `platen-hub` from SSH sessions, headless servers, or shell scripts (no GPU, X11, or Wayland required).
+On desktop installs, the full CLI is built directly into the single `platen` binary (`platen cli ...`).
+For headless Linux servers with zero GUI libraries, the standalone `platen-cli` binary exposes the exact same commands.
 
 ## Authentication & Global Flags
 
+With zero flags or env vars, both `platen cli` and `platen-cli` automatically read `api_token` from
+your per-user `<data_dir>/hub-config.json` (created automatically on first `platen` launch).
+
 ```bash
+# Works out of the box after launching platen once:
+platen cli status
+
+# Or pass an explicit token / URL (e.g. on a headless server):
 export PLATEN_HUB_API_TOKEN="<your-hub-token>"
 platen-cli --hub-url http://127.0.0.1:4170 status
 ```

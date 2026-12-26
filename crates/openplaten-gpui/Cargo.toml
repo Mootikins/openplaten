@@ -33,10 +33,15 @@ gpui-component = { version = "=1.1.0", features = ["tree-sitter-lua"] }
 gpui-kit-assets = { version = "=1.1.0", features = ["bundled"] }
 gpui_platform = "=0.3.0"
 hex = "0.4"
+openplaten-cli = { path = "../openplaten-cli" }
+openplaten-hub = { path = "../openplaten-hub" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4.10"
 sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "signal", "macros"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
 zeroize = { version = "1.8", features = ["derive"] }

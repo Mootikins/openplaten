@@ -282,7 +282,8 @@ mod os_impl {
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|err| format!("failed to resolve current_exe path: {err}"))?;
-            let content = format_xdg_desktop_entry(&exe, &["--standalone-preset"])?;
+            let args = super::windows_integration::default_autostart_args(false);
+            let content = format_xdg_desktop_entry(&exe, &args)?;
             atomic_write_bytes(&path, content.as_bytes())
                 .map_err(|err| format!("failed writing {}: {err}", path.display()))?;
             Ok(true)
@@ -333,7 +334,8 @@ mod os_impl {
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|err| format!("failed to resolve current_exe path: {err}"))?;
-            let content = format_launchd_plist(&exe, &["--standalone-preset"])?;
+            let args = super::windows_integration::default_autostart_args(false);
+            let content = format_launchd_plist(&exe, &args)?;
             atomic_write_bytes(&path, content.as_bytes())
                 .map_err(|err| format!("failed writing {}: {err}", path.display()))?;
             Ok(true)

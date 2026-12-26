@@ -127,10 +127,11 @@ jobs:
         with:
           workspaces: crates/openplaten-gpui -> target
 
-      - name: Build Hub, Agent, and CLI (release)
+      - name: Build Headless Hub, Agent, and CLI (release)
+        if: matrix.build_headless
         run: cargo build --release --locked --bin platen-hub --bin platen-agent --bin platen-cli
 
-      - name: Build GPUI Desktop App (release)
+      - name: Build Unified Platen Desktop Binary (release)
         run: cargo build --release --locked --manifest-path crates/openplaten-gpui/Cargo.toml --bin platen
 
       - name: Package Windows release archive
@@ -141,13 +142,11 @@ jobs:
           $stage = "dist/openplaten-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage, "release-out" | Out-Null
 
-          Copy-Item "target/release/platen-hub.exe" $stage
-          Copy-Item "target/release/platen-agent.exe" $stage
-          Copy-Item "target/release/platen-cli.exe" $stage
           Copy-Item "crates/openplaten-gpui/target/release/platen.exe" $stage
           Copy-Item -Recurse "scripts" (Join-Path $stage "scripts")
           Copy-Item -Recurse "docs" (Join-Path $stage "docs")
           Copy-Item -Recurse "assets" (Join-Path $stage "assets")
+          Copy-Item -Recurse "packaging" (Join-Path $stage "packaging")
           Copy-Item "README.md" $stage
           Get-ChildItem -Path . -Filter "LICENSE*" -File -ErrorAction SilentlyContinue |
             ForEach-Object { Copy-Item $_.FullName $stage }
@@ -168,16 +167,13 @@ jobs:
           STAGE="dist/openplaten-${TARGET}"
           mkdir -p "${STAGE}" release-out
 
-          cp target/release/platen-hub \
-             target/release/platen-agent \
-             target/release/platen-cli \
-             crates/openplaten-gpui/target/release/platen \
-             "${STAGE}/"
-          chmod +x "${STAGE}/platen-hub" "${STAGE}/platen-agent" "${STAGE}/platen-cli" "${STAGE}/platen"
+          cp crates/openplaten-gpui/target/release/platen "${STAGE}/"
+          chmod +x "${STAGE}/platen"
 
           cp -R scripts "${STAGE}/scripts"
           cp -R docs "${STAGE}/docs"
           cp -R assets "${STAGE}/assets"
+          cp -R packaging "${STAGE}/packaging"
           cp README.md "${STAGE}/README.md"
           for lic in LICENSE*; do
             if [ -f "${lic}" ]; then
@@ -347,14 +343,14 @@ jobs:
           cat <<EOF > release-notes.md
           ## Downloads — OpenPlaten ${RELEASE_TAG}
 
-          ### Desktop, Hub, Agent & CLI
+          ### Desktop (Single-Binary) & Headless Server
 
           | Platform | Package | Contents |
           |---|---|---|
-          | Windows (x86_64) | \`openplaten-windows-x86_64.zip\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
-          | Linux (x86_64) | \`openplaten-linux-x86_64.tar.gz\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
+          | Windows (x86_64) | \`openplaten-windows-x86_64.zip\` | \`platen.exe\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
+          | Linux (x86_64) | \`openplaten-linux-x86_64.tar.gz\` | \`platen\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
           | Linux Headless (x86_64) | \`openplaten-headless-linux-x86_64.tar.gz\` | \`platen-hub\`, \`platen-agent\`, \`platen-cli\` |
-          | macOS (Apple Silicon) | \`openplaten-macos-aarch64.tar.gz\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
+          | macOS (Apple Silicon) | \`openplaten-macos-aarch64.tar.gz\` | \`platen\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
 
           ### ESP32-S3 Firmware
 

@@ -6,8 +6,12 @@
     <string>io.openplaten.hub</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/platen-hub</string>
+        <!-- For standalone headless platen-hub, replace platen + hub with platen-hub. -->
+        <string>/usr/local/bin/platen</string>
+        <string>hub</string>
         <string>--standalone-preset</string>
+        <string>--wss-bind</string>
+        <string>0.0.0.0:4171</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

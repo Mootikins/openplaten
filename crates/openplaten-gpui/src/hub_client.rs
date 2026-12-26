@@ -1960,6 +1960,20 @@ impl HubClient {
         &self.base_url
     }
 
+    /// Lightweight reachability probe against `GET /api/v1/health`.
+    ///
+    /// Returns `true` if any HTTP response is received (even `401`/`403`, indicating a Hub is
+    /// already bound to this loopback port) and `false` on connection refusal or timeout.
+    pub(crate) fn probe_reachable(&self) -> bool {
+        let url = format!("{}/api/v1/health", self.base_url.as_str());
+        let auth = self.token.authorization_header();
+        self.agent
+            .get(&url)
+            .header("Authorization", auth.as_str())
+            .call()
+            .is_ok()
+    }
+
     /// `GET /api/v1/health`
     pub fn health(&self) -> Result<HealthResponse, HubClientError> {
         self.get_json("/api/v1/health")

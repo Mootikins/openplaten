@@ -34,10 +34,13 @@ git push origin v0.2.0
 
 Pushing any `v*` tag triggers `.github/workflows/release.yml`, which:
 
-1. Builds release binaries (`platen-hub`, `platen-agent`, `platen-cli`, `platen`) for:
-   - `windows-x86_64` → `openplaten-windows-x86_64.zip`
-   - `linux-x86_64` → `openplaten-linux-x86_64.tar.gz` and headless `openplaten-headless-linux-x86_64.tar.gz`
-   - `macos-aarch64` → `openplaten-macos-aarch64.tar.gz`
+1. Builds release archives:
+   - Desktop bundles (single unified `platen` / `platen.exe` binary with GUI + embedded Hub + CLI, plus `scripts/`, `docs/`, `assets/`, `packaging/`):
+     - `windows-x86_64` → `openplaten-windows-x86_64.zip`
+     - `linux-x86_64` → `openplaten-linux-x86_64.tar.gz`
+     - `macos-aarch64` → `openplaten-macos-aarch64.tar.gz`
+   - Headless Linux server bundle (zero-GPU `platen-hub`, `platen-agent`, `platen-cli`):
+     - `openplaten-headless-linux-x86_64.tar.gz`
 2. Builds production ESP32-S3 firmware (`espressif/idf:v5.5` with `sdkconfig.defaults`, keeping dev bench PSK disabled) for both supported boards:
    - **Waveshare ESP32-S3-Touch-LCD-5B (1024×600):**
      - `openplaten-fw-lcd5b-1024x600-app.bin` (standalone app image, flashed at `0x20000`)
