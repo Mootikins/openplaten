@@ -643,6 +643,7 @@ mod ffi {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::struct_field_names)]
     struct AudioObjectPropertyAddress {
         m_selector: AudioObjectPropertySelector,
         m_scope: AudioObjectPropertyScope,
@@ -859,7 +860,7 @@ mod ffi {
             let ok = CFStringGetCString(
                 ptr,
                 buf.as_mut_ptr().cast::<c_char>(),
-                buf.len() as CFIndex,
+                buf.len().cast_signed(),
                 K_CF_STRING_ENCODING_UTF8,
             );
             if ok == 0 {
@@ -928,7 +929,7 @@ mod ffi {
             let key = CFStringCreateWithBytes(
                 ptr::null(),
                 key_bytes.as_ptr(),
-                key_bytes.len() as CFIndex,
+                key_bytes.len().cast_signed(),
                 K_CF_STRING_ENCODING_UTF8,
                 0,
             );
@@ -1372,7 +1373,7 @@ mod ffi {
             &prop_addr(K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR, scope, 2),
         );
         match (ch1, ch2) {
-            (Some(a), Some(b)) => Ok(((a + b) * 0.5).clamp(0.0, 1.0)),
+            (Some(a), Some(b)) => Ok(f32::midpoint(a, b).clamp(0.0, 1.0)),
             (Some(a), None) | (None, Some(a)) => Ok(a),
             (None, None) => Err(AgentError::Platform(format!(
                 "CoreAudio device {dev_id} exposes no readable volume scalar"
@@ -1756,8 +1757,8 @@ impl MacOsBackend {
         }
     }
 
-    fn send_key_edge(&self, key: &KeyCode, is_down: bool) -> Result<(), AgentError> {
-        match *key {
+    fn send_key_edge(&self, key: KeyCode, is_down: bool) -> Result<(), AgentError> {
+        match key {
             KeyCode::Physical(pk) => self.send_physical_key_edge(pk, is_down),
             KeyCode::Logical(LogicalKey::Named(named)) => {
                 self.send_physical_key_edge(named.to_physical_key(), is_down)
@@ -1842,11 +1843,11 @@ impl OsBackend for MacOsBackend {
     }
 
     fn key_down(&self, key: &KeyCode) -> Result<(), AgentError> {
-        self.send_key_edge(key, true)
+        self.send_key_edge(*key, true)
     }
 
     fn key_up(&self, key: &KeyCode) -> Result<(), AgentError> {
-        self.send_key_edge(key, false)
+        self.send_key_edge(*key, false)
     }
 
     fn type_text(&self, text: &str) -> Result<(), AgentError> {

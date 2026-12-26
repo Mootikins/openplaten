@@ -25,7 +25,7 @@ pub use macos::is_accessibility_trusted;
 #[cfg(target_os = "windows")]
 pub type NativeBackend = windows::WindowsBackend;
 
-/// Platform-native backend type for macOS (CoreAudio, CoreGraphics, ApplicationServices).
+/// Platform-native backend type for macOS (`CoreAudio`, `CoreGraphics`, `ApplicationServices`).
 #[cfg(target_os = "macos")]
 pub type NativeBackend = macos::MacOsBackend;
 
