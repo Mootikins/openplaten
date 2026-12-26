@@ -977,10 +977,19 @@ mod tests {
         let tok1 = CancellationToken::new();
         let tok2 = CancellationToken::new();
 
-        let _guard1 = mgr.register_usb_session(1, None, Some("com5"), &tok1);
+        #[cfg(windows)]
+        let (port1_register, port1_query, port2) = ("com5", "COM5", "COM6");
+        #[cfg(not(windows))]
+        let (port1_register, port1_query, port2) = (
+            "/dev/cu.usbmodem14101",
+            "/dev/cu.usbmodem14101",
+            "/dev/cu.usbmodem14201",
+        );
+
+        let _guard1 = mgr.register_usb_session(1, None, Some(port1_register), &tok1);
         assert!(!mgr.attach_device_id(1, "deck-1"));
 
-        let _guard2 = mgr.register_usb_session(2, Some("deck-2".to_owned()), Some("COM6"), &tok2);
+        let _guard2 = mgr.register_usb_session(2, Some("deck-2".to_owned()), Some(port2), &tok2);
 
         let now = Instant::now();
         let outcome = mgr
@@ -991,23 +1000,25 @@ mod tests {
         assert!(tok1.is_cancelled());
         assert!(!tok2.is_cancelled());
 
-        // Both device_id AND mapped COM5 (case-insensitively on Windows) are released!
+        // Both device_id AND mapped port (case-insensitively on Windows) are released!
         assert!(mgr.is_released_at(Some("deck-1"), None, now));
-        assert!(mgr.is_released_at(None, Some("COM5"), now));
-        assert!(!mgr.is_released_at(Some("deck-2"), Some("COM6"), now));
+        assert!(mgr.is_released_at(None, Some(port1_query), now));
+        assert!(!mgr.is_released_at(Some("deck-2"), Some(port2), now));
 
-        // Atomic port reservation refuses COM5 while released
-        assert!(mgr.try_reserve_port("COM5").is_none());
+        // Atomic port reservation refuses mapped port while released
+        assert!(mgr.try_reserve_port(port1_query).is_none());
 
-        // Reclaim by device_id clears BOTH device lease AND mapped COM5 lease
+        // Reclaim by device_id clears BOTH device lease AND mapped port lease
         assert!(mgr.reclaim_serial("deck-1"));
         assert!(!mgr.is_released_at(Some("deck-1"), None, now));
-        assert!(!mgr.is_released_at(None, Some("COM5"), now));
+        assert!(!mgr.is_released_at(None, Some(port1_query), now));
 
-        let res = mgr.try_reserve_port("COM5").expect("reservation available");
-        assert!(mgr.try_reserve_port("COM5").is_none());
+        let res = mgr
+            .try_reserve_port(port1_query)
+            .expect("reservation available");
+        assert!(mgr.try_reserve_port(port1_query).is_none());
         drop(res);
-        assert!(mgr.try_reserve_port("COM5").is_some());
+        assert!(mgr.try_reserve_port(port1_query).is_some());
     }
 
     #[tokio::test]
