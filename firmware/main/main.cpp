@@ -1161,6 +1161,8 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 xSemaphoreGive(g_scene_mutex);
             }
             if (res == openplaten::SceneResult::Ok) {
+                g_power_ctrl.wake_display(now);
+                sync_hardware_backlight();
                 if (g_ui != nullptr && g_ui->is_initialized()) {
                     g_ui->notify_render_scene(active_rev);
                 } else {
@@ -1210,6 +1212,8 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             if (res == openplaten::SceneResult::Ok) {
                 if (g_ui != nullptr) {
                     if (switched_tab.has_value()) {
+                        g_power_ctrl.wake_display(now);
+                        sync_hardware_backlight();
                         g_ui->notify_switch_tab(*switched_tab);
                     }
                     if (!g_widget_patch_rx->deltas.empty()) {
@@ -1226,6 +1230,8 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
             openplaten::Toast toast{};
             if (openplaten::decode_payload(env.payload_cbor, toast, 1u) == openplaten::CborError::Ok) {
+                g_power_ctrl.wake_display(now);
+                sync_hardware_backlight();
                 if (g_ui != nullptr) {
                     g_ui->notify_toast(toast.message.view(), toast.duration_ms);
                 }
