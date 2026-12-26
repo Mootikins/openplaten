@@ -963,12 +963,17 @@ async fn test_6_control_api_hardening_port_mapping_and_close_wait_on_release_ser
 
     assert_api_security_matrix(&router, &auth, &release_uri).await;
 
-    // Start live USB duplex session bound to port "COM5"
+    #[cfg(windows)]
+    let (port_register, port_query) = ("com5", "COM5");
+    #[cfg(not(windows))]
+    let (port_register, port_query) = ("/dev/cu.usbmodem14101", "/dev/cu.usbmodem14101");
+
+    // Start live USB duplex session bound to the platform test port
     let (hub_stream, dev_stream) = tokio::io::duplex(16 * 1024);
     let session_task = tokio::spawn(run_deck_session_with_port(
         hub_stream,
         ActiveTransport::Usb,
-        Some("com5".to_owned()),
+        Some(port_register.to_owned()),
         Arc::clone(&state),
         CancellationToken::new(),
     ));
@@ -1027,7 +1032,7 @@ async fn test_6_control_api_hardening_port_mapping_and_close_wait_on_release_ser
             .serial_leases()
             .is_released(Some(TEST_DEVICE_ID), None)
     );
-    assert!(state.serial_leases().is_released(None, Some("COM5")));
+    assert!(state.serial_leases().is_released(None, Some(port_query)));
     assert_eq!(state.serial_leases().active_usb_session_count(), 0);
 
     let outcome = tokio::time::timeout(Duration::from_secs(1), session_task)
@@ -1037,14 +1042,14 @@ async fn test_6_control_api_hardening_port_mapping_and_close_wait_on_release_ser
         .expect("clean cancel");
     assert!(matches!(outcome, SessionOutcome::Cancelled { .. }));
 
-    // Reclaim by device_id clears BOTH device_id AND mapped COM5
+    // Reclaim by device_id clears BOTH device_id AND mapped serial port
     assert_eq!(
         send_api(&router, ApiCall::post_json(&reclaim_uri, &auth, ""))
             .await
             .status(),
         StatusCode::OK
     );
-    assert!(!state.serial_leases().is_released(None, Some("COM5")));
+    assert!(!state.serial_leases().is_released(None, Some(port_query)));
 }
 
 #[tokio::test]
