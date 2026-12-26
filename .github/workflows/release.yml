@@ -1,0 +1,384 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0). Defaults to the tagged ref when run on a tag."
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          else
+            echo "::error::Provide the 'tag' input (e.g. v0.2.0) when running workflow_dispatch from a branch."
+            exit 1
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${TAG}'. Expected semantic version tag like v0.2.0 or v0.2.0-rc.1."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG}, version=${VERSION}, prerelease=${PRERELEASE}"
+
+  build-desktop:
+    name: Build Desktop & Core (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            os: windows-latest
+            build_headless: false
+          - target: linux-x86_64
+            os: ubuntu-latest
+            build_headless: true
+          - target: macos-aarch64
+            os: macos-14
+            build_headless: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI and serialport dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libudev-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libfreetype-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore workspace Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore GPUI Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/openplaten-gpui -> target
+
+      - name: Build Hub, Agent, and CLI (release)
+        run: cargo build --release --locked --bin platen-hub --bin platen-agent --bin platen-cli
+
+      - name: Build GPUI Desktop App (release)
+        run: cargo build --release --locked --manifest-path crates/openplaten-gpui/Cargo.toml --bin platen
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist/openplaten-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage, "release-out" | Out-Null
+
+          Copy-Item "target/release/platen-hub.exe" $stage
+          Copy-Item "target/release/platen-agent.exe" $stage
+          Copy-Item "target/release/platen-cli.exe" $stage
+          Copy-Item "crates/openplaten-gpui/target/release/platen.exe" $stage
+          Copy-Item -Recurse "scripts" (Join-Path $stage "scripts")
+          Copy-Item -Recurse "docs" (Join-Path $stage "docs")
+          Copy-Item "README.md" $stage
+          Get-ChildItem -Path . -Filter "LICENSE*" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName $stage }
+
+          Compress-Archive -Path $stage -DestinationPath "release-out/openplaten-windows-x86_64.zip" -Force
+          Get-ChildItem "release-out"
+
+      - name: Package Unix release archives
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_HEADLESS: ${{ matrix.build_headless }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          STAGE="dist/openplaten-${TARGET}"
+          mkdir -p "${STAGE}" release-out
+
+          cp target/release/platen-hub \
+             target/release/platen-agent \
+             target/release/platen-cli \
+             crates/openplaten-gpui/target/release/platen \
+             "${STAGE}/"
+          chmod +x "${STAGE}/platen-hub" "${STAGE}/platen-agent" "${STAGE}/platen-cli" "${STAGE}/platen"
+
+          cp -R scripts "${STAGE}/scripts"
+          cp -R docs "${STAGE}/docs"
+          cp README.md "${STAGE}/README.md"
+          for lic in LICENSE*; do
+            if [ -f "${lic}" ]; then
+              cp "${lic}" "${STAGE}/"
+            fi
+          done
+
+          tar -C dist -czf "release-out/openplaten-${TARGET}.tar.gz" "openplaten-${TARGET}"
+
+          if [ "${BUILD_HEADLESS}" = "true" ]; then
+            HEADLESS_STAGE="dist/openplaten-headless-${TARGET}"
+            mkdir -p "${HEADLESS_STAGE}"
+            cp target/release/platen-hub \
+               target/release/platen-agent \
+               target/release/platen-cli \
+               "${HEADLESS_STAGE}/"
+            chmod +x "${HEADLESS_STAGE}/platen-hub" "${HEADLESS_STAGE}/platen-agent" "${HEADLESS_STAGE}/platen-cli"
+            tar -C dist -czf "release-out/openplaten-headless-${TARGET}.tar.gz" "openplaten-headless-${TARGET}"
+          fi
+
+          ls -lh release-out
+
+      - name: Upload desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.target }}
+          path: release-out/*
+          if-no-files-found: error
+
+  build-firmware:
+    name: Build ESP32-S3 Firmware (${{ matrix.board_id }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board_slug: lcd5b-1024x600
+            board_id: waveshare_lcd5b_1024x600
+            lcd5_1024x600: "1"
+          - board_slug: lcd5-800x480
+            board_id: waveshare_lcd5_r12
+            lcd5_1024x600: "0"
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and package ESP32-S3 firmware
+        shell: bash
+        env:
+          BOARD_SLUG: ${{ matrix.board_slug }}
+          BOARD_ID: ${{ matrix.board_id }}
+          LCD5_1024X600: ${{ matrix.lcd5_1024x600 }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # shellcheck disable=SC1091
+          source /opt/esp/idf/export.sh
+
+          BUILD_DIR="build_${BOARD_SLUG}"
+          OUT_DIR="${GITHUB_WORKSPACE}/release-out"
+          BUNDLE_DIR="${GITHUB_WORKSPACE}/fw-bundle-${BOARD_SLUG}"
+          mkdir -p "${OUT_DIR}" "${BUNDLE_DIR}"
+
+          cd "${GITHUB_WORKSPACE}/firmware"
+          rm -rf "${BUILD_DIR}" sdkconfig sdkconfig.old
+
+          # Production defaults (sdkconfig.defaults) keep secondary USB console OFF
+          # and CONFIG_OPENPLATEN_DEV_BENCH_PSK_ENABLE=n.
+          # PROJECT_VER injects the release semver into esp_app_desc_t without mutating tracked files.
+          IDF_ARGS=(
+            -B "${BUILD_DIR}"
+            -DSDKCONFIG="${BUILD_DIR}/sdkconfig"
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults"
+            -DPROJECT_VER="${RELEASE_VERSION}"
+          )
+
+          if [ "${LCD5_1024X600}" = "0" ]; then
+            IDF_ARGS+=(
+              -DCMAKE_C_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD5_1024X600=0"
+              -DCMAKE_CXX_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD5_1024X600=0"
+            )
+          fi
+
+          idf.py "${IDF_ARGS[@]}" set-target esp32s3 build
+
+          # Standalone app image (flashed at 0x20000 / OTA slot)
+          cp "${BUILD_DIR}/openplaten.bin" "${OUT_DIR}/openplaten-fw-${BOARD_SLUG}-app.bin"
+
+          # Full flash bundle (flat root layout compatible with both esptool @flash_args and Platen's flasher_args.json)
+          cp "${BUILD_DIR}/bootloader/bootloader.bin" "${BUNDLE_DIR}/bootloader.bin"
+          cp "${BUILD_DIR}/partition_table/partition-table.bin" "${BUNDLE_DIR}/partition-table.bin"
+          cp "${BUILD_DIR}/ota_data_initial.bin" "${BUNDLE_DIR}/ota_data_initial.bin"
+          cp "${BUILD_DIR}/openplaten.bin" "${BUNDLE_DIR}/openplaten.bin"
+
+          sed -e 's#bootloader/bootloader\.bin#bootloader.bin#g' \
+              -e 's#partition_table/partition-table\.bin#partition-table.bin#g' \
+              "${BUILD_DIR}/flash_args" > "${BUNDLE_DIR}/flash_args"
+
+          sed -e 's#bootloader/bootloader\.bin#bootloader.bin#g' \
+              -e 's#partition_table/partition-table\.bin#partition-table.bin#g' \
+              "${BUILD_DIR}/flasher_args.json" > "${BUNDLE_DIR}/flasher_args.json"
+
+          python3 - "${BUNDLE_DIR}" "${OUT_DIR}/openplaten-fw-${BOARD_SLUG}-full.zip" <<'PY'
+          from pathlib import Path
+          import sys
+          import zipfile
+
+          bundle_dir = Path(sys.argv[1])
+          zip_path = Path(sys.argv[2])
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+                  if entry.is_file():
+                      zf.write(entry, arcname=entry.name)
+          PY
+
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload firmware release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-firmware-${{ matrix.board_slug }}
+          path: release-out/*
+          if-no-files-found: error
+
+  publish:
+    name: Generate Manifest & Publish Release
+    needs: [prepare, build-desktop, build-firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release-manifest.json and SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          python3 scripts/ci/generate_release_manifest.py \
+            --artifacts-dir release-assets \
+            --tag "${RELEASE_TAG}" \
+            --version "${RELEASE_VERSION}"
+          echo "=== release-manifest.json ==="
+          cat release-assets/release-manifest.json
+          echo "=== SHA256SUMS.txt ==="
+          cat release-assets/SHA256SUMS.txt
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Render release notes header
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat <<EOF > release-notes.md
+          ## Downloads — OpenPlaten ${RELEASE_TAG}
+
+          ### Desktop, Hub, Agent & CLI
+
+          | Platform | Package | Contents |
+          |---|---|---|
+          | Windows (x86_64) | \`openplaten-windows-x86_64.zip\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
+          | Linux (x86_64) | \`openplaten-linux-x86_64.tar.gz\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
+          | Linux Headless (x86_64) | \`openplaten-headless-linux-x86_64.tar.gz\` | \`platen-hub\`, \`platen-agent\`, \`platen-cli\` |
+          | macOS (Apple Silicon) | \`openplaten-macos-aarch64.tar.gz\` | \`platen\`, \`platen-hub\`, \`platen-agent\`, \`platen-cli\`, \`scripts/\`, \`docs/\` |
+
+          ### ESP32-S3 Firmware
+
+          | Board | Resolution | App Update (\`0x20000\`) | Full Flash Bundle |
+          |---|---|---|---|
+          | Waveshare ESP32-S3-Touch-LCD-5B | 1024×600 | \`openplaten-fw-lcd5b-1024x600-app.bin\` | \`openplaten-fw-lcd5b-1024x600-full.zip\` |
+          | Waveshare ESP32-S3-Touch-LCD-5 (Rev 1.2) | 800×480 | \`openplaten-fw-lcd5-800x480-app.bin\` | \`openplaten-fw-lcd5-800x480-full.zip\` |
+
+          ### Verify Checksums
+
+          \`\`\`bash
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          \`\`\`
+
+          Machine-readable release metadata for Platen's in-app updater is published in \`release-manifest.json\`.
+
+          ---
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: OpenPlaten ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-notes.md
+          files: release-assets/*
+          fail_on_unmatched_files: true

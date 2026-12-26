@@ -1,0 +1,168 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workspace-rust:
+    name: Workspace Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+
+  gpui-desktop:
+    name: GPUI Desktop App (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI and serialport dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libudev-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libfreetype-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore GPUI Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/openplaten-gpui -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/openplaten-gpui/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path crates/openplaten-gpui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --manifest-path crates/openplaten-gpui/Cargo.toml
+
+  firmware-esp32s3:
+    name: ESP32-S3 Firmware (${{ matrix.board }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: waveshare_lcd5b_1024x600
+            build_dir: build_lcd5b_1024x600
+            lcd5_1024x600: "1"
+          - board: waveshare_lcd5_r12
+            build_dir: build_lcd5_800x480
+            lcd5_1024x600: "0"
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ESP32-S3 firmware
+        shell: bash
+        env:
+          BOARD_NAME: ${{ matrix.board }}
+          BUILD_DIR: ${{ matrix.build_dir }}
+          LCD5_1024X600: ${{ matrix.lcd5_1024x600 }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # shellcheck disable=SC1091
+          source /opt/esp/idf/export.sh
+
+          cd firmware
+          rm -rf "${BUILD_DIR}" sdkconfig sdkconfig.old
+
+          IDF_ARGS=(
+            -B "${BUILD_DIR}"
+            -DSDKCONFIG="${BUILD_DIR}/sdkconfig"
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.phase1b_usb"
+          )
+
+          if [ "${LCD5_1024X600}" = "0" ]; then
+            IDF_ARGS+=(
+              -DCMAKE_C_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD5_1024X600=0"
+              -DCMAKE_CXX_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD5_1024X600=0"
+            )
+          fi
+
+          idf.py "${IDF_ARGS[@]}" set-target esp32s3 build
+
+          test -s "${BUILD_DIR}/openplaten.bin"
+          echo "Built ${BOARD_NAME} firmware successfully:"
+          ls -lh "${BUILD_DIR}/openplaten.bin"
+
+  ci-scripts:
+    name: CI Script Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run release manifest generator unit tests
+        run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v

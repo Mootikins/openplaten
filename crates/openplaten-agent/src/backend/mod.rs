@@ -8,8 +8,8 @@ use std::time::Duration;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 use crate::actions::{
-    ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MediaCmd, NowPlayingInfo, PhysicalKey,
-    TargetOs, VolumeState, VolumeTarget, WindowsScancode,
+    AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo, HostStats, KeyCode, LogicalKey, MediaCmd,
+    NowPlayingInfo, PhysicalKey, TargetOs, VolumeState, VolumeTarget, WindowsScancode,
 };
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
 
@@ -69,6 +69,40 @@ pub trait OsBackend: Send + Sync + 'static {
 
     /// Read-only query of the system master audio volume scalar (`0.0..=1.0`) and mute state.
     fn get_master_volume(&self) -> Result<(f32, bool), AgentError>;
+
+    /// Read-only query of the default capture (microphone) volume scalar (`0.0..=1.0`) and mute state.
+    fn get_mic_volume(&self) -> Result<(f32, bool), AgentError> {
+        Err(AgentError::Unsupported {
+            capability: Capability::VolumeControl,
+            reason: "microphone volume query not implemented for this OS yet".to_owned(),
+        })
+    }
+
+    /// Explicitly sets mute state on the default capture (microphone) endpoint.
+    fn set_mic_muted(&self, _muted: bool) -> Result<bool, AgentError> {
+        Err(AgentError::Unsupported {
+            capability: Capability::VolumeControl,
+            reason: "microphone mute control not implemented for this OS yet".to_owned(),
+        })
+    }
+
+    /// Lists active per-application audio sessions on the default render endpoint.
+    fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists active render and capture audio endpoint devices.
+    fn list_audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    /// Displays a lightweight native OS desktop notification.
+    fn show_notification(&self, _title: &str, _body: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported {
+            capability: Capability::HealthTelemetry,
+            reason: "native desktop notifications not implemented for this OS yet".to_owned(),
+        })
+    }
 
     /// Read-only query of the currently active media session and optional album art bytes.
     fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError>;
@@ -142,6 +176,9 @@ impl SysinfoCollector {
             hostname: System::host_name(),
             os_name: System::long_os_version().or_else(System::name),
             desktop_locked,
+            mic_muted: None,
+            foreground_app: None,
+            foreground_title: None,
         })
     }
 }
@@ -174,10 +211,14 @@ pub enum MockEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct MockState {
     desktop_locked: bool,
     master_volume: u16,
     muted: bool,
+    mic_volume: u16,
+    mic_muted: bool,
+    audio_apps: Vec<AudioAppInfo>,
     now_playing: Option<NowPlayingInfo>,
     idle_ms: u64,
     foreground_app: Option<ForegroundAppInfo>,
@@ -219,6 +260,9 @@ impl MockOsBackend {
                 desktop_locked: false,
                 master_volume: 500,
                 muted: false,
+                mic_volume: 800,
+                mic_muted: false,
+                audio_apps: Vec::new(),
                 now_playing: None,
                 idle_ms: 1_250,
                 foreground_app: Some(ForegroundAppInfo {
@@ -235,6 +279,9 @@ impl MockOsBackend {
                     hostname: Some("mock-host".to_owned()),
                     os_name: Some("MockOS 1.0".to_owned()),
                     desktop_locked: false,
+                    mic_muted: Some(false),
+                    foreground_app: Some("Code".to_owned()),
+                    foreground_title: Some("OpenPlaten - Visual Studio Code".to_owned()),
                 },
                 capabilities,
                 events: Vec::new(),
@@ -261,6 +308,21 @@ impl MockOsBackend {
         if let Ok(mut guard) = self.state.lock() {
             guard.master_volume = level_0_to_1000.min(1000);
             guard.muted = muted;
+        }
+    }
+
+    /// Sets the mock microphone mute state and updates cached telemetry stats.
+    pub fn set_mic_muted(&self, muted: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.mic_muted = muted;
+            guard.stats.mic_muted = Some(muted);
+        }
+    }
+
+    /// Sets the mock active per-app audio session list.
+    pub fn set_audio_apps(&self, apps: Vec<AudioAppInfo>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.audio_apps = apps;
         }
     }
 
@@ -432,6 +494,9 @@ impl OsBackend for MockOsBackend {
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
         if cmd == MediaCmd::MuteToggle {
             guard.muted = !guard.muted;
+        } else if cmd == MediaCmd::MicMuteToggle {
+            guard.mic_muted = !guard.mic_muted;
+            guard.stats.mic_muted = Some(guard.mic_muted);
         }
         guard.events.push(MockEvent::Media(cmd));
         Ok(())
@@ -447,16 +512,24 @@ impl OsBackend for MockOsBackend {
             .lock()
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
         let clamped = level_0_to_1000.min(1000);
-        if *target == VolumeTarget::Master {
-            guard.master_volume = clamped;
-        }
+        let muted = match target {
+            VolumeTarget::Master => {
+                guard.master_volume = clamped;
+                guard.muted
+            }
+            VolumeTarget::Mic => {
+                guard.mic_volume = clamped;
+                guard.mic_muted
+            }
+            VolumeTarget::App(_) => guard.muted,
+        };
         guard.events.push(MockEvent::VolumeSet {
             target: target.clone(),
             level_0_to_1000: clamped,
         });
         Ok(VolumeState {
             level_0_to_1000: Some(clamped),
-            muted: Some(guard.muted),
+            muted: Some(muted),
         })
     }
 
@@ -465,17 +538,29 @@ impl OsBackend for MockOsBackend {
             .state
             .lock()
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
-        let next = (i32::from(guard.master_volume) + i32::from(delta)).clamp(0, 1000) as u16;
-        if *target == VolumeTarget::Master {
-            guard.master_volume = next;
-        }
+        let (next, muted) = match target {
+            VolumeTarget::Master => {
+                let n = (i32::from(guard.master_volume) + i32::from(delta)).clamp(0, 1000) as u16;
+                guard.master_volume = n;
+                (n, guard.muted)
+            }
+            VolumeTarget::Mic => {
+                let n = (i32::from(guard.mic_volume) + i32::from(delta)).clamp(0, 1000) as u16;
+                guard.mic_volume = n;
+                (n, guard.mic_muted)
+            }
+            VolumeTarget::App(_) => {
+                let n = (i32::from(guard.master_volume) + i32::from(delta)).clamp(0, 1000) as u16;
+                (n, guard.muted)
+            }
+        };
         guard.events.push(MockEvent::VolumeStep {
             target: target.clone(),
             delta,
         });
         Ok(VolumeState {
             level_0_to_1000: Some(next),
-            muted: Some(guard.muted),
+            muted: Some(muted),
         })
     }
 
@@ -485,6 +570,32 @@ impl OsBackend for MockOsBackend {
             .lock()
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
         Ok((f32::from(guard.master_volume) / 1000.0, guard.muted))
+    }
+
+    fn get_mic_volume(&self) -> Result<(f32, bool), AgentError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        Ok((f32::from(guard.mic_volume) / 1000.0, guard.mic_muted))
+    }
+
+    fn set_mic_muted(&self, muted: bool) -> Result<bool, AgentError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        guard.mic_muted = muted;
+        guard.stats.mic_muted = Some(muted);
+        Ok(muted)
+    }
+
+    fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>, AgentError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        Ok(guard.audio_apps.clone())
     }
 
     fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError> {

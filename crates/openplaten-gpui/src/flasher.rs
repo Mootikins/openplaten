@@ -391,7 +391,19 @@ fn clean_usb_product(product: Option<&str>) -> Option<&str> {
 }
 
 /// Parse a firmware image plan from a build directory, `flasher_args.json`, or single `.bin` file.
+///
+/// Single `.bin` files default to flash offset `0x0`; use [`load_firmware_plan_with_offset`] to
+/// stage an app-only OTA/upgrade binary at an explicit offset such as `0x20000`.
 pub fn load_firmware_plan(path: &Path) -> Result<FirmwareImagePlan, String> {
+    load_firmware_plan_with_offset(path, 0x0)
+}
+
+/// Parse a firmware image plan, writing single `.bin` files at `single_bin_offset` (e.g. `0x20000`
+/// for an app-only firmware update that preserves NVS auth and Wi-Fi credentials).
+pub fn load_firmware_plan_with_offset(
+    path: &Path,
+    single_bin_offset: u32,
+) -> Result<FirmwareImagePlan, String> {
     if path.as_os_str().is_empty() {
         return Err(
             "Enter a path to flasher_args.json, a build directory, or a .bin file.".to_owned(),
@@ -424,7 +436,7 @@ pub fn load_firmware_plan(path: &Path) -> Result<FirmwareImagePlan, String> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"));
 
     if is_bin {
-        return load_single_bin_plan(path);
+        return load_single_bin_plan(path, single_bin_offset);
     }
 
     Err(format!(
@@ -498,7 +510,7 @@ fn load_flasher_args_plan(args_path: &Path) -> Result<FirmwareImagePlan, String>
     })
 }
 
-fn load_single_bin_plan(bin_path: &Path) -> Result<FirmwareImagePlan, String> {
+fn load_single_bin_plan(bin_path: &Path, offset: u32) -> Result<FirmwareImagePlan, String> {
     let bytes = read_bounded_segment_bytes(bin_path)?;
     let total_bytes = bytes.len();
     let label = bin_path
@@ -511,7 +523,7 @@ fn load_single_bin_plan(bin_path: &Path) -> Result<FirmwareImagePlan, String> {
         title: label.clone(),
         source_path: bin_path.to_path_buf(),
         segments: vec![FlashSegment {
-            offset: 0x0,
+            offset,
             label,
             path: bin_path.to_path_buf(),
             bytes,
@@ -520,7 +532,8 @@ fn load_single_bin_plan(bin_path: &Path) -> Result<FirmwareImagePlan, String> {
     })
 }
 
-fn parse_flash_offset(raw: &str) -> Result<u32, String> {
+/// Parse a hexadecimal (`0x...` / `0X...`) or decimal flash offset into a `u32`.
+pub fn parse_flash_offset(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -1100,6 +1113,20 @@ mod tests {
         assert_eq!(plan.segments[0].label, "merged_firmware.bin");
         assert_eq!(plan.segments[0].bytes.len(), 256);
         assert_eq!(plan.total_bytes, 256);
+    }
+
+    #[test]
+    fn load_firmware_plan_with_offset_stages_app_bin_at_0x20000() {
+        let tmp = TempTestDir::new("app_bin_offset");
+        let bin_path = tmp.path.join("openplaten-fw-lcd5b-1024x600-app.bin");
+        fs::write(&bin_path, vec![0xE9; 1024]).expect("write app bin");
+
+        let offset = parse_flash_offset("0x20000").expect("parse app offset");
+        let plan = load_firmware_plan_with_offset(&bin_path, offset).expect("load single app .bin");
+        assert_eq!(plan.segments.len(), 1);
+        assert_eq!(plan.segments[0].offset, 0x20000);
+        assert_eq!(plan.segments[0].bytes.len(), 1024);
+        assert_eq!(plan.total_bytes, 1024);
     }
 
     #[test]

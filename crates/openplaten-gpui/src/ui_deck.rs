@@ -3940,8 +3940,34 @@ impl ControlConsole {
                                 })
                                 .child(Input::new(&self.inputs.flash_path).xsmall())
                                 .when(!segment_pills.is_empty(), |el| {
+                                    let app_only_offset = valid_plan.and_then(|plan| {
+                                        (plan.segments.len() == 1 && plan.segments[0].offset != 0)
+                                            .then_some(plan.segments[0].offset)
+                                    });
                                     el.child(
-                                        div().flex().flex_wrap().gap_1().children(segment_pills),
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(segment_pills)
+                                            .when_some(app_only_offset, |row, offset| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgba(0x22c5_5e18))
+                                                        .border_1()
+                                                        .border_color(rgb(SEMANTIC_SUCCESS))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(SEMANTIC_SUCCESS))
+                                                        .child(format!(
+                                                            "App-only @ 0x{offset:x} (preserves NVS & Wi-Fi)"
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 }),
                         )

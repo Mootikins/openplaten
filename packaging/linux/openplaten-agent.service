@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenPlaten Remote OS Agent
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Configure HUB_URL, AGENT_ID, PIN_SHA256, and token file in ~/.config/openplaten/agent.env
+EnvironmentFile=%h/.config/openplaten/agent.env
+ExecStart=%h/.local/bin/platen-agent --hub-url "${HUB_URL}" --agent-id "${AGENT_ID}" --pin-sha256 "${PIN_SHA256}" --token-file "${TOKEN_FILE}" --standalone-preset
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

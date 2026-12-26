@@ -356,12 +356,168 @@ pub struct LiveStateSnapshot {
     pub ram_used_gb: Option<f32>,
     pub volume_pct: Option<u8>,
     pub muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_title: Option<String>,
     pub active_target: Option<String>,
     pub media: LiveMediaState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lua_handlers: BTreeMap<String, Vec<String>>,
+}
+
+/// Evaluates a single canonical declarative binding string (including `audio.mic_muted`,
+/// `window.app`, `window.title`, standard host/media/clock bindings, and `lua:<key>`) against
+/// a [`LiveStateSnapshot`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn eval_binding(snapshot: &LiveStateSnapshot, binding: &str) -> Option<LiveLuaBindingValue> {
+    match binding {
+        "audio.mic_muted" => snapshot.mic_muted.map(|muted| LiveLuaBindingValue {
+            label: Some(if muted { "Muted" } else { "Live" }.to_owned()),
+            sublabel: None,
+            active: Some(muted),
+            value: Some(i32::from(muted)),
+        }),
+        "window.app" => snapshot
+            .foreground_app
+            .as_ref()
+            .map(|app| LiveLuaBindingValue {
+                label: Some(app.clone()),
+                sublabel: snapshot.foreground_title.clone(),
+                active: None,
+                value: None,
+            }),
+        "window.title" => snapshot
+            .foreground_title
+            .as_ref()
+            .map(|title| LiveLuaBindingValue {
+                label: Some(title.clone()),
+                sublabel: snapshot.foreground_app.clone(),
+                active: None,
+                value: None,
+            }),
+        "clock.time" => (!snapshot.clock_time.is_empty()).then(|| LiveLuaBindingValue {
+            label: Some(snapshot.clock_time.clone()),
+            ..LiveLuaBindingValue::default()
+        }),
+        "clock.date" => (!snapshot.clock_date.is_empty()).then(|| LiveLuaBindingValue {
+            label: Some(snapshot.clock_date.clone()),
+            ..LiveLuaBindingValue::default()
+        }),
+        "sys.cpu_pct" => snapshot.cpu_pct.map(|pct| LiveLuaBindingValue {
+            label: Some(format!("{pct:.0}%")),
+            value: Some(((pct.clamp(0.0, 100.0) * 10.0).round() as i32).clamp(0, 1000)),
+            ..LiveLuaBindingValue::default()
+        }),
+        "sys.cpu_bar" => snapshot.cpu_pct.map(|pct| LiveLuaBindingValue {
+            value: Some(((pct.clamp(0.0, 100.0) * 10.0).round() as i32).clamp(0, 1000)),
+            ..LiveLuaBindingValue::default()
+        }),
+        "sys.ram_pct" => snapshot.ram_pct.map(|pct| LiveLuaBindingValue {
+            label: Some(format!("{pct}%")),
+            value: Some(i32::from(pct.min(100)) * 10),
+            ..LiveLuaBindingValue::default()
+        }),
+        "sys.ram_bar" => snapshot.ram_pct.map(|pct| LiveLuaBindingValue {
+            value: Some(i32::from(pct.min(100)) * 10),
+            ..LiveLuaBindingValue::default()
+        }),
+        "sys.ram_used_gb" => snapshot.ram_used_gb.map(|gb| LiveLuaBindingValue {
+            label: Some(format!("{gb:.1} GB")),
+            ..LiveLuaBindingValue::default()
+        }),
+        "audio.volume_pct" => snapshot.volume_pct.map(|pct| LiveLuaBindingValue {
+            label: Some(format!("{pct}%")),
+            value: Some(i32::from(pct.min(100)) * 10),
+            ..LiveLuaBindingValue::default()
+        }),
+        "audio.volume_level" => snapshot.volume_pct.map(|pct| LiveLuaBindingValue {
+            sublabel: Some(format!("{pct}%")),
+            value: Some(i32::from(pct.min(100)) * 10),
+            ..LiveLuaBindingValue::default()
+        }),
+        "audio.muted" => snapshot.muted.map(|muted| LiveLuaBindingValue {
+            active: Some(muted),
+            value: Some(i32::from(muted)),
+            ..LiveLuaBindingValue::default()
+        }),
+        "host.active_target" => snapshot
+            .active_target
+            .as_ref()
+            .map(|t| LiveLuaBindingValue {
+                label: Some(t.clone()),
+                ..LiveLuaBindingValue::default()
+            }),
+        "media.title" => (!snapshot.media.title.is_empty()).then(|| LiveLuaBindingValue {
+            label: Some(snapshot.media.title.clone()),
+            ..LiveLuaBindingValue::default()
+        }),
+        "media.artist" => (!snapshot.media.artist.is_empty()).then(|| LiveLuaBindingValue {
+            label: Some(snapshot.media.artist.clone()),
+            ..LiveLuaBindingValue::default()
+        }),
+        "media.album" => (!snapshot.media.album.is_empty()).then(|| LiveLuaBindingValue {
+            label: Some(snapshot.media.album.clone()),
+            ..LiveLuaBindingValue::default()
+        }),
+        "media.is_playing" => Some(LiveLuaBindingValue {
+            active: Some(snapshot.media.is_playing),
+            value: Some(i32::from(snapshot.media.is_playing)),
+            ..LiveLuaBindingValue::default()
+        }),
+        "media.progress" => Some(LiveLuaBindingValue {
+            active: Some(snapshot.media.is_playing),
+            value: Some(snapshot.media.progress_permille.clamp(0, 1000)),
+            ..LiveLuaBindingValue::default()
+        }),
+        key if key.starts_with("lua:") => snapshot.lua_bindings.get(key).cloned(),
+        _ => None,
+    }
+}
+
+/// Returns a deterministic map of all currently populated live bindings from `snapshot`,
+/// including `audio.mic_muted`, `window.app`, and `window.title`.
+#[must_use]
+pub fn live_bindings(snapshot: &LiveStateSnapshot) -> BTreeMap<String, LiveLuaBindingValue> {
+    const BUILTIN_KEYS: [&str; 17] = [
+        "audio.mic_muted",
+        "audio.muted",
+        "audio.volume_level",
+        "audio.volume_pct",
+        "clock.date",
+        "clock.time",
+        "host.active_target",
+        "media.album",
+        "media.artist",
+        "media.is_playing",
+        "media.progress",
+        "media.title",
+        "sys.cpu_bar",
+        "sys.cpu_pct",
+        "sys.ram_bar",
+        "sys.ram_pct",
+        "sys.ram_used_gb",
+    ];
+    let mut out = BTreeMap::new();
+    for key in BUILTIN_KEYS {
+        if let Some(val) = eval_binding(snapshot, key) {
+            out.insert(key.to_owned(), val);
+        }
+    }
+    for key in ["window.app", "window.title"] {
+        if let Some(val) = eval_binding(snapshot, key) {
+            out.insert(key.to_owned(), val);
+        }
+    }
+    for (k, v) in &snapshot.lua_bindings {
+        out.insert(k.clone(), v.clone());
+    }
+    out
 }
 
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
@@ -2711,6 +2867,21 @@ impl HubState {
             snap.lua_handlers = dispatch.handler_files.clone();
         }
         snap
+    }
+
+    /// Evaluates a single declarative binding string against the current live state snapshot.
+    #[must_use]
+    pub fn eval_binding(&self, binding: &str) -> Option<LiveLuaBindingValue> {
+        let snap = self.live_state_snapshot();
+        eval_binding(&snap, binding)
+    }
+
+    /// Returns all currently populated live bindings (including `audio.mic_muted`, `window.app`,
+    /// `window.title`, and `lua:*` entries).
+    #[must_use]
+    pub fn live_bindings(&self) -> BTreeMap<String, LiveLuaBindingValue> {
+        let snap = self.live_state_snapshot();
+        live_bindings(&snap)
     }
 
     /// Update the live state snapshot under the short synchronous `RwLock` (never held across `.await`).

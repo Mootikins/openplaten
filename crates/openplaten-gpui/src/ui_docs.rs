@@ -395,7 +395,7 @@ fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     spans
 }
 
-fn render_inline_md_row(text: &str, size_px: f32, color: u32) -> Div {
+pub(crate) fn render_inline_md_row(text: &str, size_px: f32, color: u32) -> Div {
     let spans = parse_inline_spans(text);
     let mut row = div().flex().flex_wrap().items_baseline().gap_0p5();
     for span in spans {
@@ -434,6 +434,7 @@ fn render_inline_md_row(text: &str, size_px: f32, color: u32) -> Div {
 impl ControlConsole {
     pub(crate) fn open_docs_modal(&mut self, tab: Option<DocsTab>, cx: &mut Context<Self>) {
         self.scripts_modal.open = false;
+        self.updates_modal.open = false;
         self.theme_popover_open = false;
         self.context_menu = None;
         self.docs_modal.open = true;

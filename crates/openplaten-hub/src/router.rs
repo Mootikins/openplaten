@@ -19,7 +19,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::future::join_all;
 use openplaten_agent::{
-    ActionContext, AgentCommand, AgentError, AgentExecutor, AgentResponse, CapabilityMap, OsBackend,
+    ActionContext, AgentCommand, AgentError, AgentExecutor, AgentResponse, AudioAppInfo,
+    CapabilityMap, OsBackend,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -66,6 +67,11 @@ pub trait TargetAgent: Send + Sync {
 
     /// Emergency release of all held keys on this target.
     fn release_all(&self) -> BoxFuture<'_, Result<usize, AgentError>>;
+
+    /// List active per-application audio sessions on this target, when supported.
+    fn list_audio_apps(&self) -> BoxFuture<'_, Result<Vec<AudioAppInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// In-process [`TargetAgent`] wrapping a [`openplaten_agent::AgentExecutor`] (used for standalone mode
@@ -138,6 +144,10 @@ impl<B: OsBackend> TargetAgent for LocalAgentTarget<B> {
 
     fn release_all(&self) -> BoxFuture<'_, Result<usize, AgentError>> {
         Box::pin(async move { self.executor.release_all().await })
+    }
+
+    fn list_audio_apps(&self) -> BoxFuture<'_, Result<Vec<AudioAppInfo>, AgentError>> {
+        Box::pin(async move { self.executor.list_audio_apps().await })
     }
 }
 
@@ -402,6 +412,25 @@ impl TargetRegistry {
         }
 
         entry.agent.execute(ctx, cmd).await
+    }
+
+    /// Query active per-application audio sessions on `target_id` without rerouting.
+    pub async fn list_audio_apps_for(
+        &self,
+        target_id: &str,
+    ) -> Result<Vec<AudioAppInfo>, AgentError> {
+        let entry = {
+            let guard = self.inner.read().map_err(|_| AgentError::HostOffline)?;
+            guard
+                .targets
+                .get(target_id)
+                .cloned()
+                .ok_or(AgentError::HostOffline)?
+        };
+        if !entry.agent.is_online() {
+            return Err(AgentError::HostOffline);
+        }
+        entry.agent.list_audio_apps().await
     }
 
     /// Release a list of specific held `(ActionContext, lease_id)` pairs concurrently across

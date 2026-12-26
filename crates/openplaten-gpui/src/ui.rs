@@ -35,7 +35,8 @@ use crate::deck_ops::{
 use crate::flasher::{
     DEFAULT_FLASH_BAUD, DetectedSerialPort, FirmwareImagePlan, FlashProgressEvent, FlashSegment,
     NVS_PARTITION_OFFSET, auto_detect_firmware_paths, build_nvs_auth_partition, decode_psk_hex,
-    flash_firmware_blocking_with_hook, list_serial_ports, load_firmware_plan, mac_to_device_id,
+    flash_firmware_blocking_with_hook, list_serial_ports, load_firmware_plan,
+    load_firmware_plan_with_offset, mac_to_device_id,
 };
 use crate::history::UndoHistory;
 use crate::hub_client::{
@@ -71,6 +72,8 @@ use crate::theme::{
 };
 use crate::ui_docs::DocsModalState;
 use crate::ui_scripts::ScriptsModalState;
+use crate::ui_updates::UpdatesModalState;
+use crate::updater::{PERIODIC_CHECK_INTERVAL, STARTUP_CHECK_DELAY, update_disabled};
 
 /// Background polling cadence (2 seconds, non-blocking via GPUI background executor).
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -579,6 +582,7 @@ pub(crate) struct FlashModalState {
     pub(crate) selected_port: Option<String>,
     pub(crate) detected_builds: Vec<PathBuf>,
     pub(crate) firmware_path: String,
+    pub(crate) single_bin_offset_override: Option<(PathBuf, u32)>,
     pub(crate) parsed_plan: Option<Result<FirmwareImagePlan, String>>,
     pub(crate) baud: u32,
     pub auto_pair_new_device: bool,
@@ -605,6 +609,7 @@ impl FlashModalState {
             selected_port: None,
             detected_builds: Vec::new(),
             firmware_path: String::new(),
+            single_bin_offset_override: None,
             parsed_plan: None,
             baud: DEFAULT_FLASH_BAUD,
             auto_pair_new_device: true,
@@ -725,6 +730,7 @@ pub struct ControlConsole {
     pub(crate) flash_modal: FlashModalState,
     pub(crate) scripts_modal: ScriptsModalState,
     pub(crate) docs_modal: DocsModalState,
+    pub(crate) updates_modal: UpdatesModalState,
     pub(crate) active_tab_id: Option<String>,
     pub(crate) selected_widget_id: Option<String>,
     pub(crate) preview_active: bool,
@@ -772,6 +778,7 @@ pub struct ControlConsole {
     pub(crate) banner: Option<(BannerTone, String)>,
     pub(crate) in_flight: RequestState,
     _poll_task: Task<()>,
+    _update_task: Option<Task<()>>,
 }
 
 impl ControlConsole {
@@ -826,6 +833,25 @@ impl ControlConsole {
             }
         });
 
+        let update_task = (!update_disabled()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STARTUP_CHECK_DELAY).await;
+                loop {
+                    let ok = this
+                        .update(cx, |view, cx| {
+                            view.trigger_update_check(false, cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(PERIODIC_CHECK_INTERVAL)
+                        .await;
+                }
+            })
+        });
+
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
         let inputs = ConsoleInputs::new(window, cx);
@@ -860,6 +886,7 @@ impl ControlConsole {
             flash_modal: FlashModalState::new(),
             scripts_modal: ScriptsModalState::new(),
             docs_modal: DocsModalState::new(),
+            updates_modal: UpdatesModalState::new(),
             active_tab_id: None,
             selected_widget_id: None,
             preview_active: false,
@@ -906,6 +933,7 @@ impl ControlConsole {
             banner: Some((BannerTone::Info, initial_banner)),
             in_flight: RequestState::default(),
             _poll_task: poll_task,
+            _update_task: update_task,
         }
     }
 
@@ -2303,6 +2331,7 @@ impl ControlConsole {
                             &mut self.provision.selected_usb_device_id,
                             &self.devices,
                         );
+                        self.refresh_update_evaluation();
                     }
                     if let Some((active_target, targets)) = snapshot.targets {
                         self.active_target = active_target;
@@ -2528,6 +2557,13 @@ impl ControlConsole {
             if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                 cx.stop_propagation();
                 self.close_docs_modal(cx);
+            }
+            return;
+        }
+        if self.updates_modal.open {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+                self.close_updates_modal(cx);
             }
             return;
         }
@@ -3182,6 +3218,44 @@ impl ControlConsole {
         cx.notify();
     }
 
+    pub(crate) fn open_flash_modal_with_app_bin(
+        &mut self,
+        path: &Path,
+        app_offset: u32,
+        preferred_port: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.docs_modal.open = false;
+        self.scripts_modal.open = false;
+        self.updates_modal.open = false;
+        self.flash_modal.open = true;
+        if !self.flash_modal.is_active() {
+            self.flash_scan_ports(cx);
+            if let Some(port) = preferred_port
+                && self
+                    .flash_modal
+                    .ports
+                    .iter()
+                    .any(|p| p.port_name.eq_ignore_ascii_case(port))
+            {
+                self.flash_modal.selected_port = Some(port.to_owned());
+            }
+            self.flash_modal.detected_builds = auto_detect_firmware_paths();
+            self.flash_modal.auto_pair_new_device = false;
+            self.flash_modal.single_bin_offset_override = Some((path.to_path_buf(), app_offset));
+            let text = path.display().to_string();
+            self.flash_modal.firmware_path.clone_from(&text);
+            self.syncing_inputs = true;
+            self.inputs.flash_path.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+            });
+            self.syncing_inputs = false;
+            self.flash_modal.parsed_plan = Some(load_firmware_plan_with_offset(path, app_offset));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn close_flash_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.flash_modal.is_active() {
             return;
@@ -3270,6 +3344,7 @@ impl ControlConsole {
             state.set_value(text, window, cx);
         });
         self.syncing_inputs = false;
+        self.flash_modal.single_bin_offset_override = None;
         self.flash_modal.parsed_plan = Some(load_firmware_plan(path));
         cx.notify();
     }
@@ -3278,11 +3353,22 @@ impl ControlConsole {
         self.flash_modal.firmware_path = raw;
         let trimmed = self.flash_modal.firmware_path.trim();
         if trimmed.is_empty() {
+            self.flash_modal.single_bin_offset_override = None;
             self.flash_modal.parsed_plan = None;
         } else {
             let candidate = Path::new(trimmed);
             if candidate.exists() {
-                self.flash_modal.parsed_plan = Some(load_firmware_plan(candidate));
+                let offset = self
+                    .flash_modal
+                    .single_bin_offset_override
+                    .as_ref()
+                    .filter(|(p, _)| p == candidate)
+                    .map_or(0x0, |(_, off)| *off);
+                if offset == 0x0 {
+                    self.flash_modal.single_bin_offset_override = None;
+                }
+                self.flash_modal.parsed_plan =
+                    Some(load_firmware_plan_with_offset(candidate, offset));
             } else {
                 self.flash_modal.parsed_plan = Some(Err("Path does not exist.".to_owned()));
             }
@@ -6854,6 +6940,15 @@ impl Render for ControlConsole {
             });
             self.syncing_inputs = false;
         }
+        if let Some(handoff) = self.updates_modal.pending_flash_handoff.take() {
+            self.open_flash_modal_with_app_bin(
+                &handoff.path,
+                handoff.app_offset,
+                handoff.preferred_port.as_deref(),
+                window,
+                cx,
+            );
+        }
 
         let vp = window.viewport_size();
         let layout = self.clamped_pane_layout(window);
@@ -6974,6 +7069,7 @@ impl Render for ControlConsole {
                 }),
             )
             .child(self.render_header(cx))
+            .children(self.render_update_banner(cx))
             .children(self.render_banner(cx))
             .child(body)
             .children(self.render_theme_popover_overlay(cx))
@@ -6981,6 +7077,7 @@ impl Render for ControlConsole {
             .children(self.render_flash_modal(cx))
             .children(self.render_scripts_modal(cx))
             .children(self.render_docs_modal(cx))
+            .children(self.render_updates_modal(cx))
     }
 }
 

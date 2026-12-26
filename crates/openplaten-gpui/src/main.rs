@@ -20,6 +20,8 @@ mod ui_docs;
 mod ui_scripts;
 mod ui_shared;
 mod ui_studio;
+mod ui_updates;
+mod updater;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

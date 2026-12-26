@@ -740,6 +740,8 @@ pub enum MediaCmd {
     Previous,
     /// Toggle system output mute (`VK_VOLUME_MUTE`).
     MuteToggle,
+    /// Toggle default microphone (capture endpoint) mute via OS audio API (e.g. WASAPI `eCapture`).
+    MicMuteToggle,
 }
 
 /// Target audio endpoint or application for volume operations.
@@ -748,8 +750,36 @@ pub enum MediaCmd {
 pub enum VolumeTarget {
     /// Default system render endpoint (master volume).
     Master,
+    /// Default system capture endpoint (microphone volume/mute).
+    Mic,
     /// Per-application audio session matched by process/app name.
     App(String),
+}
+
+/// Active per-application OS audio session summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAppInfo {
+    /// Normalized executable/application name (e.g. `"spotify.exe"`, `"discord"`).
+    pub app_name: String,
+    /// OS process identifier owning the audio session.
+    pub pid: u32,
+    /// Current session volume level on the `0..=1000` per-mille scale.
+    pub level_0_to_1000: u16,
+    /// Whether the session is currently muted.
+    pub muted: bool,
+}
+
+/// Active OS audio endpoint device summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    /// Stable OS endpoint identifier.
+    pub id: String,
+    /// Human-readable device friendly name.
+    pub name: String,
+    /// Whether this device is the default console endpoint for its data flow.
+    pub is_default: bool,
+    /// `true` for capture (microphone) endpoints, `false` for render (output) endpoints.
+    pub is_capture: bool,
 }
 
 /// Resulting audio volume state reported by a backend.
@@ -888,6 +918,15 @@ pub struct HostStats {
     pub os_name: Option<String>,
     /// Whether the interactive desktop session is currently locked.
     pub desktop_locked: bool,
+    /// Whether the default capture (microphone) endpoint is currently muted, if readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_muted: Option<bool>,
+    /// Sanitized active foreground application name (only exposed when `window_metadata` is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
+    /// Sanitized active foreground window title (only exposed when `window_metadata` is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_title: Option<String>,
 }
 
 /// Metadata describing the currently focused foreground window and owning process.

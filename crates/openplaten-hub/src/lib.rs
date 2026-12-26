@@ -8,6 +8,7 @@ pub mod assets;
 pub mod config;
 pub mod lua_bridge;
 pub mod meta_widgets;
+pub mod platform_integration;
 pub mod remote_agent;
 pub mod router;
 pub mod scene;
@@ -15,6 +16,7 @@ pub mod serial;
 pub mod session;
 pub mod store;
 pub mod tls;
+pub mod windows_integration;
 pub mod ws_deck;
 
 use std::collections::HashMap;
@@ -91,8 +93,8 @@ pub use session::{
     MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, PairDeviceError,
     PairDeviceOutcome, PutScriptOutcome, SLIDER_IDLE_TIMEOUT, SceneUpdateError, ScriptApiError,
     SessionControlError, SessionError, SessionOutcome, SyncInstancesError, SyncInstancesRequest,
-    SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons, run_deck_session,
-    run_deck_session_with_port,
+    SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON, eval_binding, live_bindings,
+    resolve_scene_icons, run_deck_session, run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
@@ -700,22 +702,19 @@ fn upsert_delta_slot<'a>(
     &mut deltas[pos]
 }
 
+#[allow(clippy::too_many_lines)]
 async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &ActionContext) {
     let cpu_pct_targets = scene_doc.targets_for_binding(&DataBinding::SysCpuPct);
     let cpu_bar_targets = scene_doc.targets_for_binding(&DataBinding::SysCpuBar);
     let ram_pct_targets = scene_doc.targets_for_binding(&DataBinding::SysRamPct);
     let ram_bar_targets = scene_doc.targets_for_binding(&DataBinding::SysRamBar);
     let ram_gb_targets = scene_doc.targets_for_binding(&DataBinding::SysRamUsedGb);
-
-    let needs_stats = !cpu_pct_targets.is_empty()
-        || !cpu_bar_targets.is_empty()
-        || !ram_pct_targets.is_empty()
-        || !ram_bar_targets.is_empty()
-        || !ram_gb_targets.is_empty();
-
-    if !needs_stats {
-        return;
-    }
+    let mic_muted_targets =
+        scene_doc.targets_for_binding(&DataBinding::LuaState("audio.mic_muted".to_owned()));
+    let window_app_targets =
+        scene_doc.targets_for_binding(&DataBinding::LuaState("window.app".to_owned()));
+    let window_title_targets =
+        scene_doc.targets_for_binding(&DataBinding::LuaState("window.title".to_owned()));
 
     let Ok(AgentResponse::Stats(host_stats)) =
         state.targets().dispatch(ctx, AgentCommand::GetStats).await
@@ -752,6 +751,9 @@ async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &
         st.cpu_pct = Some(cpu_pct);
         st.ram_pct = Some(ram_pct_u8);
         st.ram_used_gb = Some(ram_used_gb);
+        st.mic_muted = host_stats.mic_muted;
+        st.foreground_app.clone_from(&host_stats.foreground_app);
+        st.foreground_title.clone_from(&host_stats.foreground_title);
     });
 
     let mut deltas: Vec<WidgetDelta> = Vec::new();
@@ -792,6 +794,28 @@ async fn poll_and_push_stats(state: &HubState, scene_doc: &SceneDocument, ctx: &
     for t in &ram_gb_targets {
         let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
         d.label = Some(ram_gb_str.clone());
+    }
+    if let Some(muted) = host_stats.mic_muted {
+        let mic_label = if muted { "Muted" } else { "Live" }.to_owned();
+        for t in &mic_muted_targets {
+            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+            d.active = Some(muted);
+            d.label = Some(mic_label.clone());
+        }
+    }
+    if let Some(ref app) = host_stats.foreground_app {
+        let clean = sanitize_media_text(app, MAX_LABEL_LEN);
+        for t in &window_app_targets {
+            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+            d.label = Some(clean.clone());
+        }
+    }
+    if let Some(ref title) = host_stats.foreground_title {
+        let clean = sanitize_media_text(title, MAX_LABEL_LEN);
+        for t in &window_title_targets {
+            let d = upsert_delta_slot(&mut deltas, &mut index, t.id);
+            d.label = Some(clean.clone());
+        }
     }
 
     if !deltas.is_empty() {

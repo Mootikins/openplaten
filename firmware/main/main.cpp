@@ -691,6 +691,7 @@ void sync_hardware_backlight() noexcept {
     const bool want_on = g_power_ctrl.is_backlight_on();
     if (g_ui != nullptr) {
         g_ui->set_display_blanked(!want_on);
+        g_ui->set_idle_dim_cue(g_power_ctrl.display_state() == openplaten::DisplayState::DimCue);
     }
     if (!g_ioexp_ready.load(std::memory_order_relaxed)) {
         return;
@@ -1198,6 +1199,11 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     if (delta.widget_id.view() == "clock_time" &&
                         delta.label.has_value() && !delta.label->empty()) {
                         g_ui->notify_clock_text(delta.label->view());
+                    } else if (delta.widget_id.view() == "__brightness" &&
+                               delta.value.has_value()) {
+                        const int32_t v = *delta.value;
+                        const uint8_t pct = (v < 10) ? 10u : (v > 100 ? 100u : static_cast<uint8_t>(v));
+                        g_ui->notify_brightness_pct(pct);
                     }
                 }
             }

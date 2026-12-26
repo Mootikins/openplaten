@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
+use openplaten_agent::{AgentCommand, AgentResponse, AudioAppInfo};
 use openplaten_assets::{
     AssetError, DEFAULT_ICON_SIZE_PX, DEFAULT_STROKE_WIDTH_X10, IconSearchResult, IconSpec,
     MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, lucide_exists,
@@ -135,6 +136,9 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
         .route("/api/v1/toast", post(handle_toast))
         .route("/api/v1/actions/test", post(handle_test_action))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
+        .route("/api/v1/system/windows", get(handle_get_windows_status))
+        .route("/api/v1/system/platform", get(handle_get_platform_status))
+        .route("/api/v1/system/autostart", post(handle_set_autostart))
         .route("/api/v1/icons", get(handle_search_icons))
         .route("/api/v1/icons/render", post(handle_render_icon))
         .route("/api/v1/icons/{name}", get(handle_get_icon_svg))
@@ -1161,6 +1165,165 @@ async fn handle_provision_net(
 
 async fn handle_hub_pairing(State(state): State<Arc<HubState>>) -> Json<HubPairingInfo> {
     Json(state.pairing_info())
+}
+
+/// Windows OS integration status snapshot returned by `GET /api/v1/system/windows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsSystemResponse {
+    pub supported: bool,
+    pub autostart_enabled: bool,
+    pub foreground_app: Option<String>,
+    pub foreground_title: Option<String>,
+    pub mic_muted: Option<bool>,
+    pub audio_apps: Vec<AudioAppInfo>,
+}
+
+/// Cross-platform OS integration snapshot returned by `GET /api/v1/system/platform`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformSystemResponse {
+    pub os: String,
+    pub autostart_supported: bool,
+    pub autostart_enabled: bool,
+    pub autostart_mechanism: String,
+    pub tray_supported: bool,
+    pub foreground_app: Option<String>,
+    pub foreground_title: Option<String>,
+    pub mic_muted: Option<bool>,
+    pub audio_apps: Vec<AudioAppInfo>,
+}
+
+async fn collect_system_telemetry_snapshot(
+    state: &Arc<HubState>,
+) -> (
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Vec<AudioAppInfo>,
+) {
+    let autostart_enabled =
+        tokio::task::spawn_blocking(crate::platform_integration::is_autostart_enabled)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+
+    let cached = state.live_state_snapshot();
+    let mut foreground_app = cached.foreground_app;
+    let mut foreground_title = cached.foreground_title;
+    let mut mic_muted = cached.mic_muted;
+    let mut audio_apps = Vec::new();
+
+    let scene_rev = state.scene_snapshot().revision;
+    let deadline = std::time::SystemTime::now() + Duration::from_secs(1);
+    if let Ok(ctx) =
+        state
+            .targets()
+            .resolve_action_context("hub-system-status", scene_rev, None, Some(deadline))
+    {
+        if let Ok(AgentResponse::Stats(stats)) =
+            state.targets().dispatch(&ctx, AgentCommand::GetStats).await
+        {
+            mic_muted = stats.mic_muted;
+            foreground_app.clone_from(&stats.foreground_app);
+            foreground_title.clone_from(&stats.foreground_title);
+            state.update_live_state(|st| {
+                st.mic_muted = stats.mic_muted;
+                st.foreground_app = stats.foreground_app;
+                st.foreground_title = stats.foreground_title;
+            });
+        }
+        if let Ok(apps) = state.targets().list_audio_apps_for(&ctx.target_id).await {
+            audio_apps = apps;
+        }
+    }
+
+    (
+        autostart_enabled,
+        foreground_app,
+        foreground_title,
+        mic_muted,
+        audio_apps,
+    )
+}
+
+async fn handle_get_windows_status(
+    State(state): State<Arc<HubState>>,
+) -> Json<WindowsSystemResponse> {
+    let (autostart_enabled, foreground_app, foreground_title, mic_muted, audio_apps) =
+        collect_system_telemetry_snapshot(&state).await;
+
+    Json(WindowsSystemResponse {
+        supported: cfg!(target_os = "windows"),
+        autostart_enabled: cfg!(target_os = "windows") && autostart_enabled,
+        foreground_app,
+        foreground_title,
+        mic_muted,
+        audio_apps,
+    })
+}
+
+async fn handle_get_platform_status(
+    State(state): State<Arc<HubState>>,
+) -> Json<PlatformSystemResponse> {
+    let (autostart_enabled, foreground_app, foreground_title, mic_muted, audio_apps) =
+        collect_system_telemetry_snapshot(&state).await;
+
+    Json(PlatformSystemResponse {
+        os: crate::platform_integration::current_os_name().to_owned(),
+        autostart_supported: crate::platform_integration::autostart_supported(),
+        autostart_enabled,
+        autostart_mechanism: crate::platform_integration::autostart_mechanism().to_owned(),
+        tray_supported: crate::platform_integration::tray_supported(),
+        foreground_app,
+        foreground_title,
+        mic_muted,
+        audio_apps,
+    })
+}
+
+/// Request payload for `POST /api/v1/system/autostart`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetAutostartRequest {
+    pub enabled: bool,
+}
+
+/// Response payload for `POST /api/v1/system/autostart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutostartResponse {
+    pub supported: bool,
+    pub enabled: bool,
+}
+
+async fn handle_set_autostart(Json(body): Json<SetAutostartRequest>) -> Response {
+    if !crate::platform_integration::autostart_supported() {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "autostart_unsupported",
+            "login auto-start integration is not supported on this platform",
+        );
+    }
+    let enabled = body.enabled;
+    match tokio::task::spawn_blocking(move || {
+        crate::platform_integration::set_autostart_enabled(enabled)
+    })
+    .await
+    {
+        Ok(Ok(actual)) => (
+            StatusCode::OK,
+            Json(SetAutostartResponse {
+                supported: true,
+                enabled: actual,
+            }),
+        )
+            .into_response(),
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "autostart_failed", err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "autostart_task_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 const fn default_icon_search_limit() -> usize {

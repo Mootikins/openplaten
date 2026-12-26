@@ -995,7 +995,8 @@ async fn windows_native_read_only_smoke_test_no_keystroke_injection() {
         Some(&CapabilityState::PermissionDenied)
     );
 
-    // 5. Honest Unsupported reporting for non-toggle Play and per-app VolumeTarget without side effects.
+    // 5. Honest Unsupported reporting for non-toggle Play, and real WASAPI per-app lookup
+    // (using a sentinel nonexistent app name so the read-only smoke test never alters live audio).
     let err_play = executor
         .execute(&ctx, AgentCommand::Media(MediaCmd::Play))
         .await
@@ -1012,19 +1013,13 @@ async fn windows_native_read_only_smoke_test_no_keystroke_injection() {
         .execute(
             &ctx,
             AgentCommand::VolumeSet {
-                target: VolumeTarget::App("Spotify.exe".to_owned()),
+                target: VolumeTarget::App("__openplaten_nonexistent_audio_app__.exe".to_owned()),
                 level_0_to_1000: 500,
             },
         )
         .await
-        .expect_err("per-app volume without IAudioSessionManager2 must return Unsupported");
-    assert!(matches!(
-        err_app_vol,
-        AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            ..
-        }
-    ));
+        .expect_err("missing per-app WASAPI session must return an error, never fake success");
+    assert!(matches!(err_app_vol, AgentError::Platform(_)));
 }
 
 #[tokio::test]
@@ -1705,6 +1700,9 @@ fn serde_json_roundtrip_all_agent_responses_and_errors() {
             hostname: Some("desk-pc".to_owned()),
             os_name: Some("Windows 11".to_owned()),
             desktop_locked: false,
+            mic_muted: Some(true),
+            foreground_app: Some("Code".to_owned()),
+            foreground_title: Some("OpenPlaten".to_owned()),
         }),
         AgentResponse::IdleMs(42_000),
         AgentResponse::ForegroundApp(Some(ForegroundAppInfo {
@@ -1969,4 +1967,87 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
     let bad_b64 =
         r#"{"title":"T","artist":"A","album":"","is_playing":true,"thumbnail_bytes":"***bad***"}"#;
     assert!(serde_json::from_str::<openplaten_agent::NowPlayingInfo>(bad_b64).is_err());
+}
+
+#[tokio::test]
+async fn get_stats_gates_window_metadata_and_mock_supports_mic_and_audio_apps() {
+    use openplaten_agent::{AudioAppInfo, MediaCmd, VolumeTarget};
+
+    let backend = MockOsBackend::new(TargetOs::Windows);
+    backend.set_mic_muted(true);
+    backend.set_audio_apps(vec![AudioAppInfo {
+        app_name: "Spotify.exe".to_owned(),
+        pid: 4200,
+        level_0_to_1000: 750,
+        muted: false,
+    }]);
+
+    // Default policy: health_telemetry enabled, window_metadata disabled.
+    let mut policy = CapabilityPolicy::default();
+    policy.grant(Capability::MediaControl);
+    policy.grant(Capability::VolumeControl);
+    let executor = AgentExecutor::new(backend, policy);
+
+    let ctx = ActionContext {
+        deck_id: "deck-test".to_owned(),
+        interaction_id: Uuid::new_v4(),
+        scene_revision: 1,
+        target_id: "local".to_owned(),
+        target_session: 1,
+        deadline: None,
+    };
+
+    // Without WindowMetadata, foreground_app / foreground_title must be stripped.
+    let AgentResponse::Stats(redacted) = executor
+        .execute(&ctx, AgentCommand::GetStats)
+        .await
+        .expect("GetStats should succeed")
+    else {
+        panic!("expected Stats response");
+    };
+    assert_eq!(redacted.mic_muted, Some(true));
+    assert_eq!(redacted.foreground_app, None);
+    assert_eq!(redacted.foreground_title, None);
+
+    // Grant WindowMetadata -> foreground fields now surfaced.
+    executor.modify_policy(|p| p.grant(Capability::WindowMetadata));
+    let AgentResponse::Stats(full) = executor
+        .execute(&ctx, AgentCommand::GetStats)
+        .await
+        .expect("GetStats with WindowMetadata")
+    else {
+        panic!("expected Stats response");
+    };
+    assert_eq!(full.foreground_app.as_deref(), Some("Code"));
+    assert_eq!(
+        full.foreground_title.as_deref(),
+        Some("OpenPlaten - Visual Studio Code")
+    );
+
+    // Toggle mic mute and adjust mic volume.
+    executor
+        .execute(&ctx, AgentCommand::Media(MediaCmd::MicMuteToggle))
+        .await
+        .expect("MicMuteToggle");
+    let (_, muted) = executor.get_mic_volume().await.expect("get_mic_volume");
+    assert!(!muted);
+
+    let AgentResponse::Volume(mic_vol) = executor
+        .execute(
+            &ctx,
+            AgentCommand::VolumeSet {
+                target: VolumeTarget::Mic,
+                level_0_to_1000: 650,
+            },
+        )
+        .await
+        .expect("VolumeSet Mic")
+    else {
+        panic!("expected Volume response");
+    };
+    assert_eq!(mic_vol.level_0_to_1000, Some(650));
+
+    let apps = executor.list_audio_apps().await.expect("list_audio_apps");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].app_name, "Spotify.exe");
 }

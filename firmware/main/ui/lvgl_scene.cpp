@@ -510,6 +510,11 @@ void LvglSceneUi::notify_power_state(bool usb_bus_active,
     pending_power_state_.store(packed, std::memory_order_release);
 }
 
+void LvglSceneUi::notify_brightness_pct(uint8_t pct) noexcept {
+    const uint8_t clamped = (pct < 10u) ? 10u : (pct > 100u ? 100u : pct);
+    pending_brightness_pct_.store(clamped, std::memory_order_release);
+}
+
 bool LvglSceneUi::poll_input_event(UiInputItem& out) noexcept {
     if (input_queue_ == nullptr) return false;
     return xQueueReceive(input_queue_, &out, 0) == pdTRUE;
@@ -591,7 +596,7 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     // Right cluster: explicit fixed width anchored flush-right so LVGL never collapses it
     lv_obj_t* chrome_right = lv_obj_create(chrome_bar_);
     lv_obj_remove_flag(chrome_right, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(chrome_right, 430, 38);
+    lv_obj_set_size(chrome_right, 520, 38);
     lv_obj_align(chrome_right, LV_ALIGN_RIGHT_MID, -14, 0);
     lv_obj_set_style_bg_opa(chrome_right, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(chrome_right, 0, 0);
@@ -605,6 +610,28 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_label_set_text(chrome_clock_lbl_, "--:--");
     lv_obj_set_style_text_font(chrome_clock_lbl_, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(chrome_clock_lbl_, lv_color_hex(kColTextPrimary), 0);
+
+    // Software brightness / night-dim cycle button (100% -> 75% -> 50% -> 25%)
+    chrome_dim_pill_ = lv_obj_create(chrome_right);
+    lv_obj_remove_flag(chrome_dim_pill_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(chrome_dim_pill_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(chrome_dim_pill_, LV_SIZE_CONTENT, 28);
+    lv_obj_set_style_bg_color(chrome_dim_pill_, lv_color_hex(0x162032u), 0);
+    lv_obj_set_style_bg_opa(chrome_dim_pill_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(chrome_dim_pill_, 1, 0);
+    lv_obj_set_style_border_color(chrome_dim_pill_, lv_color_hex(0x475569u), 0);
+    lv_obj_set_style_radius(chrome_dim_pill_, 8, 0);
+    lv_obj_set_style_pad_hor(chrome_dim_pill_, 10, 0);
+    lv_obj_set_style_pad_ver(chrome_dim_pill_, 0, 0);
+    lv_obj_set_flex_flow(chrome_dim_pill_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(
+        chrome_dim_pill_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_event_cb(chrome_dim_pill_, &LvglSceneUi::dim_pill_cb, LV_EVENT_CLICKED, this);
+
+    chrome_dim_lbl_ = lv_label_create(chrome_dim_pill_);
+    lv_label_set_text(chrome_dim_lbl_, "100%");
+    lv_obj_set_style_text_font(chrome_dim_lbl_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(chrome_dim_lbl_, lv_color_hex(kColTextPrimary), 0);
 
     chrome_power_pill_ = lv_obj_create(chrome_right);
     lv_obj_remove_flag(chrome_power_pill_, LV_OBJ_FLAG_SCROLLABLE);
@@ -673,6 +700,21 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
 
     toast_label_ = lv_label_create(toast_pill_);
     lv_label_set_text(toast_label_, "");
+
+    // --- Full-Screen Non-Clickable Software Dim Scrim (on LVGL top layer) ---
+    if (disp_ != nullptr) {
+        dim_scrim_ = lv_obj_create(lv_display_get_layer_top(disp_));
+        lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(dim_scrim_, 0, 0);
+        lv_obj_set_size(dim_scrim_, b::kLcdHRes, b::kLcdVRes);
+        lv_obj_set_style_bg_color(dim_scrim_, lv_color_hex(0x000000u), 0);
+        lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(dim_scrim_, 0, 0);
+        lv_obj_set_style_radius(dim_scrim_, 0, 0);
+        lv_obj_set_style_pad_all(dim_scrim_, 0, 0);
+        lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_set_style_text_font(toast_label_, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(toast_label_, lv_color_hex(kColTextPrimary), 0);
     lv_obj_center(toast_label_);
@@ -2917,6 +2959,62 @@ void LvglSceneUi::update_power_pill_locked(uint32_t packed_state) noexcept {
     lv_obj_set_style_bg_color(chrome_power_pill_, lv_color_hex(bg_hex), 0);
 }
 
+void LvglSceneUi::dim_pill_cb(lv_event_t* e) {
+    auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
+    if (self == nullptr) return;
+    // Cycle 100% -> 75% -> 50% -> 25% -> 100%
+    if (self->user_brightness_pct_ > 75u) {
+        self->user_brightness_pct_ = 75u;
+    } else if (self->user_brightness_pct_ > 50u) {
+        self->user_brightness_pct_ = 50u;
+    } else if (self->user_brightness_pct_ > 25u) {
+        self->user_brightness_pct_ = 25u;
+    } else {
+        self->user_brightness_pct_ = 100u;
+    }
+    self->apply_dim_scrim_locked();
+}
+
+void LvglSceneUi::apply_dim_scrim_locked() noexcept {
+    const bool idle_dim = idle_dim_cue_.load(std::memory_order_acquire);
+    uint8_t eff_pct     = user_brightness_pct_;
+    if (idle_dim && eff_pct > 35u) {
+        eff_pct = 35u;
+    }
+
+    if (chrome_dim_lbl_ != nullptr && chrome_dim_pill_ != nullptr) {
+        char txt[12]{};
+        std::snprintf(txt, sizeof(txt), "%u%%", static_cast<unsigned>(user_brightness_pct_));
+        set_label_text_if_changed(chrome_dim_lbl_, txt);
+        const bool dimmed = (user_brightness_pct_ < 100u);
+        lv_obj_set_style_border_color(
+            chrome_dim_pill_,
+            lv_color_hex(dimmed ? 0xF59E0Bu : 0x475569u),
+            0);
+        lv_obj_set_style_text_color(
+            chrome_dim_lbl_,
+            lv_color_hex(dimmed ? 0xFCD34Du : kColTextPrimary),
+            0);
+    }
+
+    if (dim_scrim_ == nullptr || eff_pct == applied_eff_brightness_) {
+        return;
+    }
+    applied_eff_brightness_ = eff_pct;
+
+    if (eff_pct >= 100u) {
+        lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
+    } else {
+        // Map 10..99% brightness -> ~212..2/255 black scrim opacity (never fully blacked out)
+        const uint32_t dark_pct = 100u - static_cast<uint32_t>(eff_pct);
+        const lv_opa_t opa      = static_cast<lv_opa_t>((dark_pct * 235u) / 100u);
+        lv_obj_set_style_bg_opa(dim_scrim_, opa, 0);
+        lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(dim_scrim_);
+    }
+}
+
 void LvglSceneUi::update_clocks_locked() noexcept {
     // Top-bar clock: prefer Hub local "clock_time" patch; fall back to UTC HH:MM once per minute.
     if (!has_hub_clock_text_ && chrome_clock_lbl_ != nullptr) {
@@ -2975,6 +3073,12 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
         applied_power_state_ = pwr;
         update_power_pill_locked(pwr);
     }
+
+    const uint8_t req_bri = pending_brightness_pct_.exchange(0u, std::memory_order_acq_rel);
+    if (req_bri >= 10u && req_bri <= 100u) {
+        user_brightness_pct_ = req_bri;
+    }
+    apply_dim_scrim_locked();
 
     // 2. Drain bounded toast / status notifications
     if (notif_queue_ != nullptr) {

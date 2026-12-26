@@ -34,6 +34,7 @@ enum RunMode {
 }
 
 #[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(name = "platen-hub", version, about = "Platen Hub daemon (OpenPlaten)")]
 struct Cli {
     /// Operating mode (`standalone` or `hub`).
@@ -88,11 +89,27 @@ struct Cli {
     #[arg(long = "lua-allow-exec")]
     lua_allow_exec: Vec<String>,
 
-    /// Opt local standalone agent into Phase 1B preset capabilities (`MediaControl`,
-    /// `VolumeControl`, and allowlisted `NamedHotkeys` for `"edit.copy"` / `"edit.paste"`).
-    /// High-privilege capabilities remain disabled.
+    /// Opt local standalone agent into safe preset capabilities (`MediaControl`,
+    /// `VolumeControl`, `WindowMetadata`, and allowlisted `NamedHotkeys` for `"edit.copy"` /
+    /// `"edit.paste"`). High-privilege capabilities remain disabled.
     #[arg(long, default_value_t = false)]
     standalone_preset: bool,
+
+    /// Register login auto-start (Windows `HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgent`) and exit.
+    #[arg(long, default_value_t = false)]
+    install_autostart: bool,
+
+    /// Remove login auto-start registration and exit.
+    #[arg(long, default_value_t = false)]
+    uninstall_autostart: bool,
+
+    /// Print whether OS login auto-start is currently enabled and exit.
+    #[arg(long, default_value_t = false)]
+    autostart_status: bool,
+
+    /// Run with a native system tray icon (currently Windows Win32).
+    #[arg(long, default_value_t = false)]
+    tray: bool,
 
     /// DEV BENCH ONLY: pair `<device_id>` with the well-known dev bench PSK for rapid local
     /// hardware bring-up (never enabled by default; emits a loud WARN log).
@@ -115,6 +132,7 @@ struct Cli {
 fn apply_standalone_preset(policy: &mut CapabilityPolicy) {
     policy.grant(Capability::MediaControl);
     policy.grant(Capability::VolumeControl);
+    policy.grant(Capability::WindowMetadata);
     policy.allow_named_hotkey(
         "edit.copy",
         HotkeySpec::physical(PhysicalKey::KeyC, [Modifier::Mod]),
@@ -360,6 +378,7 @@ fn init_store_and_scene(
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -368,6 +387,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+
+    if cli.install_autostart {
+        let mech = openplaten_hub::platform_integration::autostart_mechanism();
+        let enabled = openplaten_hub::platform_integration::set_autostart_enabled(true)?;
+        println!("Login auto-start ({mech}) enabled: {enabled}");
+        if let Some(detail) = openplaten_hub::platform_integration::autostart_detail()? {
+            println!("Entry: {detail}");
+        }
+        return Ok(());
+    }
+    if cli.uninstall_autostart {
+        let mech = openplaten_hub::platform_integration::autostart_mechanism();
+        let enabled = openplaten_hub::platform_integration::set_autostart_enabled(false)?;
+        println!("Login auto-start ({mech}) enabled: {enabled}");
+        return Ok(());
+    }
+    if cli.autostart_status {
+        let mech = openplaten_hub::platform_integration::autostart_mechanism();
+        let enabled = openplaten_hub::platform_integration::is_autostart_enabled()?;
+        println!("mechanism={mech}");
+        println!("enabled={enabled}");
+        if let Some(detail) = openplaten_hub::platform_integration::autostart_detail()? {
+            println!("entry={detail}");
+        }
+        return Ok(());
+    }
+
     let mut file_cfg = match cli.config.as_deref() {
         Some(path) => Some(HubFileConfig::load_from_path(path)?),
         None => None,
@@ -386,7 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if cli.standalone_preset {
             apply_standalone_preset(&mut policy);
             tracing::info!(
-                "applied --standalone-preset (MediaControl, VolumeControl, NamedHotkeys: edit.copy, edit.paste)"
+                "applied --standalone-preset (MediaControl, VolumeControl, WindowMetadata, NamedHotkeys: edit.copy, edit.paste)"
             );
         }
 
@@ -460,10 +506,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_task =
         tokio::spawn(async move { serve_control_api(listener, api_state, api_cancel).await });
 
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("shutdown signal received; stopping openplaten-hub");
-    cancel.cancel();
+    let mut tray_handle = if cli.tray {
+        match openplaten_hub::platform_integration::spawn_system_tray(
+            Arc::clone(&state),
+            cancel.clone(),
+            tokio::runtime::Handle::current(),
+        ) {
+            Ok(handle) => {
+                tracing::info!("system tray initialized");
+                Some(handle)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "system tray unavailable; continuing headless");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutdown signal received; stopping openplaten-hub");
+            cancel.cancel();
+        }
+        () = cancel.cancelled() => {
+            tracing::info!("cancellation requested (tray/internal); stopping openplaten-hub");
+        }
+    }
+
+    if let Some(ref mut tray) = tray_handle {
+        tray.shutdown();
+    }
     shutdown_lua_cleanly(&state, lua_supervisor).await;
     let _ = telemetry_task.await;
     if let Some(handle) = wss_task {

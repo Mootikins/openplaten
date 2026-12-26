@@ -573,6 +573,73 @@ impl ControlConsole {
                             }))
                             .child("?"),
                     )
+                    .child({
+                        let has_update = self.updates_modal.any_update_available();
+                        let update_tag = self.updates_modal.release.as_ref().map(|r| r.tag.clone());
+                        div()
+                            .id("hdr-updates-btn")
+                            .px(px(if has_update { 7.0 } else { 6.0 }))
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .font_weight(if has_update {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if has_update {
+                                rgba(0x22c5_5e20)
+                            } else if self.updates_modal.open {
+                                rgba(0x38bd_f822)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if has_update {
+                                rgb(SEMANTIC_SUCCESS)
+                            } else if self.updates_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(if has_update {
+                                rgb(SEMANTIC_SUCCESS)
+                            } else if self.updates_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(TEXT_MUTED)
+                            })
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_updates_modal(cx);
+                            }))
+                            .when(has_update, |el| {
+                                el.child(
+                                    div().size(px(6.0)).rounded_full().bg(rgb(SEMANTIC_SUCCESS)),
+                                )
+                            })
+                            .child(ui_icon(
+                                IconName::ArrowDown,
+                                11.5,
+                                if has_update {
+                                    SEMANTIC_SUCCESS
+                                } else if self.updates_modal.open {
+                                    ACCENT
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ))
+                            .when(has_update, |el| {
+                                el.child(match update_tag {
+                                    Some(tag) => format!("Update {tag}"),
+                                    None => "Update".to_owned(),
+                                })
+                            })
+                    })
                     // Connection Status Indicator
                     .child(
                         div()

@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenPlaten Hub Daemon
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/platen-hub --standalone-preset
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

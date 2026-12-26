@@ -70,6 +70,9 @@ impl MockTelemetryAgent {
                 hostname: Some(name.to_owned()),
                 os_name: Some("Windows".to_owned()),
                 desktop_locked: false,
+                mic_muted: Some(false),
+                foreground_app: Some("Code".to_owned()),
+                foreground_title: Some("OpenPlaten".to_owned()),
             }),
             volume: AsyncMutex::new(VolumeState {
                 level_0_to_1000: Some(640),
@@ -1981,4 +1984,141 @@ async fn target_switch_to_idle_pc_emits_nothing_playing_reset_patch() {
     cancel.cancel();
     let _ = tel_loop.await;
     let _ = sess.await;
+}
+
+#[test]
+fn live_bindings_evaluate_windows_audio_mic_and_foreground_window() {
+    use openplaten_hub::{LiveStateSnapshot, eval_binding, live_bindings};
+
+    let snap = LiveStateSnapshot {
+        clock_time: "09:41".to_owned(),
+        clock_date: "Sat, Dec 26".to_owned(),
+        cpu_pct: Some(25.0),
+        ram_pct: Some(50),
+        ram_used_gb: Some(16.0),
+        volume_pct: Some(72),
+        muted: Some(false),
+        mic_muted: Some(true),
+        foreground_app: Some("Code".to_owned()),
+        foreground_title: Some("windows.rs — OpenPlaten".to_owned()),
+        active_target: Some("local".to_owned()),
+        ..LiveStateSnapshot::default()
+    };
+
+    let mic = eval_binding(&snap, "audio.mic_muted").expect("audio.mic_muted binding");
+    assert_eq!(mic.active, Some(true));
+    assert_eq!(mic.label.as_deref(), Some("Muted"));
+    assert_eq!(mic.value, Some(1));
+
+    let app = eval_binding(&snap, "window.app").expect("window.app binding");
+    assert_eq!(app.label.as_deref(), Some("Code"));
+    assert_eq!(app.sublabel.as_deref(), Some("windows.rs — OpenPlaten"));
+
+    let title = eval_binding(&snap, "window.title").expect("window.title binding");
+    assert_eq!(title.label.as_deref(), Some("windows.rs — OpenPlaten"));
+    assert_eq!(title.sublabel.as_deref(), Some("Code"));
+
+    let all = live_bindings(&snap);
+    assert!(all.contains_key("audio.mic_muted"));
+    assert!(all.contains_key("window.app"));
+    assert!(all.contains_key("window.title"));
+    assert!(eval_binding(&snap, "nonexistent.key").is_none());
+}
+
+#[tokio::test]
+async fn system_windows_and_platform_endpoints_require_auth_and_report_live_state() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use openplaten_agent::{
+        AgentExecutor, AudioAppInfo, Capability, CapabilityPolicy, MockOsBackend, TargetOs,
+    };
+    use openplaten_hub::api::{PlatformSystemResponse, WindowsSystemResponse};
+    use openplaten_hub::{LocalAgentTarget, build_router};
+    use tower::ServiceExt as _;
+
+    let backend = MockOsBackend::new(TargetOs::Windows);
+    backend.set_mic_muted(true);
+    backend.set_audio_apps(vec![AudioAppInfo {
+        app_name: "Discord.exe".to_owned(),
+        pid: 8888,
+        level_0_to_1000: 600,
+        muted: false,
+    }]);
+    let mut policy = CapabilityPolicy::default();
+    policy.grant(Capability::WindowMetadata);
+    policy.grant(Capability::VolumeControl);
+    let executor = AgentExecutor::new(backend, policy);
+
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(Arc::new(LocalAgentTarget::new("local", executor)) as Arc<dyn TargetAgent>);
+
+    let token = ApiToken::generate();
+    let cfg = HubConfig::new(token.clone());
+    let state = Arc::new(HubState::new(cfg, targets, default_phase1b_scene()).expect("hub state"));
+    let router = build_router(state);
+
+    // Unauthenticated request rejected.
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/windows")
+                .header(header::HOST, "127.0.0.1:4170")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated GET /api/v1/system/windows returns live telemetry + audio sessions.
+    let win_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/windows")
+                .header(header::HOST, "127.0.0.1:4170")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.as_str()))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(win_resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(win_resp.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let body: WindowsSystemResponse = serde_json::from_slice(&bytes).expect("parse json");
+    assert_eq!(body.supported, cfg!(target_os = "windows"));
+    assert_eq!(body.mic_muted, Some(true));
+    assert_eq!(body.foreground_app.as_deref(), Some("Code"));
+    assert_eq!(
+        body.foreground_title.as_deref(),
+        Some("OpenPlaten - Visual Studio Code")
+    );
+    assert_eq!(body.audio_apps.len(), 1);
+    assert_eq!(body.audio_apps[0].app_name, "Discord.exe");
+
+    // Authenticated GET /api/v1/system/platform returns cross-platform metadata.
+    let plat_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/platform")
+                .header(header::HOST, "127.0.0.1:4170")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.as_str()))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(plat_resp.status(), StatusCode::OK);
+    let pbytes = axum::body::to_bytes(plat_resp.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let pbody: PlatformSystemResponse = serde_json::from_slice(&pbytes).expect("parse json");
+    assert_eq!(pbody.os, std::env::consts::OS);
+    assert!(pbody.autostart_supported);
+    assert_eq!(pbody.mic_muted, Some(true));
+    assert_eq!(pbody.foreground_app.as_deref(), Some("Code"));
+    assert_eq!(pbody.audio_apps.len(), 1);
 }

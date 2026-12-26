@@ -204,6 +204,65 @@ impl<B: OsBackend> AgentExecutor<B> {
             .map_err(|err| AgentError::Platform(format!("get_master_volume task failed: {err}")))?
     }
 
+    /// Read-only query of the host's default microphone volume scalar (`0.0..=1.0`) and mute state.
+    pub async fn get_mic_volume(&self) -> Result<(f32, bool), AgentError> {
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.get_mic_volume())
+            .await
+            .map_err(|err| AgentError::Platform(format!("get_mic_volume task failed: {err}")))?
+    }
+
+    /// Lists active per-application audio sessions if permitted by local policy
+    /// (`health_telemetry` or `volume_control`).
+    pub async fn list_audio_apps(&self) -> Result<Vec<crate::actions::AudioAppInfo>, AgentError> {
+        let policy = self.policy();
+        if !policy.health_telemetry && !policy.volume_control {
+            return Err(AgentError::PermissionDenied {
+                capability: Capability::VolumeControl,
+                reason: "audio session listing requires `health_telemetry` or `volume_control`"
+                    .to_owned(),
+            });
+        }
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.list_audio_apps())
+            .await
+            .map_err(|err| AgentError::Platform(format!("list_audio_apps task failed: {err}")))?
+    }
+
+    /// Lists active render and capture audio endpoint devices if permitted by local policy
+    /// (`health_telemetry` or `volume_control`).
+    pub async fn list_audio_devices(
+        &self,
+    ) -> Result<Vec<crate::actions::AudioDeviceInfo>, AgentError> {
+        let policy = self.policy();
+        if !policy.health_telemetry && !policy.volume_control {
+            return Err(AgentError::PermissionDenied {
+                capability: Capability::VolumeControl,
+                reason: "audio device listing requires `health_telemetry` or `volume_control`"
+                    .to_owned(),
+            });
+        }
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.list_audio_devices())
+            .await
+            .map_err(|err| AgentError::Platform(format!("list_audio_devices task failed: {err}")))?
+    }
+
+    /// Shows a native OS desktop notification when permitted by `health_telemetry`.
+    pub async fn show_notification(&self, title: String, body: String) -> Result<(), AgentError> {
+        if !self.policy().health_telemetry {
+            return Err(AgentError::PermissionDenied {
+                capability: Capability::HealthTelemetry,
+                reason: "capability `health_telemetry` is disabled by local Agent policy"
+                    .to_owned(),
+            });
+        }
+        let backend = Arc::clone(&self.backend);
+        tokio::task::spawn_blocking(move || backend.show_notification(&title, &body))
+            .await
+            .map_err(|err| AgentError::Platform(format!("show_notification task failed: {err}")))?
+    }
+
     /// Executes a typed [`AgentCommand`] under immutable [`ActionContext`].
     ///
     /// Enforces deadline, local [`CapabilityPolicy`] (checked both before dispatch and inside
@@ -770,9 +829,13 @@ impl<B: OsBackend> AgentExecutor<B> {
                 Ok(AgentResponse::NowPlaying(info))
             }
             PreparedCommand::GetStats => {
-                let stats = self
+                let mut stats = self
                     .run_blocking_checked("collect_stats", req, started, OsBackend::collect_stats)
                     .await?;
+                if !self.policy().window_metadata {
+                    stats.foreground_app = None;
+                    stats.foreground_title = None;
+                }
                 Ok(AgentResponse::Stats(stats))
             }
             PreparedCommand::GetIdleMs => {

@@ -96,6 +96,10 @@ public:
                             bool has_soc,
                             uint8_t soc_pct,
                             bool charging) noexcept;
+    void notify_brightness_pct(uint8_t pct) noexcept;
+    void set_idle_dim_cue(bool dimmed) noexcept {
+        idle_dim_cue_.store(dimmed, std::memory_order_release);
+    }
 
     // --- Core 0 Safe Queue Consumers (Non-blocking) ---
     [[nodiscard]] bool poll_input_event(UiInputItem& out) noexcept;
@@ -190,6 +194,7 @@ private:
     static void drain_timer_cb(lv_timer_t* timer);
     static void clock_timer_cb(lv_timer_t* timer);
     static void toast_hide_timer_cb(lv_timer_t* timer);
+    static void dim_pill_cb(lv_event_t* e);
     static void standby_touch_cb(lv_event_t* e);
     static void tab_button_cb(lv_event_t* e);
     static void widget_button_cb(lv_event_t* e);
@@ -240,6 +245,7 @@ private:
     void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
     void update_status_locked(const UiNotification& notif) noexcept;
     void update_power_pill_locked(uint32_t packed_state) noexcept;
+    void apply_dim_scrim_locked() noexcept;
     void update_clocks_locked() noexcept;
     void format_clock_hms(char* out, size_t out_len) const noexcept;
     void enqueue_input(std::string_view widget_id,
@@ -274,6 +280,10 @@ private:
     bool pending_clock_dirty_        = false;
     std::atomic<uint32_t> pending_power_state_{0};
     uint32_t applied_power_state_    = 0;
+    std::atomic<uint8_t> pending_brightness_pct_{0};
+    std::atomic<bool> idle_dim_cue_{false};
+    uint8_t user_brightness_pct_     = 100u;
+    uint8_t applied_eff_brightness_  = 100u;
 
     lv_timer_t* drain_timer_ = nullptr;
     lv_timer_t* clock_timer_ = nullptr;
@@ -286,8 +296,11 @@ private:
     lv_obj_t* status_label_        = nullptr;
     lv_obj_t* tab_strip_           = nullptr;
     lv_obj_t* chrome_clock_lbl_    = nullptr;
+    lv_obj_t* chrome_dim_pill_     = nullptr;
+    lv_obj_t* chrome_dim_lbl_      = nullptr;
     lv_obj_t* chrome_power_pill_   = nullptr;
     lv_obj_t* chrome_power_lbl_    = nullptr;
+    lv_obj_t* dim_scrim_           = nullptr;
     lv_obj_t* standby_panel_       = nullptr;
     lv_obj_t* standby_devid_label_ = nullptr;
     lv_obj_t* standby_touch_label_ = nullptr;

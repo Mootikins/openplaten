@@ -222,6 +222,7 @@ impl ControlConsole {
         cx: &mut Context<Self>,
     ) {
         self.docs_modal.open = false;
+        self.updates_modal.open = false;
         self.theme_popover_open = false;
         self.context_menu = None;
         self.scripts_modal.open = true;
