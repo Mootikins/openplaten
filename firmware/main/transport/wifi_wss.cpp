@@ -9,13 +9,13 @@
 #include "freertos/task.h"
 
 #include "board_profile.hpp"
-#include "cyd/auth.hpp"
+#include "openplaten/auth.hpp"
 
-namespace cyd::transport {
+namespace openplaten::transport {
 
 namespace {
 
-constexpr const char* kTag = "cyd_wifi_wss";
+constexpr const char* kTag = "openplaten_wifi_wss";
 
 }  // namespace
 
@@ -30,9 +30,9 @@ esp_err_t WifiWssManager::init(const NetConfig* config) noexcept {
 
     // 1. Allocate PSRAM RX frame slots + fragment reassembly staging buffer (~116 KiB total in PSRAM)
     rx_slots_buf_ = static_cast<uint8_t*>(
-        heap_caps_aligned_alloc(4u, kRxSlotCount * cyd::kMaxCborPayload, MALLOC_CAP_SPIRAM));
+        heap_caps_aligned_alloc(4u, kRxSlotCount * openplaten::kMaxCborPayload, MALLOC_CAP_SPIRAM));
     rx_staging_buf_ = static_cast<uint8_t*>(
-        heap_caps_aligned_alloc(4u, cyd::kMaxCborPayload, MALLOC_CAP_SPIRAM));
+        heap_caps_aligned_alloc(4u, openplaten::kMaxCborPayload, MALLOC_CAP_SPIRAM));
     free_slots_q_   = xQueueCreate(kRxSlotCount, sizeof(uint8_t));
     ready_frames_q_ = xQueueCreate(kRxSlotCount, sizeof(RxFrameDesc));
     cleanup_q_      = xQueueCreateStatic(
@@ -47,7 +47,7 @@ esp_err_t WifiWssManager::init(const NetConfig* config) noexcept {
         return ESP_ERR_NO_MEM;
     }
 
-    rx_reassembler_ = WsBinaryReassembler(std::span<uint8_t>(rx_staging_buf_, cyd::kMaxCborPayload));
+    rx_reassembler_ = WsBinaryReassembler(std::span<uint8_t>(rx_staging_buf_, openplaten::kMaxCborPayload));
     for (uint8_t i = 0; i < kRxSlotCount; ++i) {
         (void)xQueueSend(free_slots_q_, &i, 0);
     }
@@ -60,7 +60,7 @@ esp_err_t WifiWssManager::init(const NetConfig* config) noexcept {
             this,
             2,
             nullptr,
-            cyd::board::active::kCoreNetworkUsb) != pdPASS) {
+            openplaten::board::active::kCoreNetworkUsb) != pdPASS) {
         ESP_LOGE(kTag, "Failed to create ws_cleanup worker task");
         return ESP_ERR_NO_MEM;
     }
@@ -121,7 +121,7 @@ esp_err_t WifiWssManager::init(const NetConfig* config) noexcept {
 
     initialized_ = true;
     ESP_LOGI(kTag, "Wi-Fi STA initialized (WIFI_STORAGE_RAM enforced; WSS RX pool=%u B PSRAM)",
-             static_cast<unsigned>((kRxSlotCount + 1u) * cyd::kMaxCborPayload));
+             static_cast<unsigned>((kRxSlotCount + 1u) * openplaten::kMaxCborPayload));
 
     // 6. If Wi-Fi credentials are already provisioned, configure & start STA immediately
     if (config_->has_wifi_credentials()) {
@@ -174,7 +174,7 @@ esp_err_t WifiWssManager::connect_wifi_sta(std::string_view ssid,
     }
 
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    cyd::secure_zero(&sta_cfg, sizeof(sta_cfg));  // Zeroize passphrase from stack immediately
+    openplaten::secure_zero(&sta_cfg, sizeof(sta_cfg));  // Zeroize passphrase from stack immediately
     if (err != ESP_OK) {
         intentional_wifi_disconnect_.store(false, std::memory_order_release);
         ESP_LOGE(kTag, "esp_wifi_set_config failed: %s", esp_err_to_name(err));
@@ -359,7 +359,7 @@ void WifiWssManager::on_ws_event(int32_t event_id,
                 if (xQueueReceive(free_slots_q_, &slot_idx, 0) == pdTRUE &&
                     slot_idx < kRxSlotCount) {
                     std::memcpy(
-                        rx_slots_buf_ + (static_cast<size_t>(slot_idx) * cyd::kMaxCborPayload),
+                        rx_slots_buf_ + (static_cast<size_t>(slot_idx) * openplaten::kMaxCborPayload),
                         complete_msg.data(),
                         complete_msg.size());
                     RxFrameDesc desc{slot_idx, static_cast<uint16_t>(complete_msg.size())};
@@ -413,7 +413,7 @@ void WifiWssManager::start_wss_client(uint64_t now) noexcept {
     if (ws_ == nullptr) {
         ESP_LOGE(kTag, "esp_websocket_client_init failed");
         const uint32_t delay =
-            cyd::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
+            openplaten::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
         next_ws_connect_ms_ = now + delay;
         return;
     }
@@ -426,7 +426,7 @@ void WifiWssManager::start_wss_client(uint64_t now) noexcept {
         ESP_LOGE(kTag, "esp_websocket_register_events failed: %s", esp_err_to_name(err));
         retire_wss_client_async();
         const uint32_t delay =
-            cyd::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
+            openplaten::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
         next_ws_connect_ms_ = now + delay;
         return;
     }
@@ -437,7 +437,7 @@ void WifiWssManager::start_wss_client(uint64_t now) noexcept {
         ESP_LOGE(kTag, "esp_websocket_client_start failed: %s", esp_err_to_name(err));
         retire_wss_client_async();
         const uint32_t delay =
-            cyd::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
+            openplaten::DevicePowerDisplayController::reconnect_backoff_ms(ws_reconnect_attempts_++, 1000u, 30'000u);
         next_ws_connect_ms_ = now + delay;
         return;
     }
@@ -491,7 +491,7 @@ void WifiWssManager::disconnect_wss_with_backoff(uint64_t now, uint32_t backoff_
     // Avoid double-incrementing ws_reconnect_attempts_ if tick() already retired ws_!
     uint32_t exp_delay = 0u;
     if (had_active_client) {
-        exp_delay = cyd::DevicePowerDisplayController::reconnect_backoff_ms(
+        exp_delay = openplaten::DevicePowerDisplayController::reconnect_backoff_ms(
             ws_reconnect_attempts_++, 1000u, 30'000u);
     }
     const uint32_t delay    = backoff_ms > exp_delay ? backoff_ms : exp_delay;
@@ -523,7 +523,7 @@ void WifiWssManager::tick(uint64_t now, bool want_wss_connected, WifiPsPolicy ps
         !sta_associated_.load(std::memory_order_acquire) &&
         wifi_reconnect_needed_.load(std::memory_order_acquire)) {
         if (next_wifi_connect_ms_ == 0u) {
-            const uint32_t delay = cyd::DevicePowerDisplayController::reconnect_backoff_ms(
+            const uint32_t delay = openplaten::DevicePowerDisplayController::reconnect_backoff_ms(
                 wifi_reconnect_attempts_++, 1000u, 30'000u);
             next_wifi_connect_ms_ = now + delay;
         } else if (now >= next_wifi_connect_ms_) {
@@ -564,7 +564,7 @@ void WifiWssManager::tick(uint64_t now, bool want_wss_connected, WifiPsPolicy ps
             }
         }
         retire_wss_client_async();
-        const uint32_t delay = cyd::DevicePowerDisplayController::reconnect_backoff_ms(
+        const uint32_t delay = openplaten::DevicePowerDisplayController::reconnect_backoff_ms(
             ws_reconnect_attempts_++, 1000u, 30'000u);
         next_ws_connect_ms_ = now + delay;
     }
@@ -580,7 +580,7 @@ void WifiWssManager::tick(uint64_t now, bool want_wss_connected, WifiPsPolicy ps
 
 bool WifiWssManager::send_cbor_frame(std::span<const uint8_t> cbor_payload) noexcept {
     if (ws_ == nullptr || !ws_connected_.load(std::memory_order_acquire) ||
-        cbor_payload.empty() || cbor_payload.size() > cyd::kMaxCborPayload) {
+        cbor_payload.empty() || cbor_payload.size() > openplaten::kMaxCborPayload) {
         return false;
     }
     const int sent = esp_websocket_client_send_bin(
@@ -602,13 +602,13 @@ bool WifiWssManager::poll_rx_frame(std::span<const uint8_t>& out_frame,
     if (xQueueReceive(ready_frames_q_, &desc, 0) != pdTRUE) {
         return false;
     }
-    if (desc.slot_idx >= kRxSlotCount || desc.len == 0u || desc.len > cyd::kMaxCborPayload) {
+    if (desc.slot_idx >= kRxSlotCount || desc.len == 0u || desc.len > openplaten::kMaxCborPayload) {
         release_rx_slot(desc.slot_idx);
         return false;
     }
     out_slot_idx = desc.slot_idx;
     out_frame    = std::span<const uint8_t>(
-        rx_slots_buf_ + (static_cast<size_t>(desc.slot_idx) * cyd::kMaxCborPayload),
+        rx_slots_buf_ + (static_cast<size_t>(desc.slot_idx) * openplaten::kMaxCborPayload),
         desc.len);
     return true;
 }
@@ -640,4 +640,4 @@ bool WifiWssManager::format_ip_str(char* out_buf, size_t out_cap) const noexcept
     return n > 0 && static_cast<size_t>(n) < out_cap;
 }
 
-}  // namespace cyd::transport
+}  // namespace openplaten::transport

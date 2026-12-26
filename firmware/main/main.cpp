@@ -27,13 +27,13 @@
 #include "soc/soc.h"
 
 #include "board_profile.hpp"
-#include "cyd/asset_cache.hpp"
-#include "cyd/auth.hpp"
-#include "cyd/cbor_codec.hpp"
-#include "cyd/cobs.hpp"
-#include "cyd/improv.hpp"
-#include "cyd/scene_store.hpp"
-#include "cyd/state_machines.hpp"
+#include "openplaten/asset_cache.hpp"
+#include "openplaten/auth.hpp"
+#include "openplaten/cbor_codec.hpp"
+#include "openplaten/cobs.hpp"
+#include "openplaten/improv.hpp"
+#include "openplaten/scene_store.hpp"
+#include "openplaten/state_machines.hpp"
 #include "hal/display_rgb.hpp"
 #include "hal/io_expander.hpp"
 #include "hal/power_telemetry.hpp"
@@ -42,30 +42,30 @@
 #include "transport/wifi_wss.hpp"
 #include "ui/lvgl_scene.hpp"
 
-// Compile-time Phase 0B stress test toggle (set -DCYD_PHASE0B_STRESS_ENABLE=1 for 8h soak)
-#ifndef CYD_PHASE0B_STRESS_ENABLE
-#define CYD_PHASE0B_STRESS_ENABLE 0
+// Compile-time Phase 0B stress test toggle (set -DOPENPLATEN_PHASE0B_STRESS_ENABLE=1 for 8h soak)
+#ifndef OPENPLATEN_PHASE0B_STRESS_ENABLE
+#define OPENPLATEN_PHASE0B_STRESS_ENABLE 0
 #endif
 
 // Compile-time Phase 0A bench bring-up toggles (MUST remain 0 in production builds!)
-//   CYD_PHASE0A_BENCH_RESPONDER        : permits unauthenticated USB Hello->HelloAck(true) on bench
-//   CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM: permits OTA rollback cancel on local display+touch self-test
-//   CYD_PHASE0A_I2C_PROBE              : runs whitelisted 19-address I2C bus scan on boot (~20s)
-#ifndef CYD_PHASE0A_BENCH_RESPONDER
-#define CYD_PHASE0A_BENCH_RESPONDER 0
+//   OPENPLATEN_PHASE0A_BENCH_RESPONDER        : permits unauthenticated USB Hello->HelloAck(true) on bench
+//   OPENPLATEN_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM: permits OTA rollback cancel on local display+touch self-test
+//   OPENPLATEN_PHASE0A_I2C_PROBE              : runs whitelisted 19-address I2C bus scan on boot (~20s)
+#ifndef OPENPLATEN_PHASE0A_BENCH_RESPONDER
+#define OPENPLATEN_PHASE0A_BENCH_RESPONDER 0
 #endif
 
-#ifndef CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
-#define CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM 0
+#ifndef OPENPLATEN_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
+#define OPENPLATEN_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM 0
 #endif
 
-#ifndef CYD_PHASE0A_I2C_PROBE
-#define CYD_PHASE0A_I2C_PROBE 0
+#ifndef OPENPLATEN_PHASE0A_I2C_PROBE
+#define OPENPLATEN_PHASE0A_I2C_PROBE 0
 #endif
 
 namespace {
 
-constexpr const char* kTag       = "cyd_main";
+constexpr const char* kTag       = "openplaten_main";
 constexpr const char* kFwVersion = "0.2.0-phase23";
 
 constexpr uint32_t kDeviceCapabilities    = 0x0Fu;  // USB + RGB + Touch + Wi-Fi WSS
@@ -78,7 +78,7 @@ constexpr uint32_t kRxControlGrantThresh  = 8u;
 constexpr uint32_t kRxBulkGrantThresh     = 4u;
 constexpr size_t   kPsramAssetPoolBytes   = 1024u * 1024u;  // 1 MiB ephemeral PSRAM asset cache
 
-namespace board = cyd::board::active;
+namespace board = openplaten::board::active;
 
 enum class LinkKind : uint8_t {
     None = 0,
@@ -87,15 +87,15 @@ enum class LinkKind : uint8_t {
 };
 
 // Static global instances (zero heap allocation on hot paths)
-cyd::hal::IoExpander g_io_expander{};
-cyd::hal::DisplayRgb g_display{};
-cyd::hal::TouchGt911 g_touch{};
-cyd::hal::CompositeBatterySource g_power_source{};
-cyd::DevicePowerDisplayController g_power_ctrl{};
-cyd::SerialModeMux g_serial_mux{};
-cyd::CreditWindow g_credits{16u, 8u};
-cyd::transport::NetConfig g_net_config{};
-cyd::transport::WifiWssManager g_wifi_wss{};
+openplaten::hal::IoExpander g_io_expander{};
+openplaten::hal::DisplayRgb g_display{};
+openplaten::hal::TouchGt911 g_touch{};
+openplaten::hal::CompositeBatterySource g_power_source{};
+openplaten::DevicePowerDisplayController g_power_ctrl{};
+openplaten::SerialModeMux g_serial_mux{};
+openplaten::CreditWindow g_credits{16u, 8u};
+openplaten::transport::NetConfig g_net_config{};
+openplaten::transport::WifiWssManager g_wifi_wss{};
 
 // Mutexes synchronizing Core 0 (transport) and Core 1 (LVGL).
 // STRICT LOCK ORDER: always acquire g_scene_mutex BEFORE g_asset_mutex if both are needed.
@@ -105,23 +105,23 @@ StaticSemaphore_t g_asset_mutex_buf{};
 SemaphoreHandle_t g_asset_mutex = nullptr;
 
 // PSRAM-allocated arenas initialized via heap_caps_aligned_alloc + placement new in app_main().
-cyd::ui::LvglSceneUi* g_ui                 = nullptr;
-cyd::WireSceneDocument* g_scene_slot_a     = nullptr;
-cyd::WireSceneDocument* g_scene_slot_b     = nullptr;
+openplaten::ui::LvglSceneUi* g_ui                 = nullptr;
+openplaten::WireSceneDocument* g_scene_slot_a     = nullptr;
+openplaten::WireSceneDocument* g_scene_slot_b     = nullptr;
 uint8_t* g_scene_staging_buf               = nullptr;
-cyd::SceneChunk* g_scene_chunk_rx          = nullptr;
-cyd::WidgetPatch* g_widget_patch_rx        = nullptr;
+openplaten::SceneChunk* g_scene_chunk_rx          = nullptr;
+openplaten::WidgetPatch* g_widget_patch_rx        = nullptr;
 uint8_t* g_psram_asset_pool                = nullptr;
-cyd::AssetPutChunk* g_asset_chunk_rx       = nullptr;
-cyd::ProvisionNet* g_provision_rx          = nullptr;
+openplaten::AssetPutChunk* g_asset_chunk_rx       = nullptr;
+openplaten::ProvisionNet* g_provision_rx          = nullptr;
 
-cyd::TransactionalSceneReceiver* g_scene_rx = nullptr;
-cyd::RefCountedAssetCache* g_asset_cache    = nullptr;
-cyd::AssetReceiver* g_asset_rx              = nullptr;
+openplaten::TransactionalSceneReceiver* g_scene_rx = nullptr;
+openplaten::RefCountedAssetCache* g_asset_cache    = nullptr;
+openplaten::AssetReceiver* g_asset_rx              = nullptr;
 
-alignas(cyd::TransactionalSceneReceiver) uint8_t g_scene_rx_storage[sizeof(cyd::TransactionalSceneReceiver)]{};
-alignas(cyd::RefCountedAssetCache) uint8_t g_asset_cache_storage[sizeof(cyd::RefCountedAssetCache)]{};
-alignas(cyd::AssetReceiver) uint8_t g_asset_rx_storage[sizeof(cyd::AssetReceiver)]{};
+alignas(openplaten::TransactionalSceneReceiver) uint8_t g_scene_rx_storage[sizeof(openplaten::TransactionalSceneReceiver)]{};
+alignas(openplaten::RefCountedAssetCache) uint8_t g_asset_cache_storage[sizeof(openplaten::RefCountedAssetCache)]{};
+alignas(openplaten::AssetReceiver) uint8_t g_asset_rx_storage[sizeof(openplaten::AssetReceiver)]{};
 
 std::atomic<bool> g_hub_hello_verified{false};
 std::atomic<bool> g_scene_applied_once{false};
@@ -132,7 +132,7 @@ std::atomic<bool> g_ioexp_ready{false};
 std::atomic<bool> g_physical_improv_armed{false};
 
 uint64_t g_boot_id = 0;
-cyd::FixedString<cyd::kMaxDeviceIdLen> g_device_id{};
+openplaten::FixedString<openplaten::kMaxDeviceIdLen> g_device_id{};
 
 template <typename T>
 T* alloc_psram_object() noexcept {
@@ -151,15 +151,15 @@ bool init_psram_arenas() noexcept {
         return false;
     }
 
-    g_ui                = alloc_psram_object<cyd::ui::LvglSceneUi>();
-    g_scene_slot_a      = alloc_psram_object<cyd::WireSceneDocument>();
-    g_scene_slot_b      = alloc_psram_object<cyd::WireSceneDocument>();
-    g_scene_chunk_rx    = alloc_psram_object<cyd::SceneChunk>();
-    g_widget_patch_rx   = alloc_psram_object<cyd::WidgetPatch>();
-    g_asset_chunk_rx    = alloc_psram_object<cyd::AssetPutChunk>();
-    g_provision_rx      = alloc_psram_object<cyd::ProvisionNet>();
+    g_ui                = alloc_psram_object<openplaten::ui::LvglSceneUi>();
+    g_scene_slot_a      = alloc_psram_object<openplaten::WireSceneDocument>();
+    g_scene_slot_b      = alloc_psram_object<openplaten::WireSceneDocument>();
+    g_scene_chunk_rx    = alloc_psram_object<openplaten::SceneChunk>();
+    g_widget_patch_rx   = alloc_psram_object<openplaten::WidgetPatch>();
+    g_asset_chunk_rx    = alloc_psram_object<openplaten::AssetPutChunk>();
+    g_provision_rx      = alloc_psram_object<openplaten::ProvisionNet>();
     g_scene_staging_buf = static_cast<uint8_t*>(
-        heap_caps_aligned_alloc(4u, cyd::kMaxSceneBytes, MALLOC_CAP_SPIRAM));
+        heap_caps_aligned_alloc(4u, openplaten::kMaxSceneBytes, MALLOC_CAP_SPIRAM));
     g_psram_asset_pool  = static_cast<uint8_t*>(
         heap_caps_aligned_alloc(4u, kPsramAssetPoolBytes, MALLOC_CAP_SPIRAM));
 
@@ -171,18 +171,18 @@ bool init_psram_arenas() noexcept {
         return false;
     }
 
-    g_scene_rx = ::new (g_scene_rx_storage) cyd::TransactionalSceneReceiver(
+    g_scene_rx = ::new (g_scene_rx_storage) openplaten::TransactionalSceneReceiver(
         *g_scene_slot_a, *g_scene_slot_b,
-        std::span<uint8_t>(g_scene_staging_buf, cyd::kMaxSceneBytes));
-    g_asset_cache = ::new (g_asset_cache_storage) cyd::RefCountedAssetCache(
+        std::span<uint8_t>(g_scene_staging_buf, openplaten::kMaxSceneBytes));
+    g_asset_cache = ::new (g_asset_cache_storage) openplaten::RefCountedAssetCache(
         std::span<uint8_t>(g_psram_asset_pool, kPsramAssetPoolBytes));
-    g_asset_rx = ::new (g_asset_rx_storage) cyd::AssetReceiver(*g_asset_cache);
+    g_asset_rx = ::new (g_asset_rx_storage) openplaten::AssetReceiver(*g_asset_cache);
 
     ESP_LOGI(kTag,
              "PSRAM arenas initialized (ui=%u B, 2x WireSceneDocument=%u B, staging=%u B, assets=%u B)",
-             static_cast<unsigned>(sizeof(cyd::ui::LvglSceneUi)),
-             static_cast<unsigned>(2u * sizeof(cyd::WireSceneDocument)),
-             static_cast<unsigned>(cyd::kMaxSceneBytes),
+             static_cast<unsigned>(sizeof(openplaten::ui::LvglSceneUi)),
+             static_cast<unsigned>(2u * sizeof(openplaten::WireSceneDocument)),
+             static_cast<unsigned>(openplaten::kMaxSceneBytes),
              static_cast<unsigned>(kPsramAssetPoolBytes));
     return true;
 }
@@ -196,7 +196,7 @@ void init_device_identity() noexcept {
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
 
     char id_buf[32]{};
-    std::snprintf(id_buf, sizeof(id_buf), "cyd-%02x%02x%02x%02x%02x%02x",
+    std::snprintf(id_buf, sizeof(id_buf), "platen-%02x%02x%02x%02x%02x%02x",
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     (void)g_device_id.assign(id_buf);
 
@@ -207,7 +207,7 @@ void init_device_identity() noexcept {
 void generate_nonzero_nonce(std::array<uint8_t, 32>& out) noexcept {
     do {
         esp_fill_random(out.data(), out.size());
-    } while (cyd::is_all_zero_32(out));
+    } while (openplaten::is_all_zero_32(out));
 }
 
 void log_heap_report(const char* stage) noexcept {
@@ -249,7 +249,7 @@ void log_heap_report(const char* stage) noexcept {
     };
 
     for (uint8_t addr : kWhitelist) {
-        if (!cyd::Ch422gShadow::is_safe_probe_addr(addr)) {
+        if (!openplaten::Ch422gShadow::is_safe_probe_addr(addr)) {
             continue;
         }
         const esp_err_t err = i2c_master_probe(bus, addr, board::kI2cTimeoutMs);
@@ -354,16 +354,16 @@ struct LinkHandshake {
         has_pending_nonce  = false;
         awaiting_hello_ack = false;
         pending_session    = 0;
-        cyd::secure_zero(pending_device_nonce.data(), pending_device_nonce.size());
+        openplaten::secure_zero(pending_device_nonce.data(), pending_device_nonce.size());
     }
 };
 
 struct ProtocolRuntimeState {
-    cyd::UsbFrameDecoder usb_decoder{};
-    cyd::ImprovStreamDecoder improv_decoder{};
-    std::array<uint8_t, cyd::kMaxCborPayload> cbor_tx{};
-    std::array<uint8_t, cyd::kMaxWireUsbFrame> wire_tx{};
-    std::array<uint8_t, cyd::kImprovMaxPacketBytes> improv_tx{};
+    openplaten::UsbFrameDecoder usb_decoder{};
+    openplaten::ImprovStreamDecoder improv_decoder{};
+    std::array<uint8_t, openplaten::kMaxCborPayload> cbor_tx{};
+    std::array<uint8_t, openplaten::kMaxWireUsbFrame> wire_tx{};
+    std::array<uint8_t, openplaten::kImprovMaxPacketBytes> improv_tx{};
     std::array<uint8_t, 256> usb_rx_chunk{};
     bool scrub_usb_rx_chunk = false;
 
@@ -384,24 +384,24 @@ struct ProtocolRuntimeState {
     uint32_t rx_bulk_since_grant    = 0;
 
     // Deferred SceneApplied retry slot (prevents dropping SceneApplied at 0 credits)
-    std::optional<cyd::ui::SceneRenderResult> pending_scene_applied{};
+    std::optional<openplaten::ui::SceneRenderResult> pending_scene_applied{};
     // 1-slot retry buffer for discrete InputEvents (Press/Release/LongPress/SliderEnd/TabSelect)
-    std::optional<cyd::InputEvent> pending_discrete_input{};
+    std::optional<openplaten::InputEvent> pending_discrete_input{};
 
     // Improv Wi-Fi STA connection wait state (non-blocking; NVS written ONLY after STA gets IP!)
     bool improv_connecting          = false;
     bool improv_had_prev_wifi       = false;
     uint64_t improv_connect_start_ms = 0;
-    cyd::transport::CStringBuf<cyd::transport::kMaxWifiSsidLen> improv_pending_ssid{};
-    cyd::transport::CStringBuf<cyd::transport::kMaxWifiPassLen> improv_pending_pass{};
+    openplaten::transport::CStringBuf<openplaten::transport::kMaxWifiSsidLen> improv_pending_ssid{};
+    openplaten::transport::CStringBuf<openplaten::transport::kMaxWifiPassLen> improv_pending_pass{};
 
     void clear_improv_pending() noexcept {
         improv_connecting       = false;
         improv_had_prev_wifi    = false;
         improv_connect_start_ms = 0;
-        cyd::secure_zero(improv_pending_ssid.data.data(), improv_pending_ssid.data.size());
+        openplaten::secure_zero(improv_pending_ssid.data.data(), improv_pending_ssid.data.size());
         improv_pending_ssid.len = 0;
-        cyd::secure_zero(improv_pending_pass.data.data(), improv_pending_pass.data.size());
+        openplaten::secure_zero(improv_pending_pass.data.data(), improv_pending_pass.data.size());
         improv_pending_pass.len = 0;
     }
 
@@ -410,7 +410,7 @@ struct ProtocolRuntimeState {
     bool last_notified_wifi     = false;
     bool last_applied_backlight = true;
 
-#if CYD_PHASE0A_BENCH_RESPONDER
+#if OPENPLATEN_PHASE0A_BENCH_RESPONDER
     uint64_t bench_session_counter = 1;
 #endif
 };
@@ -421,40 +421,40 @@ LinkHandshake& handshake_for(LinkKind link) noexcept {
     return (link == LinkKind::Wifi) ? g_proto.wifi_hs : g_proto.usb_hs;
 }
 
-[[nodiscard]] bool is_credit_exempt(cyd::MsgType type) noexcept {
+[[nodiscard]] bool is_credit_exempt(openplaten::MsgType type) noexcept {
     switch (type) {
-        case cyd::MsgType::Hello:
-        case cyd::MsgType::HelloAck:
-        case cyd::MsgType::AuthChallenge:
-        case cyd::MsgType::AuthResponse:
-        case cyd::MsgType::CreditGrant:
-        case cyd::MsgType::Superseded:
-        case cyd::MsgType::Error:
-        case cyd::MsgType::Ping:
-        case cyd::MsgType::Pong:
-        case cyd::MsgType::ReleaseAll:
-        case cyd::MsgType::AssetAck:
-        case cyd::MsgType::ProvisionNetAck:
+        case openplaten::MsgType::Hello:
+        case openplaten::MsgType::HelloAck:
+        case openplaten::MsgType::AuthChallenge:
+        case openplaten::MsgType::AuthResponse:
+        case openplaten::MsgType::CreditGrant:
+        case openplaten::MsgType::Superseded:
+        case openplaten::MsgType::Error:
+        case openplaten::MsgType::Ping:
+        case openplaten::MsgType::Pong:
+        case openplaten::MsgType::ReleaseAll:
+        case openplaten::MsgType::AssetAck:
+        case openplaten::MsgType::ProvisionNetAck:
             return true;
         default:
             return false;
     }
 }
 
-[[nodiscard]] cyd::CreditLane lane_for_msg(cyd::MsgType type) noexcept {
+[[nodiscard]] openplaten::CreditLane lane_for_msg(openplaten::MsgType type) noexcept {
     switch (type) {
-        case cyd::MsgType::SceneBegin:
-        case cyd::MsgType::SceneChunk:
-        case cyd::MsgType::SceneCommit:
-        case cyd::MsgType::AssetPutStart:
-        case cyd::MsgType::AssetPutChunk:
-        case cyd::MsgType::AssetPutCommit:
-        case cyd::MsgType::OtaBegin:
-        case cyd::MsgType::OtaChunk:
-        case cyd::MsgType::OtaCommit:
-            return cyd::CreditLane::Bulk;
+        case openplaten::MsgType::SceneBegin:
+        case openplaten::MsgType::SceneChunk:
+        case openplaten::MsgType::SceneCommit:
+        case openplaten::MsgType::AssetPutStart:
+        case openplaten::MsgType::AssetPutChunk:
+        case openplaten::MsgType::AssetPutCommit:
+        case openplaten::MsgType::OtaBegin:
+        case openplaten::MsgType::OtaChunk:
+        case openplaten::MsgType::OtaCommit:
+            return openplaten::CreditLane::Bulk;
         default:
-            return cyd::CreditLane::Control;
+            return openplaten::CreditLane::Control;
     }
 }
 
@@ -493,14 +493,14 @@ LinkHandshake& handshake_for(LinkKind link) noexcept {
 
 template <typename PayloadT>
 bool send_message_on_link(LinkKind link,
-                          cyd::MsgType type,
+                          openplaten::MsgType type,
                           std::optional<uint64_t> ack,
                           const PayloadT& payload) noexcept {
     if (link == LinkKind::None) {
         return false;
     }
     const bool exempt           = is_credit_exempt(type);
-    const cyd::CreditLane lane  = lane_for_msg(type);
+    const openplaten::CreditLane lane  = lane_for_msg(type);
     if (!exempt) {
         if (link != g_proto.active_link || !g_credits.try_consume(lane)) {
             return false;  // Respect peer flow-control window
@@ -513,13 +513,13 @@ bool send_message_on_link(LinkKind link,
         }
     };
 
-    cyd::EnvelopeHeader hdr{};
+    openplaten::EnvelopeHeader hdr{};
     hdr.seq      = ++g_proto.tx_seq;
     hdr.ack      = ack;
     hdr.msg_type = static_cast<uint32_t>(type);
 
     size_t cbor_len = 0;
-    if (cyd::encode_envelope(hdr, payload, g_proto.cbor_tx, cbor_len) != cyd::CborError::Ok) {
+    if (openplaten::encode_envelope(hdr, payload, g_proto.cbor_tx, cbor_len) != openplaten::CborError::Ok) {
         refund_if_needed();
         return false;
     }
@@ -530,7 +530,7 @@ bool send_message_on_link(LinkKind link,
         // ARCHITECTURE.md §3.4 / §4.1: Raw CBOR directly over binary WebSocket frame (no COBS/CRC-16)
         ok = g_wifi_wss.send_cbor_frame(cbor_span);
     } else {
-        const auto wire_len = cyd::usb_frame_encode(cbor_span, g_proto.wire_tx);
+        const auto wire_len = openplaten::usb_frame_encode(cbor_span, g_proto.wire_tx);
         if (wire_len.has_value()) {
             ok = write_usb_raw_bounded(
                 std::span<const uint8_t>(g_proto.wire_tx.data(), *wire_len), true);
@@ -543,7 +543,7 @@ bool send_message_on_link(LinkKind link,
 }
 
 template <typename PayloadT>
-bool send_active_message(cyd::MsgType type,
+bool send_active_message(openplaten::MsgType type,
                          std::optional<uint64_t> ack,
                          const PayloadT& payload) noexcept {
     return send_message_on_link(g_proto.active_link, type, ack, payload);
@@ -551,11 +551,11 @@ bool send_active_message(cyd::MsgType type,
 
 void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
     const bool connected = (g_proto.active_link != LinkKind::None);
-    const cyd::ActiveTransportCode xport =
+    const openplaten::ActiveTransportCode xport =
         (g_proto.active_link == LinkKind::Usb)
-            ? cyd::ActiveTransportCode::Usb
-            : ((g_proto.active_link == LinkKind::Wifi) ? cyd::ActiveTransportCode::Wifi
-                                                       : cyd::ActiveTransportCode::None);
+            ? openplaten::ActiveTransportCode::Usb
+            : ((g_proto.active_link == LinkKind::Wifi) ? openplaten::ActiveTransportCode::Wifi
+                                                       : openplaten::ActiveTransportCode::None);
     if (g_ui != nullptr) {
         g_ui->notify_status(connected,
                             xport,
@@ -566,7 +566,7 @@ void notify_ui_transport_status(uint64_t utc_epoch_secs = 0u) noexcept {
     }
 }
 
-void sync_ui_power_state(const cyd::PowerTelemetry& pwr) noexcept {
+void sync_ui_power_state(const openplaten::PowerTelemetry& pwr) noexcept {
     if (pwr.external_power.has_value()) {
         g_power_ctrl.set_external_power(pwr.external_power);
     }
@@ -591,8 +591,8 @@ void initiate_hello_on_link(LinkKind link, uint64_t now) noexcept {
     hs.last_hello_tx_ms     = now;
     hs.has_sent_first_hello = true;
 
-    cyd::Hello hello{};
-    hello.protocol_version = cyd::kProtocolVersion;
+    openplaten::Hello hello{};
+    hello.protocol_version = openplaten::kProtocolVersion;
     hello.device_id        = g_device_id;
     hello.boot_id          = g_boot_id;
     (void)hello.fw_version.assign(kFwVersion);
@@ -609,7 +609,7 @@ void initiate_hello_on_link(LinkKind link, uint64_t now) noexcept {
     }
     hello.auth_nonce = hs.pending_device_nonce;
 
-    (void)send_message_on_link(link, cyd::MsgType::Hello, std::nullopt, hello);
+    (void)send_message_on_link(link, openplaten::MsgType::Hello, std::nullopt, hello);
 }
 
 void drop_active_session(uint64_t now,
@@ -633,7 +633,7 @@ void drop_active_session(uint64_t now,
     LinkHandshake& hs = handshake_for(prev_link);
     hs.clear_pending();
     if (superseded_backoff) {
-        const uint32_t delay = cyd::DevicePowerDisplayController::reconnect_backoff_ms(
+        const uint32_t delay = openplaten::DevicePowerDisplayController::reconnect_backoff_ms(
             hs.superseded_attempts++, 2000u, 30'000u);
         hs.backoff_until_ms     = now + delay;
         hs.last_hello_tx_ms     = now;
@@ -661,28 +661,28 @@ void drop_active_session(uint64_t now,
     if (prev_link == LinkKind::Usb) {
         g_serial_mux.on_session_closed();
     }
-    (void)g_power_ctrl.transition_transport(cyd::TransportState::Disconnected, now, true);
+    (void)g_power_ctrl.transition_transport(openplaten::TransportState::Disconnected, now, true);
     notify_ui_transport_status(0u);
 }
 
-void maybe_replenish_peer_credits(LinkKind link, cyd::MsgType received_type) noexcept {
+void maybe_replenish_peer_credits(LinkKind link, openplaten::MsgType received_type) noexcept {
     if (link != g_proto.active_link || g_proto.active_link == LinkKind::None ||
         is_credit_exempt(received_type)) {
         return;
     }
-    if (lane_for_msg(received_type) == cyd::CreditLane::Bulk) {
+    if (lane_for_msg(received_type) == openplaten::CreditLane::Bulk) {
         if (++g_proto.rx_bulk_since_grant >= kRxBulkGrantThresh) {
-            cyd::CreditGrant grant{static_cast<uint8_t>(cyd::CreditLane::Bulk),
+            openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Bulk),
                                    g_proto.rx_bulk_since_grant};
             g_proto.rx_bulk_since_grant = 0;
-            (void)send_active_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
+            (void)send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant);
         }
     } else {
         if (++g_proto.rx_control_since_grant >= kRxControlGrantThresh) {
-            cyd::CreditGrant grant{static_cast<uint8_t>(cyd::CreditLane::Control),
+            openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Control),
                                    g_proto.rx_control_since_grant};
             g_proto.rx_control_since_grant = 0;
-            (void)send_active_message(cyd::MsgType::CreditGrant, std::nullopt, grant);
+            (void)send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant);
         }
     }
 }
@@ -706,24 +706,24 @@ void sync_hardware_backlight() noexcept {
 // Improv Wi-Fi Serial RPC Handlers (Active ONLY in Discovery / Provisioning)
 // ============================================================================
 
-void send_improv_current_state(cyd::ImprovState state) noexcept {
+void send_improv_current_state(openplaten::ImprovState state) noexcept {
     size_t len = 0;
-    if (cyd::encode_improv_current_state(state, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+    if (openplaten::encode_improv_current_state(state, g_proto.improv_tx, len) == openplaten::ImprovStatus::Ok) {
         (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
     }
 }
 
-void send_improv_error(cyd::ImprovError err) noexcept {
+void send_improv_error(openplaten::ImprovError err) noexcept {
     size_t len = 0;
-    if (cyd::encode_improv_error_state(err, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+    if (openplaten::encode_improv_error_state(err, g_proto.improv_tx, len) == openplaten::ImprovStatus::Ok) {
         (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
     }
 }
 
-void send_improv_rpc_result(cyd::ImprovRpcCommand cmd,
+void send_improv_rpc_result(openplaten::ImprovRpcCommand cmd,
                             std::span<const std::string_view> strings) noexcept {
     size_t len = 0;
-    if (cyd::encode_improv_rpc_result(cmd, strings, g_proto.improv_tx, len) == cyd::ImprovStatus::Ok) {
+    if (openplaten::encode_improv_rpc_result(cmd, strings, g_proto.improv_tx, len) == openplaten::ImprovStatus::Ok) {
         (void)write_usb_raw_bounded(std::span<const uint8_t>(g_proto.improv_tx.data(), len), false);
     }
 }
@@ -747,8 +747,8 @@ void finish_improv_to_discovery() noexcept {
     g_serial_mux.exit_provisioning();
 }
 
-void handle_improv_packet(const cyd::ImprovPacket& pkt, uint64_t now) noexcept {
-    if (pkt.type != cyd::ImprovPacketType::RpcCommand) {
+void handle_improv_packet(const openplaten::ImprovPacket& pkt, uint64_t now) noexcept {
+    if (pkt.type != openplaten::ImprovPacketType::RpcCommand) {
         if (!g_proto.improv_connecting) {
             finish_improv_to_discovery();
         }
@@ -756,45 +756,45 @@ void handle_improv_packet(const cyd::ImprovPacket& pkt, uint64_t now) noexcept {
     }
 
     switch (pkt.command) {
-        case cyd::ImprovRpcCommand::RequestCurrentState: {
+        case openplaten::ImprovRpcCommand::RequestCurrentState: {
             if (g_wifi_wss.has_ip()) {
-                send_improv_current_state(cyd::ImprovState::Provisioned);
+                send_improv_current_state(openplaten::ImprovState::Provisioned);
                 char ip_buf[24]{};
                 char url_buf[40]{};
                 if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
                     std::snprintf(url_buf, sizeof(url_buf), "http://%s", ip_buf);
                     const std::array<std::string_view, 1> urls{url_buf};
-                    send_improv_rpc_result(cyd::ImprovRpcCommand::RequestCurrentState, urls);
+                    send_improv_rpc_result(openplaten::ImprovRpcCommand::RequestCurrentState, urls);
                 } else {
-                    send_improv_rpc_result(cyd::ImprovRpcCommand::RequestCurrentState, {});
+                    send_improv_rpc_result(openplaten::ImprovRpcCommand::RequestCurrentState, {});
                 }
             } else if (g_proto.improv_connecting) {
-                send_improv_current_state(cyd::ImprovState::Provisioning);
+                send_improv_current_state(openplaten::ImprovState::Provisioning);
             } else {
-                send_improv_current_state(cyd::ImprovState::Ready);
+                send_improv_current_state(openplaten::ImprovState::Ready);
             }
             if (!g_proto.improv_connecting) {
                 finish_improv_to_discovery();
             }
             break;
         }
-        case cyd::ImprovRpcCommand::RequestDeviceInfo: {
+        case openplaten::ImprovRpcCommand::RequestDeviceInfo: {
             const std::array<std::string_view, 4> info = {
-                "cyd-deck",
+                "Platen",
                 kFwVersion,
                 "ESP32-S3",
                 g_device_id.view(),
             };
-            send_improv_rpc_result(cyd::ImprovRpcCommand::RequestDeviceInfo, info);
+            send_improv_rpc_result(openplaten::ImprovRpcCommand::RequestDeviceInfo, info);
             if (!g_proto.improv_connecting) {
                 finish_improv_to_discovery();
             }
             break;
         }
-        case cyd::ImprovRpcCommand::SendWifiSettings: {
+        case openplaten::ImprovRpcCommand::SendWifiSettings: {
             if (!improv_provisioning_permitted()) {
                 ESP_LOGW(kTag, "Rejecting unauthenticated Improv SendWifiSettings (already provisioned)");
-                send_improv_error(cyd::ImprovError::NotAuthorized);
+                send_improv_error(openplaten::ImprovError::NotAuthorized);
                 finish_improv_to_discovery();
                 break;
             }
@@ -806,19 +806,19 @@ void handle_improv_packet(const cyd::ImprovPacket& pkt, uint64_t now) noexcept {
             // Hold candidate credentials in RAM only — NEVER overwrite NVS until STA gets IP!
             if (!g_proto.improv_pending_ssid.assign(ssid) ||
                 !g_proto.improv_pending_pass.assign(pass)) {
-                send_improv_error(cyd::ImprovError::InvalidRpcPacket);
-                send_improv_current_state(cyd::ImprovState::Ready);
+                send_improv_error(openplaten::ImprovError::InvalidRpcPacket);
+                send_improv_current_state(openplaten::ImprovState::Ready);
                 finish_improv_to_discovery();
                 break;
             }
             g_proto.improv_had_prev_wifi = g_net_config.has_wifi_credentials();
 
-            send_improv_error(cyd::ImprovError::NoError);
-            send_improv_current_state(cyd::ImprovState::Provisioning);
+            send_improv_error(openplaten::ImprovError::NoError);
+            send_improv_current_state(openplaten::ImprovState::Provisioning);
 
             if (g_wifi_wss.connect_wifi_sta(ssid, pass) != ESP_OK) {
-                send_improv_error(cyd::ImprovError::UnableToConnect);
-                send_improv_current_state(cyd::ImprovState::Ready);
+                send_improv_error(openplaten::ImprovError::UnableToConnect);
+                send_improv_current_state(openplaten::ImprovState::Ready);
                 restore_prior_wifi_if_any();
                 finish_improv_to_discovery();
                 break;
@@ -829,7 +829,7 @@ void handle_improv_packet(const cyd::ImprovPacket& pkt, uint64_t now) noexcept {
             break;
         }
         default: {
-            send_improv_error(cyd::ImprovError::UnknownRpcCommand);
+            send_improv_error(openplaten::ImprovError::UnknownRpcCommand);
             finish_improv_to_discovery();
             break;
         }
@@ -844,28 +844,28 @@ void tick_improv_provisioning(uint64_t now) noexcept {
         // Persist candidate credentials to NVS ONLY after Wi-Fi STA successfully gets an IP!
         const std::string_view ssid = g_proto.improv_pending_ssid.view();
         const std::string_view pass = g_proto.improv_pending_pass.view();
-        if (cyd::transport::save_wifi_credentials(ssid, pass) != ESP_OK ||
+        if (openplaten::transport::save_wifi_credentials(ssid, pass) != ESP_OK ||
             !g_net_config.wifi_ssid.assign(ssid) ||
             !g_net_config.wifi_pass.assign(pass)) {
             ESP_LOGE(kTag, "Failed to persist validated Improv Wi-Fi credentials to NVS");
-            send_improv_error(cyd::ImprovError::UnknownError);
-            send_improv_current_state(cyd::ImprovState::Ready);
+            send_improv_error(openplaten::ImprovError::UnknownError);
+            send_improv_current_state(openplaten::ImprovState::Ready);
             restore_prior_wifi_if_any();
             finish_improv_to_discovery();
             return;
         }
         g_physical_improv_armed.store(false, std::memory_order_release);
 
-        send_improv_error(cyd::ImprovError::NoError);
-        send_improv_current_state(cyd::ImprovState::Provisioned);
+        send_improv_error(openplaten::ImprovError::NoError);
+        send_improv_current_state(openplaten::ImprovState::Provisioned);
         char ip_buf[24]{};
         char url_buf[40]{};
         if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
             std::snprintf(url_buf, sizeof(url_buf), "http://%s", ip_buf);
             const std::array<std::string_view, 1> urls{url_buf};
-            send_improv_rpc_result(cyd::ImprovRpcCommand::SendWifiSettings, urls);
+            send_improv_rpc_result(openplaten::ImprovRpcCommand::SendWifiSettings, urls);
         } else {
-            send_improv_rpc_result(cyd::ImprovRpcCommand::SendWifiSettings, {});
+            send_improv_rpc_result(openplaten::ImprovRpcCommand::SendWifiSettings, {});
         }
         ESP_LOGI(kTag, "Improv Wi-Fi provisioning persisted & succeeded (IP=%s); returning to Discovery",
                  ip_buf);
@@ -876,8 +876,8 @@ void tick_improv_provisioning(uint64_t now) noexcept {
     if (now >= g_proto.improv_connect_start_ms &&
         (now - g_proto.improv_connect_start_ms) >= kImprovConnectTimeoutMs) {
         ESP_LOGW(kTag, "Improv Wi-Fi STA connection timed out; keeping prior NVS credentials");
-        send_improv_error(cyd::ImprovError::UnableToConnect);
-        send_improv_current_state(cyd::ImprovState::Ready);
+        send_improv_error(openplaten::ImprovError::UnableToConnect);
+        send_improv_current_state(openplaten::ImprovState::Ready);
         restore_prior_wifi_if_any();
         finish_improv_to_discovery();
     }
@@ -892,73 +892,73 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
         return;
     }
 
-    cyd::EnvelopeView env{};
-    if (cyd::decode_envelope(cbor_frame, env) != cyd::CborError::Ok) {
-        cyd::ProtoError err{};
-        err.code = static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame);
+    openplaten::EnvelopeView env{};
+    if (openplaten::decode_envelope(cbor_frame, env) != openplaten::CborError::Ok) {
+        openplaten::ProtoError err{};
+        err.code = static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame);
         (void)err.message.emplace(
-            cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("bad envelope"));
-        (void)send_message_on_link(link, cyd::MsgType::Error, std::nullopt, err);
+            openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated("bad envelope"));
+        (void)send_message_on_link(link, openplaten::MsgType::Error, std::nullopt, err);
         return;
     }
 
     const uint64_t now = monotonic_ms();
     if (link == g_proto.active_link && g_proto.active_link != LinkKind::None) {
         g_proto.last_hub_rx_ms = now;
-        if (g_power_ctrl.transport_state() == cyd::TransportState::Suspect) {
-            const cyd::TransportState active_state =
-                (link == LinkKind::Usb) ? cyd::TransportState::ActiveUsb
-                                        : cyd::TransportState::ActiveWifi;
+        if (g_power_ctrl.transport_state() == openplaten::TransportState::Suspect) {
+            const openplaten::TransportState active_state =
+                (link == LinkKind::Usb) ? openplaten::TransportState::ActiveUsb
+                                        : openplaten::TransportState::ActiveWifi;
             (void)g_power_ctrl.transition_transport(active_state, now, true);
         }
     }
 
-    const cyd::MsgType msg_type = env.header.typed();
+    const openplaten::MsgType msg_type = env.header.typed();
     switch (msg_type) {
-        case cyd::MsgType::Ping: {
-            cyd::PingPong ping{};
-            if (cyd::decode_payload(env.payload_cbor, ping, 1u) == cyd::CborError::Ok) {
-                (void)send_message_on_link(link, cyd::MsgType::Pong, env.header.seq, ping);
+        case openplaten::MsgType::Ping: {
+            openplaten::PingPong ping{};
+            if (openplaten::decode_payload(env.payload_cbor, ping, 1u) == openplaten::CborError::Ok) {
+                (void)send_message_on_link(link, openplaten::MsgType::Pong, env.header.seq, ping);
             }
             break;
         }
-        case cyd::MsgType::Pong: {
+        case openplaten::MsgType::Pong: {
             break;
         }
-        case cyd::MsgType::CreditGrant: {
+        case openplaten::MsgType::CreditGrant: {
             if (link != g_proto.active_link) break;
-            cyd::CreditGrant grant{};
-            if (cyd::decode_payload(env.payload_cbor, grant, 1u) == cyd::CborError::Ok) {
-                g_credits.grant(static_cast<cyd::CreditLane>(grant.lane), grant.credits);
+            openplaten::CreditGrant grant{};
+            if (openplaten::decode_payload(env.payload_cbor, grant, 1u) == openplaten::CborError::Ok) {
+                g_credits.grant(static_cast<openplaten::CreditLane>(grant.lane), grant.credits);
             }
             break;
         }
-        case cyd::MsgType::Superseded: {
+        case openplaten::MsgType::Superseded: {
             if (link == g_proto.active_link && g_proto.active_link != LinkKind::None) {
                 drop_active_session(now, "superseded by hub", /*superseded_backoff=*/true);
             }
             break;
         }
-        case cyd::MsgType::AuthChallenge: {
-            cyd::AuthChallenge ch{};
-            if (cyd::decode_payload(env.payload_cbor, ch, 1u) != cyd::CborError::Ok ||
-                ch.protocol_version != cyd::kProtocolVersion ||
+        case openplaten::MsgType::AuthChallenge: {
+            openplaten::AuthChallenge ch{};
+            if (openplaten::decode_payload(env.payload_cbor, ch, 1u) != openplaten::CborError::Ok ||
+                ch.protocol_version != openplaten::kProtocolVersion ||
                 ch.session_id == 0u ||
                 ch.negotiated_caps > 0xFFFFFFFFull) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             LinkHandshake& hs = handshake_for(link);
-            if (!hs.has_pending_nonce || g_net_config.psk_len < cyd::kMinPskLen) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+            if (!hs.has_pending_nonce || g_net_config.psk_len < openplaten::kMinPskLen) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
 
-            cyd::HandshakeTranscript transcript{};
+            openplaten::HandshakeTranscript transcript{};
             transcript.protocol_version = ch.protocol_version;
             transcript.device_id        = g_device_id.view();
             transcript.hub_id           = ch.hub_id.view();
@@ -970,19 +970,19 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             transcript.hub_nonce        = ch.hub_nonce;
 
             const std::span<const uint8_t> psk = g_net_config.psk_span();
-            if (!cyd::verify_transcript_mac(psk, cyd::kDomainHubTranscript, transcript, ch.hub_mac)) {
+            if (!openplaten::verify_transcript_mac(psk, openplaten::kDomainHubTranscript, transcript, ch.hub_mac)) {
                 ESP_LOGW(kTag, "AuthChallenge hub_mac verification FAILED on %s",
                          link == LinkKind::Usb ? "USB" : "Wi-Fi");
                 hs.clear_pending();
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
 
-            cyd::AuthResponse resp{};
+            openplaten::AuthResponse resp{};
             resp.session_id = ch.session_id;
-            if (!cyd::compute_transcript_mac(psk, cyd::kDomainDeviceTranscript,
+            if (!openplaten::compute_transcript_mac(psk, openplaten::kDomainDeviceTranscript,
                                              transcript, resp.device_mac)) {
                 hs.clear_pending();
                 break;
@@ -991,12 +991,12 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             hs.pending_session    = ch.session_id;
             hs.awaiting_hello_ack = true;
             hs.last_hello_tx_ms   = now;
-            (void)send_message_on_link(link, cyd::MsgType::AuthResponse, env.header.seq, resp);
+            (void)send_message_on_link(link, openplaten::MsgType::AuthResponse, env.header.seq, resp);
             break;
         }
-        case cyd::MsgType::HelloAck: {
-            cyd::HelloAck ack{};
-            if (cyd::decode_payload(env.payload_cbor, ack, 1u) != cyd::CborError::Ok) {
+        case openplaten::MsgType::HelloAck: {
+            openplaten::HelloAck ack{};
+            if (openplaten::decode_payload(env.payload_cbor, ack, 1u) != openplaten::CborError::Ok) {
                 break;
             }
             LinkHandshake& hs = handshake_for(link);
@@ -1044,15 +1044,15 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     g_proto.clear_improv_pending();
                     g_proto.improv_decoder.reset();
                     (void)g_serial_mux.on_authenticated_session();
-                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+                    (void)g_power_ctrl.transition_transport(openplaten::TransportState::ActiveUsb, now, true);
                 } else {
                     if (!g_proto.improv_connecting) {
                         g_proto.improv_decoder.reset();
-                        if (g_serial_mux.mode() == cyd::SerialMode::Provisioning) {
+                        if (g_serial_mux.mode() == openplaten::SerialMode::Provisioning) {
                             g_serial_mux.exit_provisioning();
                         }
                     }
-                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveWifi, now, true);
+                    (void)g_power_ctrl.transition_transport(openplaten::TransportState::ActiveWifi, now, true);
                 }
                 g_hub_hello_verified.store(true, std::memory_order_relaxed);
                 notify_ui_transport_status(ack.utc_epoch_secs);
@@ -1066,13 +1066,13 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             }
             break;
         }
-        case cyd::MsgType::Hello: {
-#if CYD_PHASE0A_BENCH_RESPONDER
+        case openplaten::MsgType::Hello: {
+#if OPENPLATEN_PHASE0A_BENCH_RESPONDER
             if (link == LinkKind::Usb) {
-                cyd::Hello hello{};
-                if (cyd::decode_payload(env.payload_cbor, hello, 1u) == cyd::CborError::Ok) {
-                    cyd::HelloAck ack{};
-                    ack.protocol_version        = cyd::kProtocolVersion;
+                openplaten::Hello hello{};
+                if (openplaten::decode_payload(env.payload_cbor, hello, 1u) == openplaten::CborError::Ok) {
+                    openplaten::HelloAck ack{};
+                    ack.protocol_version        = openplaten::kProtocolVersion;
                     ack.session_id              = g_proto.bench_session_counter++;
                     ack.negotiated_caps         = hello.capabilities;
                     ack.authenticated           = true;
@@ -1085,108 +1085,108 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     g_proto.last_hub_rx_ms = now;
                     g_credits.reset(ack.initial_control_credits, ack.initial_bulk_credits);
                     (void)g_serial_mux.on_authenticated_session();
-                    (void)g_power_ctrl.transition_transport(cyd::TransportState::ActiveUsb, now, true);
+                    (void)g_power_ctrl.transition_transport(openplaten::TransportState::ActiveUsb, now, true);
                     g_hub_hello_verified.store(true, std::memory_order_relaxed);
                     notify_ui_transport_status(ack.utc_epoch_secs);
-                    (void)send_message_on_link(link, cyd::MsgType::HelloAck, env.header.seq, ack);
+                    (void)send_message_on_link(link, openplaten::MsgType::HelloAck, env.header.seq, ack);
                 }
             }
 #else
-            cyd::HelloAck ack{};
-            ack.protocol_version = cyd::kProtocolVersion;
+            openplaten::HelloAck ack{};
+            ack.protocol_version = openplaten::kProtocolVersion;
             ack.authenticated    = false;
             ack.reject_reason =
-                cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("pairing_required");
-            (void)send_message_on_link(link, cyd::MsgType::HelloAck, env.header.seq, ack);
+                openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated("pairing_required");
+            (void)send_message_on_link(link, openplaten::MsgType::HelloAck, env.header.seq, ack);
 #endif
             break;
         }
-        case cyd::MsgType::SceneBegin: {
+        case openplaten::MsgType::SceneBegin: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            cyd::SceneBegin begin{};
-            if (cyd::decode_payload(env.payload_cbor, begin, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            openplaten::SceneBegin begin{};
+            if (openplaten::decode_payload(env.payload_cbor, begin, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
-            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            openplaten::SceneResult res = openplaten::SceneResult::InvalidState;
             if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                 res = g_scene_rx->on_scene_begin(begin);
                 xSemaphoreGive(g_scene_mutex);
             }
-            if (res != cyd::SceneResult::Ok) {
-                cyd::SceneApplied applied{
+            if (res != openplaten::SceneResult::Ok) {
+                openplaten::SceneApplied applied{
                     begin.rev, false,
-                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                    openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(openplaten::scene_result_str(res))};
+                (void)send_active_message(openplaten::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
-        case cyd::MsgType::SceneChunk: {
+        case openplaten::MsgType::SceneChunk: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            if (cyd::decode_payload(env.payload_cbor, *g_scene_chunk_rx, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            if (openplaten::decode_payload(env.payload_cbor, *g_scene_chunk_rx, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
-            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            openplaten::SceneResult res = openplaten::SceneResult::InvalidState;
             if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                 res = g_scene_rx->on_scene_chunk(*g_scene_chunk_rx);
                 xSemaphoreGive(g_scene_mutex);
             }
-            if (res != cyd::SceneResult::Ok) {
-                cyd::SceneApplied applied{
+            if (res != openplaten::SceneResult::Ok) {
+                openplaten::SceneApplied applied{
                     g_scene_chunk_rx->rev, false,
-                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                    openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(openplaten::scene_result_str(res))};
+                (void)send_active_message(openplaten::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
-        case cyd::MsgType::SceneCommit: {
+        case openplaten::MsgType::SceneCommit: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            cyd::SceneCommit commit{};
-            if (cyd::decode_payload(env.payload_cbor, commit, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            openplaten::SceneCommit commit{};
+            if (openplaten::decode_payload(env.payload_cbor, commit, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
-            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            openplaten::SceneResult res = openplaten::SceneResult::InvalidState;
             uint64_t active_rev  = 0;
             if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 res        = g_scene_rx->on_scene_commit(commit);
                 active_rev = g_scene_rx->active_revision();
                 xSemaphoreGive(g_scene_mutex);
             }
-            if (res == cyd::SceneResult::Ok) {
+            if (res == openplaten::SceneResult::Ok) {
                 if (g_ui != nullptr && g_ui->is_initialized()) {
                     g_ui->notify_render_scene(active_rev);
                 } else {
                     g_proto.applied_rev = active_rev;
                     g_scene_applied_once.store(true, std::memory_order_relaxed);
-                    cyd::SceneApplied applied{commit.rev, true, std::nullopt};
-                    (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                    openplaten::SceneApplied applied{commit.rev, true, std::nullopt};
+                    (void)send_active_message(openplaten::MsgType::SceneApplied, env.header.seq, applied);
                 }
             } else {
                 ESP_LOGW(kTag, "SceneCommit rev=%llu failed (%s); retained rev=%llu",
                          static_cast<unsigned long long>(commit.rev),
-                         cyd::scene_result_str(res),
+                         openplaten::scene_result_str(res),
                          static_cast<unsigned long long>(active_rev));
-                cyd::SceneApplied applied{
+                openplaten::SceneApplied applied{
                     commit.rev, false,
-                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(cyd::scene_result_str(res))};
-                (void)send_active_message(cyd::MsgType::SceneApplied, env.header.seq, applied);
+                    openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(openplaten::scene_result_str(res))};
+                (void)send_active_message(openplaten::MsgType::SceneApplied, env.header.seq, applied);
             }
             break;
         }
-        case cyd::MsgType::WidgetPatch: {
+        case openplaten::MsgType::WidgetPatch: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            if (cyd::decode_payload(env.payload_cbor, *g_widget_patch_rx, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            if (openplaten::decode_payload(env.payload_cbor, *g_widget_patch_rx, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             // Capture Hub local clock_time delta for the persistent 48px top chrome bar
@@ -1199,7 +1199,7 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     }
                 }
             }
-            cyd::SceneResult res = cyd::SceneResult::InvalidState;
+            openplaten::SceneResult res = openplaten::SceneResult::InvalidState;
             uint64_t active_rev  = 0;
             std::optional<uint8_t> switched_tab{};
             if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1207,7 +1207,7 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 active_rev = g_scene_rx->active_revision();
                 xSemaphoreGive(g_scene_mutex);
             }
-            if (res == cyd::SceneResult::Ok) {
+            if (res == openplaten::SceneResult::Ok) {
                 if (g_ui != nullptr) {
                     if (switched_tab.has_value()) {
                         g_ui->notify_switch_tab(*switched_tab);
@@ -1216,92 +1216,92 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                         g_ui->notify_dirty_widgets(active_rev);
                     }
                 }
-            } else if (res == cyd::SceneResult::StaleRevision) {
-                cyd::ResyncRequired req{active_rev};
-                (void)send_active_message(cyd::MsgType::ResyncRequired, env.header.seq, req);
+            } else if (res == openplaten::SceneResult::StaleRevision) {
+                openplaten::ResyncRequired req{active_rev};
+                (void)send_active_message(openplaten::MsgType::ResyncRequired, env.header.seq, req);
             }
             break;
         }
-        case cyd::MsgType::Toast: {
+        case openplaten::MsgType::Toast: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            cyd::Toast toast{};
-            if (cyd::decode_payload(env.payload_cbor, toast, 1u) == cyd::CborError::Ok) {
+            openplaten::Toast toast{};
+            if (openplaten::decode_payload(env.payload_cbor, toast, 1u) == openplaten::CborError::Ok) {
                 if (g_ui != nullptr) {
                     g_ui->notify_toast(toast.message.view(), toast.duration_ms);
                 }
             }
             break;
         }
-        case cyd::MsgType::AssetPutStart: {
+        case openplaten::MsgType::AssetPutStart: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            cyd::AssetPutStart start{};
-            if (cyd::decode_payload(env.payload_cbor, start, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            openplaten::AssetPutStart start{};
+            if (openplaten::decode_payload(env.payload_cbor, start, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             uint32_t next_offset = 0;
-            cyd::AssetError res  = cyd::AssetError::InvalidState;
+            openplaten::AssetError res  = openplaten::AssetError::InvalidState;
             if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 res = g_asset_rx->on_put_start(start, next_offset);
                 xSemaphoreGive(g_asset_mutex);
             }
-            cyd::AssetAck ack{start.hash16, next_offset, res == cyd::AssetError::Ok, std::nullopt};
-            if (res != cyd::AssetError::Ok) {
-                ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
-                    cyd::asset_error_str(res));
+            openplaten::AssetAck ack{start.hash16, next_offset, res == openplaten::AssetError::Ok, std::nullopt};
+            if (res != openplaten::AssetError::Ok) {
+                ack.err = openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(
+                    openplaten::asset_error_str(res));
             }
-            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(openplaten::MsgType::AssetAck, env.header.seq, ack);
             break;
         }
-        case cyd::MsgType::AssetPutChunk: {
+        case openplaten::MsgType::AssetPutChunk: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            if (cyd::decode_payload(env.payload_cbor, *g_asset_chunk_rx, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            if (openplaten::decode_payload(env.payload_cbor, *g_asset_chunk_rx, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             uint32_t next_offset = 0;
-            cyd::AssetError res  = cyd::AssetError::InvalidState;
+            openplaten::AssetError res  = openplaten::AssetError::InvalidState;
             if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 res = g_asset_rx->on_put_chunk(*g_asset_chunk_rx, next_offset);
                 xSemaphoreGive(g_asset_mutex);
             }
-            cyd::AssetAck ack{g_asset_chunk_rx->hash16, next_offset,
-                              res == cyd::AssetError::Ok, std::nullopt};
-            if (res != cyd::AssetError::Ok) {
-                ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
-                    cyd::asset_error_str(res));
+            openplaten::AssetAck ack{g_asset_chunk_rx->hash16, next_offset,
+                              res == openplaten::AssetError::Ok, std::nullopt};
+            if (res != openplaten::AssetError::Ok) {
+                ack.err = openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(
+                    openplaten::asset_error_str(res));
             }
-            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(openplaten::MsgType::AssetAck, env.header.seq, ack);
             break;
         }
-        case cyd::MsgType::AssetPutCommit: {
+        case openplaten::MsgType::AssetPutCommit: {
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
-            cyd::AssetPutCommit commit{};
-            if (cyd::decode_payload(env.payload_cbor, commit, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            openplaten::AssetPutCommit commit{};
+            if (openplaten::decode_payload(env.payload_cbor, commit, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             uint32_t committed_len = 0u;
-            cyd::AssetError res    = cyd::AssetError::InvalidState;
+            openplaten::AssetError res    = openplaten::AssetError::InvalidState;
             if (xSemaphoreTake(g_asset_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 res = g_asset_rx->on_put_commit(commit, committed_len);
                 xSemaphoreGive(g_asset_mutex);
             }
-            cyd::AssetAck ack{commit.hash16, committed_len, res == cyd::AssetError::Ok, std::nullopt};
-            if (res != cyd::AssetError::Ok) {
-                ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
-                    cyd::asset_error_str(res));
+            openplaten::AssetAck ack{commit.hash16, committed_len, res == openplaten::AssetError::Ok, std::nullopt};
+            if (res != openplaten::AssetError::Ok) {
+                ack.err = openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(
+                    openplaten::asset_error_str(res));
             }
-            (void)send_active_message(cyd::MsgType::AssetAck, env.header.seq, ack);
+            (void)send_active_message(openplaten::MsgType::AssetAck, env.header.seq, ack);
             // Refresh rendered widgets using authoritative active_revision() (strict lock order:
             // g_asset_mutex is already released before acquiring g_scene_mutex).
-            if (res == cyd::AssetError::Ok) {
+            if (res == openplaten::AssetError::Ok) {
                 uint64_t active_rev = 0u;
                 if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                     active_rev = g_scene_rx->active_revision();
@@ -1313,20 +1313,20 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             }
             break;
         }
-        case cyd::MsgType::EnterBootloader: {
+        case openplaten::MsgType::EnterBootloader: {
             const bool over_usb = (link == LinkKind::Usb);
             if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                (void)send_message_on_link(link, openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
-            cyd::EnterBootloader req{};
-            if (cyd::decode_payload(env.payload_cbor, req, 1u) != cyd::CborError::Ok ||
+            openplaten::EnterBootloader req{};
+            if (openplaten::decode_payload(env.payload_cbor, req, 1u) != openplaten::CborError::Ok ||
                 !g_serial_mux.request_bootloader(req.confirm_magic, over_usb, false)) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Unauth),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             ESP_LOGW(kTag, "Entering ESP32-S3 ROM USB download mode on authorized USB request");
@@ -1335,11 +1335,11 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             esp_restart();
             break;
         }
-        case cyd::MsgType::ProvisionNet: {
+        case openplaten::MsgType::ProvisionNet: {
             // Always zeroize PSRAM ProvisionNet secrets AND USB RX SRAM buffers on scope exit
             // regardless of path (including auth/decode/validation failures).
             struct ProvisionResetGuard {
-                cyd::ProvisionNet* ptr = nullptr;
+                openplaten::ProvisionNet* ptr = nullptr;
                 bool over_usb          = false;
                 ~ProvisionResetGuard() noexcept {
                     if (ptr != nullptr) {
@@ -1356,38 +1356,38 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             // STRICT SECURITY GATE: ProvisionNet is ONLY permitted over an authenticated USB session!
             if (link != LinkKind::Usb ||
                 g_proto.active_link != LinkKind::Usb ||
-                g_serial_mux.mode() != cyd::SerialMode::Connected) {
+                g_serial_mux.mode() != openplaten::SerialMode::Connected) {
                 ESP_LOGW(kTag, "Rejecting ProvisionNet: requires authenticated USB session");
-                cyd::ProtoError err{
-                    static_cast<uint32_t>(cyd::ProtoErrorCode::Unauth),
+                openplaten::ProtoError err{
+                    static_cast<uint32_t>(openplaten::ProtoErrorCode::Unauth),
                     env.header.seq,
-                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("usb_auth_required")};
-                (void)send_message_on_link(link, cyd::MsgType::Error, env.header.seq, err);
+                    openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated("usb_auth_required")};
+                (void)send_message_on_link(link, openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
             if (g_provision_rx == nullptr) {
-                cyd::ProtoError err{static_cast<uint32_t>(cyd::ProtoErrorCode::Oom),
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Oom),
                                     env.header.seq, std::nullopt};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
 
-            if (cyd::decode_payload(env.payload_cbor, *g_provision_rx, 1u) != cyd::CborError::Ok) {
-                cyd::ProtoError err{
-                    static_cast<uint32_t>(cyd::ProtoErrorCode::BadFrame),
+            if (openplaten::decode_payload(env.payload_cbor, *g_provision_rx, 1u) != openplaten::CborError::Ok) {
+                openplaten::ProtoError err{
+                    static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
                     env.header.seq,
-                    cyd::FixedString<cyd::kMaxLabelLen>::from_truncated("bad provision_net")};
-                (void)send_active_message(cyd::MsgType::Error, env.header.seq, err);
+                    openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated("bad provision_net")};
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
 
             auto send_provision_ack = [&](bool ok, const char* err_msg) noexcept {
-                cyd::ProvisionNetAck ack{};
+                openplaten::ProvisionNetAck ack{};
                 ack.ok              = ok;
                 ack.wifi_configured = g_net_config.has_wifi_credentials();
                 ack.wss_configured  = g_net_config.has_hub_wss_config();
                 if (err_msg != nullptr && err_msg[0] != '\0') {
-                    ack.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(err_msg);
+                    ack.err = openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(err_msg);
                 }
                 char ip_buf[46]{};
                 if (g_wifi_wss.format_ip_str(ip_buf, sizeof(ip_buf))) {
@@ -1396,10 +1396,10 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                         ack.wifi_ip.reset();
                     }
                 }
-                (void)send_active_message(cyd::MsgType::ProvisionNetAck, env.header.seq, ack);
+                (void)send_active_message(openplaten::MsgType::ProvisionNetAck, env.header.seq, ack);
             };
 
-            const cyd::ProvisionNet& req = *g_provision_rx;
+            const openplaten::ProvisionNet& req = *g_provision_rx;
             const bool want_wifi         = req.wifi_ssid.has_value();
             const bool want_wss          = req.hub_wss_url.has_value() || req.hub_cert_pem.has_value();
             const bool want_psk          = req.has_psk;
@@ -1426,23 +1426,23 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                                                       : g_net_config.hub_wss_url.view();
                 eff_pem = req.hub_cert_pem.has_value() ? req.hub_cert_pem->view()
                                                        : g_net_config.hub_cert_pem.view();
-                if (eff_url.empty() || !cyd::transport::is_valid_wss_url(eff_url)) {
+                if (eff_url.empty() || !openplaten::transport::is_valid_wss_url(eff_url)) {
                     send_provision_ack(false, "invalid hub_wss_url (wss:// required)");
                     break;
                 }
-                if (eff_pem.empty() || !cyd::transport::is_single_cert_pem(eff_pem)) {
+                if (eff_pem.empty() || !openplaten::transport::is_single_cert_pem(eff_pem)) {
                     send_provision_ack(false, "invalid hub_cert_pem");
                     break;
                 }
                 if (req.hub_cert_sha256.has_value()) {
-                    if (cyd::is_all_zero_32(*req.hub_cert_sha256) ||
-                        !cyd::transport::pem_cert_matches_sha256(eff_pem, *req.hub_cert_sha256)) {
+                    if (openplaten::is_all_zero_32(*req.hub_cert_sha256) ||
+                        !openplaten::transport::pem_cert_matches_sha256(eff_pem, *req.hub_cert_sha256)) {
                         send_provision_ack(false, "hub_cert_sha256 mismatch");
                         break;
                     }
                     eff_fp = &(*req.hub_cert_sha256);
                 } else if (!req.hub_cert_pem.has_value() && g_net_config.has_cert_sha256) {
-                    if (!cyd::transport::pem_cert_matches_sha256(eff_pem,
+                    if (!openplaten::transport::pem_cert_matches_sha256(eff_pem,
                                                                  g_net_config.hub_cert_sha256)) {
                         send_provision_ack(false, "hub_cert_sha256 mismatch");
                         break;
@@ -1452,16 +1452,16 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             }
 
             if (want_psk &&
-                (req.psk_len < cyd::kMinPskLen || req.psk_len > cyd::transport::kMaxPskLen)) {
+                (req.psk_len < openplaten::kMinPskLen || req.psk_len > openplaten::transport::kMaxPskLen)) {
                 send_provision_ack(false, "invalid psk length");
                 break;
             }
 
             // Persist validated fields to NVS (g_net_config still holds prior values until reload).
             if (want_wss) {
-                if (cyd::transport::save_hub_wss_config(eff_url, eff_pem, eff_fp) != ESP_OK) {
+                if (openplaten::transport::save_hub_wss_config(eff_url, eff_pem, eff_fp) != ESP_OK) {
                     ESP_LOGE(kTag, "ProvisionNet: save_hub_wss_config failed");
-                    cyd::transport::load_net_config(g_net_config);
+                    openplaten::transport::load_net_config(g_net_config);
                     send_provision_ack(false, "nvs_save_wss_failed");
                     break;
                 }
@@ -1469,24 +1469,24 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             if (want_wifi) {
                 const std::string_view pass_sv =
                     req.wifi_pass.has_value() ? req.wifi_pass->view() : std::string_view{};
-                if (cyd::transport::save_wifi_credentials(req.wifi_ssid->view(), pass_sv) !=
+                if (openplaten::transport::save_wifi_credentials(req.wifi_ssid->view(), pass_sv) !=
                     ESP_OK) {
                     ESP_LOGE(kTag, "ProvisionNet: save_wifi_credentials failed");
-                    cyd::transport::load_net_config(g_net_config);
+                    openplaten::transport::load_net_config(g_net_config);
                     send_provision_ack(false, "nvs_save_wifi_failed");
                     break;
                 }
             }
             if (want_psk) {
-                if (cyd::transport::save_psk(req.psk_span()) != ESP_OK) {
+                if (openplaten::transport::save_psk(req.psk_span()) != ESP_OK) {
                     ESP_LOGE(kTag, "ProvisionNet: save_psk failed");
-                    cyd::transport::load_net_config(g_net_config);
+                    openplaten::transport::load_net_config(g_net_config);
                     send_provision_ack(false, "nvs_save_psk_failed");
                     break;
                 }
             }
 
-            cyd::transport::load_net_config(g_net_config);
+            openplaten::transport::load_net_config(g_net_config);
             if (want_wifi) {
                 g_physical_improv_armed.store(false, std::memory_order_release);
                 // Associate STA in background (WIFI_STORAGE_RAM); USB session stays uninterrupted.
@@ -1512,7 +1512,7 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
 }
 
 void process_usb_rx_bytes(std::span<const uint8_t> bytes, uint64_t now) noexcept {
-    cyd::ImprovPacket improv_pkt{};
+    openplaten::ImprovPacket improv_pkt{};
     std::span<const uint8_t> cobs_payload{};
 
     for (uint8_t b : bytes) {
@@ -1522,39 +1522,39 @@ void process_usb_rx_bytes(std::span<const uint8_t> bytes, uint64_t now) noexcept
         // Also gate Improv strictly to unprovisioned first-boot OR explicit physical confirmation
         // (and never while actively connected over Wi-Fi with existing credentials).
         const bool allow_improv =
-            (g_serial_mux.mode() != cyd::SerialMode::Connected) &&
+            (g_serial_mux.mode() != openplaten::SerialMode::Connected) &&
             (g_proto.active_link != LinkKind::Wifi || !g_net_config.has_wifi_credentials()) &&
             improv_provisioning_permitted();
 
         if (!allow_improv) {
             if (g_serial_mux.accepts_binary_frames() &&
-                g_proto.usb_decoder.feed_byte(b, cobs_payload) == cyd::UsbDecodeEvent::FrameReady) {
+                g_proto.usb_decoder.feed_byte(b, cobs_payload) == openplaten::UsbDecodeEvent::FrameReady) {
                 handle_inbound_cbor_frame(LinkKind::Usb, cobs_payload);
             }
             continue;
         }
 
         const auto ev = g_proto.improv_decoder.feed_byte(b, improv_pkt);
-        if (g_proto.improv_decoder.in_frame() && g_serial_mux.mode() == cyd::SerialMode::Discovery) {
+        if (g_proto.improv_decoder.in_frame() && g_serial_mux.mode() == openplaten::SerialMode::Discovery) {
             (void)g_serial_mux.enter_provisioning(now, improv_provisioning_permitted());
         }
 
-        if (ev == cyd::ImprovDecodeEvent::PacketReady) {
+        if (ev == openplaten::ImprovDecodeEvent::PacketReady) {
             g_proto.usb_decoder.reset();
             handle_improv_packet(improv_pkt, now);
             improv_pkt.reset();
             continue;
         }
-        if (ev == cyd::ImprovDecodeEvent::HeaderError) {
-            if (g_serial_mux.mode() == cyd::SerialMode::Provisioning && !g_proto.improv_connecting) {
+        if (ev == openplaten::ImprovDecodeEvent::HeaderError) {
+            if (g_serial_mux.mode() == openplaten::SerialMode::Provisioning && !g_proto.improv_connecting) {
                 finish_improv_to_discovery();
             }
             continue;
         }
-        if (ev == cyd::ImprovDecodeEvent::ChecksumError ||
-            ev == cyd::ImprovDecodeEvent::PayloadError) {
-            if (g_serial_mux.mode() == cyd::SerialMode::Provisioning) {
-                send_improv_error(cyd::ImprovError::InvalidRpcPacket);
+        if (ev == openplaten::ImprovDecodeEvent::ChecksumError ||
+            ev == openplaten::ImprovDecodeEvent::PayloadError) {
+            if (g_serial_mux.mode() == openplaten::SerialMode::Provisioning) {
+                send_improv_error(openplaten::ImprovError::InvalidRpcPacket);
                 if (!g_proto.improv_connecting) {
                     finish_improv_to_discovery();
                 }
@@ -1563,7 +1563,7 @@ void process_usb_rx_bytes(std::span<const uint8_t> bytes, uint64_t now) noexcept
         }
 
         if (!g_proto.improv_decoder.in_frame() && g_serial_mux.accepts_binary_frames()) {
-            if (g_proto.usb_decoder.feed_byte(b, cobs_payload) == cyd::UsbDecodeEvent::FrameReady) {
+            if (g_proto.usb_decoder.feed_byte(b, cobs_payload) == openplaten::UsbDecodeEvent::FrameReady) {
                 handle_inbound_cbor_frame(LinkKind::Usb, cobs_payload);
             }
         }
@@ -1572,7 +1572,7 @@ void process_usb_rx_bytes(std::span<const uint8_t> bytes, uint64_t now) noexcept
 
 void transport_protocol_task(void* /*arg*/) {
     constexpr size_t kUsjRingSize = 9216u;
-    static_assert(kUsjRingSize >= 2u * cyd::kMaxWireUsbFrame,
+    static_assert(kUsjRingSize >= 2u * openplaten::kMaxWireUsbFrame,
                   "USJ ring buffers must fit at least 2 full wire frames");
 
     usb_serial_jtag_driver_config_t usj_cfg{};
@@ -1630,8 +1630,8 @@ void transport_protocol_task(void* /*arg*/) {
         }
         const auto prev_serial_mode = g_serial_mux.mode();
         g_serial_mux.tick(now);
-        if (prev_serial_mode == cyd::SerialMode::Provisioning &&
-            g_serial_mux.mode() != cyd::SerialMode::Provisioning) {
+        if (prev_serial_mode == openplaten::SerialMode::Provisioning &&
+            g_serial_mux.mode() != openplaten::SerialMode::Provisioning) {
             if (g_proto.improv_connecting) {
                 restore_prior_wifi_if_any();
             }
@@ -1655,7 +1655,7 @@ void transport_protocol_task(void* /*arg*/) {
                 now);
             if (g_proto.scrub_usb_rx_chunk) {
                 g_proto.scrub_usb_rx_chunk = false;
-                cyd::secure_zero(g_proto.usb_rx_chunk.data(), g_proto.usb_rx_chunk.size());
+                openplaten::secure_zero(g_proto.usb_rx_chunk.data(), g_proto.usb_rx_chunk.size());
             }
         }
 
@@ -1702,7 +1702,7 @@ void transport_protocol_task(void* /*arg*/) {
         }
 
         // 5. Drain Core 1 LVGL scene render completions -> send SceneApplied + satisfy OTA gate!
-        cyd::ui::SceneRenderResult render_res{};
+        openplaten::ui::SceneRenderResult render_res{};
         while (g_ui != nullptr && g_ui->poll_render_done(render_res)) {
             if (render_res.ok) {
                 g_proto.applied_rev = render_res.rev;
@@ -1715,12 +1715,12 @@ void transport_protocol_task(void* /*arg*/) {
 
         if (g_proto.pending_scene_applied.has_value() && g_proto.active_link != LinkKind::None) {
             const auto& pending = *g_proto.pending_scene_applied;
-            cyd::SceneApplied applied{pending.rev, pending.ok, std::nullopt};
+            openplaten::SceneApplied applied{pending.rev, pending.ok, std::nullopt};
             if (!pending.ok) {
-                applied.err = cyd::FixedString<cyd::kMaxLabelLen>::from_truncated(
+                applied.err = openplaten::FixedString<openplaten::kMaxLabelLen>::from_truncated(
                     "lvgl_render_failed");
             }
-            if (send_active_message(cyd::MsgType::SceneApplied, std::nullopt, applied)) {
+            if (send_active_message(openplaten::MsgType::SceneApplied, std::nullopt, applied)) {
                 g_proto.pending_scene_applied.reset();
             }
         }
@@ -1729,23 +1729,23 @@ void transport_protocol_task(void* /*arg*/) {
         //    Retry any stashed discrete event (Press/Release/LongPress/SliderEnd) first so a
         //    transient 0-credit window or truncated USB write NEVER silently drops Release/SliderEnd!
         if (g_proto.pending_discrete_input.has_value() && g_proto.active_link != LinkKind::None) {
-            if (send_active_message(cyd::MsgType::InputEvent, std::nullopt,
+            if (send_active_message(openplaten::MsgType::InputEvent, std::nullopt,
                                     *g_proto.pending_discrete_input)) {
                 g_proto.pending_discrete_input.reset();
             }
         }
 
         if (!g_proto.pending_discrete_input.has_value()) {
-            cyd::ui::UiInputItem ui_ev{};
+            openplaten::ui::UiInputItem ui_ev{};
             while (g_ui != nullptr && g_ui->poll_input_event(ui_ev)) {
                 if (g_proto.active_link == LinkKind::None) {
                     continue;
                 }
-                if (ui_ev.kind == cyd::InputKind::SliderMove &&
-                    g_credits.available(cyd::CreditLane::Control) <= 4u) {
+                if (ui_ev.kind == openplaten::InputKind::SliderMove &&
+                    g_credits.available(openplaten::CreditLane::Control) <= 4u) {
                     continue;
                 }
-                cyd::InputEvent ev{};
+                openplaten::InputEvent ev{};
                 ev.event_id       = ++g_proto.input_event_id;
                 ev.scene_revision = ui_ev.scene_rev;
                 (void)ev.widget_id.assign(ui_ev.widget_id);
@@ -1753,8 +1753,8 @@ void transport_protocol_task(void* /*arg*/) {
                 if (ui_ev.has_value) {
                     ev.value = ui_ev.value;
                 }
-                if (!send_active_message(cyd::MsgType::InputEvent, std::nullopt, ev)) {
-                    if (ui_ev.kind != cyd::InputKind::SliderMove) {
+                if (!send_active_message(openplaten::MsgType::InputEvent, std::nullopt, ev)) {
+                    if (ui_ev.kind != openplaten::InputKind::SliderMove) {
                         g_proto.pending_discrete_input = ev;
                         break;  // Preserve strict event ordering until retried on next tick
                     }
@@ -1767,7 +1767,7 @@ void transport_protocol_task(void* /*arg*/) {
 
         // USB Discovery probing (runs both when offline AND while on Wi-Fi so USB can take over!)
         if (g_proto.active_link != LinkKind::Usb &&
-            g_serial_mux.mode() == cyd::SerialMode::Discovery &&
+            g_serial_mux.mode() == openplaten::SerialMode::Discovery &&
             usb_connected &&
             now_post_rx >= g_proto.usb_hs.backoff_until_ms &&
             (!g_proto.usb_hs.has_sent_first_hello ||
@@ -1800,16 +1800,16 @@ void transport_protocol_task(void* /*arg*/) {
                 drop_active_session(now_post_rx,
                                     link_physically_up ? "liveness timeout" : "link lost");
             } else if (silent_ms >= kLivenessSuspectMs) {
-                if (g_power_ctrl.transport_state() == cyd::TransportState::ActiveUsb ||
-                    g_power_ctrl.transport_state() == cyd::TransportState::ActiveWifi) {
+                if (g_power_ctrl.transport_state() == openplaten::TransportState::ActiveUsb ||
+                    g_power_ctrl.transport_state() == openplaten::TransportState::ActiveWifi) {
                     (void)g_power_ctrl.transition_transport(
-                        cyd::TransportState::Suspect, now_post_rx, true);
+                        openplaten::TransportState::Suspect, now_post_rx, true);
                 }
                 if (now_post_rx >= g_proto.last_ping_tx_ms &&
                     (now_post_rx - g_proto.last_ping_tx_ms) >= 2000u) {
                     g_proto.last_ping_tx_ms = now_post_rx;
-                    (void)send_active_message(cyd::MsgType::Ping, std::nullopt,
-                                              cyd::PingPong{now_post_rx});
+                    (void)send_active_message(openplaten::MsgType::Ping, std::nullopt,
+                                              openplaten::PingPong{now_post_rx});
                 }
             }
         }
@@ -1820,7 +1820,7 @@ void transport_protocol_task(void* /*arg*/) {
             (now_post_rx - last_telemetry_ms) >= 5000u) {
             last_telemetry_ms  = now_post_rx;
             last_power_poll_ms = now_post_rx;
-            cyd::Telemetry tel{};
+            openplaten::Telemetry tel{};
             tel.power = g_power_source.sample(now_post_rx);
             sync_ui_power_state(tel.power);
             if (const auto rssi = g_wifi_wss.sample_rssi_dbm(); rssi.has_value()) {
@@ -1834,7 +1834,7 @@ void transport_protocol_task(void* /*arg*/) {
             tel.display_state            = g_power_ctrl.telemetry_display_code();
             tel.rgb_underrun_count       = g_display.underrun_count();
             tel.uptime_ms                = now_post_rx;
-            (void)send_active_message(cyd::MsgType::Telemetry, std::nullopt, tel);
+            (void)send_active_message(openplaten::MsgType::Telemetry, std::nullopt, tel);
         }
     }
 }
@@ -1843,7 +1843,7 @@ void transport_protocol_task(void* /*arg*/) {
 
 extern "C" void app_main(void) {
     ESP_LOGI(kTag,
-             "cyd-deck firmware %s booting [board=%s %ux%u] (ESP-IDF %s, Phase0A_Verified=%s)",
+             "OpenPlaten firmware %s booting [board=%s %ux%u] (ESP-IDF %s, Phase0A_Verified=%s)",
              kFwVersion,
              board::kBoardName,
              static_cast<unsigned>(board::kLcdHRes),
@@ -1860,7 +1860,7 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(err);
 
     init_device_identity();
-    cyd::transport::load_net_config(g_net_config);
+    openplaten::transport::load_net_config(g_net_config);
     log_heap_report("boot");
 
     // 2. Allocate PSRAM arenas (scene slots, staging, RX scratch, 1 MiB asset pool)
@@ -1889,12 +1889,12 @@ extern "C" void app_main(void) {
 
     // 4B. Auto-detect optional external battery sensor once at boot:
     //     safe I2C fuel gauges (0x55 BQ27441, 0x0B LC709203F — never 0x20..0x3F!),
-    //     or opt-in CONFIG_CYD_BAT_ADC_GPIO divider, else honest PowerStateOnlySource.
+    //     or opt-in CONFIG_OPENPLATEN_BAT_ADC_GPIO divider, else honest PowerStateOnlySource.
     g_power_source.init(i2c_bus);
 
     // 5. Phase 0A whitelisted I2C probe (disabled by default for ~1.5s fast boot;
-    //    enable -DCYD_PHASE0A_I2C_PROBE=1 for initial board bring-up scans)
-#if CYD_PHASE0A_I2C_PROBE
+    //    enable -DOPENPLATEN_PHASE0A_I2C_PROBE=1 for initial board bring-up scans)
+#if OPENPLATEN_PHASE0A_I2C_PROBE
     run_phase0a_i2c_probe(i2c_bus);
 #endif
 
@@ -1910,15 +1910,15 @@ extern "C" void app_main(void) {
     }
 
     // 7. Initialize RGB panel on pinned Core 1 BEFORE Wi-Fi / networking (protects DMA SRAM)
-    cyd::hal::DisplayRgbConfig disp_cfg{};
-    disp_cfg.pclk_hz     = cyd::hal::kConfiguredLcdPclkHz;
+    openplaten::hal::DisplayRgbConfig disp_cfg{};
+    disp_cfg.pclk_hz     = openplaten::hal::kConfiguredLcdPclkHz;
     disp_cfg.pinned_core = board::kCoreDisplayUi;
     const bool display_ok = (g_display.init_pinned(disp_cfg) == ESP_OK);
 
     // 8. Start LVGL 9.3 interactive scene renderer on Core 1 + attach GT911 touch & asset cache
     bool lvgl_ok = false;
     if (display_ok) {
-#if !CYD_PHASE0B_STRESS_ENABLE
+#if !OPENPLATEN_PHASE0B_STRESS_ENABLE
         lvgl_ok = (g_ui != nullptr &&
                    g_ui->init(&g_display,
                               touch_ok ? g_touch.handle() : nullptr,
@@ -1947,7 +1947,7 @@ extern "C" void app_main(void) {
     // 10. Start unified Core 0 USB + Wi-Fi WSS + Improv protocol task (10 KiB stack)
     xTaskCreatePinnedToCore(
         &transport_protocol_task,
-        "cyd_xport",
+        "platen_xport",
         10240,
         nullptr,
         5,
@@ -1956,14 +1956,14 @@ extern "C" void app_main(void) {
 
     // 11. Verified OTA rollback cancellation gate:
     //     Production requires: display_ok && lvgl_ok && touch_ok && verified Hub HelloAck && first SceneApplied.
-#if CYD_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
+#if OPENPLATEN_PHASE0A_ALLOW_LOCAL_OTA_CONFIRM
     maybe_confirm_ota_valid(display_ok && lvgl_ok, touch_ok, display_ok && lvgl_ok && touch_ok);
 #endif
 
     // 12. Main supervision loop (+ optional Phase 0B continuous RGB stress test)
     uint32_t tick_count = 0;
     while (true) {
-#if CYD_PHASE0B_STRESS_ENABLE
+#if OPENPLATEN_PHASE0B_STRESS_ENABLE
         if (display_ok) {
             (void)g_display.render_test_pattern(tick_count, 0u);
         }

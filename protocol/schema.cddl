@@ -1,4 +1,4 @@
-; cyd-deck Canonical Wire Protocol (v1)
+; OpenPlaten Canonical Wire Protocol (v1)
 ; Encoding: Canonical Integer-Keyed CBOR (RFC 8949)
 ;
 ; Transport Framing:
@@ -73,10 +73,10 @@ msg_type = uint .default 0
 ;                             scene_hash?, auth_nonce: device_nonce[32] }
 ;   2. Hub -> Device: AuthChallenge { protocol_version, hub_id, session_id,
 ;                                     negotiated_caps, hub_nonce[32], hub_mac[32] }
-;      where hub_mac = HMAC-SHA256(psk, transcript("cyd-deck-v1-hub-transcript", ...))
+;      where hub_mac = HMAC-SHA256(psk, transcript("openplaten-v1-hub-transcript", ...))
 ;   3. Device verifies hub_mac in constant time, then sends:
 ;      Device -> Hub: AuthResponse { session_id, device_mac[32] }
-;      where device_mac = HMAC-SHA256(psk, transcript("cyd-deck-v1-device-transcript", ...))
+;      where device_mac = HMAC-SHA256(psk, transcript("openplaten-v1-device-transcript", ...))
 ;   4. Hub verifies device_mac in constant time, registers authoritative session_id
 ;      (superseding any older session), and sends:
 ;      Hub -> Device: HelloAck { protocol_version, session_id, negotiated_caps,

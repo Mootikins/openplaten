@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cyd-protocol",
-    "crates/cyd-agent",
-    "crates/cyd-assets",
-    "crates/cyd-lua",
-    "crates/cyd-hub",
+    "crates/openplaten-protocol",
+    "crates/openplaten-agent",
+    "crates/openplaten-assets",
+    "crates/openplaten-lua",
+    "crates/openplaten-hub",
 ]
-exclude = ["crates/cyd-gpui"]
+exclude = ["crates/openplaten-gpui"]
 
 [workspace.package]
 version = "0.1.0"

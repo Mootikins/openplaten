@@ -13,12 +13,12 @@
 #include "freertos/semphr.h"
 #include "lvgl.h"
 
-#include "cyd/asset_cache.hpp"
-#include "cyd/cbor_codec.hpp"
-#include "cyd/scene_store.hpp"
+#include "openplaten/asset_cache.hpp"
+#include "openplaten/cbor_codec.hpp"
+#include "openplaten/scene_store.hpp"
 #include "hal/display_rgb.hpp"
 
-namespace cyd::ui {
+namespace openplaten::ui {
 
 enum class UiNotifKind : uint8_t {
     ShowToast = 0,
@@ -327,4 +327,4 @@ private:
     bool initialized_ = false;
 };
 
-}  // namespace cyd::ui
+}  // namespace openplaten::ui

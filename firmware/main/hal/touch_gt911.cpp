@@ -6,10 +6,10 @@
 
 #include "board_profile.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 namespace {
-constexpr const char* kTag = "cyd_gt911";
+constexpr const char* kTag = "openplaten_gt911";
 }  // namespace
 
 TouchGt911::~TouchGt911() noexcept {
@@ -92,4 +92,4 @@ void TouchGt911::deinit() noexcept {
     active_addr_ = 0;
 }
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

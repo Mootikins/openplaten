@@ -332,122 +332,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cyd-agent"
-version = "0.1.0"
-dependencies = [
- "clap",
- "cyd-protocol",
- "futures-util",
- "hex",
- "rand 0.8.8",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "sysinfo",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "windows 0.61.3",
- "windows-future",
- "zeroize",
-]
-
-[[package]]
-name = "cyd-assets"
-version = "0.1.0"
-dependencies = [
- "cyd-protocol",
- "flate2",
- "image",
- "resvg",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "cyd-hub"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64",
- "bytes",
- "clap",
- "cyd-agent",
- "cyd-assets",
- "cyd-lua",
- "cyd-protocol",
- "futures-util",
- "hex",
- "libc",
- "minicbor",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "serialport",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-serial",
- "tokio-tungstenite",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "cyd-lua"
-version = "0.1.0"
-dependencies = [
- "cyd-agent",
- "cyd-assets",
- "cyd-protocol",
- "mlua",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "cyd-protocol"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "hex",
- "hmac",
- "minicbor",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror",
- "tokio-util",
- "zeroize",
-]
-
-[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1273,6 +1157,122 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openplaten-agent"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "hex",
+ "openplaten-protocol",
+ "rand 0.8.8",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "windows 0.61.3",
+ "windows-future",
+ "zeroize",
+]
+
+[[package]]
+name = "openplaten-assets"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "image",
+ "openplaten-protocol",
+ "resvg",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "openplaten-hub"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "bytes",
+ "clap",
+ "futures-util",
+ "hex",
+ "libc",
+ "minicbor",
+ "openplaten-agent",
+ "openplaten-assets",
+ "openplaten-lua",
+ "openplaten-protocol",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-serial",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "openplaten-lua"
+version = "0.1.0"
+dependencies = [
+ "mlua",
+ "openplaten-agent",
+ "openplaten-assets",
+ "openplaten-protocol",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "openplaten-protocol"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hex",
+ "hmac",
+ "minicbor",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio-util",
+ "zeroize",
+]
 
 [[package]]
 name = "ordered-float"

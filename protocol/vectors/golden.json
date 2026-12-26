@@ -3,27 +3,27 @@
   "protocol_version": 1,
   "crc16_check_123456789_hex": "29b1",
   "auth_vector": {
-    "psk_ascii": "cyd-deck-golden-test-psk-0123456",
-    "domain_ascii": "cyd-deck-v1-hub-auth",
+    "psk_ascii": "openplaten-golden-test-psk-01234",
+    "domain_ascii": "openplaten-v1-hub-auth",
     "nonce_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-    "peer_id_ascii": "cyd-lcd5-001",
-    "expected_mac_hex": "3b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d6"
+    "peer_id_ascii": "openplaten-lcd5-001",
+    "expected_mac_hex": "1290b85132675a359f17df652a24d12475ecc383e88b1dac8c24b05b19a7bece"
   },
   "transcript_auth_vector": {
-    "psk_ascii": "cyd-deck-golden-test-psk-0123456",
-    "hub_domain_ascii": "cyd-deck-v1-hub-transcript",
-    "device_domain_ascii": "cyd-deck-v1-device-transcript",
+    "psk_ascii": "openplaten-golden-test-psk-01234",
+    "hub_domain_ascii": "openplaten-v1-hub-transcript",
+    "device_domain_ascii": "openplaten-v1-device-transcript",
     "protocol_version": 1,
-    "device_id_ascii": "cyd-lcd5-001",
-    "hub_id_ascii": "cyd-hub-main",
+    "device_id_ascii": "openplaten-lcd5-001",
+    "hub_id_ascii": "openplaten-hub-main",
     "boot_id": 16909060,
     "session_id": 42,
     "device_caps": 7,
     "negotiated_caps": 7,
     "device_nonce_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
     "hub_nonce_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
-    "expected_hub_mac_hex": "d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c27",
-    "expected_device_mac_hex": "337a4e144e3e79df5fc3c0357501bd681500769b7c79d60ee7e214cfcc9795cf"
+    "expected_hub_mac_hex": "07801707b7c8371cdfe674e20d3c1b0ddac9cecaa81cc476eeec3ba538a0fc6e",
+    "expected_device_mac_hex": "6b896cbd3f22a8fd1452da431c2b7c0b165acef05e1467809da148b8dc35ecd9"
   },
   "valid": [
     {
@@ -42,9 +42,9 @@
       "msg_type": 0,
       "seq": 1,
       "ack": null,
-      "cbor_hex": "a30001020003a90001016c6379642d6c6364352d303031021a010203040365302e312e300407051904000619025807000958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "crc16_le_hex": "2220",
-      "usb_wire_hex": "02a30301020303a92201016c6379642d6c6364352d303031021a010203040365302e312e300407051904060619025807260958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20222000"
+      "cbor_hex": "a30001020003a9000101736f70656e706c6174656e2d6c6364352d303031021a010203040365302e312e300407051904000619025807000958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "crc16_le_hex": "79b8",
+      "usb_wire_hex": "02a30301020303a9290101736f70656e706c6174656e2d6c6364352d303031021a010203040365302e312e300407051904060619025807260958200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2079b800"
     },
     {
       "name": "auth_challenge",
@@ -52,9 +52,9 @@
       "msg_type": 8,
       "seq": 1,
       "ack": 1,
-      "cbor_hex": "a400010101020803a60001016c6379642d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0055820d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c27",
-      "crc16_le_hex": "7e39",
-      "usb_wire_hex": "02a408010101020803a65d01016c6379642d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0055820d56ae123782c7945376bc10c15703423f6f643dd38cd0af60feb9973f1c43c277e3900"
+      "cbor_hex": "a400010101020803a6000101736f70656e706c6174656e2d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc005582007801707b7c8371cdfe674e20d3c1b0ddac9cecaa81cc476eeec3ba538a0fc6e",
+      "crc16_le_hex": "4e5f",
+      "usb_wire_hex": "02a408010101020803a6640101736f70656e706c6174656e2d6875622d6d61696e02182a0307045820a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc005582007801707b7c8371cdfe674e20d3c1b0ddac9cecaa81cc476eeec3ba538a0fc6e4e5f00"
     },
     {
       "name": "auth_response",
@@ -62,9 +62,9 @@
       "msg_type": 9,
       "seq": 2,
       "ack": 1,
-      "cbor_hex": "a400020101020903a200182a015820337a4e144e3e79df5fc3c0357501bd681500769b7c79d60ee7e214cfcc9795cf",
-      "crc16_le_hex": "aa3e",
-      "usb_wire_hex": "02a408020101020903a217182a015820337a4e144e3e79df5fc3c0357501bd681511769b7c79d60ee7e214cfcc9795cfaa3e00"
+      "cbor_hex": "a400020101020903a200182a0158206b896cbd3f22a8fd1452da431c2b7c0b165acef05e1467809da148b8dc35ecd9",
+      "crc16_le_hex": "1625",
+      "usb_wire_hex": "02a408020101020903a228182a0158206b896cbd3f22a8fd1452da431c2b7c0b165acef05e1467809da148b8dc35ecd9162500"
     },
     {
       "name": "hello_ack",
@@ -72,9 +72,9 @@
       "msg_type": 1,
       "seq": 1,
       "ack": 1,
-      "cbor_hex": "a400010101020103a9000101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858203b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d6",
-      "crc16_le_hex": "5f71",
-      "usb_wire_hex": "02a408010101020103a9500101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858203b705aab52abe524932858f18c039638a187d7dee4384f50870a87b1936312d65f7100"
+      "cbor_hex": "a400010101020103a9000101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858201290b85132675a359f17df652a24d12475ecc383e88b1dac8c24b05b19a7bece",
+      "crc16_le_hex": "565f",
+      "usb_wire_hex": "02a408010101020103a9500101182a020703f504100504061a694bb6c70776435354364344542c4d332e322e302c4d31312e312e300858201290b85132675a359f17df652a24d12475ecc383e88b1dac8c24b05b19a7bece565f00"
     },
     {
       "name": "input_event",

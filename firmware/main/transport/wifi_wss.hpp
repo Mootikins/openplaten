@@ -14,12 +14,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
-#include "cyd/cobs.hpp"
-#include "cyd/state_machines.hpp"
-#include "cyd/ws_reassembler.hpp"
+#include "openplaten/cobs.hpp"
+#include "openplaten/state_machines.hpp"
+#include "openplaten/ws_reassembler.hpp"
 #include "transport/net_config.hpp"
 
-namespace cyd::transport {
+namespace openplaten::transport {
 
 /// Core 0 Wi-Fi STA + Pinned-Certificate `wss://` WebSocket Transport Manager.
 ///
@@ -183,4 +183,4 @@ private:
     bool initialized_                 = false;
 };
 
-}  // namespace cyd::transport
+}  // namespace openplaten::transport

@@ -1,41 +1,41 @@
-menu "cyd-deck Firmware Configuration"
+menu "OpenPlaten Firmware Configuration"
 
-    config CYD_DEV_BENCH_PSK_ENABLE
+    config OPENPLATEN_DEV_BENCH_PSK_ENABLE
         bool "Enable compile-time development bench PSK fallback (INSECURE - dev only)"
         default n
         help
-            Allows falling back to CYD_DEV_BENCH_PSK when no pairing PSK is stored in NVS.
+            Allows falling back to OPENPLATEN_DEV_BENCH_PSK when no pairing PSK is stored in NVS.
             MUST remain disabled (n) in production builds.
 
-    config CYD_DEV_BENCH_PSK
+    config OPENPLATEN_DEV_BENCH_PSK
         string "Development bench pre-shared key (>= 16 bytes)"
-        depends on CYD_DEV_BENCH_PSK_ENABLE
-        default "cyd-deck-dev-bench-psk-012345678"
+        depends on OPENPLATEN_DEV_BENCH_PSK_ENABLE
+        default "openplaten-dev-bench-psk-do-not-use-in-prod"
         help
-            Pre-shared key used for Phase 1B USB bring-up with cyd-hub when NVS has no key.
+            Pre-shared key used for Phase 1B USB bring-up with openplaten-hub when NVS has no key.
 
-    config CYD_DEV_WIFI_SSID
+    config OPENPLATEN_DEV_WIFI_SSID
         string "Development default Wi-Fi SSID (empty in production)"
         default ""
         help
-            Optional development fallback Wi-Fi SSID used ONLY when NVS cyd_net/wifi_ssid is unset.
+            Optional development fallback Wi-Fi SSID used ONLY when NVS platen_net/wifi_ssid is unset.
             Leave empty in production builds so credentials come strictly from Improv Wi-Fi Serial.
 
-    config CYD_DEV_WIFI_PASS
+    config OPENPLATEN_DEV_WIFI_PASS
         string "Development default Wi-Fi password (empty in production)"
         default ""
         help
-            Optional development fallback Wi-Fi password used ONLY when NVS cyd_net/wifi_ssid is unset.
+            Optional development fallback Wi-Fi password used ONLY when NVS platen_net/wifi_ssid is unset.
             Leave empty in production builds.
 
-    config CYD_DEV_HUB_WSS_URL
+    config OPENPLATEN_DEV_HUB_WSS_URL
         string "Development default Hub wss:// URL (empty in production)"
         default ""
         help
             Optional development fallback Hub WebSocket URL (MUST begin with wss://; ws:// is rejected).
-            Used ONLY when NVS cyd_net/hub_url is unset. Leave empty in production builds.
+            Used ONLY when NVS platen_net/hub_url is unset. Leave empty in production builds.
 
-    config CYD_LCD_PCLK_MHZ
+    config OPENPLATEN_LCD_PCLK_MHZ
         int "RGB LCD pixel clock frequency override in MHz (0 = board profile default)"
         range 0 24
         default 0
@@ -45,14 +45,14 @@ menu "cyd-deck Firmware Configuration"
             14 MHz / ~34.1 Hz on 800x480 LCD-5 Rev 1.2). Non-zero overrides must be in
             12..24 MHz.
 
-    config CYD_DEV_HUB_CERT_PEM
+    config OPENPLATEN_DEV_HUB_CERT_PEM
         string "Development default pinned Hub TLS certificate PEM (empty in production)"
         default ""
         help
             Optional development fallback pinned Hub ECDSA P-256 certificate PEM (use \n for line breaks).
-            Used ONLY when NVS cyd_net/cert_pem is unset. Leave empty in production builds.
+            Used ONLY when NVS platen_net/cert_pem is unset. Leave empty in production builds.
 
-    config CYD_BAT_ADC_GPIO
+    config OPENPLATEN_BAT_ADC_GPIO
         int "Optional VBAT resistor-divider ADC1 GPIO (-1 = disabled)"
         range -1 10
         default -1
@@ -63,13 +63,13 @@ menu "cyd-deck Firmware Configuration"
             ADC1 pin (all other GPIO1..10 pins are reserved by RGB LCD, I2C, or Touch IRQ).
             Keep disabled (-1) on stock PCBs without a VBAT divider wired.
 
-    config CYD_BAT_ADC_DIVIDER_X100
+    config OPENPLATEN_BAT_ADC_DIVIDER_X100
         int "VBAT resistor-divider ratio x100 (e.g. 300 = 3.00:1 for 200k/100k)"
         range 100 1000
         default 300
         help
             Voltage divider scaling factor multiplied by 100:
-              VBAT_mV = ADC_pin_mV * CONFIG_CYD_BAT_ADC_DIVIDER_X100 / 100.
+              VBAT_mV = ADC_pin_mV * CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100 / 100.
             Default 300 matches a 3:1 divider (e.g. 200k top / 100k bottom).
 
 endmenu

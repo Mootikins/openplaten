@@ -1,4 +1,4 @@
-# cyd-deck 16 MiB Flash Partition Table (Dual OTA + 7.5 MiB LittleFS + 128 KiB ELF Coredump)
+# OpenPlaten 16 MiB Flash Partition Table (Dual OTA + 7.5 MiB LittleFS + 128 KiB ELF Coredump)
 # Verified alignment:
 #   nvs      : 0x009000 + 0x010000 (64 KiB)   -> 0x019000
 #   otadata  : 0x019000 + 0x002000 (8 KiB)    -> 0x01B000

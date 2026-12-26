@@ -7,7 +7,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch.h"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 /// GT911 Capacitive Touch HAL over ESP-IDF 5.5 `driver/i2c_master.h`.
 ///
@@ -39,4 +39,4 @@ private:
     uint8_t active_addr_          = 0;
 };
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

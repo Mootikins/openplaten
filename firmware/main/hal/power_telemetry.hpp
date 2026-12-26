@@ -8,17 +8,17 @@
 #include "esp_adc/adc_oneshot.h"
 #include "sdkconfig.h"
 
-#include "cyd/cbor_codec.hpp"
+#include "openplaten/cbor_codec.hpp"
 
-#ifndef CONFIG_CYD_BAT_ADC_GPIO
-#define CONFIG_CYD_BAT_ADC_GPIO -1
+#ifndef CONFIG_OPENPLATEN_BAT_ADC_GPIO
+#define CONFIG_OPENPLATEN_BAT_ADC_GPIO -1
 #endif
 
-#ifndef CONFIG_CYD_BAT_ADC_DIVIDER_X100
-#define CONFIG_CYD_BAT_ADC_DIVIDER_X100 300
+#ifndef CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100
+#define CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100 300
 #endif
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 /// Pluggable battery/power telemetry interface (ARCHITECTURE.md Section 3.4).
 /// Implementations MUST report honest std::nullopt fields when hardware cannot
@@ -59,7 +59,7 @@ enum class BatteryBackend : uint8_t {
 /// Boot probe order (strictly non-intrusive; NEVER probes CH422G range 0x20..0x3F):
 ///   1. TI BQ27441 fuel gauge @ 0x55 (Voltage 0x04, AverageCurrent 0x10, SOC 0x1C)
 ///   2. ON Semi LC709203F fuel gauge @ 0x0B (Wake 0x15=0x0001, CellVoltage 0x09, ITE 0x0F + PEC)
-///   3. Opt-in Kconfig ADC resistor divider (`CONFIG_CYD_BAT_ADC_GPIO >= 0`, e.g. GPIO6 / AD)
+///   3. Opt-in Kconfig ADC resistor divider (`CONFIG_OPENPLATEN_BAT_ADC_GPIO >= 0`, e.g. GPIO6 / AD)
 ///   4. Fallback to `PowerStateOnlySource` (`usb_bus_active`, honest `std::nullopt` SOC)
 class CompositeBatterySource final : public BatterySource {
 public:
@@ -71,8 +71,8 @@ public:
 
     /// Probe safe external fuel gauges once at boot (and optional VBAT ADC GPIO).
     void init(i2c_master_bus_handle_t i2c_bus,
-              int adc_gpio     = CONFIG_CYD_BAT_ADC_GPIO,
-              int divider_x100 = CONFIG_CYD_BAT_ADC_DIVIDER_X100) noexcept;
+              int adc_gpio     = CONFIG_OPENPLATEN_BAT_ADC_GPIO,
+              int divider_x100 = CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100) noexcept;
 
     /// Release any I2C / ADC driver handles.
     void deinit() noexcept;
@@ -119,4 +119,4 @@ private:
     PowerTelemetry last_valid_{};
 };
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

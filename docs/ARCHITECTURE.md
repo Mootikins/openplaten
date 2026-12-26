@@ -1,4 +1,4 @@
-# cyd-deck Architecture Specification
+# openplaten Architecture Specification
 
 **Status:** Draft v0.2 (Revised after Fable/Claude & Astra/Codex Architecture Reviews)  
 **Primary Target Hardware:** Waveshare `ESP32-S3-Touch-LCD-5` Rev 1.2 (DeskOS enclosure; PCB carries `1024×600` `-5B` panel sticker — supports both `1024×600` primary and `800×480` fallback profiles)  
@@ -9,7 +9,7 @@
 
 ## 1. Goals, Scope & Threat Model
 
-`cyd-deck` replaces proprietary ESP32 desk-controller software (such as DeskOS) with a reliable, open, cross-platform **Stream Deck + Live Dashboard** platform.
+`openplaten` replaces proprietary ESP32 desk-controller software (such as DeskOS) with a reliable, open, cross-platform **Stream Deck + Live Dashboard** platform.
 
 ### Core Requirements
 1. **1 ESP32 → Multi-Computer Control:** One touchscreen deck controls and monitors multiple target computers (Windows, macOS, Linux) and network services (Home Assistant, OBS, MQTT, HTTP).
@@ -35,7 +35,7 @@
 
 ## 2. System Topology (`1 ESP32 → Multi-Computer`)
 
-`cyd-deck` uses a **Single-Brain Hub + Outbound Agents** architecture so the ESP32 maintains one active authenticated session while controlling and monitoring multiple computers simultaneously.
+`openplaten` uses a **Single-Brain Hub + Outbound Agents** architecture so the ESP32 maintains one active authenticated session while controlling and monitoring multiple computers simultaneously.
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,7 @@ flowchart LR
         XPORT["Core 0: Transport Mgr (USB COBS / Wi-Fi WSS)"]
     end
 
-    subgraph HubHost["cyd-deck Hub (Rust: --mode hub | standalone)"]
+    subgraph HubHost["openplaten Hub (Rust: --mode hub | standalone)"]
         ACTOR["Per-Deck Session Actor & Scene Revision Mgr"]
         LUA["Lua 5.4 Supervisor (1 VM / Script, LocalSet)"]
         IMG["Asset Transcoder (LVGL RGB565 / RGB565A8)"]
@@ -78,18 +78,18 @@ flowchart LR
 ```
 
 ### Operating Modes & Binary Packaging
-Cargo feature flags split dependencies cleanly so `cyd-agent` never links `mlua`, `resvg`, `axum`, or image codecs (smaller binary, smaller attack surface, fewer Windows Defender heuristics):
-- **`cyd-deck standalone`** (default): Hub + local user-session Agent in one process (ideal for single-PC use or travel).
-- **`cyd-deck hub`**: Central Hub (always-on desktop or homelab server) coordinating decks, profiles, Lua runtime, integrations, and connected Agents.
-- **`cyd-agent`**: Lightweight **interactive user-session** daemon on each controlled Windows/macOS/Linux machine.
+Cargo feature flags split dependencies cleanly so `openplaten-agent` never links `mlua`, `resvg`, `axum`, or image codecs (smaller binary, smaller attack surface, fewer Windows Defender heuristics):
+- **`openplaten standalone`** (default): Hub + local user-session Agent in one process (ideal for single-PC use or travel).
+- **`openplaten hub`**: Central Hub (always-on desktop or homelab server) coordinating decks, profiles, Lua runtime, integrations, and connected Agents.
+- **`openplaten-agent`**: Lightweight **interactive user-session** daemon on each controlled Windows/macOS/Linux machine.
 
 ### Connection Direction, Relay & Routing Rules
 1. **Agents Dial Out to the Hub:** Controlled computers never open a listening input-injection port. Outbound connections traverse NAT/firewalls cleanly and work for roaming laptops.
-2. **USB Agent Relay (Solves Tethering Without Split-Brain):** When the deck is plugged via USB into a secondary laptop running `cyd-agent`, the Agent can transparently relay raw USB frames over its authenticated tunnel back to the primary Hub—giving the deck USB power/stability while keeping the Hub as the single source of truth.
+2. **USB Agent Relay (Solves Tethering Without Split-Brain):** When the deck is plugged via USB into a secondary laptop running `openplaten-agent`, the Agent can transparently relay raw USB frames over its authenticated tunnel back to the primary Hub—giving the deck USB power/stability while keeping the Hub as the single source of truth.
 3. **One Paired Primary Hub (v1):** Automatic USB↔Wi-Fi migration only occurs against the **same paired Hub identity**. Switching to a different paired Hub (e.g., a laptop's `standalone` Hub on the road) is an explicit user action with a separate profile namespace—never silent cross-authority failover.
 4. **Immutable Interaction Context (Fixes Active-Target Race):** Switching `active_target` changes routing for *new* interactions only. Every press, hold, slider drag, delayed sequence, and Lua coroutine captures an immutable `ActionContext { deck_id, interaction_id, scene_revision, target_id, target_session, deadline }` at interaction start so key releases and delayed macros never misroute after a target switch.
 5. **Active-Target Follow-Focus (Optional KVM Mode):** Agents report OS idle time (`GetLastInputInfo` / `CGEventSourceSecondsSinceLastEventType` / desktop idle APIs) so the Hub can optionally track whichever computer received the most recent keyboard/mouse input.
-6. **LAN Discovery Scope:** ESP32-S3 is 2.4 GHz Wi-Fi only and cannot run Tailscale; mDNS (`_cyddeck._tcp.local`) is LAN-only discovery with manual hostname/IP fallback. mDNS is strictly untrusted discovery—identity is always proven cryptographically.
+6. **LAN Discovery Scope:** ESP32-S3 is 2.4 GHz Wi-Fi only and cannot run Tailscale; mDNS (`_openplaten._tcp.local`) is LAN-only discovery with manual hostname/IP fallback. mDNS is strictly untrusted discovery—identity is always proven cryptographically.
 
 ---
 
@@ -201,7 +201,7 @@ Both **Local USB** and **Wi-Fi WebSocket** carry the **exact same canonical inte
 | Aspect | Local USB Mode | Wi-Fi WebSocket Mode |
 | :--- | :--- | :--- |
 | **Peripheral / Stack** | ESP32-S3 fixed-function **USB-Serial-JTAG** (`driver/usb_serial_jtag.h`) — fixed VID/PID `303A:1001` (no custom descriptors). *(TinyUSB CDC+HID is a future build profile, not v1.)* | `esp_websocket_client` over verified **`wss://`** (ECDSA P-256 pinned Hub cert) |
-| **Host Discovery & Driver** | `tokio-serial` scans `303A:1001` as **candidates only**; device identity confirmed via authenticated handshake. Explicit non-toggling DTR/RTS on open (prevents accidental esptool auto-reset; tested per OS). Ship Linux udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` to stop ModemManager AT probing. | `axum` TLS WebSocket server + `mdns-sd` (`_cyddeck._tcp.local`) as discovery hint + manual hostname/IP fallback |
+| **Host Discovery & Driver** | `tokio-serial` scans `303A:1001` as **candidates only**; device identity confirmed via authenticated handshake. Explicit non-toggling DTR/RTS on open (prevents accidental esptool auto-reset; tested per OS). Ship Linux udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` to stop ModemManager AT probing. | `axum` TLS WebSocket server + `mdns-sd` (`_openplaten._tcp.local`) as discovery hint + manual hostname/IP fallback |
 | **Framing** | `[cbor_payload] [crc16_ibm3740 (2B LE)]` → **COBS** + `0x00` delimiter (`MAX_FRAME = 4,120 B`). Host & device parsers tolerate garbage/boot text between `0x00` delimiters. | One complete binary WebSocket **message** = one CBOR envelope (reassembled across fragmented `esp_websocket_client` events; single reconnect owner in `TransportMgr`) |
 | **Flow Control** | **Unified app-level credit window** protecting the full pipeline (IDF USJ RX ring buffer can silently drop bytes when full) | **Same app-level credit window**, with priority lanes separating input/ack/control from bulk asset/OTA chunks |
 
@@ -305,7 +305,7 @@ Consistent `:` method syntax everywhere, explicit `ctx` parameter (never mixed w
    - **Authenticated Pairing:** Default to **physical USB pairing** (or Wi-Fi pairing via **PAKE / EC J-PAKE** or physically confirmed public-key short-code comparison) inside a short, rate-limited pairing window. `trust_local_usb` defaults to **`false`** (USB simplifies pairing initiation, never bypasses pairing).
    - **Factory Reset & Revocation:** Long-press hardware/settings factory-reset erases NVS credentials; Hub UI supports immediate per-device token revocation/rotation.
 2. **Hub ↔ Agent Mutual Authentication & Local Enforcement:**
-   - Always TLS (even over Tailscale—no fragile interface/CGNAT plaintext heuristics). Agents enroll via a k3s-style join string (`cyd-agent join <hub-url> <one-time-token+cert-fingerprint>`) establishing pinned mutual credentials (or Noise XX static keys).
+   - Always TLS (even over Tailscale—no fragile interface/CGNAT plaintext heuristics). Agents enroll via a k3s-style join string (`openplaten-agent join <hub-url> <one-time-token+cert-fingerprint>`) establishing pinned mutual credentials (or Noise XX static keys).
    - **Agent-Enforced Granular Capabilities** (Agent can revoke its Hub independently; tray shows live injection indicator):
      - *Allowed post-pairing:* basic health telemetry.
      - *Explicit opt-in grant:* media playback, volume control, window/media metadata.
@@ -336,7 +336,7 @@ Every Agent reports a dynamic capability map on `Hello` and on permission change
 ### 8.3 Web UI & Standalone GPUI Control App
 - **Web Flasher (`web/flasher`):** Static HTTPS site (ESP Web Tools + Improv Wi-Fi) + `release-serial` coordination with local Hub.
 - **Embedded Config SPA (`web/app`, bundled via `rust-embed`):** Primary v1 configuration UI—profile/layout editor with schema validation & preview, Lua editor + live error console, Agent pairing/capability view, diagnostics, OTA uploader.
-- **Native Rust/GPUI App (`crates/cyd-gpui`, Phase 5):** Built on pinned standalone `gpui` + `gpui-component` as a **separate executable API client** (never embedding the Hub, avoiding daemon lifecycle and macOS `tray-icon` / GPUI main-thread event-loop conflicts). Tray launcher (`tray-icon` + `muda`) lives in a thin launcher/daemon wrapper independent of GPUI.
+- **Native Rust/GPUI App (`crates/openplaten-gpui`, Phase 5):** Built on pinned standalone `gpui` + `gpui-component` as a **separate executable API client** (never embedding the Hub, avoiding daemon lifecycle and macOS `tray-icon` / GPUI main-thread event-loop conflicts). Tray launcher (`tray-icon` + `muda`) lives in a thin launcher/daemon wrapper independent of GPUI.
 
 ---
 
@@ -345,7 +345,7 @@ Every Agent reports a dynamic capability map on `Hello` and on permission change
 Start lean and split further only as real compile/dependency boundaries require:
 
 ```text
-cyd-deck/
+openplaten/
 ├── docs/
 │   └── ARCHITECTURE.md
 ├── firmware/                      # ESP-IDF 5.5.x C++20 + LVGL 9.3.x
@@ -365,10 +365,10 @@ cyd-deck/
 │   ├── schema.cddl                # Canonical integer-keyed CBOR IDL
 │   └── vectors/                   # Shared C++ & Rust golden test vectors
 ├── crates/
-│   ├── cyd-protocol/              # minicbor wire types + COBS/CRC-16 + golden tests
-│   ├── cyd-agent/                 # Lean user-session OS agent (Win/Mac/Linux)
-│   ├── cyd-hub/                   # Hub daemon, Lua 5.4 runtime, asset transcoder, API
-│   └── cyd-gpui/                  # Optional standalone native GPUI client (Phase 5)
+│   ├── openplaten-protocol/              # minicbor wire types + COBS/CRC-16 + golden tests
+│   ├── openplaten-agent/                 # Lean user-session OS agent (Win/Mac/Linux)
+│   ├── openplaten-hub/                   # Hub daemon, Lua 5.4 runtime, asset transcoder, API
+│   └── openplaten-gpui/                  # Optional standalone native GPUI client (Phase 5)
 └── web/
     ├── flasher/                   # Static HTTPS ESP Web Tools + Improv Wi-Fi
     └── app/                       # Embedded Config SPA
@@ -388,7 +388,7 @@ cyd-deck/
 | **2B** | **Second Computer Agent (`1 ESP32 → Multi-PC`)** | Outbound mutual-auth Agent on a second machine, immutable `ActionContext` across target switches, Agent-enforced capability policies & revocation, USB Agent Relay tested. |
 | **3** | **Profiles, Assets & Embedded Web Config UI** | Transactional `SceneBegin..Commit`, ref-counted PSRAM + atomic LittleFS image caches, non-ASCII label rendering, profile schema migrations, Config SPA + diagnostics view. |
 | **4** | **Lua 5.4 Engine & First Deep Integration** | Per-script `mlua` VMs (`LocalSet`), sticky instruction/wall-clock hooks, allowlist sandbox, transactional hot-reload, dynamic layers/overlays, plus first full integration (Home Assistant or OBS). |
-| **5** | **macOS/Linux Agents, OTA & GPUI Native App** | Cross-platform capability negotiation & acceptance tests; dual-slot OTA with verified power-loss rollback; standalone `cyd-gpui` client + remaining integrations. |
+| **5** | **macOS/Linux Agents, OTA & GPUI Native App** | Cross-platform capability negotiation & acceptance tests; dual-slot OTA with verified power-loss rollback; standalone `openplaten-gpui` client + remaining integrations. |
 
 ### Mandatory Release Acceptance Tests
 1. **8-hour RGB stress test:** Concurrent Wi-Fi/TLS/USB/flash activity with zero display shift or heap leak.

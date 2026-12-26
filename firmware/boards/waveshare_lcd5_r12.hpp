@@ -22,7 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace cyd::board::waveshare_lcd5_r12 {
+namespace openplaten::board::waveshare_lcd5_r12 {
 
 inline constexpr const char* kBoardName         = "waveshare_lcd5_r12_800x480";
 inline constexpr bool kHardwareVerifiedPhase0A  = false;  // Flip to true after Phase 0A bench sign-off
@@ -141,4 +141,4 @@ inline constexpr int kLcdDataPins[16] = {
 inline constexpr int kCoreNetworkUsb = 0;  // Core 0: Wi-Fi, WSS, USB-Serial-JTAG transport
 inline constexpr int kCoreDisplayUi  = 1;  // Core 1: RGB Panel init/ISR + LVGL exclusively
 
-}  // namespace cyd::board::waveshare_lcd5_r12
+}  // namespace openplaten::board::waveshare_lcd5_r12

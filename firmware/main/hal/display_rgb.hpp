@@ -13,7 +13,7 @@
 
 #include "board_profile.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 static_assert(board::active::kLcdVRes % board::active::kBounceBufferLines == 0u &&
                   (board::active::kLcdVRes / board::active::kBounceBufferLines) % 2u == 0u,
@@ -22,21 +22,21 @@ static_assert(board::active::kLcdVRes % board::active::kBounceBufferLines == 0u 
 /// Compile-time Phase 0B render mode benchmark toggle:
 ///   1 = DIRECT mode (2 PSRAM framebuffers owned by RGB driver + avoid_tearing)
 ///   0 = PARTIAL mode (1 PSRAM framebuffer owned by RGB driver; benchmark on 1024x600!)
-#ifndef CYD_DISPLAY_MODE_DIRECT
-#define CYD_DISPLAY_MODE_DIRECT 1
+#ifndef OPENPLATEN_DISPLAY_MODE_DIRECT
+#define OPENPLATEN_DISPLAY_MODE_DIRECT 1
 #endif
 
-#if defined(CONFIG_CYD_LCD_PCLK_MHZ)
-static_assert(CONFIG_CYD_LCD_PCLK_MHZ == 0 ||
-                  (CONFIG_CYD_LCD_PCLK_MHZ >= 12 && CONFIG_CYD_LCD_PCLK_MHZ <= 24),
-              "CONFIG_CYD_LCD_PCLK_MHZ must be 0 (board default) or within 12..24 MHz");
+#if defined(CONFIG_OPENPLATEN_LCD_PCLK_MHZ)
+static_assert(CONFIG_OPENPLATEN_LCD_PCLK_MHZ == 0 ||
+                  (CONFIG_OPENPLATEN_LCD_PCLK_MHZ >= 12 && CONFIG_OPENPLATEN_LCD_PCLK_MHZ <= 24),
+              "CONFIG_OPENPLATEN_LCD_PCLK_MHZ must be 0 (board default) or within 12..24 MHz");
 #endif
 
-/// Resolved RGB LCD pixel clock: uses Kconfig `CONFIG_CYD_LCD_PCLK_MHZ` when non-zero,
+/// Resolved RGB LCD pixel clock: uses Kconfig `CONFIG_OPENPLATEN_LCD_PCLK_MHZ` when non-zero,
 /// otherwise uses the active board profile default (20 MHz LCD-5B / 14 MHz LCD-5).
 inline constexpr uint32_t kConfiguredLcdPclkHz =
-#if defined(CONFIG_CYD_LCD_PCLK_MHZ) && (CONFIG_CYD_LCD_PCLK_MHZ > 0)
-    static_cast<uint32_t>(CONFIG_CYD_LCD_PCLK_MHZ) * 1'000'000u;
+#if defined(CONFIG_OPENPLATEN_LCD_PCLK_MHZ) && (CONFIG_OPENPLATEN_LCD_PCLK_MHZ > 0)
+    static_cast<uint32_t>(CONFIG_OPENPLATEN_LCD_PCLK_MHZ) * 1'000'000u;
 #else
     board::active::kLcdPclkDefaultHz;
 #endif
@@ -50,7 +50,7 @@ struct DisplayRgbConfig {
     uint32_t pclk_hz       = kConfiguredLcdPclkHz;
     int      pinned_core   = board::active::kCoreDisplayUi;  // Core 1 owns RGB ISR + LVGL exclusively
     DisplayRenderMode mode =
-#if CYD_DISPLAY_MODE_DIRECT
+#if OPENPLATEN_DISPLAY_MODE_DIRECT
         DisplayRenderMode::Direct2Fb;
 #else
         DisplayRenderMode::Partial1Fb;
@@ -131,4 +131,4 @@ private:
     int64_t stall_threshold_us_ = 150'000;
 };
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

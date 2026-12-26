@@ -12,11 +12,11 @@
 
 #include "board_profile.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 namespace {
 
-constexpr const char* kTag = "cyd_rgb";
+constexpr const char* kTag = "openplaten_rgb";
 
 struct PinnedInitContext {
     DisplayRgb* self      = nullptr;
@@ -335,4 +335,4 @@ esp_err_t DisplayRgb::restart() noexcept {
     return esp_lcd_rgb_panel_restart(panel_);
 }
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

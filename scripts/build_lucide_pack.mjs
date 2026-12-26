@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Dev-only generator for `crates/cyd-assets/data/lucide-pack.json.gz`.
+ * Dev-only generator for `crates/openplaten-assets/data/lucide-pack.json.gz`.
  *
  * Reads `lucide-static` (`icon-nodes.json`, `tags.json`, `LICENSE`), validates every
  * SVG primitive against a strict safe geometric allowlist, assigns search categories,
@@ -197,7 +197,7 @@ function main() {
   const gzBytes = zlib.gzipSync(jsonBytes, { level: 9, mtime: 0 });
 
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const outDir = path.resolve(scriptDir, "..", "crates", "cyd-assets", "data");
+  const outDir = path.resolve(scriptDir, "..", "crates", "openplaten-assets", "data");
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, "lucide-pack.json.gz"), gzBytes);
   fs.writeFileSync(path.join(outDir, "LICENSE-lucide-ISC"), licenseText, "utf8");

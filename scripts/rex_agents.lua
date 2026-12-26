@@ -1,7 +1,7 @@
--- Userspace Rex Terminal Agent Monitor plugin for cyd-deck (Lua 5.4)
+-- Userspace Rex Terminal Agent Monitor plugin for OpenPlaten (Lua 5.4)
 --
 -- Pure userspace example showing how third-party integrations live in `scripts/`
--- rather than inside the Rust `cyd-hub` core:
+-- rather than inside the Rust `openplaten-hub` core:
 --   - Uses allowlisted `ctx:exec("rex", ...)` + `json.decode(...)` to poll Rex
 --     terminal panes' `program_status` every 3 seconds.
 --   - Publishes live values to generic `lua:*` bindings:
@@ -13,7 +13,7 @@
 --     waiting (or actionable) agent pane in Rex and show a deck toast.
 --
 -- Enable in `hub-config.json` (`"lua_allowed_exec": ["rex"]`) or CLI:
---   cyd-hub --scripts-dir scripts --lua-allow-exec rex
+--   platen-hub --scripts-dir scripts --lua-allow-exec rex
 
 local POLL_INTERVAL_MS = 3000
 local CLI_TIMEOUT_MS = 1200

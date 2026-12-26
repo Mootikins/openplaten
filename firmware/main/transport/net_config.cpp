@@ -8,15 +8,15 @@
 #include "nvs.h"
 #include "sdkconfig.h"
 
-#include "cyd/auth.hpp"
+#include "openplaten/auth.hpp"
 
-namespace cyd::transport {
+namespace openplaten::transport {
 
 namespace {
 
-constexpr const char* kTag       = "cyd_netcfg";
-constexpr const char* kNsNet     = "cyd_net";
-constexpr const char* kNsAuth    = "cyd_auth";
+constexpr const char* kTag       = "openplaten_netcfg";
+constexpr const char* kNsNet     = "platen_net";
+constexpr const char* kNsAuth    = "platen_auth";
 constexpr const char* kKeySsid   = "wifi_ssid";
 constexpr const char* kKeyPass   = "wifi_pass";
 constexpr const char* kKeyHubUrl = "hub_url";
@@ -123,7 +123,7 @@ bool assign_unescaped_pem(std::string_view raw, CStringBuf<Capacity>& out) noexc
     }
 
     const std::string_view body = pem.substr(body_start, end_pos - body_start);
-    cyd::Sha256 hasher{};
+    openplaten::Sha256 hasher{};
     uint32_t accum = 0;
     int bits       = 0;
     size_t decoded = 0;
@@ -170,9 +170,9 @@ bool assign_unescaped_pem(std::string_view raw, CStringBuf<Capacity>& out) noexc
 }  // namespace
 
 void NetConfig::clear_sensitive() noexcept {
-    cyd::secure_zero(wifi_pass.data.data(), wifi_pass.data.size());
+    openplaten::secure_zero(wifi_pass.data.data(), wifi_pass.data.size());
     wifi_pass.len = 0;
-    cyd::secure_zero(psk.data(), psk.size());
+    openplaten::secure_zero(psk.data(), psk.size());
     psk_len = 0;
 }
 
@@ -222,7 +222,7 @@ bool pem_cert_matches_sha256(std::string_view pem,
     if (!parse_and_hash_single_cert_pem(pem, &actual)) {
         return false;
     }
-    return cyd::ct_eq_32(actual, expected_sha256);
+    return openplaten::ct_eq_32(actual, expected_sha256);
 }
 
 void load_net_config(NetConfig& out) noexcept {
@@ -233,7 +233,7 @@ void load_net_config(NetConfig& out) noexcept {
     out.has_cert_sha256 = false;
     out.hub_cert_sha256.fill(0u);
 
-    // 1. Load network & pinned Hub TLS config from NVS ("cyd_net")
+    // 1. Load network & pinned Hub TLS config from NVS ("platen_net")
     bool nvs_has_wifi = false;
     nvs_handle_t net_h = 0;
     if (nvs_open(kNsNet, NVS_READONLY, &net_h) == ESP_OK) {
@@ -260,7 +260,7 @@ void load_net_config(NetConfig& out) noexcept {
         size_t fp_len = out.hub_cert_sha256.size();
         if (nvs_get_blob(net_h, kKeyCertFp, out.hub_cert_sha256.data(), &fp_len) == ESP_OK &&
             fp_len == out.hub_cert_sha256.size() &&
-            !cyd::is_all_zero_32(out.hub_cert_sha256)) {
+            !openplaten::is_all_zero_32(out.hub_cert_sha256)) {
             out.has_cert_sha256 = true;
         } else {
             out.hub_cert_sha256.fill(0u);
@@ -269,16 +269,16 @@ void load_net_config(NetConfig& out) noexcept {
         nvs_close(net_h);
     }
 
-    // 2. Load device pairing PSK from NVS ("cyd_auth")
+    // 2. Load device pairing PSK from NVS ("platen_auth")
     nvs_handle_t auth_h = 0;
     if (nvs_open(kNsAuth, NVS_READONLY, &auth_h) == ESP_OK) {
         size_t len = out.psk.size();
         if (nvs_get_blob(auth_h, kKeyPsk, out.psk.data(), &len) == ESP_OK &&
-            len >= cyd::kMinPskLen && len <= out.psk.size()) {
+            len >= openplaten::kMinPskLen && len <= out.psk.size()) {
             out.psk_len = len;
             ESP_LOGI(kTag, "Loaded %u-byte device PSK from NVS", static_cast<unsigned>(out.psk_len));
         } else {
-            cyd::secure_zero(out.psk.data(), out.psk.size());
+            openplaten::secure_zero(out.psk.data(), out.psk.size());
             out.psk_len = 0;
         }
         nvs_close(auth_h);
@@ -286,56 +286,56 @@ void load_net_config(NetConfig& out) noexcept {
 
     // 3. Optional Kconfig dev defaults (all empty/disabled by default in production builds!)
     (void)nvs_has_wifi;
-#ifdef CONFIG_CYD_DEV_WIFI_SSID
+#ifdef CONFIG_OPENPLATEN_DEV_WIFI_SSID
     if (!nvs_has_wifi) {
-        constexpr std::string_view kDevSsid{CONFIG_CYD_DEV_WIFI_SSID};
-#ifdef CONFIG_CYD_DEV_WIFI_PASS
-        constexpr std::string_view kDevPass{CONFIG_CYD_DEV_WIFI_PASS};
+        constexpr std::string_view kDevSsid{CONFIG_OPENPLATEN_DEV_WIFI_SSID};
+#ifdef CONFIG_OPENPLATEN_DEV_WIFI_PASS
+        constexpr std::string_view kDevPass{CONFIG_OPENPLATEN_DEV_WIFI_PASS};
 #else
         constexpr std::string_view kDevPass{};
 #endif
         if (!kDevSsid.empty() && out.wifi_ssid.assign(kDevSsid)) {
             (void)out.wifi_pass.assign(kDevPass);
-            ESP_LOGW(kTag, "Using Kconfig CYD_DEV_WIFI_SSID fallback (dev builds only)");
+            ESP_LOGW(kTag, "Using Kconfig OPENPLATEN_DEV_WIFI_SSID fallback (dev builds only)");
         }
     }
 #endif
 
-#ifdef CONFIG_CYD_DEV_HUB_WSS_URL
+#ifdef CONFIG_OPENPLATEN_DEV_HUB_WSS_URL
     if (out.hub_wss_url.empty()) {
-        constexpr std::string_view kDevUrl{CONFIG_CYD_DEV_HUB_WSS_URL};
+        constexpr std::string_view kDevUrl{CONFIG_OPENPLATEN_DEV_HUB_WSS_URL};
         if (!kDevUrl.empty()) {
             if (is_valid_wss_url(kDevUrl) && out.hub_wss_url.assign(kDevUrl)) {
-                ESP_LOGW(kTag, "Using Kconfig CYD_DEV_HUB_WSS_URL fallback (dev builds only)");
+                ESP_LOGW(kTag, "Using Kconfig OPENPLATEN_DEV_HUB_WSS_URL fallback (dev builds only)");
             } else {
-                ESP_LOGE(kTag, "Rejecting invalid/non-wss:// CONFIG_CYD_DEV_HUB_WSS_URL");
+                ESP_LOGE(kTag, "Rejecting invalid/non-wss:// CONFIG_OPENPLATEN_DEV_HUB_WSS_URL");
             }
         }
     }
 #endif
 
-#ifdef CONFIG_CYD_DEV_HUB_CERT_PEM
+#ifdef CONFIG_OPENPLATEN_DEV_HUB_CERT_PEM
     if (out.hub_cert_pem.empty()) {
-        constexpr std::string_view kDevCert{CONFIG_CYD_DEV_HUB_CERT_PEM};
+        constexpr std::string_view kDevCert{CONFIG_OPENPLATEN_DEV_HUB_CERT_PEM};
         if (!kDevCert.empty()) {
             if (assign_unescaped_pem(kDevCert, out.hub_cert_pem) &&
                 is_single_cert_pem(out.hub_cert_pem.view())) {
-                ESP_LOGW(kTag, "Using Kconfig CYD_DEV_HUB_CERT_PEM fallback (dev builds only)");
+                ESP_LOGW(kTag, "Using Kconfig OPENPLATEN_DEV_HUB_CERT_PEM fallback (dev builds only)");
             } else {
                 out.hub_cert_pem.clear();
-                ESP_LOGE(kTag, "Rejecting invalid/multi-cert/oversized CONFIG_CYD_DEV_HUB_CERT_PEM");
+                ESP_LOGE(kTag, "Rejecting invalid/multi-cert/oversized CONFIG_OPENPLATEN_DEV_HUB_CERT_PEM");
             }
         }
     }
 #endif
 
-#if CONFIG_CYD_DEV_BENCH_PSK_ENABLE
+#if CONFIG_OPENPLATEN_DEV_BENCH_PSK_ENABLE
     if (out.psk_len == 0u) {
-        constexpr std::string_view kBenchPsk{CONFIG_CYD_DEV_BENCH_PSK};
-        if (kBenchPsk.size() >= cyd::kMinPskLen && kBenchPsk.size() <= out.psk.size()) {
+        constexpr std::string_view kBenchPsk{CONFIG_OPENPLATEN_DEV_BENCH_PSK};
+        if (kBenchPsk.size() >= openplaten::kMinPskLen && kBenchPsk.size() <= out.psk.size()) {
             std::memcpy(out.psk.data(), kBenchPsk.data(), kBenchPsk.size());
             out.psk_len = kBenchPsk.size();
-            ESP_LOGW(kTag, "Using Kconfig CYD_DEV_BENCH_PSK fallback (dev builds only)");
+            ESP_LOGW(kTag, "Using Kconfig OPENPLATEN_DEV_BENCH_PSK fallback (dev builds only)");
         }
     }
 #endif
@@ -357,14 +357,14 @@ esp_err_t save_wifi_credentials(std::string_view ssid, std::string_view pass) no
     CStringBuf<kMaxWifiSsidLen> ssid_buf{};
     CStringBuf<kMaxWifiPassLen> pass_buf{};
     if (!ssid_buf.assign(ssid) || !pass_buf.assign(pass)) {
-        cyd::secure_zero(pass_buf.data.data(), pass_buf.data.size());
+        openplaten::secure_zero(pass_buf.data.data(), pass_buf.data.size());
         return ESP_ERR_INVALID_ARG;
     }
 
     nvs_handle_t handle = 0;
     esp_err_t err       = nvs_open(kNsNet, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
-        cyd::secure_zero(pass_buf.data.data(), pass_buf.data.size());
+        openplaten::secure_zero(pass_buf.data.data(), pass_buf.data.size());
         return err;
     }
 
@@ -377,7 +377,7 @@ esp_err_t save_wifi_credentials(std::string_view ssid, std::string_view pass) no
     }
 
     nvs_close(handle);
-    cyd::secure_zero(pass_buf.data.data(), pass_buf.data.size());
+    openplaten::secure_zero(pass_buf.data.data(), pass_buf.data.size());
     return err;
 }
 
@@ -433,7 +433,7 @@ esp_err_t save_hub_wss_config(std::string_view wss_url,
 }
 
 esp_err_t save_psk(std::span<const uint8_t> psk) noexcept {
-    if (psk.size() < cyd::kMinPskLen || psk.size() > kMaxPskLen) {
+    if (psk.size() < openplaten::kMinPskLen || psk.size() > kMaxPskLen) {
         return ESP_ERR_INVALID_ARG;
     }
     nvs_handle_t handle = 0;
@@ -449,4 +449,4 @@ esp_err_t save_psk(std::span<const uint8_t> psk) noexcept {
     return err;
 }
 
-}  // namespace cyd::transport
+}  // namespace openplaten::transport

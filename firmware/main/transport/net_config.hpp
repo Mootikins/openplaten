@@ -8,9 +8,9 @@
 
 #include "esp_err.h"
 
-#include "cyd/cbor_codec.hpp"
+#include "openplaten/cbor_codec.hpp"
 
-namespace cyd::transport {
+namespace openplaten::transport {
 
 inline constexpr size_t kMaxWifiSsidLen   = 32u;
 inline constexpr size_t kMaxWifiPassLen   = 64u;
@@ -49,7 +49,7 @@ struct CStringBuf {
     }
 };
 
-/// Persistent network & pairing configuration loaded from NVS (`cyd_net` / `cyd_auth`).
+/// Persistent network & pairing configuration loaded from NVS (`platen_net` / `platen_auth`).
 ///
 /// WARNING: sizeof(NetConfig) is ~2.5 KiB due to the 2 KiB pinned PEM certificate buffer.
 /// Store in static/BSS or PSRAM — NEVER stack-allocate on small FreeRTOS tasks.
@@ -87,22 +87,22 @@ struct NetConfig {
                                            const std::array<uint8_t, 32>& expected_sha256) noexcept;
 
 /// Load Wi-Fi credentials, Hub `wss://` URL, pinned cert/fingerprint, and PSK from NVS
-/// (`cyd_net` / `cyd_auth`), falling back to non-empty Kconfig dev defaults only when unset in NVS.
+/// (`platen_net` / `platen_auth`), falling back to non-empty Kconfig dev defaults only when unset in NVS.
 void load_net_config(NetConfig& out) noexcept;
 
-/// Persist Wi-Fi STA credentials to NVS (`cyd_net`).
+/// Persist Wi-Fi STA credentials to NVS (`platen_net`).
 /// Call ONLY during explicit Improv provisioning — NEVER on periodic runtime ticks!
 [[nodiscard]] esp_err_t save_wifi_credentials(std::string_view ssid,
                                               std::string_view pass) noexcept;
 
 /// Persist Hub `wss://` URL and pinned TLS certificate PEM (and optional SHA-256 fingerprint)
-/// to NVS (`cyd_net`). Rejects non-`wss://` URLs unconditionally.
+/// to NVS (`platen_net`). Rejects non-`wss://` URLs unconditionally.
 [[nodiscard]] esp_err_t save_hub_wss_config(
     std::string_view wss_url,
     std::string_view cert_pem,
     const std::array<uint8_t, 32>* cert_sha256 = nullptr) noexcept;
 
-/// Persist device pairing PSK (>= 16 bytes) to NVS (`cyd_auth`).
+/// Persist device pairing PSK (>= 16 bytes) to NVS (`platen_auth`).
 [[nodiscard]] esp_err_t save_psk(std::span<const uint8_t> psk) noexcept;
 
-}  // namespace cyd::transport
+}  // namespace openplaten::transport

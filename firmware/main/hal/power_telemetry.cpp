@@ -10,13 +10,13 @@
 #include "esp_rom_sys.h"
 
 #include "board_profile.hpp"
-#include "cyd/state_machines.hpp"
+#include "openplaten/state_machines.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 namespace {
 
-constexpr const char* kTag = "cyd_pwr";
+constexpr const char* kTag = "openplaten_pwr";
 
 // TI BQ27441 standard command registers (little-endian u16 / i16)
 constexpr uint8_t kBq27441RegVoltage        = 0x04u;  // mV (u16)
@@ -227,7 +227,7 @@ bool CompositeBatterySource::bq27441_read_u16(uint8_t cmd, uint16_t& out) const 
 
 bool CompositeBatterySource::probe_and_init_bq27441(i2c_master_bus_handle_t i2c_bus) noexcept {
     namespace b = board::active;
-    if (!cyd::Ch422gShadow::is_safe_probe_addr(b::kAddrBq27441)) {
+    if (!openplaten::Ch422gShadow::is_safe_probe_addr(b::kAddrBq27441)) {
         return false;
     }
     if (i2c_master_probe(i2c_bus, b::kAddrBq27441, b::kI2cTimeoutMs) != ESP_OK) {
@@ -344,7 +344,7 @@ bool CompositeBatterySource::lc709203f_read_u16(uint8_t reg, uint16_t& out) cons
 
 bool CompositeBatterySource::probe_and_init_lc709203f(i2c_master_bus_handle_t i2c_bus) noexcept {
     namespace b = board::active;
-    if (!cyd::Ch422gShadow::is_safe_probe_addr(b::kAddrLc709203f)) {
+    if (!openplaten::Ch422gShadow::is_safe_probe_addr(b::kAddrLc709203f)) {
         return false;
     }
     if (i2c_master_probe(i2c_bus, b::kAddrLc709203f, b::kI2cTimeoutMs) != ESP_OK) {
@@ -418,7 +418,7 @@ bool CompositeBatterySource::sample_lc709203f(PowerTelemetry& out) const noexcep
 }
 
 // ============================================================================
-// Opt-in Calibrated VBAT ADC Divider (`CONFIG_CYD_BAT_ADC_GPIO >= 0`)
+// Opt-in Calibrated VBAT ADC Divider (`CONFIG_OPENPLATEN_BAT_ADC_GPIO >= 0`)
 // ============================================================================
 
 bool CompositeBatterySource::init_adc_divider(int adc_gpio, int divider_x100) noexcept {
@@ -433,19 +433,19 @@ bool CompositeBatterySource::init_adc_divider(int adc_gpio, int divider_x100) no
 
     if (is_board_reserved_gpio(adc_gpio)) {
         ESP_LOGE(kTag,
-                 "Rejecting CONFIG_CYD_BAT_ADC_GPIO=%d: pin is reserved by board peripherals "
+                 "Rejecting CONFIG_OPENPLATEN_BAT_ADC_GPIO=%d: pin is reserved by board peripherals "
                  "(RGB/I2C/Touch/USB/SD/CAN); GPIO6 (AD) is the free ADC1 pin on Waveshare LCD-5/5B",
                  adc_gpio);
         return false;
     }
 
     if (adc_oneshot_io_to_channel(adc_gpio, &adc_unit_, &adc_chan_) != ESP_OK) {
-        ESP_LOGW(kTag, "CONFIG_CYD_BAT_ADC_GPIO=%d is not a valid ESP32-S3 ADC pin", adc_gpio);
+        ESP_LOGW(kTag, "CONFIG_OPENPLATEN_BAT_ADC_GPIO=%d is not a valid ESP32-S3 ADC pin", adc_gpio);
         return false;
     }
     if (adc_unit_ != ADC_UNIT_1) {
         ESP_LOGE(kTag,
-                 "Rejecting CONFIG_CYD_BAT_ADC_GPIO=%d: resolves to ADC2 (conflicts with Wi-Fi); "
+                 "Rejecting CONFIG_OPENPLATEN_BAT_ADC_GPIO=%d: resolves to ADC2 (conflicts with Wi-Fi); "
                  "only ADC1 pins (e.g. GPIO6 / AD) are permitted",
                  adc_gpio);
         return false;
@@ -622,4 +622,4 @@ PowerTelemetry CompositeBatterySource::sample(uint64_t now_ms) noexcept {
     return fallback_.sample(now_ms);
 }
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

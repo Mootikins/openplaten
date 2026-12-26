@@ -2,5 +2,5 @@
 # Usage: idf.py -B build_phase1b -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.phase1b_usb" build
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
-CONFIG_CYD_DEV_BENCH_PSK_ENABLE=y
-CONFIG_CYD_DEV_BENCH_PSK="cyd-deck-dev-bench-psk-012345678"
+CONFIG_OPENPLATEN_DEV_BENCH_PSK_ENABLE=y
+CONFIG_OPENPLATEN_DEV_BENCH_PSK="openplaten-dev-bench-psk-do-not-use-in-prod"

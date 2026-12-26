@@ -1,0 +1,24 @@
+[package]
+name = "openplaten-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openplaten-agent = { path = "../openplaten-agent" }
+openplaten-assets = { path = "../openplaten-assets" }
+openplaten-protocol = { path = "../openplaten-protocol", default-features = false }
+# IMPORTANT: Do NOT enable mlua's `send` feature — Lua VMs run on a dedicated OS thread
+# with tokio current_thread + LocalSet (docs/ARCHITECTURE.md §6.2).
+mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+
+[lints]
+workspace = true

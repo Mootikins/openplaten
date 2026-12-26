@@ -1,13 +1,13 @@
-# cyd-deck Lua 5.4 Plugin Scripts
+# OpenPlaten Lua 5.4 Plugin Scripts
 
-This directory contains starter Lua 5.4 scripts executed inside `cyd-hub`'s sandboxed `LuaSupervisor` (one isolated VM per script, allowlisted globals, sticky instruction/time budgets, and hot-reload-safe state storage).
+This directory contains starter Lua 5.4 scripts executed inside `platen-hub`'s sandboxed `LuaSupervisor` (one isolated VM per script, allowlisted globals, sticky instruction/time budgets, and hot-reload-safe state storage).
 
-## Running `cyd-hub` with Scripts
+## Running `platen-hub` with Scripts
 
-Pass `--scripts-dir scripts` when launching `cyd-hub`:
+Pass `--scripts-dir scripts` when launching `platen-hub`:
 
 ```powershell
-cargo run -p cyd-hub -- --standalone-preset --scripts-dir scripts
+cargo run --bin platen-hub -- --standalone-preset --scripts-dir scripts
 ```
 
 All top-level `*.lua` files in `--scripts-dir` are loaded in deterministic alphabetical order at startup.

@@ -5,11 +5,11 @@
 
 #include "board_profile.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 namespace {
 
-constexpr const char* kTag = "cyd_ioexp";
+constexpr const char* kTag = "openplaten_ioexp";
 
 class ScopedMutex {
 public:
@@ -288,4 +288,4 @@ esp_err_t IoExpander::reset_lcd_panel() noexcept {
     return ESP_OK;
 }
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal

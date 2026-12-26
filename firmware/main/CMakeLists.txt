@@ -12,7 +12,7 @@ idf_component_register(
         "."
         "../boards"
     REQUIRES
-        cyd_protocol
+        openplaten_protocol
         esp_adc
         esp_driver_i2c
         esp_driver_gpio

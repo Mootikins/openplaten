@@ -1,11 +1,11 @@
--- Quick Mixer custom meta-widget plugin for cyd-deck (Lua 5.4 sandbox)
+-- Quick Mixer custom meta-widget plugin for OpenPlaten (Lua 5.4 sandbox)
 --
 -- Registers a reusable `2x1` composite meta-widget template (`quick_mixer`) in the Hub's
 -- Meta-Widget Library (`GET /api/v1/meta-widgets`) using `deck:define_widget(...)` and the
 -- read-only `ui.*` builders, plus live event handlers for its preset buttons and slider.
 --
 -- Run with:
---   cyd-hub --standalone-preset --scripts-dir scripts
+--   platen-hub --standalone-preset --scripts-dir scripts
 
 deck:define_widget("quick_mixer", {
     name = "Quick Mixer",

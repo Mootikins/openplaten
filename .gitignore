@@ -1,6 +1,6 @@
 # Rust
 /target/
-/crates/cyd-gpui/target/
+/crates/openplaten-gpui/target/
 **/*.rs.bk
 
 # ESP-IDF / CMake / C++
@@ -16,15 +16,14 @@
 **/CMakeCache.txt
 **/CMakeFiles/
 
-# Web / Node
-node_modules/
-dist/
-.svelte-kit/
-
 # OS / Editor / Local secrets
 .DS_Store
 Thumbs.db
 *.local.toml
 *.pem
 *.key
+*.crt
+*.psk
 .env
+hub-config.json
+paired_device_keys.json

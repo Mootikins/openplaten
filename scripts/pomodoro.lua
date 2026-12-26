@@ -1,11 +1,11 @@
--- Pomodoro Focus Timer plugin for cyd-deck (Lua 5.4 sandbox)
+-- Pomodoro Focus Timer plugin for OpenPlaten (Lua 5.4 sandbox)
 --
 -- Bound to widget `btn_focus_pomo` on the default 6x4 Main Deck layout.
 -- Press once to start a 25-minute focus sprint, press again to pause/resume,
 -- and receive a deck Toast banner + color/label updates as the timer ticks.
 --
 -- Run with:
---   cyd-hub --standalone-preset --scripts-dir scripts
+--   platen-hub --standalone-preset --scripts-dir scripts
 
 local WIDGET_ID = "btn_focus_pomo"
 local FOCUS_DURATION_SECS = 25 * 60

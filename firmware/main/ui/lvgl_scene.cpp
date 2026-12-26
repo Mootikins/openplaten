@@ -12,11 +12,11 @@
 
 #include "board_profile.hpp"
 
-namespace cyd::ui {
+namespace openplaten::ui {
 
 namespace {
 
-constexpr const char* kTag = "cyd_ui";
+constexpr const char* kTag = "openplaten_ui";
 
 // Polished dark hardware palette (1024x600 DeskOS deck)
 constexpr uint32_t kColBgRoot          = 0x060B14u;
@@ -571,7 +571,7 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
     lv_obj_set_style_pad_all(chrome_bar_, 0, 0);
 
     lv_obj_t* brand = lv_label_create(chrome_bar_);
-    lv_label_set_text(brand, "cyd-deck");
+    lv_label_set_text(brand, "Platen");
     lv_obj_set_style_text_font(brand, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(brand, lv_color_hex(kColTextPrimary), 0);
     lv_obj_align(brand, LV_ALIGN_LEFT_MID, 14, 0);
@@ -708,7 +708,7 @@ void LvglSceneUi::build_standby_locked() noexcept {
     lv_obj_center(card);
 
     lv_obj_t* title = lv_label_create(card);
-    lv_label_set_text(title, "cyd-deck");
+    lv_label_set_text(title, "Platen");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_32, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(kColTextPrimary), 0);
 
@@ -3058,4 +3058,4 @@ void LvglSceneUi::clock_timer_cb(lv_timer_t* timer) {
     }
 }
 
-}  // namespace cyd::ui
+}  // namespace openplaten::ui

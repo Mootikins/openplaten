@@ -1,0 +1,6173 @@
+//! Per-deck authenticated session actor, 2-round mutual transcript handshake,
+//! dedicated outbound writer with transmit-time monotonic `seq`, coalesced scene resync,
+//! deduplication, immutable [`ActionContext`] tracking, stuck-key safety, and latency telemetry.
+//!
+//! Matches `protocol/schema.cddl` and `docs/ARCHITECTURE.md` §2.4, §4.2, §4.3, §4.4, §8.2.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use futures_util::SinkExt;
+use openplaten_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL};
+use openplaten_assets::{
+    AssetError, EncodedAsset, IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX,
+    MIN_STROKE_WIDTH_X10, normalize_icon_name, transcode_lucide_icon,
+};
+use openplaten_lua::{InteractionMeta, LoadReport, LuaSupervisor};
+use openplaten_protocol::{
+    ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
+    AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
+    Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
+    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN, MAX_PATCHES_PER_FRAME,
+    MAX_PROVISION_PSK_LEN, MAX_WIRE_USB_FRAME, MIN_PSK_LEN, PROTOCOL_VERSION, Payload, PingPong,
+    PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck,
+    Psk, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta, WidgetPatch,
+    compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
+};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio_util::codec::{Decoder, FramedWrite};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::assets::{AssetMetadata, HubAssetError, HubAssetStore, parse_hash16_hex};
+use crate::config::{ConfigError, HubConfig, PairedDevice};
+use crate::meta_widgets::{
+    MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
+    builtin_meta_widgets, from_lua_template, generate_lua_code, is_builtin_meta_widget_id,
+    validate_meta_widget_id, validate_meta_widget_template,
+};
+use crate::router::TargetRegistry;
+use crate::scene::{
+    ButtonAction, CompositeNodeKind, DataBinding, MAX_RGB_COLOR, SceneDocument, SceneError,
+    TabScope, WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
+};
+use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
+use crate::store::{HubStore, PairedDeviceMeta, StoreError};
+
+/// Bitmask of protocol v1 capabilities supported by this Hub.
+pub const HUB_SUPPORTED_CAPS: u64 = 0x0000_FFFF;
+
+/// Uniform wire `HelloAck.reject_reason` returned on any authentication failure
+/// (detailed causes remain in server-side logs only).
+pub const UNIFORM_AUTH_REJECT_REASON: &str = "authentication failed";
+
+/// Default timeout waiting for the 2-round handshake (`Hello` + `AuthResponse`) to complete.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default per-command action execution deadline.
+pub const DEFAULT_ACTION_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Idle timeout after which an open slider drag interaction context expires.
+pub const SLIDER_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum number of recent `(event_id, kind)` entries retained per session for deduplication.
+const DEDUP_RING_CAPACITY: usize = 1024;
+
+/// Maximum number of touch->Agent latency samples retained per device for percentile calculation.
+const LATENCY_WINDOW_CAPACITY: usize = 256;
+
+/// Bounded outbound writer channel capacity.
+const WRITER_CHANNEL_CAPACITY: usize = 128;
+
+/// Dedicated lossless priority channel capacity for peer `CreditGrant` and `AssetAck` frames.
+const WRITER_ACK_CREDIT_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum concurrent `POST /api/v1/assets` decode/transcode jobs to bound peak RAM.
+pub const MAX_CONCURRENT_TRANSCODES: usize = 2;
+
+/// Minimum allowed toast banner duration in milliseconds.
+pub const MIN_TOAST_DURATION_MS: u32 = 250;
+
+/// Maximum allowed toast banner duration in milliseconds.
+pub const MAX_TOAST_DURATION_MS: u32 = 10_000;
+
+/// Per-session `known_assets` LRU entry cap matching firmware `kMaxCachedAssets = 64`.
+pub const MAX_DEVICE_KNOWN_ASSETS: usize = 64;
+
+/// Per-session `known_assets` LRU byte cap (`768 KiB`), mirroring firmware's 1 MiB PSRAM pool
+/// with headroom so evicted device assets are re-probed rather than assumed cached.
+pub const MAX_DEVICE_KNOWN_ASSET_BYTES: usize = 768 * 1024;
+
+/// Maximum in-flight chunk sequence numbers retained for strict `StreamingChunks` `AssetAck` correlation.
+const MAX_TRACKED_CHUNK_SEQS: usize = 64;
+
+/// Bounded session control channel capacity.
+const SESSION_CTRL_CHANNEL_CAPACITY: usize = 32;
+
+/// Graceful drain timeout for the outbound writer task on normal shutdown/supersede.
+const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bounded brief flush cap when terminating an authenticated session on `release-serial` / cancel
+/// so firmware receives `Superseded` before the OS COM handle drops.
+const CANCEL_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Maximum number of queued pending asset uploads per connected deck session.
+const MAX_PENDING_ASSETS_PER_SESSION: usize = 64;
+
+/// Timeout waiting for a device `AssetAck` after `AssetPutStart` or `AssetPutCommit` so an
+/// unresponsive device can never stall Bulk scene delivery forever.
+const ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout waiting for a device `ProvisionNetAck` correlated to a transmitted `ProvisionNet`.
+pub const PROVISION_NET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Errors returned by [`run_deck_session`].
+#[derive(Debug, Error)]
+pub enum SessionError {
+    /// Transport closed or timed out before authentication completed.
+    #[error("handshake failed: {0}")]
+    HandshakeFailed(String),
+
+    /// Device failed protocol version or 2-round HMAC-SHA256 transcript authentication.
+    #[error("authentication rejected: {0}")]
+    AuthRejected(String),
+
+    /// Underlying I/O error on the stream.
+    #[error("transport I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Protocol encode/decode failure.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+
+    /// Scene encoding error.
+    #[error("scene error: {0}")]
+    Scene(#[from] SceneError),
+}
+
+/// Errors returned by Hub-to-session control commands (such as API-triggered scene resync
+/// or USB-only Wi-Fi & WSS provisioning).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SessionControlError {
+    /// Device does not have an active authenticated session.
+    #[error("device `{0}` is not connected")]
+    DeviceOffline(String),
+
+    /// Provisioning attempted while device is connected over Wi-Fi rather than USB.
+    #[error("Wi-Fi & WSS provisioning requires an active USB connection")]
+    UsbRequired(String),
+
+    /// Another provisioning request is already in flight on this session.
+    #[error("a provisioning request is already in flight for `{0}`")]
+    ProvisionBusy(String),
+
+    /// Device did not reply with a correlated `ProvisionNetAck` before the timeout expired.
+    #[error("timed out waiting for provisioning acknowledgement from `{0}`")]
+    ProvisionTimeout(String),
+
+    /// Device session closed or was superseded before acknowledging provisioning.
+    #[error("device `{0}` disconnected before acknowledging provisioning")]
+    ProvisionCancelled(String),
+
+    /// Session control channel is full or closed.
+    #[error("session control channel unavailable for `{0}`")]
+    ChannelUnavailable(String),
+}
+
+/// Errors returned while validating, persisting, and publishing a live scene update.
+#[derive(Debug, Error)]
+pub enum SceneUpdateError {
+    /// Candidate scene failed validation or wire CBOR size bounds (`<= 16 KiB`).
+    #[error("invalid scene: {0}")]
+    Invalid(#[from] SceneError),
+
+    /// Atomic persistence to `--data-dir` failed.
+    #[error("failed to persist scene: {0}")]
+    Persist(#[from] StoreError),
+}
+
+/// Errors returned while syncing placed widget instances to a meta-widget template.
+#[derive(Debug, Error)]
+pub enum SyncInstancesError {
+    /// Requested template ID does not exist in built-in, user, or Lua template catalogs.
+    #[error("meta-widget template `{0}` not found")]
+    TemplateNotFound(String),
+
+    /// Resulting synced scene failed validation or wire CBOR size bounds.
+    #[error("invalid synced scene: {0}")]
+    Invalid(#[from] SceneError),
+
+    /// Atomic persistence to `--data-dir` failed.
+    #[error("failed to persist synced scene: {0}")]
+    Persist(#[from] StoreError),
+}
+
+/// Errors returned while dynamically pairing or updating a deck device at runtime.
+#[derive(Debug, Error)]
+pub enum PairDeviceError {
+    /// `device_id` failed validation (`1..=64` ASCII `[a-zA-Z0-9._:-]`).
+    #[error("invalid device_id: {0}")]
+    InvalidDeviceId(String),
+
+    /// Device display name failed validation.
+    #[error("invalid device name: {0}")]
+    InvalidName(String),
+
+    /// Supplied `psk_hex` failed hexadecimal decoding or length validation (`16..=64` bytes).
+    #[error("invalid psk_hex: {0}")]
+    InvalidPsk(String),
+
+    /// Atomic persistence to `HubStore` failed.
+    #[error("failed to persist paired device: {0}")]
+    Persist(#[from] StoreError),
+
+    /// Paired device registry lock was poisoned.
+    #[error("paired device registry lock poisoned")]
+    LockPoisoned,
+}
+
+/// Outcome returned by [`HubState::pair_device`].
+///
+/// Redacts `psk_hex` from `Debug` output and automatically zeroizes secret memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PairDeviceOutcome {
+    /// Paired persistent device identifier.
+    pub device_id: String,
+    /// Human-readable device display name.
+    pub name: String,
+    /// Lowercase hex-encoded pre-shared key (newly generated or supplied).
+    pub psk_hex: String,
+    /// `true` if `device_id` was already registered and updated; `false` if newly added.
+    #[zeroize(skip)]
+    pub already_paired: bool,
+}
+
+impl std::fmt::Debug for PairDeviceOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairDeviceOutcome")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &"[REDACTED]")
+            .field("already_paired", &self.already_paired)
+            .finish()
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request payload for `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyncInstancesRequest {
+    /// Optional explicit subset of placed widget IDs to update; updates all instances when omitted.
+    #[serde(default)]
+    pub widget_ids: Option<Vec<String>>,
+    /// Keep each instance's existing `col_span`/`row_span` (default `true`).
+    #[serde(default = "default_true")]
+    pub preserve_span: bool,
+    /// Keep existing customized `scene.actions` on surviving sub-nodes (default `true`).
+    #[serde(default = "default_true")]
+    pub preserve_custom_actions: bool,
+}
+
+impl Default for SyncInstancesRequest {
+    fn default() -> Self {
+        Self {
+            widget_ids: None,
+            preserve_span: true,
+            preserve_custom_actions: true,
+        }
+    }
+}
+
+/// Response payload for `POST /api/v1/meta-widgets/{id}/sync-instances`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncInstancesResponse {
+    pub template_id: String,
+    pub template_revision: u64,
+    pub updated_widget_ids: Vec<String>,
+    pub scene: SceneDocument,
+}
+
+/// Outcome returned by [`HubState::delete_user_meta_widget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteMetaWidgetOutcome {
+    /// Custom user meta-widget template was deleted from memory and disk.
+    Deleted,
+    /// Built-in starter template override (if any) was cleared and its factory default restored.
+    ResetToDefault(MetaWidgetTemplate),
+    /// Custom user meta-widget template ID was not found.
+    NotFound,
+}
+
+/// Live Now-Playing media snapshot returned inside [`LiveStateSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveMediaState {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    pub progress_permille: i32,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub art_hash16_hex: Option<String>,
+}
+
+/// Latest cached value published by a userspace Lua script via `ui:patch("lua:<key>", ...)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveLuaBindingValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<i32>,
+}
+
+/// Live host & media state snapshot exposed via `GET /api/v1/live-state` for Web & GPUI preview
+/// canvases and the Binding Picker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveStateSnapshot {
+    pub clock_time: String,
+    pub clock_date: String,
+    pub cpu_pct: Option<f32>,
+    pub ram_pct: Option<u8>,
+    pub ram_used_gb: Option<f32>,
+    pub volume_pct: Option<u8>,
+    pub muted: Option<bool>,
+    pub active_target: Option<String>,
+    pub media: LiveMediaState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
+}
+
+/// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
+///
+/// Never contains PSKs or API bearer tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPairingInfo {
+    /// Bound `wss://` TCP port when the TLS WebSocket listener is active.
+    pub wss_port: Option<u16>,
+    /// Lowercase 64-char SHA-256 hex fingerprint of the Hub's ECDSA P-256 leaf DER cert.
+    pub cert_sha256_hex: Option<String>,
+    /// PEM-encoded public Hub certificate.
+    pub cert_pem: Option<String>,
+    /// Auto-detected and explicitly configured `wss://` deck URLs prioritized for LAN IPv4
+    /// reachability (e.g. `["wss://192.168.0.121:4171/ws/deck"]`).
+    #[serde(default)]
+    pub suggested_wss_urls: Vec<String>,
+}
+
+/// Terminal reason reported when [`run_deck_session`] finishes cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// Peer closed stream / USB cable disconnected (EOF or I/O error).
+    TransportClosed {
+        device_id: String,
+        session_id: u64,
+        released_keys: usize,
+    },
+    /// Session was superseded by a newer authenticated session for the same `device_id`.
+    Superseded {
+        device_id: String,
+        session_id: u64,
+        new_session_id: u64,
+        released_keys: usize,
+    },
+    /// Session was cancelled externally (e.g. `release-serial` or Hub shutdown).
+    Cancelled {
+        device_id: String,
+        session_id: u64,
+        released_keys: usize,
+    },
+}
+
+/// Rolling percentile statistics for touch->Agent execution latency (in microseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    /// Number of samples currently in the rolling window.
+    pub sample_count: usize,
+    /// Median (50th percentile) latency in microseconds.
+    pub p50_us: u64,
+    /// 95th percentile latency in microseconds.
+    pub p95_us: u64,
+    /// 99th percentile latency in microseconds.
+    pub p99_us: u64,
+    /// Maximum latency observed in the rolling window in microseconds.
+    pub max_us: u64,
+}
+
+#[derive(Debug)]
+struct LatencyTracker {
+    samples: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl LatencyTracker {
+    fn new(capacity: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn record_us(&mut self, micros: u64) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(micros);
+    }
+
+    fn snapshot(&self) -> LatencyStats {
+        if self.samples.is_empty() {
+            return LatencyStats::default();
+        }
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let len = sorted.len();
+        LatencyStats {
+            sample_count: len,
+            p50_us: percentile_nearest_rank(&sorted, 50),
+            p95_us: percentile_nearest_rank(&sorted, 95),
+            p99_us: percentile_nearest_rank(&sorted, 99),
+            max_us: sorted[len - 1],
+        }
+    }
+}
+
+fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len().saturating_mul(pct).div_ceil(100)).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[derive(Debug)]
+struct DeviceRuntimeState {
+    latest_telemetry: Option<Telemetry>,
+    applied_scene_rev: Option<u64>,
+    latency: LatencyTracker,
+    framing_errors: u64,
+    protocol_errors: u64,
+    events_processed: u64,
+    events_deduplicated: u64,
+}
+
+impl Default for DeviceRuntimeState {
+    fn default() -> Self {
+        Self {
+            latest_telemetry: None,
+            applied_scene_rev: None,
+            latency: LatencyTracker::new(LATENCY_WINDOW_CAPACITY),
+            framing_errors: 0,
+            protocol_errors: 0,
+            events_processed: 0,
+            events_deduplicated: 0,
+        }
+    }
+}
+
+/// Bounded deduplication ring for `(event_id, kind)` within a single session.
+#[derive(Debug)]
+struct EventDeduplicator {
+    order: VecDeque<(u64, InputKind)>,
+    seen: HashSet<(u64, InputKind)>,
+    capacity: usize,
+}
+
+impl EventDeduplicator {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::with_capacity(capacity),
+            seen: HashSet::with_capacity(capacity),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Returns `true` if this event is a duplicate and must NOT be re-executed.
+    fn is_duplicate_or_record(&mut self, event_id: u64, kind: InputKind) -> bool {
+        if kind == InputKind::SliderMove {
+            return false;
+        }
+        let key = (event_id, kind);
+        if self.seen.contains(&key) {
+            return true;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.seen.remove(&evicted);
+        }
+        self.order.push_back(key);
+        self.seen.insert(key);
+        false
+    }
+}
+
+/// Bounded 64-entry / 768 KiB LRU tracking assets known to be cached on a single connected deck
+/// (matches firmware `kMaxCachedAssets = 64` and 1 MiB PSRAM eviction budget with headroom).
+#[derive(Debug, Default)]
+struct KnownAssetsLru {
+    entries: VecDeque<([u8; 16], usize)>,
+    total_bytes: usize,
+}
+
+impl KnownAssetsLru {
+    fn contains(&self, hash16: &[u8; 16]) -> bool {
+        self.entries.iter().any(|(h, _)| h == hash16)
+    }
+
+    fn mark_known(&mut self, hash16: [u8; 16], byte_len: usize) {
+        if byte_len > MAX_DEVICE_KNOWN_ASSET_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(h, _)| h == &hash16)
+            && let Some((_, prev_len)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_len);
+        }
+        while self.entries.len() >= MAX_DEVICE_KNOWN_ASSETS
+            || self.total_bytes.saturating_add(byte_len) > MAX_DEVICE_KNOWN_ASSET_BYTES
+        {
+            let Some((_, evicted_len)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_len);
+        }
+        self.entries.push_back((hash16, byte_len));
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[derive(Debug)]
+enum SessionControl {
+    Supersede {
+        new_session_id: u64,
+        reason: Option<String>,
+    },
+    /// Live scene edit broadcast (`PUT /api/v1/scene`): keeps the 64-entry `known_assets` LRU.
+    PushScene,
+    /// Explicit full resync (`POST /api/v1/devices/{id}/scene/resync`): clears `known_assets` LRU
+    /// so evicted device assets are cleanly re-probed/re-uploaded.
+    ResyncScene,
+    SendWidgetPatch(WidgetPatch),
+    SendToast(Toast),
+    ProvisionNet {
+        req: Box<ProvisionNet>,
+        reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSessionHandle {
+    session_id: u64,
+    transport: ActiveTransport,
+    port_name: Option<String>,
+    fw_version: String,
+    screen_w: u16,
+    screen_h: u16,
+    applied_scene_rev: Option<u64>,
+    ctrl_tx: mpsc::Sender<SessionControl>,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct SessionTable {
+    active: HashMap<String, ActiveSessionHandle>,
+    highest_session_id: HashMap<String, u64>,
+}
+
+enum RegisterSessionResult {
+    Registered {
+        displaced: Option<ActiveSessionHandle>,
+    },
+    AlreadySuperseded {
+        authoritative_session_id: u64,
+    },
+}
+
+/// Serializable device status view exposed by `GET /api/v1/devices`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSnapshot {
+    /// Persistent device identifier.
+    pub device_id: String,
+    /// Human-readable device name.
+    pub name: String,
+    /// Whether an authenticated session is currently active.
+    pub connected: bool,
+    /// Active monotonic session ID, if connected.
+    pub session_id: Option<u64>,
+    /// Active transport (`Usb` or `Wifi`), if connected.
+    pub transport: Option<ActiveTransport>,
+    /// OS serial port path, if connected over USB.
+    pub port_name: Option<String>,
+    /// Firmware version reported in `Hello`, if connected.
+    pub fw_version: Option<String>,
+    /// Display width in pixels reported in `Hello`.
+    pub screen_w: Option<u16>,
+    /// Display height in pixels reported in `Hello`.
+    pub screen_h: Option<u16>,
+    /// Latest committed scene revision acknowledged by the device.
+    pub applied_scene_rev: Option<u64>,
+    /// Whether serial port ownership is currently released for flashing.
+    pub serial_released: bool,
+    /// Latest device health and power telemetry, if received.
+    pub latest_telemetry: Option<Telemetry>,
+    /// Rolling touch->Agent execution latency statistics in microseconds.
+    pub latency: LatencyStats,
+    /// Count of COBS/CRC framing errors recovered on this device.
+    pub framing_errors: u64,
+    /// Count of CBOR/protocol errors observed on this device.
+    pub protocol_errors: u64,
+    /// Count of unique input events processed for this device.
+    pub events_processed: u64,
+    /// Count of duplicate input events suppressed for this device.
+    pub events_deduplicated: u64,
+}
+
+struct LuaDispatchTable {
+    supervisor: Arc<LuaSupervisor>,
+    handlers: HashMap<String, Vec<String>>,
+    cancel: CancellationToken,
+}
+
+/// Cache key for transcoded Lucide icons: `(normalized_name, color_rgb, size_px, stroke_width_x10)`.
+type IconCacheKey = (String, u32, u16, u8);
+
+/// Hard upper bound on entries retained in [`IconLruCache`] (bounds memory even if callers
+/// request arbitrary icon color/size combinations over long Hub uptime).
+pub const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+/// Bounded LRU map from `(name, color_rgb, size_px, stroke_width_x10)` to `hash16`.
+#[derive(Debug, Default)]
+struct IconLruCache {
+    entries: HashMap<IconCacheKey, ([u8; 16], u64)>,
+    tick: u64,
+}
+
+impl IconLruCache {
+    fn get(&mut self, key: &IconCacheKey) -> Option<[u8; 16]> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        Some(entry.0)
+    }
+
+    fn remove(&mut self, key: &IconCacheKey) {
+        self.entries.remove(key);
+    }
+
+    fn insert(&mut self, key: IconCacheKey, hash16: [u8; 16]) {
+        self.tick = self.tick.wrapping_add(1);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_ICON_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (hash16, self.tick));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Default foreground color used when resolving a Lucide icon with no explicit or inherited RGB.
+const DEFAULT_ICON_FG_RGB: u32 = 0x00F1_F5F9;
+
+/// Default top-level button icon canvas size in pixels.
+const DEFAULT_WIDGET_ICON_SIZE_PX: u16 = 36;
+
+/// Default composite button/generic node icon canvas size in pixels.
+const DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX: u16 = 24;
+
+/// Default composite `Image` node icon canvas size in pixels.
+const DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX: u16 = 32;
+
+/// Default Lucide icon stroke width multiplied by 10 (`2.0`).
+const DEFAULT_ICON_STROKE_WIDTH_X10: u8 = 20;
+
+fn resolve_icon_into(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    name: &str,
+    color_rgb: u32,
+    size_px: u16,
+    stroke_width_x10: u8,
+) -> Result<AssetMetadata, HubAssetError> {
+    let norm = normalize_icon_name(name)
+        .ok_or_else(|| HubAssetError::Transcode(AssetError::UnknownIcon(name.to_owned())))?;
+    let masked_rgb = color_rgb & MAX_RGB_COLOR;
+    let clamped_size = size_px.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+    let clamped_sw = stroke_width_x10.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10);
+    let key = (norm.to_owned(), masked_rgb, clamped_size, clamped_sw);
+
+    let cached_hash16 = icon_cache.lock().ok().and_then(|mut guard| guard.get(&key));
+    if let Some(hash16) = cached_hash16 {
+        if let Some(encoded) = assets.get_by_hash16(&hash16) {
+            return Ok(AssetMetadata::from_encoded(&encoded));
+        }
+        // Evicted from HubAssetStore LRU -> purge stale cache mapping before re-transcoding.
+        if let Ok(mut guard) = icon_cache.lock() {
+            guard.remove(&key);
+        }
+    }
+
+    let encoded = transcode_lucide_icon(norm, masked_rgb, clamped_size, clamped_sw)?;
+    let hash16 = encoded.hash16;
+    let meta = assets.insert_encoded(encoded)?;
+    if let Ok(mut guard) = icon_cache.lock() {
+        guard.insert(key, hash16);
+    }
+    Ok(meta)
+}
+
+fn map_icon_err_to_scene_err(err: HubAssetError) -> SceneError {
+    match err {
+        HubAssetError::Transcode(AssetError::UnknownIcon(name)) => SceneError::UnknownIcon(name),
+        other => SceneError::IconRender(other.to_string()),
+    }
+}
+
+fn scene_has_any_icons(scene: &SceneDocument) -> bool {
+    scene.tabs.iter().any(|tab| {
+        tab.widgets.iter().any(|w| {
+            w.icon.is_some()
+                || w.active_icon.is_some()
+                || w.nodes
+                    .iter()
+                    .any(|n| n.icon.is_some() || n.active_icon.is_some())
+        })
+    })
+}
+
+fn resolve_scene_icons_into(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    scene: &mut SceneDocument,
+) -> Result<(), SceneError> {
+    for tab in &mut scene.tabs {
+        for widget in &mut tab.widgets {
+            let widget_fg = widget.fg_rgb;
+            let widget_default_size = widget
+                .icon
+                .as_ref()
+                .and_then(|i| i.size_px)
+                .unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+            if let Some(ref spec) = widget.icon {
+                let color =
+                    spec.color_rgb.or(widget_fg).unwrap_or(DEFAULT_ICON_FG_RGB) & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let meta = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                    .map_err(map_icon_err_to_scene_err)?;
+                widget.img_hash16 = Some(meta.hash16_hex);
+            }
+            // Pre-transcode and warm cache for `active_icon` without overwriting default `img_hash16`.
+            if let Some(ref spec) = widget.active_icon {
+                let color = spec
+                    .color_rgb
+                    .or(widget.active_fg_rgb)
+                    .or(widget_fg)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(widget_default_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                    .map_err(map_icon_err_to_scene_err)?;
+            }
+            for node in &mut widget.nodes {
+                let fallback_size = match node.kind {
+                    CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                    _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                };
+                let node_default_size = node
+                    .icon
+                    .as_ref()
+                    .and_then(|i| i.size_px)
+                    .unwrap_or(fallback_size);
+                if let Some(ref spec) = node.icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(fallback_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let meta =
+                        resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                            .map_err(map_icon_err_to_scene_err)?;
+                    node.img_hash16 = Some(meta.hash16_hex);
+                }
+                if let Some(ref spec) = node.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.active_fg_rgb)
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(node_default_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke)
+                        .map_err(map_icon_err_to_scene_err)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Self-heal any evicted Lucide scene icons back into [`HubAssetStore`] on demand without
+/// mutating `scene` (e.g., if heavy album-art churn evicted static icons from the LRU).
+fn ensure_scene_icons_cached(
+    assets: &HubAssetStore,
+    icon_cache: &Mutex<IconLruCache>,
+    scene: &SceneDocument,
+) {
+    for tab in &scene.tabs {
+        for widget in &tab.widgets {
+            let widget_fg = widget.fg_rgb;
+            let widget_default_size = widget
+                .icon
+                .as_ref()
+                .and_then(|i| i.size_px)
+                .unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+            if let Some(ref spec) = widget.icon {
+                let color =
+                    spec.color_rgb.or(widget_fg).unwrap_or(DEFAULT_ICON_FG_RGB) & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(DEFAULT_WIDGET_ICON_SIZE_PX);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+            }
+            if let Some(ref spec) = widget.active_icon {
+                let color = spec
+                    .color_rgb
+                    .or(widget.active_fg_rgb)
+                    .or(widget_fg)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(widget_default_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+            }
+            for node in &widget.nodes {
+                let fallback_size = match node.kind {
+                    CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                    _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                };
+                let node_default_size = node
+                    .icon
+                    .as_ref()
+                    .and_then(|i| i.size_px)
+                    .unwrap_or(fallback_size);
+                if let Some(ref spec) = node.icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(fallback_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+                }
+                if let Some(ref spec) = node.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(node.active_fg_rgb)
+                        .or(node.fg_rgb)
+                        .or(widget_fg)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(node_default_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    let _ = resolve_icon_into(assets, icon_cache, &spec.name, color, size, stroke);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveStyleTarget<'a> {
+    default_icon: Option<&'a IconSpec>,
+    default_img_hash16: Option<&'a str>,
+    active_icon: Option<&'a IconSpec>,
+    default_label: &'a str,
+    active_label: Option<&'a str>,
+    default_bg_rgb: Option<u32>,
+    active_bg_rgb: Option<u32>,
+    default_fg_rgb: Option<u32>,
+    active_fg_rgb: Option<u32>,
+    default_icon_size: u16,
+}
+
+fn find_active_style_target<'a>(
+    scene: &'a SceneDocument,
+    widget_id: &str,
+) -> Option<ActiveStyleTarget<'a>> {
+    for tab in &scene.tabs {
+        for widget in &tab.widgets {
+            if widget.id == widget_id {
+                return Some(ActiveStyleTarget {
+                    default_icon: widget.icon.as_ref(),
+                    default_img_hash16: widget.img_hash16.as_deref(),
+                    active_icon: widget.active_icon.as_ref(),
+                    default_label: widget.label.as_str(),
+                    active_label: widget.active_label.as_deref(),
+                    default_bg_rgb: widget.bg_rgb,
+                    active_bg_rgb: widget.active_bg_rgb,
+                    default_fg_rgb: widget.fg_rgb,
+                    active_fg_rgb: widget.active_fg_rgb,
+                    default_icon_size: DEFAULT_WIDGET_ICON_SIZE_PX,
+                });
+            }
+            for node in &widget.nodes {
+                if node.id.as_deref() == Some(widget_id) {
+                    let default_icon_size = match node.kind {
+                        CompositeNodeKind::Image => DEFAULT_COMPOSITE_IMAGE_ICON_SIZE_PX,
+                        _ => DEFAULT_COMPOSITE_BUTTON_ICON_SIZE_PX,
+                    };
+                    return Some(ActiveStyleTarget {
+                        default_icon: node.icon.as_ref(),
+                        default_img_hash16: node.img_hash16.as_deref(),
+                        active_icon: node.active_icon.as_ref(),
+                        default_label: node.text.as_deref().unwrap_or(""),
+                        active_label: node.active_label.as_deref(),
+                        default_bg_rgb: node.bg_rgb,
+                        active_bg_rgb: node.active_bg_rgb,
+                        default_fg_rgb: node.fg_rgb.or(widget.fg_rgb),
+                        active_fg_rgb: node.active_fg_rgb,
+                        default_icon_size,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Walk every tab, widget, and composite node in `scene` and resolve any `icon` specification
+/// into a cached LVGL `RGB565A8` asset registered in `state.assets()`, setting `img_hash16`.
+///
+/// Widgets and composite nodes with `icon: None` preserve their existing `img_hash16` untouched.
+pub fn resolve_scene_icons(state: &HubState, scene: &mut SceneDocument) -> Result<(), SceneError> {
+    resolve_scene_icons_into(&state.assets, &state.icon_cache, scene)
+}
+
+/// Central shared Hub state owned across session actors, the USB scanner, and the Control API.
+///
+/// All internal locks are synchronous `std::sync::{Mutex, RwLock}` and are **never** held across
+/// `.await` points (except `scene_mutation_lock`, a dedicated async mutex serializing
+/// `PUT /api/v1/scene` disk persistence without blocking readers or deck sessions).
+pub struct HubState {
+    config: HubConfig,
+    paired_devices: RwLock<Vec<PairedDevice>>,
+    targets: Arc<TargetRegistry>,
+    serial_leases: Arc<SerialLeaseManager>,
+    assets: Arc<HubAssetStore>,
+    icon_cache: Arc<Mutex<IconLruCache>>,
+    transcode_permits: Arc<Semaphore>,
+    store: Option<Arc<HubStore>>,
+    pairing_info: RwLock<HubPairingInfo>,
+    live_state: RwLock<LiveStateSnapshot>,
+    scene: RwLock<Arc<SceneDocument>>,
+    scene_mutation_lock: tokio::sync::Mutex<()>,
+    user_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
+    lua_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
+    meta_widgets_mutation_lock: tokio::sync::Mutex<()>,
+    lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
+    next_session_id: AtomicU64,
+    next_patch_seq: AtomicU64,
+    sessions: Mutex<SessionTable>,
+    device_status: Mutex<HashMap<String, DeviceRuntimeState>>,
+    last_master_volume_drag: Mutex<Option<Instant>>,
+}
+
+impl std::fmt::Debug for HubState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubState")
+            .field("hub_id", &self.config.hub_id)
+            .field("active_devices", &self.active_device_count())
+            .field("targets", &self.targets)
+            .finish_non_exhaustive()
+    }
+}
+
+fn load_merged_paired_devices(
+    config_devices: &[PairedDevice],
+    store: Option<&HubStore>,
+) -> Vec<PairedDevice> {
+    let mut merged = config_devices.to_vec();
+    let Some(disk_store) = store else {
+        return merged;
+    };
+    match disk_store.load_paired_device_keys() {
+        Ok(persisted) => {
+            let loaded_count = persisted.len();
+            for dev in persisted {
+                if let Some(existing) = merged.iter_mut().find(|d| d.device_id == dev.device_id) {
+                    *existing = dev;
+                } else {
+                    merged.push(dev);
+                }
+            }
+            if loaded_count > 0 {
+                tracing::info!(
+                    count = loaded_count,
+                    path = %disk_store.paired_device_keys_path().display(),
+                    "preloaded persisted paired device keys"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed loading persisted paired_device_keys.json; continuing with configured devices"
+            );
+        }
+    }
+    merged
+}
+
+impl HubState {
+    /// Construct and validate shared [`HubState`] without disk persistence.
+    pub fn new(
+        config: HubConfig,
+        targets: Arc<TargetRegistry>,
+        scene: SceneDocument,
+    ) -> Result<Self, ConfigError> {
+        Self::with_store(config, targets, scene, None)
+    }
+
+    /// Construct and validate shared [`HubState`] with optional atomic [`HubStore`] persistence.
+    ///
+    /// When `store` is `Some`, preloads valid persisted `.lvgl` asset blobs from
+    /// `<data_dir>/assets/` into [`HubAssetStore`] so `scene.json` icons survive Hub restarts.
+    pub fn with_store(
+        config: HubConfig,
+        targets: Arc<TargetRegistry>,
+        mut scene: SceneDocument,
+        store: Option<Arc<HubStore>>,
+    ) -> Result<Self, ConfigError> {
+        config.validate()?;
+        let assets = Arc::new(HubAssetStore::default());
+        let icon_cache = Arc::new(Mutex::new(IconLruCache::default()));
+        let mut initial_user_meta_widgets = BTreeMap::new();
+        let initial_paired_devices =
+            load_merged_paired_devices(&config.paired_devices, store.as_deref());
+        if let Some(ref disk_store) = store {
+            match disk_store.load_asset_blobs() {
+                Ok(blobs) => {
+                    let mut loaded = 0usize;
+                    for blob in blobs {
+                        if assets.insert_encoded(blob).is_ok() {
+                            loaded += 1;
+                        }
+                    }
+                    if loaded > 0 {
+                        tracing::info!(
+                            count = loaded,
+                            dir = %disk_store.assets_dir().display(),
+                            "preloaded persisted LVGL assets into HubAssetStore"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted assets directory; starting with empty asset cache"
+                    );
+                }
+            }
+            match disk_store.load_meta_widgets() {
+                Ok(Some(templates)) => {
+                    let loaded_count = templates.len();
+                    for tpl in templates {
+                        initial_user_meta_widgets.insert(tpl.id.clone(), tpl);
+                    }
+                    if loaded_count > 0 {
+                        tracing::info!(
+                            count = loaded_count,
+                            path = %disk_store.meta_widgets_path().display(),
+                            "preloaded persisted user meta-widget templates"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted meta_widgets.json; starting with built-in templates only"
+                    );
+                }
+            }
+        }
+        if let Err(err) = resolve_scene_icons_into(&assets, &icon_cache, &mut scene) {
+            tracing::warn!(
+                error = %err,
+                "failed resolving one or more Lucide icons in initial scene"
+            );
+        }
+        let (clock_time, clock_date) = crate::local_wall_clock_strings();
+        let initial_live_state = LiveStateSnapshot {
+            clock_time,
+            clock_date,
+            active_target: targets.active_target_id(),
+            ..LiveStateSnapshot::default()
+        };
+        Ok(Self {
+            config,
+            paired_devices: RwLock::new(initial_paired_devices),
+            targets,
+            serial_leases: Arc::new(SerialLeaseManager::new()),
+            assets,
+            icon_cache,
+            transcode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
+            store,
+            pairing_info: RwLock::new(HubPairingInfo::default()),
+            live_state: RwLock::new(initial_live_state),
+            scene: RwLock::new(Arc::new(scene)),
+            scene_mutation_lock: tokio::sync::Mutex::new(()),
+            user_meta_widgets: RwLock::new(initial_user_meta_widgets),
+            lua_meta_widgets: RwLock::new(BTreeMap::new()),
+            meta_widgets_mutation_lock: tokio::sync::Mutex::new(()),
+            lua_dispatch: RwLock::new(None),
+            next_session_id: AtomicU64::new(1),
+            next_patch_seq: AtomicU64::new(1),
+            sessions: Mutex::new(SessionTable::default()),
+            device_status: Mutex::new(HashMap::new()),
+            last_master_volume_drag: Mutex::new(None),
+        })
+    }
+
+    /// Borrow immutable [`HubConfig`].
+    #[must_use]
+    pub fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
+    /// Look up a paired device by `device_id` from the live runtime paired device registry.
+    #[must_use]
+    pub fn find_paired_device(&self, device_id: &str) -> Option<PairedDevice> {
+        self.paired_devices
+            .read()
+            .ok()?
+            .iter()
+            .find(|dev| dev.device_id == device_id)
+            .cloned()
+    }
+
+    /// Snapshot all currently paired devices (static config merged with runtime-paired devices).
+    #[must_use]
+    pub fn paired_devices_snapshot(&self) -> Vec<PairedDevice> {
+        self.paired_devices
+            .read()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Pair a new deck device (or update an existing device's name/PSK) live at runtime without
+    /// restarting `openplaten-hub`, persisting atomically to `HubStore` when attached.
+    pub fn pair_device(
+        &self,
+        device_id: &str,
+        name: Option<&str>,
+        psk_hex: Option<&str>,
+    ) -> Result<PairDeviceOutcome, PairDeviceError> {
+        if device_id.is_empty() || device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(PairDeviceError::InvalidDeviceId(format!(
+                "device_id must be 1..={MAX_DEVICE_ID_LEN} ASCII characters"
+            )));
+        }
+        if !device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
+            return Err(PairDeviceError::InvalidDeviceId(
+                "device_id may only contain ASCII [a-zA-Z0-9._:-]".to_owned(),
+            ));
+        }
+
+        let explicit_name = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(trimmed) => {
+                if trimmed.len() > MAX_DEVICE_ID_LEN {
+                    return Err(PairDeviceError::InvalidName(format!(
+                        "name must be at most {MAX_DEVICE_ID_LEN} bytes"
+                    )));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err(PairDeviceError::InvalidName(
+                        "name cannot contain control characters".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let (psk, resolved_psk_hex): (Psk, Zeroizing<String>) = if let Some(raw_hex) = psk_hex {
+            let mut decoded = hex::decode(raw_hex.trim()).map_err(|_| {
+                PairDeviceError::InvalidPsk("psk_hex must be valid hexadecimal".to_owned())
+            })?;
+            if !(MIN_PSK_LEN..=MAX_PROVISION_PSK_LEN).contains(&decoded.len()) {
+                let len = decoded.len();
+                decoded.zeroize();
+                return Err(PairDeviceError::InvalidPsk(format!(
+                    "decoded PSK length {len} must be in {MIN_PSK_LEN}..={MAX_PROVISION_PSK_LEN} bytes"
+                )));
+            }
+            let normalized_hex = Zeroizing::new(hex::encode(&decoded));
+            let psk = match Psk::new(std::mem::take(&mut decoded)) {
+                Ok(psk) => psk,
+                Err(err) => {
+                    decoded.zeroize();
+                    return Err(PairDeviceError::InvalidPsk(err.to_string()));
+                }
+            };
+            (psk, normalized_hex)
+        } else {
+            let mut raw = [0u8; 32];
+            OsRng.fill_bytes(&mut raw);
+            let generated_hex = Zeroizing::new(hex::encode(raw));
+            let psk_res = Psk::new(raw.to_vec());
+            raw.zeroize();
+            let psk = psk_res.map_err(|err| PairDeviceError::InvalidPsk(err.to_string()))?;
+            (psk, generated_hex)
+        };
+
+        let mut guard = self
+            .paired_devices
+            .write()
+            .map_err(|_| PairDeviceError::LockPoisoned)?;
+
+        let mut next_devices = guard.clone();
+        let existing_pos = next_devices.iter().position(|d| d.device_id == device_id);
+        let already_paired = existing_pos.is_some();
+        let resolved_name = explicit_name.unwrap_or_else(|| {
+            existing_pos
+                .map(|idx| next_devices[idx].name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| device_id.to_owned())
+        });
+
+        let updated_entry = PairedDevice::new(device_id, psk, &resolved_name)
+            .map_err(|err| PairDeviceError::InvalidDeviceId(err.to_string()))?;
+
+        if let Some(idx) = existing_pos {
+            next_devices[idx] = updated_entry;
+        } else {
+            next_devices.push(updated_entry);
+        }
+
+        if let Some(ref store) = self.store {
+            store.save_paired_device_keys(&next_devices)?;
+            let meta: Vec<PairedDeviceMeta> =
+                next_devices.iter().map(PairedDeviceMeta::from).collect();
+            store.save_paired_devices(&meta)?;
+        }
+
+        *guard = next_devices;
+        drop(guard);
+
+        tracing::info!(
+            device_id = %device_id,
+            name = %resolved_name,
+            already_paired,
+            "paired deck device at runtime"
+        );
+
+        Ok(PairDeviceOutcome {
+            device_id: device_id.to_owned(),
+            name: resolved_name,
+            psk_hex: (*resolved_psk_hex).clone(),
+            already_paired,
+        })
+    }
+
+    /// Borrow the multi-target [`TargetRegistry`].
+    #[must_use]
+    pub fn targets(&self) -> &Arc<TargetRegistry> {
+        &self.targets
+    }
+
+    /// Borrow the USB [`SerialLeaseManager`].
+    #[must_use]
+    pub fn serial_leases(&self) -> &Arc<SerialLeaseManager> {
+        &self.serial_leases
+    }
+
+    /// Borrow the Hub's bounded LVGL asset store ([`HubAssetStore`]).
+    #[must_use]
+    pub fn assets(&self) -> &Arc<HubAssetStore> {
+        &self.assets
+    }
+
+    /// Synchronously resolve a Lucide icon `(name, color_rgb, size_px, stroke_width_x10)` using
+    /// the in-memory icon cache and register its transcoded `RGB565A8` asset in [`HubAssetStore`].
+    pub fn resolve_icon_sync(
+        &self,
+        name: &str,
+        color_rgb: u32,
+        size_px: u16,
+        stroke_width_x10: u8,
+    ) -> Result<[u8; 16], HubAssetError> {
+        let meta = resolve_icon_into(
+            &self.assets,
+            &self.icon_cache,
+            name,
+            color_rgb,
+            size_px,
+            stroke_width_x10,
+        )?;
+        parse_hash16_hex(&meta.hash16_hex)
+    }
+
+    /// Asynchronously resolve a Lucide icon, returning immediately on cache hit and gating
+    /// cache-miss transcoding with `transcode_permits` inside `tokio::task::spawn_blocking`.
+    pub async fn resolve_icon_async(
+        &self,
+        name: &str,
+        color_rgb: u32,
+        size_px: u16,
+        stroke_width_x10: u8,
+    ) -> Result<AssetMetadata, HubAssetError> {
+        let norm = normalize_icon_name(name)
+            .ok_or_else(|| HubAssetError::Transcode(AssetError::UnknownIcon(name.to_owned())))?;
+        let masked_rgb = color_rgb & MAX_RGB_COLOR;
+        let clamped_size = size_px.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
+        let clamped_sw = stroke_width_x10.clamp(MIN_STROKE_WIDTH_X10, MAX_STROKE_WIDTH_X10);
+        let key = (norm.to_owned(), masked_rgb, clamped_size, clamped_sw);
+
+        let cached_hash16 = self
+            .icon_cache
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get(&key));
+        if let Some(hash16) = cached_hash16 {
+            if let Some(encoded) = self.assets.get_by_hash16(&hash16) {
+                return Ok(AssetMetadata::from_encoded(&encoded));
+            }
+            if let Ok(mut guard) = self.icon_cache.lock() {
+                guard.remove(&key);
+            }
+        }
+
+        let permit = self
+            .acquire_transcode_permit()
+            .await
+            .map_err(|_| HubAssetError::LockPoisoned)?;
+        let assets = Arc::clone(&self.assets);
+        let icon_cache = Arc::clone(&self.icon_cache);
+        let owned_name = norm.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            resolve_icon_into(
+                &assets,
+                &icon_cache,
+                &owned_name,
+                masked_rgb,
+                clamped_size,
+                clamped_sw,
+            )
+        })
+        .await
+        .map_err(|_| HubAssetError::LockPoisoned)?
+    }
+
+    /// Attach a running [`LuaSupervisor`] and its loaded script handler index so deck widget
+    /// presses (such as `btn_focus_pomo`) automatically invoke matching `deck:on(widget_id, ...)`
+    /// Lua handlers, and any `deck:define_widget(...)` templates are published into the Hub's
+    /// meta-widget library (`source: "lua"`).
+    pub fn attach_lua_supervisor(&self, supervisor: Arc<LuaSupervisor>, reports: &[LoadReport]) {
+        let mut handlers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut lua_templates: BTreeMap<String, MetaWidgetTemplate> = BTreeMap::new();
+        for report in reports {
+            for handler in &report.handlers {
+                handlers
+                    .entry(handler.clone())
+                    .or_default()
+                    .push(report.script_id.clone());
+            }
+            for def in &report.widget_templates {
+                if is_builtin_meta_widget_id(&def.id) {
+                    tracing::warn!(
+                        script_id = %report.script_id,
+                        template_id = %def.id,
+                        "ignoring Lua widget template conflicting with built-in meta-widget"
+                    );
+                    continue;
+                }
+                match from_lua_template(def) {
+                    Ok(tpl) => {
+                        lua_templates.insert(tpl.id.clone(), tpl);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            script_id = %report.script_id,
+                            template_id = %def.id,
+                            error = %err,
+                            "ignoring invalid Lua widget template"
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.lua_meta_widgets.write() {
+            *guard = lua_templates;
+        }
+        if let Ok(mut guard) = self.lua_dispatch.write() {
+            if let Some(prev) = guard.take() {
+                prev.cancel.cancel();
+            }
+            *guard = Some(Arc::new(LuaDispatchTable {
+                supervisor,
+                handlers,
+                cancel: CancellationToken::new(),
+            }));
+        }
+    }
+
+    /// Cancel any in-flight Lua widget dispatch tasks and detach [`LuaSupervisor`] prior to
+    /// clean Hub shutdown.
+    pub fn detach_lua_supervisor(&self) {
+        if let Ok(mut guard) = self.lua_meta_widgets.write() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.lua_dispatch.write()
+            && let Some(prev) = guard.take()
+        {
+            prev.cancel.cancel();
+        }
+    }
+
+    /// Return all available composable meta-widget templates in deterministic order:
+    /// starter templates first (user override when present, else factory default), followed by
+    /// remaining custom user templates, followed by Lua-defined templates (skipping any Lua ID
+    /// shadowed by a starter or user template).
+    #[must_use]
+    pub fn list_meta_widgets(&self) -> Vec<MetaWidgetTemplate> {
+        let user_snapshot: BTreeMap<String, MetaWidgetTemplate> =
+            self.user_meta_widgets.read().map_or_default(|g| g.clone());
+
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. Starter templates in canonical order: user override if present, else factory default.
+        for mut builtin in builtin_meta_widgets() {
+            if let Some(user_override) = user_snapshot.get(&builtin.id) {
+                let mut tpl = user_override.clone();
+                tpl.source = MetaWidgetSource::User;
+                tpl.has_builtin_default = true;
+                seen.insert(tpl.id.clone());
+                out.push(tpl);
+            } else {
+                builtin.source = MetaWidgetSource::Builtin;
+                builtin.has_builtin_default = true;
+                seen.insert(builtin.id.clone());
+                out.push(builtin);
+            }
+        }
+
+        // 2. Remaining custom user templates (non-starter IDs).
+        for tpl in user_snapshot.values() {
+            if seen.insert(tpl.id.clone()) {
+                let mut copy = tpl.clone();
+                copy.source = MetaWidgetSource::User;
+                copy.has_builtin_default = false;
+                out.push(copy);
+            }
+        }
+
+        // 3. Lua-defined templates (skipping any shadowed by starter or user templates).
+        if let Ok(lua_guard) = self.lua_meta_widgets.read() {
+            for tpl in lua_guard.values() {
+                if seen.insert(tpl.id.clone()) {
+                    let mut copy = tpl.clone();
+                    copy.has_builtin_default = is_builtin_meta_widget_id(&copy.id);
+                    out.push(copy);
+                }
+            }
+        }
+        out
+    }
+
+    /// Look up a single meta-widget template by ID using the same precedence as
+    /// [`Self::list_meta_widgets`]: user override -> factory starter -> Lua.
+    #[must_use]
+    pub fn find_meta_widget(&self, id: &str) -> Option<MetaWidgetTemplate> {
+        if let Ok(user_guard) = self.user_meta_widgets.read()
+            && let Some(user_tpl) = user_guard.get(id)
+        {
+            let mut tpl = user_tpl.clone();
+            tpl.source = MetaWidgetSource::User;
+            tpl.has_builtin_default = is_builtin_meta_widget_id(id);
+            return Some(tpl);
+        }
+        if let Some(mut builtin) = builtin_meta_widgets().into_iter().find(|t| t.id == id) {
+            builtin.source = MetaWidgetSource::Builtin;
+            builtin.has_builtin_default = true;
+            return Some(builtin);
+        }
+        if let Ok(lua_guard) = self.lua_meta_widgets.read()
+            && let Some(lua_tpl) = lua_guard.get(id)
+        {
+            let mut tpl = lua_tpl.clone();
+            tpl.has_builtin_default = is_builtin_meta_widget_id(id);
+            return Some(tpl);
+        }
+        None
+    }
+
+    /// Alias for [`Self::find_meta_widget`]: returns the user override if present before falling
+    /// back to factory starter templates and Lua-defined templates.
+    #[must_use]
+    pub fn get_meta_widget(&self, id: &str) -> Option<MetaWidgetTemplate> {
+        self.find_meta_widget(id)
+    }
+
+    /// Validate, atomically persist (when [`HubStore`] is configured), and upsert a user
+    /// meta-widget template (or editable starter override for `media_player`, `sys_monitor`,
+    /// `volume_strip`) under `id` with auto-incrementing `revision`.
+    pub async fn upsert_user_meta_widget(
+        &self,
+        id: &str,
+        mut template: MetaWidgetTemplate,
+    ) -> Result<MetaWidgetTemplate, MetaWidgetError> {
+        let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
+
+        validate_meta_widget_id(id)?;
+        if !template.id.is_empty() && template.id != id {
+            return Err(MetaWidgetError::Validation(format!(
+                "body template id `{}` does not match path id `{id}`",
+                template.id
+            )));
+        }
+        let is_starter = is_builtin_meta_widget_id(id);
+        template.id = id.to_owned();
+        template.source = MetaWidgetSource::User;
+        template.has_builtin_default = is_starter;
+        validate_meta_widget_template(&template)?;
+        // Always regenerate canonical Lua code from validated nodes; never persist arbitrary caller Lua.
+        template.lua_code = Some(generate_lua_code(&template));
+        // Re-validate after regeneration so an overly large generated Lua output returns 400 (Validation).
+        validate_meta_widget_template(&template)?;
+
+        let next_list: Vec<MetaWidgetTemplate> = {
+            let guard = self.user_meta_widgets.read().map_err(|_| {
+                MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+            })?;
+            let next_rev = match guard.get(id) {
+                Some(prev) => prev.revision.saturating_add(1).max(1),
+                // Factory starters begin at revision 1; first user override bumps to revision 2
+                // so placed instances know a newer template revision is available to sync.
+                None if is_starter => 2,
+                None => 1,
+            };
+            template.revision = next_rev;
+            if !guard.contains_key(id) && guard.len() >= MAX_USER_META_WIDGETS {
+                return Err(MetaWidgetError::TooManyTemplates);
+            }
+            let mut copy = guard.clone();
+            copy.insert(id.to_owned(), template.clone());
+            copy.into_values().collect()
+        };
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let to_save = next_list;
+            tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                .await
+                .map_err(|err| {
+                    MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "meta-widget persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.user_meta_widgets.write() {
+            guard.insert(id.to_owned(), template.clone());
+        }
+        Ok(template)
+    }
+
+    /// Atomically sync placed composite widget instances sharing `template_id == id` to the latest
+    /// template definition: preserves grid position (and span when `preserve_span` is `true`),
+    /// remaps surviving sub-node IDs via `template_node_ids`, reconciles `scene.actions` without
+    /// orphans, updates `template_revision`, resolves icons, persists `scene.json`, and pushes the
+    /// updated scene to all connected decks.
+    #[allow(clippy::too_many_lines)]
+    pub async fn sync_meta_widget_instances(
+        &self,
+        template_id: &str,
+        req: SyncInstancesRequest,
+    ) -> Result<SyncInstancesResponse, SyncInstancesError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+
+        let tpl = self
+            .find_meta_widget(template_id)
+            .ok_or_else(|| SyncInstancesError::TemplateNotFound(template_id.to_owned()))?;
+
+        let current_scene = self.scene_snapshot();
+        let mut next_scene = (*current_scene).clone();
+
+        let filter_ids: Option<HashSet<String>> = req
+            .widget_ids
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect());
+
+        // Identify matching widget indices (tab_idx, widget_idx).
+        let mut matching: Vec<(usize, usize)> = Vec::new();
+        for (ti, tab) in next_scene.tabs.iter().enumerate() {
+            for (wi, widget) in tab.widgets.iter().enumerate() {
+                if widget.template_id.as_deref() == Some(template_id)
+                    && filter_ids
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&widget.id))
+                {
+                    matching.push((ti, wi));
+                }
+            }
+        }
+
+        if matching.is_empty() {
+            return Ok(SyncInstancesResponse {
+                template_id: template_id.to_owned(),
+                template_revision: tpl.revision,
+                updated_widget_ids: Vec::new(),
+                scene: next_scene,
+            });
+        }
+
+        let matching_set: HashSet<(usize, usize)> = matching.iter().copied().collect();
+
+        // Collect all IDs used outside the sub-nodes of widgets being synced.
+        let mut global_used_ids: HashSet<String> = HashSet::new();
+        for (ti, tab) in next_scene.tabs.iter().enumerate() {
+            for (wi, widget) in tab.widgets.iter().enumerate() {
+                global_used_ids.insert(widget.id.clone());
+                if !matching_set.contains(&(ti, wi)) {
+                    for node in &widget.nodes {
+                        if let Some(ref nid) = node.id {
+                            global_used_ids.insert(nid.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let tpl_node_id_set: HashSet<&str> =
+            tpl.nodes.iter().filter_map(|n| n.id.as_deref()).collect();
+
+        // Pass 1: Build strict per-widget `old_map` (restricted to IDs actually present in each
+        // widget's own `old_subnode_ids`) and pre-reserve every surviving `old_subnode_id` in
+        // `global_used_ids` BEFORE allocating any fresh IDs for newly added template nodes.
+        let mut all_old_subnode_ids: HashSet<String> = HashSet::new();
+        let mut prepared_maps: Vec<BTreeMap<String, String>> = Vec::with_capacity(matching.len());
+
+        for &(ti, wi) in &matching {
+            let widget = &next_scene.tabs[ti].widgets[wi];
+            let old_subnode_ids: HashSet<String> =
+                widget.nodes.iter().filter_map(|n| n.id.clone()).collect();
+
+            let mut old_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut claimed_placed: HashSet<String> = HashSet::new();
+
+            // Retain only explicit `template_node_ids` entries that still exist in both the
+            // new template AND this widget's own current sub-nodes.
+            for (tpl_k, placed_v) in &widget.template_node_ids {
+                if tpl_node_id_set.contains(tpl_k.as_str())
+                    && old_subnode_ids.contains(placed_v.as_str())
+                    && claimed_placed.insert(placed_v.clone())
+                {
+                    old_map.insert(tpl_k.clone(), placed_v.clone());
+                }
+            }
+
+            // Legacy fallback when `template_node_ids` was empty or partial.
+            for old_node in &widget.nodes {
+                if let Some(ref oid) = old_node.id {
+                    if tpl_node_id_set.contains(oid.as_str())
+                        && !old_map.contains_key(oid.as_str())
+                        && claimed_placed.insert(oid.clone())
+                    {
+                        old_map.insert(oid.clone(), oid.clone());
+                    } else {
+                        let base = strip_numeric_suffix(oid);
+                        if tpl_node_id_set.contains(base)
+                            && !old_map.contains_key(base)
+                            && claimed_placed.insert(oid.clone())
+                        {
+                            old_map.insert(base.to_owned(), oid.clone());
+                        }
+                    }
+                }
+            }
+
+            for placed_id in old_map.values() {
+                global_used_ids.insert(placed_id.clone());
+            }
+            all_old_subnode_ids.extend(old_subnode_ids);
+            prepared_maps.push(old_map);
+        }
+
+        // Pass 2: Remap nodes and collect surviving IDs + action assignments without deleting
+        // actions across instances prematurely.
+        let mut updated_widget_ids = Vec::with_capacity(matching.len());
+        let mut all_surviving_ids: HashSet<String> = HashSet::new();
+        let mut claimed_in_pass2: HashSet<String> = HashSet::new();
+        let mut synced_node_maps: Vec<BTreeMap<String, String>> =
+            Vec::with_capacity(matching.len());
+        let mut affected_tabs: HashSet<usize> = HashSet::new();
+
+        for (&(ti, wi), old_map) in matching.iter().zip(prepared_maps.iter()) {
+            affected_tabs.insert(ti);
+            let widget = &mut next_scene.tabs[ti].widgets[wi];
+
+            // Preserve position; optionally update span and card defaults.
+            if !req.preserve_span {
+                widget.col_span = tpl.default_col_span;
+                widget.row_span = tpl.default_row_span;
+            }
+            widget.kind = WidgetKind::Composite;
+            widget.label.clone_from(&tpl.name);
+            widget.bg_rgb = tpl.bg_rgb;
+            widget.fg_rgb = tpl.fg_rgb;
+
+            let mut new_nodes = Vec::with_capacity(tpl.nodes.len());
+            let mut new_template_node_ids = BTreeMap::new();
+
+            for tpl_node in &tpl.nodes {
+                let mut cloned = tpl_node.clone();
+                if let Some(ref tpl_nid) = tpl_node.id {
+                    let chosen = if let Some(prev_placed) = old_map.get(tpl_nid)
+                        && !claimed_in_pass2.contains(prev_placed)
+                    {
+                        prev_placed.clone()
+                    } else if !global_used_ids.contains(tpl_nid) {
+                        tpl_nid.clone()
+                    } else {
+                        allocate_unique_subnode_id(tpl_nid, &global_used_ids)
+                    };
+                    global_used_ids.insert(chosen.clone());
+                    claimed_in_pass2.insert(chosen.clone());
+                    all_surviving_ids.insert(chosen.clone());
+                    cloned.id = Some(chosen.clone());
+                    new_template_node_ids.insert(tpl_nid.clone(), chosen);
+                }
+                new_nodes.push(cloned);
+            }
+
+            widget.nodes = new_nodes;
+            widget.template_revision = Some(tpl.revision);
+            widget.template_node_ids = new_template_node_ids.clone();
+            synced_node_maps.push(new_template_node_ids);
+            updated_widget_ids.push(widget.id.clone());
+        }
+
+        // Pass 3: Reconcile `scene.actions` in a single pass after all widgets are updated so
+        // no instance can ever delete another instance's surviving action.
+        for old_id in &all_old_subnode_ids {
+            if !all_surviving_ids.contains(old_id) {
+                next_scene.actions.remove(old_id);
+            }
+        }
+        for node_map in &synced_node_maps {
+            if !req.preserve_custom_actions {
+                for (tpl_nid, placed_id) in node_map {
+                    if !tpl.default_actions.contains_key(tpl_nid) {
+                        next_scene.actions.remove(placed_id);
+                    }
+                }
+            }
+            for (tpl_nid, default_action) in &tpl.default_actions {
+                if let Some(placed_id) = node_map.get(tpl_nid)
+                    && (!req.preserve_custom_actions || !next_scene.actions.contains_key(placed_id))
+                {
+                    next_scene
+                        .actions
+                        .insert(placed_id.clone(), default_action.clone());
+                }
+            }
+        }
+
+        // When `preserve_span == false`, verify expanding template spans never overlaps a neighbor.
+        if !req.preserve_span {
+            for &ti in &affected_tabs {
+                let widgets = &next_scene.tabs[ti].widgets;
+                for i in 0..widgets.len() {
+                    let a = &widgets[i];
+                    let ax0 = u16::from(a.col);
+                    let ay0 = u16::from(a.row);
+                    let ax1 = ax0 + u16::from(a.col_span);
+                    let ay1 = ay0 + u16::from(a.row_span);
+                    for b in widgets.iter().skip(i + 1) {
+                        let bx0 = u16::from(b.col);
+                        let by0 = u16::from(b.row);
+                        let bx1 = bx0 + u16::from(b.col_span);
+                        let by1 = by0 + u16::from(b.row_span);
+                        if ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1 {
+                            return Err(SyncInstancesError::Invalid(SceneError::Validation(
+                                "synced widget span overlaps another widget on tab",
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        next_scene.revision = current_scene.revision.saturating_add(1).max(1);
+        next_scene.validate()?;
+
+        if scene_has_any_icons(&next_scene) {
+            let permit = self.acquire_transcode_permit().await.map_err(|err| {
+                SyncInstancesError::Invalid(SceneError::IconRender(format!(
+                    "icon transcoder unavailable: {err}"
+                )))
+            })?;
+            let assets = Arc::clone(&self.assets);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            next_scene = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                resolve_scene_icons_into(&assets, &icon_cache, &mut next_scene)?;
+                Ok::<SceneDocument, SceneError>(next_scene)
+            })
+            .await
+            .map_err(|err| {
+                SyncInstancesError::Invalid(SceneError::IconRender(format!(
+                    "icon resolution task failed: {err}"
+                )))
+            })??;
+        }
+
+        let _ = encode_scene_cbor(&next_scene)?;
+        let updated = Arc::new(next_scene);
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let scene_to_save = Arc::clone(&updated);
+            tokio::task::spawn_blocking(move || store.save_scene(&scene_to_save))
+                .await
+                .map_err(|err| {
+                    SyncInstancesError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "scene persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.scene.write() {
+            *guard = Arc::clone(&updated);
+        }
+
+        let _ = self.broadcast_scene_push();
+
+        Ok(SyncInstancesResponse {
+            template_id: template_id.to_owned(),
+            template_revision: tpl.revision,
+            updated_widget_ids,
+            scene: (*updated).clone(),
+        })
+    }
+
+    /// Delete a custom user meta-widget template, or reset a starter template (`media_player`,
+    /// `sys_monitor`, `volume_strip`) back to its factory default by removing any persisted user
+    /// override.
+    pub async fn delete_user_meta_widget(
+        &self,
+        id: &str,
+    ) -> Result<DeleteMetaWidgetOutcome, MetaWidgetError> {
+        let _mutation_guard = self.meta_widgets_mutation_lock.lock().await;
+
+        validate_meta_widget_id(id)?;
+
+        if is_builtin_meta_widget_id(id) {
+            let next_list_opt: Option<Vec<MetaWidgetTemplate>> = {
+                let guard = self.user_meta_widgets.read().map_err(|_| {
+                    MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+                })?;
+                if guard.contains_key(id) {
+                    let mut copy = guard.clone();
+                    copy.remove(id);
+                    Some(copy.into_values().collect())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(to_save) = next_list_opt {
+                if let Some(store) = self.store.as_ref().map(Arc::clone) {
+                    tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                        .await
+                        .map_err(|err| {
+                            MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(
+                                format!("meta-widget persistence task failed: {err}"),
+                            )))
+                        })??;
+                }
+                if let Ok(mut guard) = self.user_meta_widgets.write() {
+                    guard.remove(id);
+                }
+            }
+
+            let factory_default = builtin_meta_widgets()
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| {
+                    MetaWidgetError::Validation(format!(
+                        "missing factory starter default for `{id}`"
+                    ))
+                })?;
+            return Ok(DeleteMetaWidgetOutcome::ResetToDefault(factory_default));
+        }
+
+        let next_list: Vec<MetaWidgetTemplate> = {
+            let guard = self.user_meta_widgets.read().map_err(|_| {
+                MetaWidgetError::Validation("meta-widget store poisoned".to_owned())
+            })?;
+            if !guard.contains_key(id) {
+                return Ok(DeleteMetaWidgetOutcome::NotFound);
+            }
+            let mut copy = guard.clone();
+            copy.remove(id);
+            copy.into_values().collect()
+        };
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let to_save = next_list;
+            tokio::task::spawn_blocking(move || store.save_meta_widgets(&to_save))
+                .await
+                .map_err(|err| {
+                    MetaWidgetError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "meta-widget persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.user_meta_widgets.write() {
+            guard.remove(id);
+        }
+        Ok(DeleteMetaWidgetOutcome::Deleted)
+    }
+
+    fn lua_dispatch_snapshot(&self) -> Option<Arc<LuaDispatchTable>> {
+        self.lua_dispatch.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Acquire one bounded transcode concurrency permit to cap peak image/SVG decode RAM.
+    pub async fn acquire_transcode_permit(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.transcode_permits).acquire_owned().await
+    }
+
+    /// Return the sorted list of currently active authenticated deck `session_id`s.
+    #[must_use]
+    pub fn active_session_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.session_id).collect());
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Return the sorted list of `(session_id, applied_scene_rev)` for all connected decks
+    /// so telemetry loops can resync volume/mute immediately when `SceneApplied` arrives.
+    #[must_use]
+    pub fn active_applied_sessions(&self) -> Vec<(u64, Option<u64>)> {
+        let mut list: Vec<(u64, Option<u64>)> = self.sessions.lock().map_or_default(|g| {
+            g.active
+                .values()
+                .map(|h| (h.session_id, h.applied_scene_rev))
+                .collect()
+        });
+        list.sort_unstable_by_key(|(sid, _)| *sid);
+        list
+    }
+
+    fn set_session_applied_scene_rev(&self, device_id: &str, session_id: u64, rev: Option<u64>) {
+        if let Ok(mut guard) = self.sessions.lock()
+            && let Some(handle) = guard.active.get_mut(device_id)
+            && handle.session_id == session_id
+        {
+            handle.applied_scene_rev = rev;
+        }
+    }
+
+    /// Borrow the configured atomic disk store, if any.
+    #[must_use]
+    pub fn store(&self) -> Option<&Arc<HubStore>> {
+        self.store.as_ref()
+    }
+
+    /// Publish public `wss://` TLS pinning metadata for `GET /api/v1/hub/pairing`.
+    pub fn set_pairing_info(&self, info: HubPairingInfo) {
+        if let Ok(mut guard) = self.pairing_info.write() {
+            *guard = info;
+        }
+    }
+
+    /// Read current public `wss://` TLS pinning metadata.
+    #[must_use]
+    pub fn pairing_info(&self) -> HubPairingInfo {
+        self.pairing_info
+            .read()
+            .map_or_else(|_| HubPairingInfo::default(), |g| g.clone())
+    }
+
+    /// Snapshot the latest live host/media/clock state for `GET /api/v1/live-state`.
+    #[must_use]
+    pub fn live_state_snapshot(&self) -> LiveStateSnapshot {
+        let mut snap = self
+            .live_state
+            .read()
+            .map_or_else(|_| LiveStateSnapshot::default(), |g| g.clone());
+        if snap.clock_time.is_empty() || snap.clock_date.is_empty() {
+            let (t, d) = crate::local_wall_clock_strings();
+            snap.clock_time = t;
+            snap.clock_date = d;
+        }
+        snap.active_target = self.targets.active_target_id();
+        snap
+    }
+
+    /// Update the live state snapshot under the short synchronous `RwLock` (never held across `.await`).
+    pub fn update_live_state<F>(&self, f: F)
+    where
+        F: FnOnce(&mut LiveStateSnapshot),
+    {
+        if let Ok(mut guard) = self.live_state.write() {
+            f(&mut guard);
+        }
+    }
+
+    /// Record the latest UI patch values published for a userspace `lua:<key>` binding so
+    /// desktop/web live preview canvases render custom Lua scripts in real time.
+    pub fn update_lua_binding(
+        &self,
+        binding_key: &str,
+        label: Option<&str>,
+        sublabel: Option<&str>,
+        active: Option<bool>,
+        value: Option<i32>,
+    ) {
+        const MAX_CACHED_LUA_BINDINGS: usize = 256;
+        if !binding_key.starts_with("lua:") {
+            return;
+        }
+        self.update_live_state(|st| {
+            if !st.lua_bindings.contains_key(binding_key)
+                && st.lua_bindings.len() >= MAX_CACHED_LUA_BINDINGS
+            {
+                return;
+            }
+            let entry = st.lua_bindings.entry(binding_key.to_owned()).or_default();
+            if let Some(lbl) = label {
+                entry.label = Some(lbl.to_owned());
+            }
+            if let Some(sub) = sublabel {
+                entry.sublabel = Some(sub.to_owned());
+            }
+            if let Some(act) = active {
+                entry.active = Some(act);
+            }
+            if let Some(val) = value {
+                entry.value = Some(val);
+            }
+        });
+    }
+
+    /// Update `live_state.active_target` and broadcast `host.active_target` patches to all
+    /// connected decks whenever the active target changes.
+    pub fn notify_active_target_changed(&self) {
+        let active = self.targets.active_target_id();
+        self.update_live_state(|st| {
+            st.active_target.clone_from(&active);
+        });
+        let label = active.unwrap_or_else(|| "None".to_owned());
+        let scene = self.scene_snapshot();
+        let deltas: Vec<WidgetDelta> = scene
+            .targets_for_binding(&DataBinding::HostActiveTarget)
+            .into_iter()
+            .map(|t| WidgetDelta {
+                widget_id: t.id.to_owned(),
+                label: Some(label.clone()),
+                sublabel: None,
+                bg_rgb: None,
+                fg_rgb: None,
+                value: None,
+                sparkline_push: None,
+                img_hash16: None,
+                active: None,
+                visible: None,
+                enabled: None,
+            })
+            .collect();
+        if !deltas.is_empty() {
+            let _ = self.broadcast_widget_patch(&deltas);
+        }
+    }
+
+    /// Automatically switch connected decks to the `TabScope::TargetBound` tab matching
+    /// `new_target_id` (or fall back to the first `TabScope::Global` tab when switching back to
+    /// `"local"` in a scene that contains at least one `TargetBound` tab).
+    ///
+    /// Returns the switched tab ID if a tab switch was broadcast.
+    pub fn sync_target_bound_tab(&self, new_target_id: &str) -> Option<String> {
+        let scene = self.scene_snapshot();
+        let matched = scene
+            .tabs
+            .iter()
+            .find(|t| {
+                t.scope == TabScope::TargetBound && t.target_id.as_deref() == Some(new_target_id)
+            })
+            .or_else(|| {
+                let has_target_bound = scene.tabs.iter().any(|t| t.scope == TabScope::TargetBound);
+                if new_target_id == "local" && has_target_bound {
+                    scene.tabs.iter().find(|t| t.scope == TabScope::Global)
+                } else {
+                    None
+                }
+            });
+
+        let tab_id = matched?.id.clone();
+        let _ = self.broadcast_active_tab(&tab_id);
+        Some(tab_id)
+    }
+
+    /// Record that a user actively dragged a master volume slider on a connected deck.
+    pub fn record_master_volume_drag(&self) {
+        if let Ok(mut guard) = self.last_master_volume_drag.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` if a user dragged a master volume slider within `within`.
+    #[must_use]
+    pub fn master_volume_recently_dragged(&self, within: Duration) -> bool {
+        self.last_master_volume_drag
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|ts| ts.elapsed() < within)
+    }
+
+    /// Return a cheap `Arc` reference to the current authoritative [`SceneDocument`].
+    #[must_use]
+    pub fn scene_snapshot(&self) -> Arc<SceneDocument> {
+        self.scene.read().map_or_else(
+            |_| Arc::new(crate::scene::default_phase1b_scene()),
+            |g| Arc::clone(&g),
+        )
+    }
+
+    /// Replace the authoritative [`SceneDocument`] after validating it.
+    pub fn set_scene(&self, scene: SceneDocument) -> Result<(), SceneError> {
+        scene.validate()?;
+        let _ = encode_scene_cbor(&scene)?;
+        if let Ok(mut guard) = self.scene.write() {
+            *guard = Arc::new(scene);
+        }
+        Ok(())
+    }
+
+    /// Validate a candidate scene (including `<= 16 KiB` wire CBOR size), atomically increment
+    /// `revision`, persist to `--data-dir` if configured, publish in-memory, and trigger missing
+    /// asset upload + `SceneBegin/Chunk/Commit` resync across all connected decks.
+    pub async fn update_scene_and_broadcast(
+        &self,
+        mut incoming: SceneDocument,
+    ) -> Result<Arc<SceneDocument>, SceneUpdateError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+        let next_rev = self.scene_snapshot().revision.saturating_add(1).max(1);
+        incoming.revision = next_rev;
+
+        // Validate all semantic, grid, icon name, and img_hash16 bounds BEFORE transcoding/persisting.
+        incoming.validate()?;
+
+        // Gate Lucide icon transcoding with `transcode_permits` inside `spawn_blocking`.
+        if scene_has_any_icons(&incoming) {
+            let permit = self.acquire_transcode_permit().await.map_err(|err| {
+                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                    "icon transcoder unavailable: {err}"
+                )))
+            })?;
+            let assets = Arc::clone(&self.assets);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            incoming = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                resolve_scene_icons_into(&assets, &icon_cache, &mut incoming)?;
+                Ok::<SceneDocument, SceneError>(incoming)
+            })
+            .await
+            .map_err(|err| {
+                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                    "icon resolution task failed: {err}"
+                )))
+            })??;
+        }
+
+        // Validate <= 16 KiB wire CBOR bounds AFTER icon resolution so resolved img_hash16 bytes are included.
+        let _ = encode_scene_cbor(&incoming)?;
+
+        let updated = Arc::new(incoming);
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let scene_to_save = Arc::clone(&updated);
+            tokio::task::spawn_blocking(move || store.save_scene(&scene_to_save))
+                .await
+                .map_err(|err| {
+                    SceneUpdateError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "scene persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.scene.write() {
+            *guard = Arc::clone(&updated);
+        }
+
+        let _ = self.broadcast_scene_push();
+        Ok(updated)
+    }
+
+    /// Push the current scene revision (preserving per-session `known_assets` LRU) to all
+    /// connected decks.
+    #[must_use]
+    pub fn broadcast_scene_push(&self) -> usize {
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx.try_send(SessionControl::PushScene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Queue a full scene resync (clearing per-session `known_assets` LRU so evicted assets are
+    /// re-probed) to every connected deck.
+    #[must_use]
+    pub fn broadcast_scene_resync(&self) -> usize {
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx.try_send(SessionControl::ResyncScene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Send a transient [`Toast`] notification to one specific connected device.
+    pub fn send_toast_to_device(
+        &self,
+        device_id: &str,
+        message: impl Into<String>,
+        duration_ms: u32,
+    ) -> Result<(), SessionControlError> {
+        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
+        let msg = truncate_utf8(cleaned, openplaten_protocol::MAX_MESSAGE_LEN);
+        if msg.trim().is_empty() {
+            return Ok(());
+        }
+        let toast = Toast {
+            message: msg,
+            duration_ms: duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS),
+        };
+        let ctrl_tx = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.active.get(device_id).map(|h| h.ctrl_tx.clone()))
+            .ok_or_else(|| SessionControlError::DeviceOffline(device_id.to_owned()))?;
+
+        ctrl_tx
+            .try_send(SessionControl::SendToast(toast))
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))
+    }
+
+    /// Allocate the next monotonic Hub session identifier (`>= 1`).
+    fn allocate_session_id(&self) -> u64 {
+        self.next_session_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Register a newly authenticated session as the single authoritative owner for `device_id`,
+    /// enforcing strict per-device monotonicity so slower older handshakes can never regress
+    /// a newer authoritative session.
+    fn register_active_session(
+        &self,
+        device_id: &str,
+        handle: ActiveSessionHandle,
+    ) -> RegisterSessionResult {
+        if let Ok(mut guard) = self.sessions.lock() {
+            if let Some(&highest) = guard.highest_session_id.get(device_id)
+                && handle.session_id <= highest
+            {
+                return RegisterSessionResult::AlreadySuperseded {
+                    authoritative_session_id: highest,
+                };
+            }
+            guard
+                .highest_session_id
+                .insert(device_id.to_owned(), handle.session_id);
+            let displaced = guard.active.insert(device_id.to_owned(), handle);
+            RegisterSessionResult::Registered { displaced }
+        } else {
+            RegisterSessionResult::Registered { displaced: None }
+        }
+    }
+
+    /// Unregister a session ONLY if it is still the active session for `device_id`.
+    fn unregister_active_session(&self, device_id: &str, session_id: u64) {
+        if let Ok(mut guard) = self.sessions.lock()
+            && guard
+                .active
+                .get(device_id)
+                .is_some_and(|h| h.session_id == session_id)
+        {
+            guard.active.remove(device_id);
+        }
+    }
+
+    /// Return `true` if `session_id` is still the authoritative active session for `device_id`.
+    ///
+    /// Used as an ownership fence right before dispatching new holds/actions so a displaced
+    /// session can never inject actions after a replacement session has been registered.
+    #[must_use]
+    pub fn is_session_current(&self, device_id: &str, session_id: u64) -> bool {
+        self.sessions.lock().is_ok_and(|g| {
+            g.active
+                .get(device_id)
+                .is_some_and(|h| h.session_id == session_id)
+        })
+    }
+
+    /// Return the count of currently connected authenticated devices.
+    #[must_use]
+    pub fn active_device_count(&self) -> usize {
+        self.sessions.lock().map_or(0, |g| g.active.len())
+    }
+
+    /// Resolve declarative active-state icon/label/bg/fg overrides on `delta` whenever
+    /// `delta.active` is `Some(is_active)` and the target widget or composite node defines
+    /// matching `active_*` fields in `scene` (without overriding fields explicitly set on `delta`).
+    pub fn apply_declarative_active_styles(&self, scene: &SceneDocument, delta: &mut WidgetDelta) {
+        let Some(is_active) = delta.active else {
+            return;
+        };
+        let Some(target) = find_active_style_target(scene, &delta.widget_id) else {
+            return;
+        };
+
+        if delta.img_hash16.is_none() && target.active_icon.is_some() {
+            if is_active {
+                if let Some(spec) = target.active_icon {
+                    let color = spec
+                        .color_rgb
+                        .or(target.active_fg_rgb)
+                        .or(target.default_fg_rgb)
+                        .unwrap_or(DEFAULT_ICON_FG_RGB)
+                        & MAX_RGB_COLOR;
+                    let size = spec
+                        .size_px
+                        .or_else(|| target.default_icon.and_then(|i| i.size_px))
+                        .unwrap_or(target.default_icon_size);
+                    let stroke = spec
+                        .stroke_width_x10
+                        .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                    if let Ok(hash16) = self.resolve_icon_sync(&spec.name, color, size, stroke) {
+                        delta.img_hash16 = Some(hash16);
+                    }
+                }
+            } else if let Some(spec) = target.default_icon {
+                let color = spec
+                    .color_rgb
+                    .or(target.default_fg_rgb)
+                    .unwrap_or(DEFAULT_ICON_FG_RGB)
+                    & MAX_RGB_COLOR;
+                let size = spec.size_px.unwrap_or(target.default_icon_size);
+                let stroke = spec
+                    .stroke_width_x10
+                    .unwrap_or(DEFAULT_ICON_STROKE_WIDTH_X10);
+                if let Ok(hash16) = self.resolve_icon_sync(&spec.name, color, size, stroke) {
+                    delta.img_hash16 = Some(hash16);
+                }
+            } else if let Some(hex_str) = target.default_img_hash16
+                && let Ok(hash16) = parse_hash16_hex(hex_str)
+            {
+                delta.img_hash16 = Some(hash16);
+            } else {
+                // Iconless widget with `active_icon`: emit clear sentinel so inactive state does
+                // not stay stuck displaying the active icon.
+                delta.img_hash16 = Some([0u8; 16]);
+            }
+        }
+
+        if delta.label.is_none() && target.active_label.is_some() {
+            delta.label = if is_active {
+                target.active_label.map(str::to_owned)
+            } else {
+                Some(target.default_label.to_owned())
+            };
+        }
+
+        if delta.bg_rgb.is_none() && target.active_bg_rgb.is_some() {
+            delta.bg_rgb = if is_active {
+                target.active_bg_rgb
+            } else {
+                target.default_bg_rgb.or(Some(0x001E_293B))
+            };
+        }
+
+        if delta.fg_rgb.is_none() && target.active_fg_rgb.is_some() {
+            delta.fg_rgb = if is_active {
+                target.active_fg_rgb
+            } else {
+                target.default_fg_rgb.or(Some(0x00F8_FAFC))
+            };
+        }
+    }
+
+    /// Broadcast a coalesced [`WidgetPatch`] (split into chunks of at most
+    /// [`MAX_PATCHES_PER_FRAME`]) tagged with the Hub's current `scene_revision` to every
+    /// connected authenticated deck session. Automatically applies declarative `active_*`
+    /// icon/label/bg/fg styles for any delta carrying `active: Some(_)`.
+    /// Returns the count of deck sessions queued.
+    pub fn broadcast_widget_patch(&self, deltas: &[WidgetDelta]) -> usize {
+        if deltas.is_empty() {
+            return 0;
+        }
+        let scene = self.scene_snapshot();
+        let base_rev = scene.revision;
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        if senders.is_empty() {
+            return 0;
+        }
+
+        let mut resolved_deltas = deltas.to_vec();
+        for delta in &mut resolved_deltas {
+            if delta.active.is_some() {
+                self.apply_declarative_active_styles(&scene, delta);
+            }
+        }
+
+        let mut delivered_sessions = 0usize;
+        for chunk in split_widget_deltas_by_frame_budget(base_rev, resolved_deltas) {
+            let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+            let patch = WidgetPatch {
+                base_rev,
+                patch_seq,
+                deltas: chunk,
+                active_tab_id: None,
+            };
+            let mut chunk_sent = 0usize;
+            for tx in &senders {
+                if tx
+                    .try_send(SessionControl::SendWidgetPatch(patch.clone()))
+                    .is_ok()
+                {
+                    chunk_sent += 1;
+                }
+            }
+            delivered_sessions = delivered_sessions.max(chunk_sent);
+        }
+        delivered_sessions
+    }
+
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
+    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
+    /// current scene or no devices are connected.
+    #[must_use]
+    pub fn broadcast_active_tab(&self, tab_id: &str) -> usize {
+        self.broadcast_switch_tab(tab_id)
+    }
+
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
+    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
+    /// current scene or no devices are connected.
+    #[must_use]
+    pub fn broadcast_switch_tab(&self, tab_id: &str) -> usize {
+        let scene = self.scene_snapshot();
+        if !scene.has_tab(tab_id) {
+            tracing::warn!(tab_id, "ignoring broadcast_switch_tab for unknown tab_id");
+            return 0;
+        }
+        let base_rev = scene.revision;
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        if senders.is_empty() {
+            return 0;
+        }
+        let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+        let patch = WidgetPatch {
+            base_rev,
+            patch_seq,
+            deltas: Vec::new(),
+            active_tab_id: Some(tab_id.to_owned()),
+        };
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendWidgetPatch(patch.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Broadcast a transient [`Toast`] notification to every connected authenticated deck session.
+    /// Sanitizes control characters, clamps duration to `250..=10_000 ms`, and truncates `message`
+    /// safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
+    pub fn broadcast_toast(&self, message: impl Into<String>, duration_ms: u32) -> usize {
+        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
+        let msg = truncate_utf8(cleaned, openplaten_protocol::MAX_MESSAGE_LEN);
+        if msg.trim().is_empty() {
+            return 0;
+        }
+        let toast = Toast {
+            message: msg,
+            duration_ms: duration_ms.clamp(MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS),
+        };
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendToast(toast.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Trigger a full transactional `SceneBegin/Chunk/Commit` resync for a connected device.
+    pub fn trigger_scene_resync(&self, device_id: &str) -> Result<u64, SessionControlError> {
+        let ctrl_tx = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.active.get(device_id).map(|h| h.ctrl_tx.clone()))
+            .ok_or_else(|| SessionControlError::DeviceOffline(device_id.to_owned()))?;
+
+        ctrl_tx
+            .try_send(SessionControl::ResyncScene)
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
+
+        Ok(self.scene_snapshot().revision)
+    }
+
+    /// Send an authenticated USB-only [`ProvisionNet`] request to `device_id` and await its
+    /// sequence-correlated [`ProvisionNetAck`] (bounded by [`PROVISION_NET_TIMEOUT`]).
+    ///
+    /// Strictly refuses non-USB sessions (`ActiveTransport::Wifi`) with
+    /// [`SessionControlError::UsbRequired`]. Never logs `wifi_pass` or `psk`.
+    pub async fn provision_device_net(
+        &self,
+        device_id: &str,
+        req: ProvisionNet,
+    ) -> Result<ProvisionNetAck, SessionControlError> {
+        let ctrl_tx = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
+            let Some(handle) = guard.active.get(device_id) else {
+                return Err(SessionControlError::DeviceOffline(device_id.to_owned()));
+            };
+            if handle.transport != ActiveTransport::Usb {
+                return Err(SessionControlError::UsbRequired(device_id.to_owned()));
+            }
+            handle.ctrl_tx.clone()
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        ctrl_tx
+            .try_send(SessionControl::ProvisionNet {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
+
+        let outer_timeout = PROVISION_NET_TIMEOUT * 2 + Duration::from_millis(500);
+        match tokio::time::timeout(outer_timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SessionControlError::ProvisionCancelled(
+                device_id.to_owned(),
+            )),
+            Err(_) => Err(SessionControlError::ProvisionTimeout(device_id.to_owned())),
+        }
+    }
+
+    /// Release USB serial ownership for flashing, cancelling matching active USB sessions
+    /// and awaiting OS handle close completion (bounded 2s timeout).
+    pub async fn release_serial_and_wait(
+        &self,
+        device_id_or_all: &str,
+        ttl: Duration,
+    ) -> Result<SerialReleaseOutcome, SerialError> {
+        self.serial_leases
+            .release_serial_and_wait(device_id_or_all, ttl)
+            .await
+    }
+
+    /// Synchronous serial release helper (does not await handle close).
+    pub fn release_serial(
+        &self,
+        device_id_or_all: &str,
+        ttl: Duration,
+    ) -> Result<SerialReleaseOutcome, SerialError> {
+        self.serial_leases.release_serial(device_id_or_all, ttl)
+    }
+
+    /// Reclaim USB serial ownership early.
+    #[must_use]
+    pub fn reclaim_serial(&self, device_id_or_all: &str) -> bool {
+        self.serial_leases.reclaim_serial(device_id_or_all)
+    }
+
+    /// Snapshot all paired devices along with live session, telemetry, and latency stats.
+    #[must_use]
+    pub fn device_snapshots(&self) -> Vec<DeviceSnapshot> {
+        let active_map: HashMap<String, ActiveSessionHandle> =
+            self.sessions.lock().map_or_default(|g| g.active.clone());
+
+        let paired_devices = self.paired_devices_snapshot();
+        let mut snapshots = Vec::with_capacity(paired_devices.len());
+        for paired in &paired_devices {
+            let active = active_map.get(&paired.device_id);
+            let (
+                latest_telemetry,
+                applied_scene_rev,
+                latency,
+                framing_errors,
+                protocol_errors,
+                events_processed,
+                events_deduplicated,
+            ) = self
+                .device_status
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.get(&paired.device_id).map(|st| {
+                        (
+                            st.latest_telemetry.clone(),
+                            st.applied_scene_rev,
+                            st.latency.snapshot(),
+                            st.framing_errors,
+                            st.protocol_errors,
+                            st.events_processed,
+                            st.events_deduplicated,
+                        )
+                    })
+                })
+                .unwrap_or_default();
+
+            let port_name = active
+                .and_then(|a| a.port_name.clone())
+                .or_else(|| self.serial_leases.last_known_port(&paired.device_id));
+            let serial_released = self
+                .serial_leases
+                .is_released(Some(&paired.device_id), port_name.as_deref());
+
+            snapshots.push(DeviceSnapshot {
+                device_id: paired.device_id.clone(),
+                name: paired.name.clone(),
+                connected: active.is_some(),
+                session_id: active.map(|a| a.session_id),
+                transport: active.map(|a| a.transport),
+                port_name,
+                fw_version: active.map(|a| a.fw_version.clone()),
+                screen_w: active.map(|a| a.screen_w),
+                screen_h: active.map(|a| a.screen_h),
+                applied_scene_rev,
+                serial_released,
+                latest_telemetry,
+                latency,
+                framing_errors,
+                protocol_errors,
+                events_processed,
+                events_deduplicated,
+            });
+        }
+        snapshots
+    }
+
+    fn update_device_status<F>(&self, device_id: &str, f: F)
+    where
+        F: FnOnce(&mut DeviceRuntimeState),
+    {
+        if let Ok(mut guard) = self.device_status.lock() {
+            let entry = guard.entry(device_id.to_owned()).or_default();
+            f(entry);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WriterCommand {
+    Enqueue(Payload),
+    QueueAsset(Arc<EncodedAsset>),
+    QueueScene(Vec<Payload>),
+    ProvisionNet {
+        device_id: String,
+        req: Box<ProvisionNet>,
+        reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    },
+    SendImmediateAndClose(Payload),
+    Shutdown,
+}
+
+/// Lossless high-priority inbound feedback forwarded to the writer via a dedicated channel
+/// so `CreditGrant`, correlated `AssetAck`, and correlated `ProvisionNetAck` are NEVER dropped.
+#[derive(Debug)]
+enum WriterPriorityCommand {
+    PeerCreditGrant(CreditGrant),
+    AssetAck {
+        ack_seq: Option<u64>,
+        ack: AssetAck,
+    },
+    ProvisionNetAck {
+        ack_seq: Option<u64>,
+        ack: ProvisionNetAck,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveInteraction {
+    ctx: ActionContext,
+    lease_id: Option<Uuid>,
+    last_activity: Instant,
+}
+
+/// Boxed future type returned by [`FrameReader::next_frame`].
+pub(crate) type FrameReadFuture<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<Bytes, FrameError>>> + Send + 'a>>;
+
+/// Transport-agnostic inbound CBOR frame reader implemented by USB COBS and Wi-Fi WebSocket.
+pub(crate) trait FrameReader: Send + 'static {
+    fn next_frame(&mut self) -> FrameReadFuture<'_>;
+}
+
+/// Transport-agnostic outbound CBOR frame writer implemented by USB COBS and Wi-Fi WebSocket.
+pub(crate) trait FrameWriter: Send + 'static {
+    fn send_frame(
+        &mut self,
+        cbor: Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FrameError>> + Send + '_>>;
+
+    fn flush_writer(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Run a complete per-deck COBS+CBOR session over any `AsyncRead + AsyncWrite` stream
+/// (real `tokio_serial::SerialStream` or in-memory `tokio::io::duplex` for tests).
+pub async fn run_deck_session<S>(
+    stream: S,
+    transport_kind: ActiveTransport,
+    hub_state: Arc<HubState>,
+    cancel: CancellationToken,
+) -> Result<SessionOutcome, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_deck_session_with_port(stream, transport_kind, None, hub_state, cancel).await
+}
+
+/// Same as [`run_deck_session`], additionally binding an OS serial port path so
+/// `release-serial` can match by either `device_id` or `port_name` and await handle close.
+pub async fn run_deck_session_with_port<S>(
+    stream: S,
+    transport_kind: ActiveTransport,
+    port_name: Option<String>,
+    hub_state: Arc<HubState>,
+    cancel: CancellationToken,
+) -> Result<SessionOutcome, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
+    let framed_read = CobsFrameReader::new(read_half);
+    let framed_write = CobsFrameWriter(FramedWrite::new(write_half, UsbCobsCodec::new()));
+    run_deck_session_transport(
+        framed_read,
+        framed_write,
+        transport_kind,
+        port_name,
+        hub_state,
+        cancel,
+    )
+    .await
+}
+
+/// Transport-agnostic per-deck session runner shared verbatim between USB COBS and Wi-Fi `wss://`.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_deck_session_transport<R, W>(
+    mut framed_read: R,
+    framed_write: W,
+    transport_kind: ActiveTransport,
+    port_name: Option<String>,
+    hub_state: Arc<HubState>,
+    cancel: CancellationToken,
+) -> Result<SessionOutcome, SessionError>
+where
+    R: FrameReader,
+    W: FrameWriter,
+{
+    let session_id = hub_state.allocate_session_id();
+    let session_cancel = cancel.child_token();
+    let writer_cancel = CancellationToken::new();
+
+    // Keep `_usb_guard` alive until AFTER both `ReadHalf` and `WriteHalf` are dropped so
+    // `release_serial_and_wait` observes close completion only once the OS handle is closed.
+    let usb_guard: Option<UsbSessionGuard> = if transport_kind == ActiveTransport::Usb {
+        Some(hub_state.serial_leases.register_usb_session(
+            session_id,
+            None,
+            port_name.as_deref(),
+            &session_cancel,
+        ))
+    } else {
+        None
+    };
+
+    let flow_config = FlowConfig::default();
+    let last_rx_seq = Arc::new(AtomicU64::new(0));
+    let known_assets: Arc<Mutex<KnownAssetsLru>> = Arc::new(Mutex::new(KnownAssetsLru::default()));
+    let (writer_tx, writer_rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+    let (ack_credit_tx, ack_credit_rx) =
+        mpsc::channel::<WriterPriorityCommand>(WRITER_ACK_CREDIT_CHANNEL_CAPACITY);
+
+    // Single dedicated outbound writer task: `send_frame` is NEVER cancelled mid-frame
+    // during normal operation, and wire `seq` is assigned at actual transmit time.
+    let mut writer_handle = tokio::spawn(run_writer_loop(
+        framed_write,
+        writer_rx,
+        ack_credit_rx,
+        flow_config,
+        Arc::clone(&last_rx_seq),
+        Arc::clone(&known_assets),
+        writer_cancel.clone(),
+    ));
+
+    // Phase 1: 2-round mutual HMAC-SHA256 transcript handshake (Hello -> AuthChallenge -> AuthResponse).
+    let authenticated = match perform_two_round_handshake(
+        &hub_state,
+        session_id,
+        &mut framed_read,
+        &writer_tx,
+        &writer_cancel,
+        &session_cancel,
+        &last_rx_seq,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(err) => {
+            drop(framed_read);
+            drop(writer_tx);
+            await_writer_drain(writer_handle, &writer_cancel).await;
+            drop(usb_guard);
+            return Err(err);
+        }
+    };
+
+    let device_id = authenticated.hello.device_id.clone();
+
+    // Attach verified device_id to USB lease manager; abort immediately if currently released.
+    if transport_kind == ActiveTransport::Usb
+        && hub_state
+            .serial_leases
+            .attach_device_id(session_id, &device_id)
+    {
+        signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+        drop(framed_read);
+        drop(writer_tx);
+        await_writer_drain(writer_handle, &writer_cancel).await;
+        drop(usb_guard);
+        return Ok(SessionOutcome::Cancelled {
+            device_id,
+            session_id,
+            released_keys: 0,
+        });
+    }
+
+    // Phase 2: Authoritative monotonic single-owner session registration.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<SessionControl>(SESSION_CTRL_CHANNEL_CAPACITY);
+    let handle = ActiveSessionHandle {
+        session_id,
+        transport: transport_kind,
+        port_name: port_name.clone(),
+        fw_version: authenticated.hello.fw_version.clone(),
+        screen_w: authenticated.hello.screen_w,
+        screen_h: authenticated.hello.screen_h,
+        applied_scene_rev: None,
+        ctrl_tx,
+        cancel: session_cancel.clone(),
+    };
+
+    match hub_state.register_active_session(&device_id, handle) {
+        RegisterSessionResult::Registered { displaced } => {
+            if let Some(previous) = displaced {
+                tracing::info!(
+                    device_id = %device_id,
+                    old_session_id = previous.session_id,
+                    new_session_id = session_id,
+                    "superseding previous authenticated deck session"
+                );
+                if previous
+                    .ctrl_tx
+                    .try_send(SessionControl::Supersede {
+                        new_session_id: session_id,
+                        reason: Some("superseded by new authenticated session".to_owned()),
+                    })
+                    .is_err()
+                {
+                    previous.cancel.cancel();
+                }
+            }
+        }
+        RegisterSessionResult::AlreadySuperseded {
+            authoritative_session_id,
+        } => {
+            tracing::info!(
+                device_id = %device_id,
+                session_id,
+                authoritative_session_id,
+                "aborting slower handshake superseded by newer session"
+            );
+            signal_writer_nonblocking(
+                &writer_tx,
+                &writer_cancel,
+                WriterCommand::SendImmediateAndClose(Payload::Superseded(Superseded {
+                    new_session_id: authoritative_session_id,
+                    reason: Some("superseded during handshake".to_owned()),
+                })),
+            );
+            drop(framed_read);
+            drop(writer_tx);
+            await_writer_drain(writer_handle, &writer_cancel).await;
+            drop(usb_guard);
+            return Ok(SessionOutcome::Superseded {
+                device_id,
+                session_id,
+                new_session_id: authoritative_session_id,
+                released_keys: 0,
+            });
+        }
+    }
+
+    // Send authenticated HelloAck (hub proof was already verified in AuthChallenge).
+    let hello_ack = Payload::HelloAck(HelloAck {
+        protocol_version: PROTOCOL_VERSION,
+        session_id,
+        negotiated_caps: authenticated.negotiated_caps,
+        authenticated: true,
+        initial_control_credits: flow_config.initial_control_credits,
+        initial_bulk_credits: flow_config.initial_bulk_credits,
+        utc_epoch_secs: utc_now_secs(),
+        posix_tz: hub_state.config.posix_tz.clone(),
+        auth_mac: None,
+        reject_reason: None,
+    });
+    let _ = writer_tx.try_send(WriterCommand::Enqueue(hello_ack));
+
+    // Push initial transactional scene if device revision/hash differs from Hub's authoritative scene.
+    // Track `applied_scene_rev` separately so Control-lane `WidgetPatch` frames are gated until
+    // the device confirms `SceneApplied { rev, ok: true }` (or already matched hash in `Hello`).
+    let scene_doc = hub_state.scene_snapshot();
+    let mut active_scene_rev = scene_doc.revision;
+    let mut applied_scene_rev: Option<u64> = None;
+    match build_scene_transfer(&scene_doc) {
+        Ok((sha256, payloads)) => {
+            if authenticated.hello.scene_revision == scene_doc.revision
+                && authenticated.hello.scene_hash == Some(sha256)
+            {
+                applied_scene_rev = Some(scene_doc.revision);
+                hub_state.set_session_applied_scene_rev(&device_id, session_id, applied_scene_rev);
+            } else {
+                queue_missing_scene_assets(&hub_state, &scene_doc, &known_assets, &writer_tx);
+                enqueue_scene_reliable(&writer_tx, payloads).await;
+            }
+        }
+        Err(err) => {
+            tracing::error!(device_id = %device_id, error = %err, "failed to encode initial scene");
+        }
+    }
+
+    // Phase 3: Authenticated session event loop with periodic keepalive Ping and idle read deadline.
+    let mut inbound_credits = CreditWindow::new(flow_config)
+        .unwrap_or_else(|_| unreachable!("default FlowConfig is valid"));
+    let mut dedup = EventDeduplicator::new(DEDUP_RING_CAPACITY);
+    let mut active_interactions: HashMap<String, ActiveInteraction> = HashMap::new();
+    let mut writer_already_exited = false;
+
+    let ping_dur = hub_state
+        .config
+        .deck_ping_interval
+        .max(Duration::from_millis(20));
+    let idle_dur = hub_state
+        .config
+        .deck_idle_read_timeout
+        .max(Duration::from_millis(50));
+    let mut ping_interval = tokio::time::interval(ping_dur);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await; // consume immediate tick
+
+    let idle_read_deadline = tokio::time::sleep(idle_dur);
+    tokio::pin!(idle_read_deadline);
+
+    let termination = loop {
+        tokio::select! {
+            biased;
+
+            // Prioritize Hub-to-session control commands (Supersede / Scene Resync).
+            ctrl = ctrl_rx.recv() => {
+                match ctrl {
+                    Some(SessionControl::Supersede { new_session_id, reason }) => {
+                        let msg = Payload::Superseded(Superseded {
+                            new_session_id,
+                            reason,
+                        });
+                        signal_writer_nonblocking(
+                            &writer_tx,
+                            &writer_cancel,
+                            WriterCommand::SendImmediateAndClose(msg),
+                        );
+                        break SessionTermination::Superseded(new_session_id);
+                    }
+                    Some(SessionControl::PushScene) => {
+                        let doc = hub_state.scene_snapshot();
+                        match build_scene_transfer(&doc) {
+                            Ok((_hash, payloads)) => {
+                                active_scene_rev = doc.revision;
+                                if applied_scene_rev != Some(active_scene_rev) {
+                                    applied_scene_rev = None;
+                                    hub_state.set_session_applied_scene_rev(
+                                        &device_id,
+                                        session_id,
+                                        None,
+                                    );
+                                }
+                                queue_missing_scene_assets(
+                                    &hub_state,
+                                    &doc,
+                                    &known_assets,
+                                    &writer_tx,
+                                );
+                                enqueue_scene_reliable(&writer_tx, payloads).await;
+                            }
+                            Err(err) => {
+                                tracing::error!(device_id = %device_id, error = %err, "scene push encode failed");
+                            }
+                        }
+                    }
+                    Some(SessionControl::ResyncScene) => {
+                        if let Ok(mut guard) = known_assets.lock() {
+                            guard.clear();
+                        }
+                        let doc = hub_state.scene_snapshot();
+                        match build_scene_transfer(&doc) {
+                            Ok((_hash, payloads)) => {
+                                active_scene_rev = doc.revision;
+                                applied_scene_rev = None;
+                                hub_state.set_session_applied_scene_rev(
+                                    &device_id,
+                                    session_id,
+                                    None,
+                                );
+                                queue_missing_scene_assets(
+                                    &hub_state,
+                                    &doc,
+                                    &known_assets,
+                                    &writer_tx,
+                                );
+                                enqueue_scene_reliable(&writer_tx, payloads).await;
+                            }
+                            Err(err) => {
+                                tracing::error!(device_id = %device_id, error = %err, "scene resync encode failed");
+                            }
+                        }
+                    }
+                    Some(SessionControl::SendWidgetPatch(mut patch)) => {
+                        // Gate WidgetPatch on confirmed `SceneApplied` for `base_rev` so Control
+                        // patches can never overtake Bulk scene chunks and trigger ResyncRequired loops.
+                        if patch.base_rev == active_scene_rev
+                            && applied_scene_rev == Some(patch.base_rev)
+                        {
+                            queue_missing_patch_assets(
+                                &hub_state,
+                                &mut patch,
+                                &known_assets,
+                                &writer_tx,
+                            )
+                            .await;
+                            let _ = writer_tx
+                                .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+                        }
+                    }
+                    Some(SessionControl::SendToast(toast)) => {
+                        let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Toast(toast)));
+                    }
+                    Some(SessionControl::ProvisionNet { req, reply }) => {
+                        if transport_kind != ActiveTransport::Usb {
+                            let _ = reply.send(Err(SessionControlError::UsbRequired(
+                                device_id.clone(),
+                            )));
+                            continue;
+                        }
+                        if let Err(err) = writer_tx.try_send(WriterCommand::ProvisionNet {
+                            device_id: device_id.clone(),
+                            req,
+                            reply,
+                        }) {
+                            let failed_reply = match err {
+                                mpsc::error::TrySendError::Full(WriterCommand::ProvisionNet {
+                                    reply,
+                                    ..
+                                })
+                                | mpsc::error::TrySendError::Closed(WriterCommand::ProvisionNet {
+                                    reply,
+                                    ..
+                                }) => Some(reply),
+                                _ => None,
+                            };
+                            if let Some(reply) = failed_reply {
+                                let _ = reply.send(Err(SessionControlError::ChannelUnavailable(
+                                    device_id.clone(),
+                                )));
+                            }
+                        }
+                    }
+                    None => {
+                        signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                        break SessionTermination::Cancelled;
+                    }
+                }
+            }
+
+            // Explicitly terminate authenticated session on `release-serial` / cancel so firmware
+            // leaves Connected mode immediately before the OS COM handle drops!
+            () = session_cancel.cancelled() => {
+                let reason = if transport_kind == ActiveTransport::Usb {
+                    "serial_released"
+                } else {
+                    "session_cancelled"
+                };
+                signal_writer_nonblocking(
+                    &writer_tx,
+                    &writer_cancel,
+                    WriterCommand::SendImmediateAndClose(Payload::Superseded(Superseded {
+                        new_session_id: 0,
+                        reason: Some(reason.to_owned()),
+                    })),
+                );
+                break SessionTermination::Cancelled;
+            }
+
+            // Detect wedged/closed outbound writer immediately so held keys never stick.
+            _ = &mut writer_handle => {
+                writer_already_exited = true;
+                tracing::info!(
+                    device_id = %device_id,
+                    session_id,
+                    "outbound writer task exited; closing deck session"
+                );
+                break SessionTermination::TransportClosed;
+            }
+
+            // Tear down silent/zombie Wi-Fi or hung USB sessions promptly and release held keys.
+            () = &mut idle_read_deadline => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    session_id,
+                    ?transport_kind,
+                    "deck session idle read deadline expired; closing zombie session"
+                );
+                signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                break SessionTermination::TransportClosed;
+            }
+
+            _ = ping_interval.tick() => {
+                match writer_tx.try_send(WriterCommand::Enqueue(Payload::Ping(PingPong {
+                    ts_ms: utc_now_ms(),
+                }))) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        break SessionTermination::TransportClosed;
+                    }
+                }
+            }
+
+            frame = framed_read.next_frame() => {
+                match frame {
+                    Some(Ok(cbor_bytes)) => {
+                        idle_read_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + idle_dur);
+                        match decode_envelope(&cbor_bytes) {
+                            Ok(env) => {
+                                last_rx_seq.store(env.seq, Ordering::Release);
+                                if let Some(grant) = inbound_credits.on_inbound_msg(env.msg_type()) {
+                                    let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::CreditGrant(grant)));
+                                }
+                                handle_inbound_envelope(
+                                    &hub_state,
+                                    &device_id,
+                                    session_id,
+                                    env,
+                                    &writer_tx,
+                                    &ack_credit_tx,
+                                    &known_assets,
+                                    &mut active_scene_rev,
+                                    &mut applied_scene_rev,
+                                    &mut dedup,
+                                    &mut active_interactions,
+                                ).await;
+                            }
+                            Err(err) => {
+                                hub_state.update_device_status(&device_id, |st| {
+                                    st.protocol_errors = st.protocol_errors.saturating_add(1);
+                                });
+                                tracing::warn!(
+                                    device_id = %device_id,
+                                    session_id,
+                                    error = %err,
+                                    "malformed CBOR envelope dropped"
+                                );
+                                let proto_err = Payload::Error(ProtoError {
+                                    code: ProtoErrorCode::BadFrame,
+                                    ref_seq: None,
+                                    message: Some("invalid CBOR envelope".to_owned()),
+                                });
+                                let _ = writer_tx.try_send(WriterCommand::Enqueue(proto_err));
+                            }
+                        }
+                    }
+                    Some(Err(FrameError::Io(io_err))) => {
+                        tracing::info!(
+                            device_id = %device_id,
+                            session_id,
+                            error = %io_err,
+                            "deck transport I/O closed"
+                        );
+                        signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                        break SessionTermination::TransportClosed;
+                    }
+                    Some(Err(frame_err)) => {
+                        hub_state.update_device_status(&device_id, |st| {
+                            st.framing_errors = st.framing_errors.saturating_add(1);
+                        });
+                        tracing::warn!(
+                            device_id = %device_id,
+                            session_id,
+                            error = %frame_err,
+                            "USB COBS/CRC framing error; resyncing"
+                        );
+                    }
+                    None => {
+                        tracing::info!(
+                            device_id = %device_id,
+                            session_id,
+                            "deck transport EOF (cable disconnected)"
+                        );
+                        signal_writer_nonblocking(&writer_tx, &writer_cancel, WriterCommand::Shutdown);
+                        break SessionTermination::TransportClosed;
+                    }
+                }
+            }
+        }
+    };
+
+    // Phase 4: Unconditional stuck-key release BEFORE waiting for writer drain!
+    let held_leases: Vec<(ActionContext, Uuid)> = active_interactions
+        .drain()
+        .filter_map(|(_, interaction)| interaction.lease_id.map(|id| (interaction.ctx, id)))
+        .collect();
+    let released_keys = hub_state
+        .targets
+        .release_leases_concurrently(held_leases)
+        .await;
+
+    hub_state.unregister_active_session(&device_id, session_id);
+
+    // Drop ReadHalf and channel senders, drain/abort writer so WriteHalf drops, THEN drop usb_guard.
+    drop(framed_read);
+    drop(writer_tx);
+    drop(ack_credit_tx);
+    if !writer_already_exited {
+        let drain_timeout = match termination {
+            SessionTermination::Cancelled => CANCEL_WRITER_DRAIN_TIMEOUT,
+            _ => WRITER_DRAIN_TIMEOUT,
+        };
+        await_writer_drain_timeout(writer_handle, &writer_cancel, drain_timeout).await;
+    }
+    drop(usb_guard);
+
+    Ok(match termination {
+        SessionTermination::TransportClosed => SessionOutcome::TransportClosed {
+            device_id,
+            session_id,
+            released_keys,
+        },
+        SessionTermination::Superseded(new_session_id) => SessionOutcome::Superseded {
+            device_id,
+            session_id,
+            new_session_id,
+            released_keys,
+        },
+        SessionTermination::Cancelled => SessionOutcome::Cancelled {
+            device_id,
+            session_id,
+            released_keys,
+        },
+    })
+}
+
+enum SessionTermination {
+    TransportClosed,
+    Superseded(u64),
+    Cancelled,
+}
+
+struct AuthenticatedHandshake {
+    hello: Hello,
+    negotiated_caps: u64,
+}
+
+/// Perform the replay-resistant 2-round mutual HMAC-SHA256 transcript handshake:
+/// `Hello -> AuthChallenge -> AuthResponse`.
+#[allow(clippy::too_many_lines)]
+async fn perform_two_round_handshake<R>(
+    hub_state: &HubState,
+    session_id: u64,
+    framed_read: &mut R,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    writer_cancel: &CancellationToken,
+    cancel: &CancellationToken,
+    last_rx_seq: &AtomicU64,
+) -> Result<AuthenticatedHandshake, SessionError>
+where
+    R: FrameReader,
+{
+    let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
+
+    // Round 1: Read `Hello`.
+    let hello = match read_handshake_envelope(framed_read, deadline, cancel, last_rx_seq).await? {
+        Payload::Hello(h) => h,
+        other => {
+            return Err(SessionError::HandshakeFailed(format!(
+                "expected Hello as first frame, got {:?}",
+                other.msg_type()
+            )));
+        }
+    };
+
+    if hello.protocol_version != PROTOCOL_VERSION {
+        tracing::warn!(
+            device_id = %hello.device_id,
+            version = hello.protocol_version,
+            "rejecting Hello: unsupported protocol version"
+        );
+        send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+        return Err(SessionError::AuthRejected(
+            UNIFORM_AUTH_REJECT_REASON.to_owned(),
+        ));
+    }
+
+    let Some(device_nonce) = hello.auth_nonce.filter(|n| *n != [0u8; 32]) else {
+        tracing::warn!(
+            device_id = %hello.device_id,
+            "rejecting Hello: missing or all-zero device auth_nonce"
+        );
+        send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+        return Err(SessionError::AuthRejected(
+            UNIFORM_AUTH_REJECT_REASON.to_owned(),
+        ));
+    };
+
+    let Some(paired) = hub_state.find_paired_device(&hello.device_id) else {
+        tracing::warn!(
+            device_id = %hello.device_id,
+            "rejecting Hello: unknown or unpaired device"
+        );
+        send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+        return Err(SessionError::AuthRejected(
+            UNIFORM_AUTH_REJECT_REASON.to_owned(),
+        ));
+    };
+
+    // Round 2: Send Hub `AuthChallenge` with fresh OsRng `hub_nonce` and transcript MAC.
+    let hub_nonce = generate_nonzero_nonce();
+    let negotiated_caps = hello.capabilities & HUB_SUPPORTED_CAPS;
+    let transcript = HandshakeTranscript {
+        protocol_version: PROTOCOL_VERSION,
+        device_id: &hello.device_id,
+        hub_id: &hub_state.config.hub_id,
+        boot_id: hello.boot_id,
+        session_id,
+        device_caps: hello.capabilities as u32,
+        negotiated_caps: negotiated_caps as u32,
+        device_nonce: &device_nonce,
+        hub_nonce: &hub_nonce,
+    };
+
+    let Ok(hub_mac) = compute_transcript_mac(&paired.psk, DOMAIN_HUB_TRANSCRIPT, &transcript)
+    else {
+        tracing::error!(device_id = %hello.device_id, "failed to compute hub transcript MAC");
+        send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+        return Err(SessionError::AuthRejected(
+            UNIFORM_AUTH_REJECT_REASON.to_owned(),
+        ));
+    };
+
+    let challenge = Payload::AuthChallenge(AuthChallenge {
+        protocol_version: PROTOCOL_VERSION,
+        hub_id: hub_state.config.hub_id.clone(),
+        session_id,
+        negotiated_caps,
+        hub_nonce,
+        hub_mac,
+    });
+    if writer_tx
+        .try_send(WriterCommand::Enqueue(challenge))
+        .is_err()
+    {
+        return Err(SessionError::HandshakeFailed(
+            "outbound writer closed during AuthChallenge".to_owned(),
+        ));
+    }
+
+    // Round 3: Wait for `AuthResponse` and verify `session_id` + device transcript MAC.
+    let response = match read_handshake_envelope(framed_read, deadline, cancel, last_rx_seq).await?
+    {
+        Payload::AuthResponse(resp) => resp,
+        other => {
+            tracing::warn!(
+                device_id = %hello.device_id,
+                got = ?other.msg_type(),
+                "rejecting handshake: expected AuthResponse"
+            );
+            send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+            return Err(SessionError::AuthRejected(
+                UNIFORM_AUTH_REJECT_REASON.to_owned(),
+            ));
+        }
+    };
+
+    if let Err(reason) = verify_auth_response(&paired.psk, session_id, &transcript, &response) {
+        tracing::warn!(
+            device_id = %hello.device_id,
+            session_id,
+            reason,
+            "rejecting AuthResponse"
+        );
+        send_uniform_auth_reject(hub_state, writer_tx, writer_cancel);
+        return Err(SessionError::AuthRejected(
+            UNIFORM_AUTH_REJECT_REASON.to_owned(),
+        ));
+    }
+
+    Ok(AuthenticatedHandshake {
+        hello,
+        negotiated_caps,
+    })
+}
+
+fn verify_auth_response(
+    psk: &openplaten_protocol::Psk,
+    expected_session_id: u64,
+    transcript: &HandshakeTranscript<'_>,
+    response: &AuthResponse,
+) -> Result<(), &'static str> {
+    if response.session_id != expected_session_id {
+        return Err("AuthResponse session_id mismatch");
+    }
+    verify_transcript_mac(
+        psk,
+        DOMAIN_DEVICE_TRANSCRIPT,
+        transcript,
+        &response.device_mac,
+    )
+    .map_err(|_| "AuthResponse transcript MAC mismatch")
+}
+
+fn send_uniform_auth_reject(
+    hub_state: &HubState,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    writer_cancel: &CancellationToken,
+) {
+    let reject_ack = Payload::HelloAck(HelloAck {
+        protocol_version: PROTOCOL_VERSION,
+        session_id: 0,
+        negotiated_caps: 0,
+        authenticated: false,
+        initial_control_credits: 0,
+        initial_bulk_credits: 0,
+        utc_epoch_secs: utc_now_secs(),
+        posix_tz: hub_state.config.posix_tz.clone(),
+        auth_mac: None,
+        reject_reason: Some(UNIFORM_AUTH_REJECT_REASON.to_owned()),
+    });
+    signal_writer_nonblocking(
+        writer_tx,
+        writer_cancel,
+        WriterCommand::SendImmediateAndClose(reject_ack),
+    );
+}
+
+fn generate_nonzero_nonce() -> [u8; 32] {
+    let mut nonce = [0u8; 32];
+    loop {
+        OsRng.fill_bytes(&mut nonce);
+        if nonce != [0u8; 32] {
+            return nonce;
+        }
+    }
+}
+
+/// Recoverable COBS+CRC16 stream reader wrapping [`UsbCobsCodec`].
+///
+/// Unlike `tokio_util::codec::FramedRead`, which permanently fuses to `None` after the first
+/// `Decoder::decode` error, [`CobsFrameReader`] returns framing/CRC errors to the caller and
+/// continues decoding subsequent valid frames after the `0x00` delimiter (essential for
+/// tolerating ESP32 ROM boot text and transient serial noise).
+struct CobsFrameReader<R> {
+    reader: R,
+    buf: BytesMut,
+    codec: UsbCobsCodec,
+    eof: bool,
+}
+
+impl<R: AsyncRead + Unpin> CobsFrameReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(MAX_WIRE_USB_FRAME),
+            codec: UsbCobsCodec::new(),
+            eof: false,
+        }
+    }
+
+    async fn next_frame(&mut self) -> Option<Result<Bytes, FrameError>> {
+        loop {
+            if self.eof {
+                return None;
+            }
+
+            match self.codec.decode(&mut self.buf) {
+                Ok(Some(frame)) => return Some(Ok(frame)),
+                Ok(None) => {}
+                Err(err) => return Some(Err(err)),
+            }
+
+            match self.reader.read_buf(&mut self.buf).await {
+                Ok(0) => {
+                    self.eof = true;
+                    match self.codec.decode_eof(&mut self.buf) {
+                        Ok(Some(frame)) => return Some(Ok(frame)),
+                        Ok(None) => return None,
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                Ok(_) => {}
+                Err(io_err) => {
+                    self.eof = true;
+                    return Some(Err(FrameError::Io(io_err)));
+                }
+            }
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send + 'static> FrameReader for CobsFrameReader<R> {
+    fn next_frame(&mut self) -> FrameReadFuture<'_> {
+        Box::pin(Self::next_frame(self))
+    }
+}
+
+struct CobsFrameWriter<W>(FramedWrite<W, UsbCobsCodec>);
+
+impl<W: AsyncWrite + Unpin + Send + 'static> FrameWriter for CobsFrameWriter<W> {
+    fn send_frame(
+        &mut self,
+        cbor: Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FrameError>> + Send + '_>> {
+        Box::pin(async move { self.0.send(cbor).await })
+    }
+
+    fn flush_writer(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = <FramedWrite<W, UsbCobsCodec> as SinkExt<Bytes>>::flush(&mut self.0).await;
+        })
+    }
+}
+
+async fn read_handshake_envelope<R>(
+    framed_read: &mut R,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    last_rx_seq: &AtomicU64,
+) -> Result<Payload, SessionError>
+where
+    R: FrameReader,
+{
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(SessionError::HandshakeFailed("session cancelled during handshake".to_owned()));
+            }
+            () = &mut sleep => {
+                return Err(SessionError::HandshakeFailed("timed out during handshake".to_owned()));
+            }
+            frame = framed_read.next_frame() => {
+                match frame {
+                    Some(Ok(bytes)) => {
+                        match decode_envelope(&bytes) {
+                            Ok(env) => {
+                                last_rx_seq.store(env.seq, Ordering::Release);
+                                return Ok(env.payload);
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "ignoring malformed CBOR during handshake");
+                            }
+                        }
+                    }
+                    Some(Err(FrameError::Io(io_err))) => {
+                        return Err(SessionError::Io(io_err));
+                    }
+                    Some(Err(frame_err)) => {
+                        tracing::debug!(error = %frame_err, "ignoring handshake framing noise");
+                    }
+                    None => {
+                        return Err(SessionError::HandshakeFailed("EOF during handshake".to_owned()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn handle_inbound_envelope(
+    hub_state: &Arc<HubState>,
+    device_id: &str,
+    session_id: u64,
+    env: Envelope,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    ack_credit_tx: &mpsc::Sender<WriterPriorityCommand>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    active_scene_rev: &mut u64,
+    applied_scene_rev: &mut Option<u64>,
+    dedup: &mut EventDeduplicator,
+    active_interactions: &mut HashMap<String, ActiveInteraction>,
+) {
+    let env_seq = env.seq;
+    let env_ack = env.ack;
+    match env.payload {
+        Payload::Ping(ping) => {
+            let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Pong(ping)));
+        }
+        Payload::Pong(_) => {}
+        Payload::CreditGrant(grant) => {
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::PeerCreditGrant(grant))
+                .await;
+        }
+        Payload::AssetAck(ack) => {
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::AssetAck {
+                    ack_seq: env_ack,
+                    ack,
+                })
+                .await;
+        }
+        Payload::ProvisionNetAck(ack) => {
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::ProvisionNetAck {
+                    ack_seq: env_ack,
+                    ack,
+                })
+                .await;
+        }
+        Payload::Telemetry(telemetry) => {
+            hub_state.update_device_status(device_id, |st| {
+                st.latest_telemetry = Some(telemetry.clone());
+            });
+            if *applied_scene_rev == Some(*active_scene_rev) {
+                let scene = hub_state.scene_snapshot();
+                if scene.revision == *active_scene_rev {
+                    let deltas = build_per_deck_telemetry_deltas(&scene, &telemetry);
+                    if !deltas.is_empty() {
+                        send_direct_session_deltas(
+                            hub_state,
+                            &scene,
+                            *active_scene_rev,
+                            deltas,
+                            writer_tx,
+                        );
+                    }
+                }
+            }
+        }
+        Payload::SceneApplied(applied) => {
+            if applied.ok {
+                *applied_scene_rev = Some(applied.rev);
+                hub_state.set_session_applied_scene_rev(device_id, session_id, Some(applied.rev));
+                hub_state.update_device_status(device_id, |st| {
+                    st.applied_scene_rev = Some(applied.rev);
+                });
+                let scene = hub_state.scene_snapshot();
+                if applied.rev == scene.revision {
+                    let target_label = hub_state
+                        .targets()
+                        .active_target_id()
+                        .unwrap_or_else(|| "None".to_owned());
+                    let target_deltas: Vec<WidgetDelta> = scene
+                        .targets_for_binding(&DataBinding::HostActiveTarget)
+                        .into_iter()
+                        .map(|t| WidgetDelta {
+                            widget_id: t.id.to_owned(),
+                            label: Some(target_label.clone()),
+                            sublabel: None,
+                            bg_rgb: None,
+                            fg_rgb: None,
+                            value: None,
+                            sparkline_push: None,
+                            img_hash16: None,
+                            active: None,
+                            visible: None,
+                            enabled: None,
+                        })
+                        .collect();
+                    if !target_deltas.is_empty() {
+                        send_direct_session_deltas(
+                            hub_state,
+                            &scene,
+                            applied.rev,
+                            target_deltas,
+                            writer_tx,
+                        );
+                    }
+                }
+                tracing::info!(
+                    device_id,
+                    session_id,
+                    rev = applied.rev,
+                    "device applied scene"
+                );
+            } else {
+                tracing::warn!(
+                    device_id,
+                    session_id,
+                    rev = applied.rev,
+                    err = ?applied.err,
+                    "device rejected scene commit"
+                );
+            }
+        }
+        Payload::ResyncRequired(req) => {
+            tracing::info!(
+                device_id,
+                session_id,
+                device_rev = req.cur_rev,
+                "device requested scene resync"
+            );
+            if let Ok(mut guard) = known_assets.lock() {
+                guard.clear();
+            }
+            let doc = hub_state.scene_snapshot();
+            if let Ok((_hash, payloads)) = build_scene_transfer(&doc) {
+                *active_scene_rev = doc.revision;
+                *applied_scene_rev = None;
+                hub_state.set_session_applied_scene_rev(device_id, session_id, None);
+                queue_missing_scene_assets(hub_state, &doc, known_assets, writer_tx);
+                enqueue_scene_reliable(writer_tx, payloads).await;
+            }
+        }
+        Payload::ReleaseAll(rel) => {
+            let held: Vec<(ActionContext, Uuid)> = active_interactions
+                .drain()
+                .filter_map(|(_, interaction)| interaction.lease_id.map(|id| (interaction.ctx, id)))
+                .collect();
+            let count = if held.is_empty() && rel.reason == ReleaseReason::User {
+                hub_state.targets.release_all_targets().await
+            } else {
+                hub_state.targets.release_leases_concurrently(held).await
+            };
+            tracing::info!(
+                device_id,
+                session_id,
+                reason = ?rel.reason,
+                released_keys = count,
+                "processed ReleaseAll"
+            );
+        }
+        Payload::InputEvent(event) => {
+            handle_input_event(
+                hub_state,
+                device_id,
+                session_id,
+                env_seq,
+                event,
+                *applied_scene_rev,
+                writer_tx,
+                dedup,
+                active_interactions,
+            )
+            .await;
+        }
+        Payload::Error(proto_err) => {
+            tracing::warn!(
+                device_id,
+                session_id,
+                code = ?proto_err.code,
+                msg = ?proto_err.message,
+                "device reported protocol error"
+            );
+        }
+        other => {
+            tracing::debug!(
+                device_id,
+                session_id,
+                msg_type = ?other.msg_type(),
+                "ignoring unsupported inbound message type in Phase 1B"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn handle_input_event(
+    hub_state: &Arc<HubState>,
+    device_id: &str,
+    session_id: u64,
+    env_seq: u64,
+    event: InputEvent,
+    applied_scene_rev: Option<u64>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    dedup: &mut EventDeduplicator,
+    active_interactions: &mut HashMap<String, ActiveInteraction>,
+) {
+    if dedup.is_duplicate_or_record(event.event_id, event.kind) {
+        hub_state.update_device_status(device_id, |st| {
+            st.events_deduplicated = st.events_deduplicated.saturating_add(1);
+        });
+        tracing::debug!(
+            device_id,
+            session_id,
+            event_id = event.event_id,
+            kind = ?event.kind,
+            "deduplicated repeated input event"
+        );
+        return;
+    }
+
+    // Ownership fence: a displaced session MUST NEVER dispatch new holds or actions after
+    // a newer authoritative session has registered (keep `Release` exempt for stuck-key safety).
+    if event.kind != InputKind::Release && !hub_state.is_session_current(device_id, session_id) {
+        tracing::debug!(
+            device_id,
+            session_id,
+            widget_id = %event.widget_id,
+            "dropping input event from displaced deck session"
+        );
+        return;
+    }
+
+    // Cheap Arc clone (zero allocation).
+    let scene = hub_state.scene_snapshot();
+
+    // Validate scene_revision for new interactions; keep `Release` exempt so active holds
+    // always release cleanly across a scene swap!
+    if matches!(
+        event.kind,
+        InputKind::Press | InputKind::SliderMove | InputKind::SliderEnd | InputKind::TargetSelect
+    ) && event.scene_revision != scene.revision
+    {
+        tracing::warn!(
+            device_id,
+            session_id,
+            event_rev = event.scene_revision,
+            expected_rev = scene.revision,
+            widget_id = %event.widget_id,
+            "rejecting input event with stale scene_revision"
+        );
+        let msg = truncate_utf8(
+            format!(
+                "stale scene revision {} (expected {})",
+                event.scene_revision, scene.revision
+            ),
+            openplaten_protocol::MAX_MESSAGE_LEN,
+        );
+        let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Error(ProtoError {
+            code: ProtoErrorCode::StaleRev,
+            ref_seq: Some(env_seq),
+            message: Some(msg),
+        })));
+        return;
+    }
+
+    hub_state.update_device_status(device_id, |st| {
+        st.events_processed = st.events_processed.saturating_add(1);
+    });
+
+    let started = Instant::now();
+    let action = scene.action_for(&event.widget_id);
+
+    match event.kind {
+        InputKind::Press => {
+            if let Some(action) = action {
+                handle_press_action(
+                    hub_state,
+                    device_id,
+                    env_seq,
+                    &event,
+                    &scene,
+                    applied_scene_rev,
+                    action,
+                    writer_tx,
+                    active_interactions,
+                    started,
+                )
+                .await;
+            }
+            dispatch_lua_widget_event(hub_state, device_id, &event);
+        }
+        InputKind::Release => {
+            if let Some(interaction) = active_interactions.remove(&event.widget_id)
+                && let Some(lease_id) = interaction.lease_id
+            {
+                let cmd = AgentCommand::KeyRelease { lease_id };
+                match hub_state.targets.dispatch(&interaction.ctx, cmd).await {
+                    Ok(_) => record_latency(hub_state, device_id, started),
+                    Err(err) => report_agent_error(writer_tx, env_seq, &event, &err),
+                }
+            }
+        }
+        InputKind::SliderMove | InputKind::SliderEnd => {
+            if let Some(ButtonAction::VolumeSlider { target }) = action {
+                handle_slider_action(
+                    hub_state,
+                    device_id,
+                    env_seq,
+                    &event,
+                    target,
+                    writer_tx,
+                    active_interactions,
+                    started,
+                )
+                .await;
+            }
+            dispatch_lua_widget_event(hub_state, device_id, &event);
+        }
+        InputKind::TargetSelect => match action {
+            Some(ButtonAction::SwitchTarget { target_id }) => {
+                if let Ok(active_id) = hub_state.targets.set_active_target(target_id) {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
+            }
+            Some(ButtonAction::CycleTarget) => {
+                if let Some(active_id) = hub_state.targets.cycle_active_target() {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
+            }
+            _ => {}
+        },
+        InputKind::LongPress | InputKind::Swipe | InputKind::TabSelect => {
+            tracing::debug!(
+                device_id,
+                session_id,
+                widget_id = %event.widget_id,
+                kind = ?event.kind,
+                "received auxiliary input event"
+            );
+        }
+    }
+}
+
+const fn input_kind_name(kind: InputKind) -> &'static str {
+    match kind {
+        InputKind::Press => "press",
+        InputKind::Release => "release",
+        InputKind::LongPress => "long_press",
+        InputKind::SliderMove => "slider_move",
+        InputKind::SliderEnd => "slider_end",
+        InputKind::Swipe => "swipe",
+        InputKind::TabSelect => "tab_select",
+        InputKind::TargetSelect => "target_select",
+    }
+}
+
+fn dispatch_lua_widget_event(hub_state: &HubState, device_id: &str, event: &InputEvent) {
+    let Some(dispatch) = hub_state.lua_dispatch_snapshot() else {
+        return;
+    };
+    let Some(script_ids) = dispatch.handlers.get(&event.widget_id) else {
+        return;
+    };
+    let deadline = Some(SystemTime::now() + DEFAULT_ACTION_DEADLINE);
+    let (active_target_id, target_session) = hub_state
+        .targets
+        .resolve_action_context(device_id, event.scene_revision, None, deadline)
+        .map_or_else(
+            |_| (String::new(), 0),
+            |ctx| (ctx.target_id, ctx.target_session),
+        );
+    let deadline_unix_ms = Some(
+        utc_now_ms()
+            .saturating_add(u64::try_from(DEFAULT_ACTION_DEADLINE.as_millis()).unwrap_or(5_000)),
+    );
+    let meta = InteractionMeta {
+        deck_id: device_id.to_owned(),
+        interaction_id: Uuid::new_v4(),
+        scene_revision: event.scene_revision,
+        active_target_id,
+        target_session,
+        widget_id: Some(event.widget_id.clone()),
+        deadline_unix_ms,
+    };
+    let args = serde_json::json!({
+        "widget_id": event.widget_id,
+        "event_id": event.event_id,
+        "kind": input_kind_name(event.kind),
+        "value": event.value,
+    });
+    for script_id in script_ids {
+        let sup = Arc::clone(&dispatch.supervisor);
+        let lua_cancel = dispatch.cancel.clone();
+        let sid = script_id.clone();
+        let handler = event.widget_id.clone();
+        let meta_clone = meta.clone();
+        let args_clone = args.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = lua_cancel.cancelled() => {}
+                res = sup.invoke_widget_event(sid.clone(), handler.clone(), meta_clone, args_clone) => {
+                    if let Err(err) = res {
+                        tracing::debug!(
+                            script_id = %sid,
+                            handler = %handler,
+                            error = %err,
+                            "Lua widget handler invocation failed"
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn handle_press_action(
+    hub_state: &Arc<HubState>,
+    device_id: &str,
+    env_seq: u64,
+    event: &InputEvent,
+    scene: &SceneDocument,
+    applied_scene_rev: Option<u64>,
+    action: &ButtonAction,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    active_interactions: &mut HashMap<String, ActiveInteraction>,
+    started: Instant,
+) {
+    match action {
+        ButtonAction::HoldKey { keys, mods, ttl_ms } => {
+            let deadline = SystemTime::now() + DEFAULT_ACTION_DEADLINE;
+            let ctx = match hub_state.targets.resolve_action_context(
+                device_id,
+                event.scene_revision,
+                None,
+                Some(deadline),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    report_agent_error(writer_tx, env_seq, event, &err);
+                    return;
+                }
+            };
+            let lease_id = Uuid::new_v4();
+            if let Some(old) = active_interactions.insert(
+                event.widget_id.clone(),
+                ActiveInteraction {
+                    ctx: ctx.clone(),
+                    lease_id: Some(lease_id),
+                    last_activity: Instant::now(),
+                },
+            ) && let Some(old_lease_id) = old.lease_id
+            {
+                let _ = hub_state
+                    .targets
+                    .dispatch(
+                        &old.ctx,
+                        AgentCommand::KeyRelease {
+                            lease_id: old_lease_id,
+                        },
+                    )
+                    .await;
+            }
+            let cmd = AgentCommand::KeyHold {
+                lease_id,
+                keys: keys.clone(),
+                mods: mods.clone(),
+                ttl_ms: *ttl_ms,
+            };
+            match hub_state.targets.dispatch(&ctx, cmd).await {
+                Ok(_) => record_latency(hub_state, device_id, started),
+                Err(err) => {
+                    active_interactions.remove(&event.widget_id);
+                    report_agent_error(writer_tx, env_seq, event, &err);
+                }
+            }
+        }
+        ButtonAction::Agent(cmd) => {
+            let deadline = SystemTime::now() + DEFAULT_ACTION_DEADLINE;
+            let ctx = match hub_state.targets.resolve_action_context(
+                device_id,
+                event.scene_revision,
+                None,
+                Some(deadline),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    report_agent_error(writer_tx, env_seq, event, &err);
+                    return;
+                }
+            };
+            let (prepared_cmd, lease_id) = attach_fresh_lease_if_hold(cmd.clone());
+            if lease_id.is_some()
+                && let Some(old) = active_interactions.insert(
+                    event.widget_id.clone(),
+                    ActiveInteraction {
+                        ctx: ctx.clone(),
+                        lease_id,
+                        last_activity: Instant::now(),
+                    },
+                )
+                && let Some(old_lease_id) = old.lease_id
+            {
+                let _ = hub_state
+                    .targets
+                    .dispatch(
+                        &old.ctx,
+                        AgentCommand::KeyRelease {
+                            lease_id: old_lease_id,
+                        },
+                    )
+                    .await;
+            }
+            match hub_state.targets.dispatch(&ctx, prepared_cmd).await {
+                Ok(_) => record_latency(hub_state, device_id, started),
+                Err(err) => {
+                    if lease_id.is_some() {
+                        active_interactions.remove(&event.widget_id);
+                    }
+                    report_agent_error(writer_tx, env_seq, event, &err);
+                }
+            }
+        }
+        ButtonAction::SwitchTarget { target_id } => {
+            match hub_state.targets.set_active_target(target_id) {
+                Ok(active_id) => {
+                    hub_state.notify_active_target_changed();
+                    let _ = hub_state.sync_target_bound_tab(&active_id);
+                }
+                Err(err) => {
+                    tracing::warn!(target_id, error = %err, "switch target failed");
+                }
+            }
+        }
+        ButtonAction::CycleTarget => {
+            if let Some(active_id) = hub_state.targets.cycle_active_target() {
+                hub_state.notify_active_target_changed();
+                let _ = hub_state.sync_target_bound_tab(&active_id);
+            }
+        }
+        ButtonAction::SwitchTab { tab_id } => {
+            if !scene.has_tab(tab_id) {
+                tracing::warn!(
+                    device_id,
+                    tab_id,
+                    "ignoring SwitchTab action for unknown tab_id"
+                );
+                return;
+            }
+            let base_rev = applied_scene_rev.unwrap_or(event.scene_revision);
+            let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+            let patch = WidgetPatch {
+                base_rev,
+                patch_seq,
+                deltas: Vec::new(),
+                active_tab_id: Some(tab_id.clone()),
+            };
+            let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+            record_latency(hub_state, device_id, started);
+        }
+        ButtonAction::VolumeSlider { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_slider_action(
+    hub_state: &HubState,
+    device_id: &str,
+    env_seq: u64,
+    event: &InputEvent,
+    target: &openplaten_agent::VolumeTarget,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    active_interactions: &mut HashMap<String, ActiveInteraction>,
+    started: Instant,
+) {
+    let now = Instant::now();
+    let fresh_deadline = Some(SystemTime::now() + DEFAULT_ACTION_DEADLINE);
+
+    let ctx = if event.kind == InputKind::SliderEnd {
+        if let Some(existing) = active_interactions.remove(&event.widget_id) {
+            if existing.last_activity.elapsed() <= SLIDER_IDLE_TIMEOUT {
+                refresh_ctx_deadline(&existing.ctx, fresh_deadline)
+            } else {
+                match hub_state.targets.resolve_action_context(
+                    device_id,
+                    event.scene_revision,
+                    None,
+                    fresh_deadline,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        report_agent_error(writer_tx, env_seq, event, &err);
+                        return;
+                    }
+                }
+            }
+        } else {
+            match hub_state.targets.resolve_action_context(
+                device_id,
+                event.scene_revision,
+                None,
+                fresh_deadline,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    report_agent_error(writer_tx, env_seq, event, &err);
+                    return;
+                }
+            }
+        }
+    } else if let Some(existing) = active_interactions.get_mut(&event.widget_id)
+        && existing.last_activity.elapsed() <= SLIDER_IDLE_TIMEOUT
+    {
+        existing.last_activity = now;
+        refresh_ctx_deadline(&existing.ctx, fresh_deadline)
+    } else {
+        match hub_state.targets.resolve_action_context(
+            device_id,
+            event.scene_revision,
+            None,
+            fresh_deadline,
+        ) {
+            Ok(c) => {
+                active_interactions.insert(
+                    event.widget_id.clone(),
+                    ActiveInteraction {
+                        ctx: c.clone(),
+                        lease_id: None,
+                        last_activity: now,
+                    },
+                );
+                c
+            }
+            Err(err) => {
+                report_agent_error(writer_tx, env_seq, event, &err);
+                return;
+            }
+        }
+    };
+
+    let raw = event.value.unwrap_or(0);
+    let clamped = raw.clamp(0, i32::from(MAX_VOLUME_LEVEL)) as u16;
+    if *target == openplaten_agent::VolumeTarget::Master {
+        hub_state.record_master_volume_drag();
+    }
+    let cmd = AgentCommand::VolumeSet {
+        target: target.clone(),
+        level_0_to_1000: clamped,
+    };
+    match hub_state.targets.dispatch(&ctx, cmd).await {
+        Ok(_) => record_latency(hub_state, device_id, started),
+        Err(err) => report_agent_error(writer_tx, env_seq, event, &err),
+    }
+}
+
+fn refresh_ctx_deadline(ctx: &ActionContext, deadline: Option<SystemTime>) -> ActionContext {
+    ActionContext {
+        deck_id: ctx.deck_id.clone(),
+        interaction_id: ctx.interaction_id,
+        scene_revision: ctx.scene_revision,
+        target_id: ctx.target_id.clone(),
+        target_session: ctx.target_session,
+        deadline,
+    }
+}
+
+fn attach_fresh_lease_if_hold(cmd: AgentCommand) -> (AgentCommand, Option<Uuid>) {
+    match cmd {
+        AgentCommand::KeyHold {
+            keys, mods, ttl_ms, ..
+        } => {
+            let lease_id = Uuid::new_v4();
+            (
+                AgentCommand::KeyHold {
+                    lease_id,
+                    keys,
+                    mods,
+                    ttl_ms,
+                },
+                Some(lease_id),
+            )
+        }
+        AgentCommand::Hotkey {
+            physical_or_logical,
+            mods,
+            press_or_tap: HotkeyMode::Press { ttl_ms, .. },
+        } => {
+            let lease_id = Uuid::new_v4();
+            (
+                AgentCommand::Hotkey {
+                    physical_or_logical,
+                    mods,
+                    press_or_tap: HotkeyMode::Press { lease_id, ttl_ms },
+                },
+                Some(lease_id),
+            )
+        }
+        AgentCommand::NamedHotkey {
+            id,
+            press_or_tap: HotkeyMode::Press { ttl_ms, .. },
+        } => {
+            let lease_id = Uuid::new_v4();
+            (
+                AgentCommand::NamedHotkey {
+                    id,
+                    press_or_tap: HotkeyMode::Press { lease_id, ttl_ms },
+                },
+                Some(lease_id),
+            )
+        }
+        other => (other, None),
+    }
+}
+
+fn record_latency(hub_state: &HubState, device_id: &str, started: Instant) {
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    hub_state.update_device_status(device_id, |st| {
+        st.latency.record_us(micros);
+    });
+}
+
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+fn report_agent_error(
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    ref_seq: u64,
+    event: &InputEvent,
+    err: &AgentError,
+) {
+    tracing::warn!(
+        widget_id = %event.widget_id,
+        event_id = event.event_id,
+        error = %err,
+        "agent dispatch failed"
+    );
+    let msg = truncate_utf8(
+        format!("{}: {err}", err.error_code()),
+        openplaten_protocol::MAX_MESSAGE_LEN,
+    );
+    let proto_err = Payload::Error(ProtoError {
+        code: err.to_proto_error_code(),
+        ref_seq: Some(ref_seq),
+        message: Some(msg),
+    });
+    let _ = writer_tx.try_send(WriterCommand::Enqueue(proto_err));
+}
+
+fn signal_writer_nonblocking(
+    writer_tx: &mpsc::Sender<WriterCommand>,
+    writer_cancel: &CancellationToken,
+    cmd: WriterCommand,
+) {
+    if writer_tx.try_send(cmd).is_err() {
+        writer_cancel.cancel();
+    }
+}
+
+async fn await_writer_drain(
+    handle: tokio::task::JoinHandle<()>,
+    writer_cancel: &CancellationToken,
+) {
+    await_writer_drain_timeout(handle, writer_cancel, WRITER_DRAIN_TIMEOUT).await;
+}
+
+async fn await_writer_drain_timeout(
+    mut handle: tokio::task::JoinHandle<()>,
+    writer_cancel: &CancellationToken,
+    timeout: Duration,
+) {
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        writer_cancel.cancel();
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+fn load_ack(last_rx_seq: &AtomicU64) -> Option<u64> {
+    let seq = last_rx_seq.load(Ordering::Acquire);
+    (seq > 0).then_some(seq)
+}
+
+fn utc_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn utc_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn send_envelope<W: FrameWriter>(
+    framed_write: &mut W,
+    env: &Envelope,
+) -> Result<(), SessionError> {
+    let cbor = encode_envelope(env)?;
+    framed_write
+        .send_frame(Bytes::from(cbor))
+        .await
+        .map_err(|err| match err {
+            FrameError::Io(io_err) => SessionError::Io(io_err),
+            other => SessionError::HandshakeFailed(other.to_string()),
+        })
+}
+
+async fn flush_writer<W: FrameWriter>(framed_write: &mut W) {
+    framed_write.flush_writer().await;
+}
+
+fn enqueue_payload_to_scheduler(scheduler: &mut PriorityScheduler<Payload>, payload: Payload) {
+    let msg_type = payload.msg_type();
+    let res = if msg_type.is_credit_exempt() {
+        scheduler.enqueue_exempt(payload)
+    } else {
+        scheduler.enqueue(msg_type.lane(), payload)
+    };
+    if let Err(err) = res {
+        tracing::warn!(error = %err, "outbound scheduler full; dropping frame");
+    }
+}
+
+fn allocate_unique_subnode_id(base: &str, used: &HashSet<String>) -> String {
+    for n in 2u32..10_000 {
+        let suffix = format!("_{n}");
+        let max_prefix = openplaten_protocol::MAX_WIDGET_ID_LEN.saturating_sub(suffix.len());
+        let mut end = base.len().min(max_prefix);
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &base[..end]);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("n_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+fn build_per_deck_telemetry_deltas(
+    scene: &SceneDocument,
+    telemetry: &Telemetry,
+) -> Vec<WidgetDelta> {
+    let mut deltas = Vec::new();
+
+    for target in scene.targets_for_binding(&DataBinding::DeckBatteryPct) {
+        let is_bar_or_gauge = match target.node {
+            Some(n) => matches!(n.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider),
+            None => matches!(target.widget.kind, WidgetKind::Gauge | WidgetKind::Slider),
+        };
+        let mut d = WidgetDelta {
+            widget_id: target.id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        };
+        if let Some(soc) = telemetry.power.state_of_charge {
+            let pct_str = format!("{}%", soc.min(100));
+            let permille = i32::from(soc.min(100)) * 10;
+            if is_bar_or_gauge {
+                d.value = Some(permille);
+                if target.node.is_none() && target.widget.kind == WidgetKind::Gauge {
+                    d.sublabel = Some(pct_str);
+                }
+            } else {
+                d.label = Some(pct_str);
+            }
+        } else if !is_bar_or_gauge {
+            d.label = Some("--".to_owned());
+        } else {
+            continue;
+        }
+        deltas.push(d);
+    }
+
+    for target in scene.targets_for_binding(&DataBinding::DeckWifiRssi) {
+        let is_bar_or_gauge = match target.node {
+            Some(n) => matches!(n.kind, CompositeNodeKind::Bar | CompositeNodeKind::Slider),
+            None => matches!(target.widget.kind, WidgetKind::Gauge | WidgetKind::Slider),
+        };
+        let mut d = WidgetDelta {
+            widget_id: target.id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        };
+        if let Some(rssi) = telemetry.wifi_rssi_dbm {
+            let rssi_str = format!("{rssi} dBm");
+            if is_bar_or_gauge {
+                // Map -100..-30 dBm linearly to 0..1000
+                let clamped = rssi.clamp(-100, -30);
+                let permille = ((clamped + 100) * 1000) / 70;
+                d.value = Some(permille.clamp(0, 1000));
+                if target.node.is_none() && target.widget.kind == WidgetKind::Gauge {
+                    d.sublabel = Some(rssi_str);
+                }
+            } else {
+                d.label = Some(rssi_str);
+            }
+        } else if !is_bar_or_gauge {
+            let fallback = match telemetry.active_transport {
+                ActiveTransport::Usb => "USB",
+                _ => "--",
+            };
+            d.label = Some(fallback.to_owned());
+        } else {
+            continue;
+        }
+        deltas.push(d);
+    }
+
+    deltas
+}
+
+fn send_direct_session_deltas(
+    hub_state: &HubState,
+    scene: &SceneDocument,
+    base_rev: u64,
+    mut deltas: Vec<WidgetDelta>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    if deltas.is_empty() {
+        return;
+    }
+    for delta in &mut deltas {
+        if delta.active.is_some() {
+            hub_state.apply_declarative_active_styles(scene, delta);
+        }
+    }
+    for chunk in split_widget_deltas_by_frame_budget(base_rev, deltas) {
+        let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+        let patch = WidgetPatch {
+            base_rev,
+            patch_seq,
+            deltas: chunk,
+            active_tab_id: None,
+        };
+        let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+    }
+}
+
+/// Splits `deltas` into `WidgetPatch` batches that respect BOTH [`MAX_PATCHES_PER_FRAME`]
+/// and the strict [`MAX_CBOR_PAYLOAD`] (4,096 B) wire frame limit so active-state style
+/// expansion or multi-widget bursts can never fail CBOR encoding and drop the deck session.
+fn split_widget_deltas_by_frame_budget(
+    base_rev: u64,
+    deltas: Vec<WidgetDelta>,
+) -> Vec<Vec<WidgetDelta>> {
+    // Reserve headroom for variable-width CBOR seq/ack/patch_seq headers.
+    const MAX_PATCH_FRAME_BYTES: usize = MAX_CBOR_PAYLOAD - 32;
+
+    let fits_wire_budget = |candidate: &[WidgetDelta]| -> bool {
+        let probe = Envelope::new(
+            u64::MAX,
+            Some(u64::MAX),
+            Payload::WidgetPatch(WidgetPatch {
+                base_rev,
+                patch_seq: u64::MAX,
+                deltas: candidate.to_vec(),
+                active_tab_id: None,
+            }),
+        );
+        encode_envelope(&probe).is_ok_and(|bytes| bytes.len() <= MAX_PATCH_FRAME_BYTES)
+    };
+
+    let mut batches: Vec<Vec<WidgetDelta>> = Vec::new();
+    let mut current: Vec<WidgetDelta> = Vec::new();
+
+    for delta in deltas {
+        if current.len() >= MAX_PATCHES_PER_FRAME {
+            batches.push(std::mem::take(&mut current));
+        }
+        current.push(delta);
+        if current.len() > 1 && !fits_wire_budget(&current) {
+            let overflow = current.pop();
+            batches.push(std::mem::take(&mut current));
+            if let Some(d) = overflow {
+                current.push(d);
+            }
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+const SCENE_QUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn enqueue_scene_reliable(writer_tx: &mpsc::Sender<WriterCommand>, payloads: Vec<Payload>) {
+    match tokio::time::timeout(
+        SCENE_QUEUE_TIMEOUT,
+        writer_tx.send(WriterCommand::QueueScene(payloads)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            tracing::debug!("writer channel closed before QueueScene could be delivered");
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for writer channel headroom to queue scene");
+        }
+    }
+}
+
+fn queue_missing_asset_hashes(
+    hub_state: &HubState,
+    hashes: impl IntoIterator<Item = [u8; 16]>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let mut already_queued = HashSet::new();
+    let mut queued_count = 0usize;
+    for hash16 in hashes {
+        if queued_count >= MAX_PENDING_ASSETS_PER_SESSION {
+            tracing::debug!(
+                cap = MAX_PENDING_ASSETS_PER_SESSION,
+                "reached per-scene asset queue cap; leaving writer channel headroom for QueueScene"
+            );
+            break;
+        }
+        // Skip the all-zero clear-image sentinel (`[0u8; 16]`).
+        if hash16 == [0u8; 16] || !already_queued.insert(hash16) {
+            continue;
+        }
+        let is_known = known_assets
+            .lock()
+            .is_ok_and(|guard| guard.contains(&hash16));
+        if is_known {
+            continue;
+        }
+        if let Some(asset) = hub_state.assets.get_by_hash16(&hash16) {
+            match writer_tx.try_send(WriterCommand::QueueAsset(asset)) {
+                Ok(()) => queued_count += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        hash16 = %hex::encode(hash16),
+                        error = %err,
+                        "failed to queue scene asset upload"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn queue_missing_scene_assets(
+    hub_state: &HubState,
+    doc: &SceneDocument,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let hashes = doc.referenced_asset_hashes();
+    if hashes.is_empty() {
+        return;
+    }
+    // Self-heal any static Lucide scene icons evicted from HubAssetStore LRU (e.g. after heavy
+    // album-art churn) before queueing uploads for reconnect or resync.
+    if scene_has_any_icons(doc)
+        && hashes
+            .iter()
+            .any(|h| *h != [0u8; 16] && hub_state.assets.get_by_hash16(h).is_none())
+    {
+        ensure_scene_icons_cached(&hub_state.assets, &hub_state.icon_cache, doc);
+    }
+    queue_missing_asset_hashes(hub_state, hashes, known_assets, writer_tx);
+}
+
+/// Bounded wait when `writer_tx` is momentarily full so a `WidgetPatch` referencing a new
+/// `img_hash16` never silently drops its paired `WriterCommand::QueueAsset`.
+const PATCH_ASSET_QUEUE_TIMEOUT: Duration = Duration::from_millis(50);
+
+async fn queue_missing_patch_assets(
+    hub_state: &HubState,
+    patch: &mut WidgetPatch,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    writer_tx: &mpsc::Sender<WriterCommand>,
+) {
+    let mut queued_ok: HashSet<[u8; 16]> = HashSet::new();
+    let mut failed: HashSet<[u8; 16]> = HashSet::new();
+
+    for delta in &mut patch.deltas {
+        let Some(hash16) = delta.img_hash16 else {
+            continue;
+        };
+        // Preserve the all-zero clear-image sentinel without attempting an asset upload.
+        if hash16 == [0u8; 16] {
+            continue;
+        }
+        if queued_ok.contains(&hash16) {
+            continue;
+        }
+        if failed.contains(&hash16) {
+            delta.img_hash16 = None;
+            continue;
+        }
+        let is_known = known_assets
+            .lock()
+            .is_ok_and(|guard| guard.contains(&hash16));
+        if is_known {
+            queued_ok.insert(hash16);
+            continue;
+        }
+        let Some(asset) = hub_state.assets.get_by_hash16(&hash16) else {
+            tracing::warn!(
+                hash16 = %hex::encode(hash16),
+                widget_id = %delta.widget_id,
+                "WidgetPatch referenced img_hash16 absent from HubAssetStore; omitting img_hash16"
+            );
+            failed.insert(hash16);
+            delta.img_hash16 = None;
+            continue;
+        };
+        let send_ok = match writer_tx.try_send(WriterCommand::QueueAsset(asset)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                tokio::time::timeout(PATCH_ASSET_QUEUE_TIMEOUT, writer_tx.send(cmd))
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        };
+        if send_ok {
+            queued_ok.insert(hash16);
+        } else {
+            tracing::warn!(
+                hash16 = %hex::encode(hash16),
+                widget_id = %delta.widget_id,
+                "writer channel congested; omitting unqueued img_hash16 from WidgetPatch"
+            );
+            failed.insert(hash16);
+            delta.img_hash16 = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AssetUploadPhase {
+    AwaitingStartAck,
+    StreamingChunks { next_offset: usize },
+    AwaitingCommitAck,
+}
+
+#[derive(Debug)]
+struct ActiveAssetUpload {
+    asset: Arc<EncodedAsset>,
+    phase: AssetUploadPhase,
+    /// Exact transmitted `Envelope.seq` of `AssetPutStart` (populated at transmit time).
+    start_seq: Option<u64>,
+    /// Bounded ring of transmitted `AssetPutChunk` `Envelope.seq`s for strict correlation.
+    chunk_seqs: VecDeque<u64>,
+    /// Exact transmitted `Envelope.seq` of `AssetPutCommit` (populated at transmit time).
+    commit_seq: Option<u64>,
+    /// Armed strictly at actual transmit time of `AssetPutStart` / `AssetPutCommit`.
+    ack_deadline: Option<tokio::time::Instant>,
+}
+
+fn enqueue_asset_if_needed(
+    pending_assets: &mut VecDeque<Arc<EncodedAsset>>,
+    active_asset: Option<&ActiveAssetUpload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    asset: Arc<EncodedAsset>,
+) {
+    let hash16 = asset.hash16;
+    if known_assets.lock().is_ok_and(|g| g.contains(&hash16)) {
+        return;
+    }
+    if active_asset.is_some_and(|u| u.asset.hash16 == hash16) {
+        return;
+    }
+    if pending_assets.iter().any(|a| a.hash16 == hash16) {
+        return;
+    }
+    if pending_assets.len() >= MAX_PENDING_ASSETS_PER_SESSION {
+        tracing::warn!("pending asset upload queue full; dropping oldest queued asset");
+        let _ = pending_assets.pop_front();
+    }
+    pending_assets.push_back(asset);
+}
+
+fn abort_active_asset(
+    active_asset: &mut Option<ActiveAssetUpload>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    *active_asset = None;
+    scheduler.retain_bulk(|payload| {
+        !matches!(
+            payload,
+            Payload::AssetPutStart(_) | Payload::AssetPutChunk(_) | Payload::AssetPutCommit(_)
+        )
+    });
+}
+
+/// Verify that `ack_seq` strictly correlates to the active upload's current phase.
+/// Must be checked BEFORE inspecting `next_offset` or mutating transfer state so stale or
+/// uncorrelated `AssetAck` frames can never abort an active upload or spoof commit completion.
+fn correlate_asset_ack(
+    upload: &mut ActiveAssetUpload,
+    ack_seq: Option<u64>,
+    ack: &AssetAck,
+) -> bool {
+    match &upload.phase {
+        AssetUploadPhase::AwaitingStartAck => {
+            if upload.start_seq.is_none() || ack_seq != upload.start_seq {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    expected_start_seq = ?upload.start_seq,
+                    "ignoring uncorrelated AssetAck while awaiting AssetPutStart ACK"
+                );
+                return false;
+            }
+            true
+        }
+        AssetUploadPhase::StreamingChunks { .. } => {
+            let Some(seq) = ack_seq.filter(|s| upload.chunk_seqs.contains(s)) else {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    "ignoring uncorrelated AssetAck during AssetPutChunk streaming"
+                );
+                return false;
+            };
+            while let Some(&front) = upload.chunk_seqs.front() {
+                if front <= seq {
+                    let _ = upload.chunk_seqs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            true
+        }
+        AssetUploadPhase::AwaitingCommitAck => {
+            if upload.commit_seq.is_none() || ack_seq != upload.commit_seq {
+                tracing::debug!(
+                    hash16 = %hex::encode(ack.hash16),
+                    ?ack_seq,
+                    expected_commit_seq = ?upload.commit_seq,
+                    "ignoring uncorrelated AssetAck while awaiting AssetPutCommit ACK"
+                );
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn handle_writer_asset_ack(
+    ack_seq: Option<u64>,
+    ack: &AssetAck,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    scheduler: &mut PriorityScheduler<Payload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+) {
+    let Some(upload) = active_asset.as_mut() else {
+        return;
+    };
+    if upload.asset.hash16 != ack.hash16 || !correlate_asset_ack(upload, ack_seq, ack) {
+        return;
+    }
+
+    let total_len = upload.asset.data.len();
+    if (ack.next_offset as usize) > total_len {
+        tracing::warn!(
+            hash16 = %hex::encode(ack.hash16),
+            next_offset = ack.next_offset,
+            total_len,
+            "rejecting correlated AssetAck with out-of-bounds next_offset; aborting upload"
+        );
+        abort_active_asset(active_asset, scheduler);
+        return;
+    }
+
+    match &mut upload.phase {
+        AssetUploadPhase::AwaitingStartAck => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutStart; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            upload.ack_deadline = None;
+            upload.phase = AssetUploadPhase::StreamingChunks {
+                next_offset: ack.next_offset as usize,
+            };
+        }
+        AssetUploadPhase::StreamingChunks { next_offset } => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutChunk; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            let reported = ack.next_offset as usize;
+            if reported > *next_offset {
+                *next_offset = reported;
+            }
+        }
+        AssetUploadPhase::AwaitingCommitAck => {
+            if !ack.ok {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    err = ?ack.err,
+                    "device rejected AssetPutCommit; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+                return;
+            }
+            if ack.next_offset == 0 || (ack.next_offset as usize) == total_len {
+                if let Ok(mut guard) = known_assets.lock() {
+                    guard.mark_known(upload.asset.hash16, total_len);
+                }
+                tracing::debug!(
+                    hash16 = %hex::encode(upload.asset.hash16),
+                    bytes = total_len,
+                    "asset upload committed and marked known in 64-entry / 768 KiB LRU"
+                );
+                *active_asset = None;
+            } else {
+                tracing::warn!(
+                    hash16 = %hex::encode(ack.hash16),
+                    next_offset = ack.next_offset,
+                    total_len,
+                    "unexpected next_offset in correlated commit AssetAck; aborting upload"
+                );
+                abort_active_asset(active_asset, scheduler);
+            }
+        }
+    }
+}
+
+fn pump_bulk_transfers(
+    scheduler: &mut PriorityScheduler<Payload>,
+    pending_assets: &mut VecDeque<Arc<EncodedAsset>>,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+    active_scene: &mut Option<VecDeque<Payload>>,
+    queued_scene: &mut Option<Vec<Payload>>,
+) {
+    // Keep at most 1 Bulk frame queued inside PriorityScheduler so Control frames always
+    // preempt immediately and Bulk transfers strictly follow `Lane::Bulk` credit pacing.
+    if scheduler.pending_len(Lane::Bulk) > 0 {
+        return;
+    }
+
+    // 1. Continue an active asset upload (`MAX_CONCURRENT_UPLOADS = 1`).
+    if let Some(upload) = active_asset.as_mut() {
+        match &mut upload.phase {
+            AssetUploadPhase::AwaitingStartAck | AssetUploadPhase::AwaitingCommitAck => {
+                // Waiting on device `AssetAck` (guarded by transmit-time `ack_deadline`).
+                return;
+            }
+            AssetUploadPhase::StreamingChunks { next_offset } => {
+                let total_len = upload.asset.data.len();
+                if *next_offset < total_len {
+                    let end = (*next_offset + MAX_ASSET_CHUNK).min(total_len);
+                    let chunk = AssetPutChunk {
+                        hash16: upload.asset.hash16,
+                        offset: u32::try_from(*next_offset).unwrap_or(u32::MAX),
+                        data: upload.asset.data[*next_offset..end].to_vec(),
+                    };
+                    *next_offset = end;
+                    enqueue_payload_to_scheduler(scheduler, Payload::AssetPutChunk(chunk));
+                } else {
+                    let commit = AssetPutCommit {
+                        hash16: upload.asset.hash16,
+                    };
+                    upload.phase = AssetUploadPhase::AwaitingCommitAck;
+                    // `commit_seq` and `ack_deadline` are armed at actual transmit time.
+                    upload.commit_seq = None;
+                    upload.ack_deadline = None;
+                    enqueue_payload_to_scheduler(scheduler, Payload::AssetPutCommit(commit));
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. Start next pending asset upload BEFORE sending SceneBegin/Chunk/Commit.
+    while let Some(asset) = pending_assets.pop_front() {
+        if known_assets.lock().is_ok_and(|g| g.contains(&asset.hash16)) {
+            continue;
+        }
+        let Ok(total_len) = u32::try_from(asset.data.len()) else {
+            continue;
+        };
+        if total_len == 0 {
+            continue;
+        }
+        let start = AssetPutStart {
+            hash16: asset.hash16,
+            fmt: asset.format,
+            width: asset.width,
+            height: asset.height,
+            total_len,
+            target: asset.target,
+            sha256_full: asset.sha256_full,
+        };
+        *active_asset = Some(ActiveAssetUpload {
+            asset,
+            phase: AssetUploadPhase::AwaitingStartAck,
+            // Armed strictly at actual transmit time so 0 Bulk credits never cause timeout.
+            start_seq: None,
+            chunk_seqs: VecDeque::with_capacity(16),
+            commit_seq: None,
+            ack_deadline: None,
+        });
+        enqueue_payload_to_scheduler(scheduler, Payload::AssetPutStart(start));
+        return;
+    }
+
+    // 3. No pending or active asset uploads -> pump coalesced scene transfer on Bulk lane.
+    if active_scene.as_ref().is_none_or(VecDeque::is_empty) {
+        *active_scene = queued_scene.take().map(VecDeque::from);
+    }
+    if let Some(queue) = active_scene.as_mut()
+        && let Some(next_frame) = queue.pop_front()
+    {
+        enqueue_payload_to_scheduler(scheduler, next_frame);
+        if queue.is_empty() {
+            *active_scene = None;
+        }
+    }
+}
+
+fn record_asset_frame_transmitted(
+    payload: &Payload,
+    seq: u64,
+    active_asset: &mut Option<ActiveAssetUpload>,
+) {
+    let Some(upload) = active_asset.as_mut() else {
+        return;
+    };
+    match payload {
+        Payload::AssetPutStart(start) if start.hash16 == upload.asset.hash16 => {
+            upload.start_seq = Some(seq);
+            upload.ack_deadline = Some(tokio::time::Instant::now() + ASSET_ACK_TIMEOUT);
+        }
+        Payload::AssetPutChunk(chunk) if chunk.hash16 == upload.asset.hash16 => {
+            if upload.chunk_seqs.len() >= MAX_TRACKED_CHUNK_SEQS {
+                let _ = upload.chunk_seqs.pop_front();
+            }
+            upload.chunk_seqs.push_back(seq);
+        }
+        Payload::AssetPutCommit(commit) if commit.hash16 == upload.asset.hash16 => {
+            upload.commit_seq = Some(seq);
+            upload.ack_deadline = Some(tokio::time::Instant::now() + ASSET_ACK_TIMEOUT);
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug)]
+struct InFlightProvision {
+    device_id: String,
+    /// Exact transmitted `Envelope.seq` of `ProvisionNet` (populated at transmit time).
+    sent_seq: Option<u64>,
+    /// Deadline waiting for correlated `ProvisionNetAck` (armed on enqueue, reset at transmit time).
+    deadline: tokio::time::Instant,
+    reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+}
+
+fn prune_closed_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if in_flight_provision
+        .as_ref()
+        .is_some_and(|pending| pending.reply.is_closed())
+        && let Some(dropped) = in_flight_provision.take()
+    {
+        tracing::debug!(
+            device_id = %dropped.device_id,
+            sent_seq = ?dropped.sent_seq,
+            "clearing in-flight ProvisionNet because caller closed reply channel"
+        );
+        if dropped.sent_seq.is_none() {
+            scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        }
+    }
+}
+
+fn start_provision_net(
+    device_id: String,
+    req: ProvisionNet,
+    reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    prune_closed_in_flight_provision(in_flight_provision, scheduler);
+    if reply.is_closed() {
+        return;
+    }
+    if in_flight_provision.is_some() {
+        let _ = reply.send(Err(SessionControlError::ProvisionBusy(device_id)));
+        return;
+    }
+    if let Err(err) = scheduler.enqueue(Lane::Control, Payload::ProvisionNet(req)) {
+        tracing::warn!(device_id = %device_id, error = %err, "control queue full; rejecting ProvisionNet");
+        let _ = reply.send(Err(SessionControlError::ChannelUnavailable(device_id)));
+        return;
+    }
+    *in_flight_provision = Some(InFlightProvision {
+        device_id,
+        sent_seq: None,
+        deadline: tokio::time::Instant::now() + PROVISION_NET_TIMEOUT,
+        reply,
+    });
+}
+
+fn record_provision_frame_transmitted(
+    payload: &Payload,
+    seq: u64,
+    in_flight_provision: &mut Option<InFlightProvision>,
+) {
+    if matches!(payload, Payload::ProvisionNet(_))
+        && let Some(pending) = in_flight_provision.as_mut()
+    {
+        pending.sent_seq = Some(seq);
+        pending.deadline = tokio::time::Instant::now() + PROVISION_NET_TIMEOUT;
+    }
+}
+
+fn handle_writer_provision_net_ack(
+    ack_seq: Option<u64>,
+    ack: ProvisionNetAck,
+    in_flight_provision: &mut Option<InFlightProvision>,
+) {
+    let Some(pending) = in_flight_provision.as_ref() else {
+        tracing::debug!(?ack_seq, "ignoring unsolicited ProvisionNetAck");
+        return;
+    };
+    if pending.sent_seq.is_none() || ack_seq != pending.sent_seq {
+        tracing::debug!(
+            device_id = %pending.device_id,
+            ?ack_seq,
+            expected_seq = ?pending.sent_seq,
+            "ignoring uncorrelated ProvisionNetAck"
+        );
+        return;
+    }
+    if let Some(done) = in_flight_provision.take() {
+        let _ = done.reply.send(Ok(ack));
+    }
+}
+
+fn expire_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if let Some(pending) = in_flight_provision.take() {
+        tracing::warn!(
+            device_id = %pending.device_id,
+            sent_seq = ?pending.sent_seq,
+            "timed out waiting for ProvisionNetAck"
+        );
+        if pending.sent_seq.is_none() {
+            scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        }
+        let _ = pending
+            .reply
+            .send(Err(SessionControlError::ProvisionTimeout(
+                pending.device_id,
+            )));
+    }
+}
+
+fn cancel_in_flight_provision(
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+) {
+    if let Some(pending) = in_flight_provision.take() {
+        scheduler.retain_control(|payload| !matches!(payload, Payload::ProvisionNet(_)));
+        let _ = pending
+            .reply
+            .send(Err(SessionControlError::ProvisionCancelled(
+                pending.device_id,
+            )));
+    }
+}
+
+fn earliest_deadline(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn handle_priority_cmd(
+    cmd: WriterPriorityCommand,
+    credits: &mut CreditWindow,
+    active_asset: &mut Option<ActiveAssetUpload>,
+    in_flight_provision: &mut Option<InFlightProvision>,
+    scheduler: &mut PriorityScheduler<Payload>,
+    known_assets: &Arc<Mutex<KnownAssetsLru>>,
+) {
+    match cmd {
+        WriterPriorityCommand::PeerCreditGrant(grant) => {
+            credits.on_credit_grant(grant);
+        }
+        WriterPriorityCommand::AssetAck { ack_seq, ack } => {
+            handle_writer_asset_ack(ack_seq, &ack, active_asset, scheduler, known_assets);
+        }
+        WriterPriorityCommand::ProvisionNetAck { ack_seq, ack } => {
+            handle_writer_provision_net_ack(ack_seq, ack, in_flight_provision);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_writer_loop<W>(
+    mut framed_write: W,
+    mut rx: mpsc::Receiver<WriterCommand>,
+    mut ack_credit_rx: mpsc::Receiver<WriterPriorityCommand>,
+    flow_config: FlowConfig,
+    last_rx_seq: Arc<AtomicU64>,
+    known_assets: Arc<Mutex<KnownAssetsLru>>,
+    writer_cancel: CancellationToken,
+) where
+    W: FrameWriter,
+{
+    let Ok(mut credits) = CreditWindow::new(flow_config) else {
+        return;
+    };
+    let mut scheduler: PriorityScheduler<Payload> = PriorityScheduler::new(128, 256);
+    let mut pending_assets: VecDeque<Arc<EncodedAsset>> = VecDeque::new();
+    let mut active_asset: Option<ActiveAssetUpload> = None;
+    let mut in_flight_provision: Option<InFlightProvision> = None;
+    let mut active_scene: Option<VecDeque<Payload>> = None;
+    let mut queued_scene: Option<Vec<Payload>> = None;
+    let mut next_seq: u64 = 1;
+
+    loop {
+        if writer_cancel.is_cancelled() {
+            break;
+        }
+
+        let mut shutdown_requested = false;
+        let mut immediate_final: Option<Payload> = None;
+
+        // Always drain lossless peer credit grants, AssetAcks, and ProvisionNetAcks FIRST.
+        while let Ok(prio) = ack_credit_rx.try_recv() {
+            handle_priority_cmd(
+                prio,
+                &mut credits,
+                &mut active_asset,
+                &mut in_flight_provision,
+                &mut scheduler,
+                &known_assets,
+            );
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WriterCommand::Enqueue(payload) => {
+                    enqueue_payload_to_scheduler(&mut scheduler, payload);
+                }
+                WriterCommand::QueueAsset(asset) => {
+                    enqueue_asset_if_needed(
+                        &mut pending_assets,
+                        active_asset.as_ref(),
+                        &known_assets,
+                        asset,
+                    );
+                }
+                WriterCommand::QueueScene(payloads) => {
+                    if active_scene.is_none() {
+                        active_scene = Some(VecDeque::from(payloads));
+                    } else {
+                        // Coalesce concurrent resync requests into the latest pending transfer
+                        // so Bulk queues never overflow or interleave chunks from two revisions.
+                        queued_scene = Some(payloads);
+                    }
+                }
+                WriterCommand::ProvisionNet {
+                    device_id,
+                    req,
+                    reply,
+                } => {
+                    start_provision_net(
+                        device_id,
+                        *req,
+                        reply,
+                        &mut in_flight_provision,
+                        &mut scheduler,
+                    );
+                }
+                WriterCommand::SendImmediateAndClose(payload) => {
+                    immediate_final = Some(payload);
+                    shutdown_requested = true;
+                    break;
+                }
+                WriterCommand::Shutdown => {
+                    shutdown_requested = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(payload) = immediate_final {
+            let env = Envelope::new(next_seq, load_ack(&last_rx_seq), payload);
+            let _ = send_envelope(&mut framed_write, &env).await;
+            flush_writer(&mut framed_write).await;
+            break;
+        }
+
+        let now = tokio::time::Instant::now();
+
+        // Expire any hung AssetAck wait (only armed after actual transmission) and purge bulk.
+        if let Some(ref upload) = active_asset
+            && let Some(deadline) = upload.ack_deadline
+            && now >= deadline
+        {
+            tracing::warn!(
+                hash16 = %hex::encode(upload.asset.hash16),
+                "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
+            );
+            abort_active_asset(&mut active_asset, &mut scheduler);
+        }
+
+        // Clear any in-flight ProvisionNet whose caller already dropped/cancelled before transmit.
+        prune_closed_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+
+        // Expire any hung ProvisionNetAck wait so single-flight slot and oneshot never leak.
+        if let Some(ref pending) = in_flight_provision
+            && now >= pending.deadline
+        {
+            expire_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+        }
+
+        pump_bulk_transfers(
+            &mut scheduler,
+            &mut pending_assets,
+            &mut active_asset,
+            &known_assets,
+            &mut active_scene,
+            &mut queued_scene,
+        );
+
+        if let Some((_lane, payload)) = scheduler.pop_next_sendable(&mut credits) {
+            // Assign wire `seq` strictly at actual transmit time so reordering/drops stay monotonic.
+            let seq = next_seq;
+            next_seq = next_seq.saturating_add(1);
+            record_asset_frame_transmitted(&payload, seq, &mut active_asset);
+            record_provision_frame_transmitted(&payload, seq, &mut in_flight_provision);
+            let env = Envelope::new(seq, load_ack(&last_rx_seq), payload);
+            if let Err(err) = send_envelope(&mut framed_write, &env).await {
+                tracing::debug!(error = %err, "outbound writer stopped on transport error");
+                break;
+            }
+            continue;
+        }
+
+        if shutdown_requested {
+            flush_writer(&mut framed_write).await;
+            break;
+        }
+
+        let wake_deadline = earliest_deadline(
+            active_asset.as_ref().and_then(|u| u.ack_deadline),
+            in_flight_provision.as_ref().map(|p| p.deadline),
+        );
+        let next_event = match wake_deadline {
+            Some(deadline) => {
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => break,
+                    Some(prio) = ack_credit_rx.recv() => {
+                        handle_priority_cmd(
+                            prio,
+                            &mut credits,
+                            &mut active_asset,
+                            &mut in_flight_provision,
+                            &mut scheduler,
+                            &known_assets,
+                        );
+                        continue;
+                    }
+                    msg = rx.recv() => msg,
+                    () = &mut sleep => {
+                        let expired_now = tokio::time::Instant::now();
+                        if let Some(ref upload) = active_asset
+                            && let Some(asset_dl) = upload.ack_deadline
+                            && expired_now >= asset_dl
+                        {
+                            tracing::warn!(
+                                hash16 = %hex::encode(upload.asset.hash16),
+                                "timed out waiting for AssetAck; aborting asset upload and purging bulk queue"
+                            );
+                            abort_active_asset(&mut active_asset, &mut scheduler);
+                        }
+                        if let Some(ref pending) = in_flight_provision
+                            && expired_now >= pending.deadline
+                        {
+                            expire_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+                        }
+                        continue;
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => break,
+                    Some(prio) = ack_credit_rx.recv() => {
+                        handle_priority_cmd(
+                            prio,
+                            &mut credits,
+                            &mut active_asset,
+                            &mut in_flight_provision,
+                            &mut scheduler,
+                            &known_assets,
+                        );
+                        continue;
+                    }
+                    msg = rx.recv() => msg,
+                }
+            }
+        };
+
+        match next_event {
+            Some(WriterCommand::Enqueue(payload)) => {
+                enqueue_payload_to_scheduler(&mut scheduler, payload);
+            }
+            Some(WriterCommand::QueueAsset(asset)) => {
+                enqueue_asset_if_needed(
+                    &mut pending_assets,
+                    active_asset.as_ref(),
+                    &known_assets,
+                    asset,
+                );
+            }
+            Some(WriterCommand::QueueScene(payloads)) => {
+                if active_scene.is_none() {
+                    active_scene = Some(VecDeque::from(payloads));
+                } else {
+                    queued_scene = Some(payloads);
+                }
+            }
+            Some(WriterCommand::ProvisionNet {
+                device_id,
+                req,
+                reply,
+            }) => {
+                start_provision_net(
+                    device_id,
+                    *req,
+                    reply,
+                    &mut in_flight_provision,
+                    &mut scheduler,
+                );
+            }
+            Some(WriterCommand::SendImmediateAndClose(payload)) => {
+                let env = Envelope::new(next_seq, load_ack(&last_rx_seq), payload);
+                let _ = send_envelope(&mut framed_write, &env).await;
+                flush_writer(&mut framed_write).await;
+                break;
+            }
+            Some(WriterCommand::Shutdown) | None => {
+                flush_writer(&mut framed_write).await;
+                break;
+            }
+        }
+    }
+
+    cancel_in_flight_provision(&mut in_flight_provision, &mut scheduler);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_tracker_computes_percentiles_accurately() {
+        let mut tracker = LatencyTracker::new(100);
+        assert_eq!(tracker.snapshot(), LatencyStats::default());
+
+        for v in 1..=100u64 {
+            tracker.record_us(v * 10);
+        }
+        let snap = tracker.snapshot();
+        assert_eq!(snap.sample_count, 100);
+        assert_eq!(snap.p50_us, 500);
+        assert_eq!(snap.p95_us, 950);
+        assert_eq!(snap.p99_us, 990);
+        assert_eq!(snap.max_us, 1000);
+    }
+
+    #[test]
+    fn event_deduplicator_dedupes_discrete_events_and_allows_slider_moves() {
+        let mut dedup = EventDeduplicator::new(4);
+        assert!(!dedup.is_duplicate_or_record(1, InputKind::Press));
+        assert!(dedup.is_duplicate_or_record(1, InputKind::Press));
+        assert!(!dedup.is_duplicate_or_record(1, InputKind::Release));
+        assert!(dedup.is_duplicate_or_record(1, InputKind::Release));
+        assert!(!dedup.is_duplicate_or_record(99, InputKind::SliderMove));
+        assert!(!dedup.is_duplicate_or_record(99, InputKind::SliderMove));
+    }
+
+    #[test]
+    fn truncate_utf8_never_panics_on_multibyte_boundaries() {
+        let emoji = "err: 🔥🔥🔥🔥".to_owned();
+        for max in 0..=emoji.len() + 2 {
+            let truncated = truncate_utf8(emoji.clone(), max);
+            assert!(truncated.len() <= max);
+            assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn known_assets_lru_caps_at_64_entries_and_768_kib_bytes() {
+        assert_eq!(MAX_DEVICE_KNOWN_ASSETS, 64);
+        let mut lru = KnownAssetsLru::default();
+        for i in 0..MAX_DEVICE_KNOWN_ASSETS {
+            let mut h = [0u8; 16];
+            h[0] = i as u8;
+            lru.mark_known(h, 1024);
+        }
+        assert_eq!(lru.len(), MAX_DEVICE_KNOWN_ASSETS);
+        assert_eq!(lru.total_bytes(), MAX_DEVICE_KNOWN_ASSETS * 1024);
+        let h0 = [0u8; 16];
+        let mut h1 = [0u8; 16];
+        h1[0] = 1;
+        // Promote h0 so h1 becomes oldest
+        lru.mark_known(h0, 1024);
+        let mut h_new = [0u8; 16];
+        h_new[0] = 99;
+        lru.mark_known(h_new, 1024);
+
+        assert_eq!(lru.len(), MAX_DEVICE_KNOWN_ASSETS);
+        assert!(lru.contains(&h0));
+        assert!(lru.contains(&h_new));
+        assert!(!lru.contains(&h1));
+
+        // Now verify byte-cap eviction (<= 768 KiB): inserting two 400 KiB assets must evict the first!
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+        assert_eq!(lru.total_bytes(), 0);
+        let big_a = [0xA1; 16];
+        let big_b = [0xB2; 16];
+        lru.mark_known(big_a, 400 * 1024);
+        assert!(lru.contains(&big_a));
+        lru.mark_known(big_b, 400 * 1024);
+        assert!(!lru.contains(&big_a));
+        assert!(lru.contains(&big_b));
+        assert_eq!(lru.total_bytes(), 400 * 1024);
+    }
+
+    #[test]
+    fn icon_lru_cache_caps_at_512_entries_and_evicts_lru() {
+        let mut cache = IconLruCache::default();
+        for i in 0..640u32 {
+            let key = (format!("icon-{i}"), i, 32u16, 20u8);
+            let mut h = [0u8; 16];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            cache.insert(key, h);
+            assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.len(), MAX_ICON_CACHE_ENTRIES);
+        // Oldest keys (0..128) were evicted while most recent (128..640) remain
+        assert_eq!(cache.get(&("icon-0".to_owned(), 0, 32, 20)), None);
+        assert!(cache.get(&("icon-128".to_owned(), 128, 32, 20)).is_some());
+        // Promoting icon-128 keeps it alive when one more entry is inserted, evicting icon-129
+        cache.insert(("icon-extra".to_owned(), 9999, 32, 20), [0xEE; 16]);
+        assert_eq!(cache.len(), MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.get(&("icon-128".to_owned(), 128, 32, 20)).is_some());
+        assert_eq!(cache.get(&("icon-129".to_owned(), 129, 32, 20)), None);
+    }
+
+    #[test]
+    fn apply_declarative_active_styles_restores_custom_img_hash16_and_clears_iconless_widgets() {
+        let token = crate::config::ApiToken::new("test-active-styles-token-01234567").expect("tok");
+        let cfg = HubConfig::new(token);
+        let mut scene = crate::scene::default_phase1b_scene();
+
+        // Case A: custom uploaded `img_hash16` (no default `icon`) + `active_icon`
+        let custom_hash_hex = "0123456789abcdef0123456789abcdef";
+        let custom_hash = parse_hash16_hex(custom_hash_hex).expect("hex");
+        let btn_copy = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == "btn_copy")
+            .expect("btn_copy");
+        btn_copy.icon = None;
+        btn_copy.img_hash16 = Some(custom_hash_hex.to_owned());
+        btn_copy.active_icon = Some(IconSpec::with_style("pause", 0x00FF_FFFF, 36));
+
+        // Case B: iconless widget (`icon: None`, `img_hash16: None`) + `active_icon`
+        let btn_paste = scene.tabs[0]
+            .widgets
+            .iter_mut()
+            .find(|w| w.id == "btn_paste")
+            .expect("btn_paste");
+        btn_paste.icon = None;
+        btn_paste.img_hash16 = None;
+        btn_paste.active_icon = Some(IconSpec::with_style("play", 0x00FF_FFFF, 36));
+
+        let state = HubState::new(cfg, Arc::new(TargetRegistry::new()), scene).expect("hub state");
+        let snap = state.scene_snapshot();
+        let pause_hash = state
+            .resolve_icon_sync("pause", 0x00FF_FFFF, 36, 20)
+            .expect("pause");
+        let play_hash = state
+            .resolve_icon_sync("play", 0x00FF_FFFF, 36, 20)
+            .expect("play");
+
+        let make_delta = |id: &str, active: bool| WidgetDelta {
+            widget_id: id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: Some(active),
+            visible: None,
+            enabled: None,
+        };
+
+        // Case A: active=true -> pause_hash; active=false -> restores custom_hash
+        let mut custom_on = make_delta("btn_copy", true);
+        state.apply_declarative_active_styles(&snap, &mut custom_on);
+        assert_eq!(custom_on.img_hash16, Some(pause_hash));
+
+        let mut custom_off = make_delta("btn_copy", false);
+        state.apply_declarative_active_styles(&snap, &mut custom_off);
+        assert_eq!(custom_off.img_hash16, Some(custom_hash));
+
+        // Case B: active=true -> play_hash; active=false -> clear sentinel [0u8; 16]
+        let mut iconless_on = make_delta("btn_paste", true);
+        state.apply_declarative_active_styles(&snap, &mut iconless_on);
+        assert_eq!(iconless_on.img_hash16, Some(play_hash));
+
+        let mut iconless_off = make_delta("btn_paste", false);
+        state.apply_declarative_active_styles(&snap, &mut iconless_off);
+        assert_eq!(iconless_off.img_hash16, Some([0u8; 16]));
+    }
+
+    #[test]
+    fn ensure_scene_icons_cached_self_heals_after_asset_store_eviction() {
+        // Tiny 2-entry AssetCache forces eviction of earlier icons when more icons are inserted
+        let small_assets = HubAssetStore::new(openplaten_assets::AssetCache::new(2, 64 * 1024));
+        let icon_cache = Mutex::new(IconLruCache::default());
+        let mut scene = crate::scene::default_phase1b_scene();
+        scene.tabs.truncate(1);
+        scene.tabs[0].widgets.retain(|w| w.id == "btn_copy");
+
+        resolve_scene_icons_into(&small_assets, &icon_cache, &mut scene).expect("resolve");
+        let copy_hash = parse_hash16_hex(
+            scene.tabs[0].widgets[0]
+                .img_hash16
+                .as_deref()
+                .expect("hash"),
+        )
+        .expect("hex");
+        assert!(small_assets.get_by_hash16(&copy_hash).is_some());
+
+        // Churn 2 unrelated assets to evict `copy_hash` from small_assets
+        let _ = resolve_icon_into(&small_assets, &icon_cache, "play", 0x00FF_FFFF, 24, 20);
+        let _ = resolve_icon_into(&small_assets, &icon_cache, "pause", 0x00FF_FFFF, 24, 20);
+        assert!(
+            small_assets.get_by_hash16(&copy_hash).is_none(),
+            "expected copy icon to be evicted by churn"
+        );
+
+        // Self-heal restores `copy_hash` cleanly back into HubAssetStore!
+        ensure_scene_icons_cached(&small_assets, &icon_cache, &scene);
+        assert!(
+            small_assets.get_by_hash16(&copy_hash).is_some(),
+            "expected ensure_scene_icons_cached to self-heal evicted scene icon"
+        );
+    }
+
+    #[test]
+    fn asset_ack_correlation_rejects_spoofed_commit_uncorrelated_oob_and_purges_bulk() {
+        let asset = Arc::new(EncodedAsset {
+            hash16: [0xAB; 16],
+            sha256_full: [0xAB; 32],
+            format: openplaten_protocol::AssetFormat::Rgb565,
+            target: openplaten_protocol::AssetTarget::Flash,
+            width: 4,
+            height: 4,
+            data: vec![0u8; 100],
+        });
+        let known = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut active = Some(ActiveAssetUpload {
+            asset: Arc::clone(&asset),
+            phase: AssetUploadPhase::StreamingChunks { next_offset: 50 },
+            start_seq: Some(10),
+            chunk_seqs: VecDeque::from([11]),
+            commit_seq: None,
+            ack_deadline: None,
+        });
+
+        // Uncorrelated stale AssetAck during StreamingChunks (even with OOB next_offset & ok: false!)
+        // MUST be ignored without aborting the active transfer!
+        handle_writer_asset_ack(
+            Some(999),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 9999,
+                ok: false,
+                err: Some("stale".to_owned()),
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(
+            active.is_some(),
+            "uncorrelated OOB/error ACK during StreamingChunks must not abort upload"
+        );
+
+        // Transition to AwaitingCommitAck and enqueue an orphaned chunk + Control toast
+        let mut active = Some(ActiveAssetUpload {
+            asset: Arc::clone(&asset),
+            phase: AssetUploadPhase::AwaitingCommitAck,
+            start_seq: Some(10),
+            chunk_seqs: VecDeque::new(),
+            commit_seq: Some(15),
+            ack_deadline: None,
+        });
+        sched
+            .enqueue(
+                Lane::Bulk,
+                Payload::AssetPutChunk(AssetPutChunk {
+                    hash16: [0xAB; 16],
+                    offset: 0,
+                    data: vec![1, 2, 3],
+                }),
+            )
+            .expect("enqueue bulk");
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue control");
+
+        // Final-chunk ACK with seq=14 (!= commit_seq=15) MUST NOT spoof commit confirmation
+        // even if it also carries OOB next_offset!
+        handle_writer_asset_ack(
+            Some(14),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 100,
+                ok: true,
+                err: None,
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(
+            active.is_some(),
+            "uncorrelated chunk ACK must not complete commit"
+        );
+        assert!(!known.lock().unwrap().contains(&[0xAB; 16]));
+
+        // Correlated commit ACK with OOB next_offset (101 > 100) MUST abort & purge Bulk while keeping Control!
+        handle_writer_asset_ack(
+            Some(15),
+            &AssetAck {
+                hash16: [0xAB; 16],
+                next_offset: 101,
+                ok: true,
+                err: None,
+            },
+            &mut active,
+            &mut sched,
+            &known,
+        );
+        assert!(active.is_none());
+        assert!(!known.lock().unwrap().contains(&[0xAB; 16]));
+        assert_eq!(sched.pending_len(Lane::Bulk), 0);
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+    }
+
+    #[test]
+    fn provision_net_ack_correlation_enforces_single_flight_and_seq_match() {
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut in_flight: Option<InFlightProvision> = None;
+
+        let req1 = ProvisionNet {
+            wifi_ssid: Some("LabNet".to_owned()),
+            wifi_pass: Some("secret".to_owned()),
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx1, mut rx1) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req1, tx1, &mut in_flight, &mut sched);
+        assert!(in_flight.is_some());
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+
+        // Second concurrent provisioning request MUST fail with ProvisionBusy
+        let req2 = ProvisionNet {
+            wifi_ssid: Some("LabNet2".to_owned()),
+            wifi_pass: None,
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx2, mut rx2) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req2, tx2, &mut in_flight, &mut sched);
+        assert_eq!(
+            rx2.try_recv().expect("busy reply"),
+            Err(SessionControlError::ProvisionBusy("deck-1".to_owned()))
+        );
+
+        // Uncorrelated ACK before transmit (sent_seq is None) MUST be ignored
+        handle_writer_provision_net_ack(
+            Some(42),
+            ProvisionNetAck {
+                ok: true,
+                wifi_configured: true,
+                wss_configured: false,
+                err: None,
+                wifi_ip: None,
+            },
+            &mut in_flight,
+        );
+        assert!(in_flight.is_some());
+
+        // Simulate transmit at seq=42
+        let mut credits = CreditWindow::new(FlowConfig::default()).expect("flow cfg");
+        let (_, payload) = sched.pop_next_sendable(&mut credits).expect("pop");
+        record_provision_frame_transmitted(&payload, 42, &mut in_flight);
+
+        // Stale ACK with wrong seq=41 MUST be ignored
+        handle_writer_provision_net_ack(
+            Some(41),
+            ProvisionNetAck {
+                ok: false,
+                wifi_configured: false,
+                wss_configured: false,
+                err: Some("stale".to_owned()),
+                wifi_ip: None,
+            },
+            &mut in_flight,
+        );
+        assert!(in_flight.is_some());
+
+        // Matching ACK with seq=42 completes the request and clears in_flight
+        let expected_ack = ProvisionNetAck {
+            ok: true,
+            wifi_configured: true,
+            wss_configured: true,
+            err: None,
+            wifi_ip: Some("192.168.0.50".to_owned()),
+        };
+        handle_writer_provision_net_ack(Some(42), expected_ack.clone(), &mut in_flight);
+        assert!(in_flight.is_none());
+        assert_eq!(rx1.try_recv().expect("ok reply"), Ok(expected_ack));
+    }
+
+    #[test]
+    fn expire_and_prune_in_flight_provision_purges_unsent_frame_preserving_other_control() {
+        let mut sched: PriorityScheduler<Payload> = PriorityScheduler::new(16, 16);
+        let mut in_flight: Option<InFlightProvision> = None;
+
+        // Enqueue a regular Control Toast alongside an unsent ProvisionNet
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep-me".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue toast");
+
+        let req = ProvisionNet {
+            wifi_ssid: Some("UnsentNet".to_owned()),
+            wifi_pass: Some("secret".to_owned()),
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx, mut rx) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req, tx, &mut in_flight, &mut sched);
+        assert_eq!(sched.pending_len(Lane::Control), 2);
+
+        // Expire before transmit (sent_seq is None) -> purges ProvisionNet, keeps Toast
+        expire_in_flight_provision(&mut in_flight, &mut sched);
+        assert!(in_flight.is_none());
+        assert_eq!(
+            rx.try_recv().expect("timeout reply"),
+            Err(SessionControlError::ProvisionTimeout("deck-1".to_owned()))
+        );
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+        let mut credits = CreditWindow::new(FlowConfig::default()).expect("flow cfg");
+        let (_, remaining) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("toast preserved");
+        assert!(matches!(remaining, Payload::Toast(_)));
+
+        // Caller dropping reply_rx before transmit -> prune clears slot & purges unsent frame
+        sched
+            .enqueue(
+                Lane::Control,
+                Payload::Toast(Toast {
+                    message: "keep-me-2".to_owned(),
+                    duration_ms: 1000,
+                }),
+            )
+            .expect("enqueue toast 2");
+        let req2 = ProvisionNet {
+            wifi_ssid: Some("DroppedCaller".to_owned()),
+            wifi_pass: None,
+            hub_wss_url: None,
+            hub_cert_pem: None,
+            hub_cert_sha256: None,
+            psk: None,
+        };
+        let (tx2, rx2) = oneshot::channel();
+        start_provision_net("deck-1".to_owned(), req2, tx2, &mut in_flight, &mut sched);
+        assert_eq!(sched.pending_len(Lane::Control), 2);
+        drop(rx2);
+
+        prune_closed_in_flight_provision(&mut in_flight, &mut sched);
+        assert!(in_flight.is_none());
+        assert_eq!(sched.pending_len(Lane::Control), 1);
+        let (_, remaining2) = sched
+            .pop_next_sendable(&mut credits)
+            .expect("toast 2 preserved");
+        assert!(matches!(remaining2, Payload::Toast(_)));
+    }
+
+    #[test]
+    fn split_widget_deltas_by_frame_budget_keeps_24_large_media_deltas_under_4096_bytes() {
+        let deltas: Vec<WidgetDelta> = (0..24)
+            .map(|i| WidgetDelta {
+                widget_id: format!("media_card_long_widget_identifier_{i:02}"),
+                label: Some("A".repeat(80)),
+                sublabel: Some("B".repeat(60)),
+                bg_rgb: Some(0x001E_293B),
+                fg_rgb: Some(0x00F8_FAFC),
+                value: Some(500),
+                sparkline_push: None,
+                img_hash16: Some([u8::try_from(i + 1).expect("idx"); 16]),
+                active: Some(true),
+                visible: Some(true),
+                enabled: Some(true),
+            })
+            .collect();
+
+        let batches = split_widget_deltas_by_frame_budget(7, deltas);
+        assert!(
+            batches.len() >= 2,
+            "expected large burst to split across frames"
+        );
+        let total: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(total, 24);
+
+        for (idx, batch) in batches.into_iter().enumerate() {
+            let env = Envelope::new(
+                u64::try_from(idx + 1).expect("seq"),
+                None,
+                Payload::WidgetPatch(WidgetPatch {
+                    base_rev: 7,
+                    patch_seq: u64::try_from(idx + 1).expect("patch_seq"),
+                    deltas: batch,
+                    active_tab_id: None,
+                }),
+            );
+            let encoded = encode_envelope(&env).expect("every split patch must encode cleanly");
+            assert!(
+                encoded.len() <= MAX_CBOR_PAYLOAD,
+                "encoded length {} exceeds MAX_CBOR_PAYLOAD {}",
+                encoded.len(),
+                MAX_CBOR_PAYLOAD
+            );
+        }
+    }
+
+    #[test]
+    fn queue_missing_asset_hashes_caps_at_64_leaving_headroom_for_queue_scene() {
+        let token = crate::config::ApiToken::new("test-queue-scene-cap-token-012345").expect("tok");
+        let cfg = HubConfig::new(token);
+        let state = HubState::new(
+            cfg,
+            Arc::new(TargetRegistry::new()),
+            crate::scene::default_phase1b_scene(),
+        )
+        .expect("hub state");
+        let mut hashes = Vec::new();
+        for i in 0..144u32 {
+            let hash16 = state
+                .resolve_icon_sync("play", 0x0010_0000 + i, 24, 20)
+                .expect("resolve icon");
+            hashes.push(hash16);
+        }
+
+        let known = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let (writer_tx, mut writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
+        queue_missing_asset_hashes(&state, hashes, &known, &writer_tx);
+
+        // Writer channel still has ample headroom for QueueScene without blocking or dropping.
+        writer_tx
+            .try_send(WriterCommand::QueueScene(Vec::new()))
+            .expect("QueueScene must never be starved by large scene icon counts");
+
+        let mut asset_cmds = 0usize;
+        let mut scene_cmds = 0usize;
+        while let Ok(cmd) = writer_rx.try_recv() {
+            match cmd {
+                WriterCommand::QueueAsset(_) => asset_cmds += 1,
+                WriterCommand::QueueScene(_) => scene_cmds += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(asset_cmds, MAX_PENDING_ASSETS_PER_SESSION);
+        assert_eq!(scene_cmds, 1);
+    }
+}

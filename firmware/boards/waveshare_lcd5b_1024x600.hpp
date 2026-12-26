@@ -37,7 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace cyd::board::waveshare_lcd5b_1024x600 {
+namespace openplaten::board::waveshare_lcd5b_1024x600 {
 
 inline constexpr const char* kBoardName         = "waveshare_lcd5b_1024x600";
 inline constexpr bool kHardwareVerifiedPhase0A  = true;   // Bench-verified on DeskOS LCD-5B 2026-12-24
@@ -162,4 +162,4 @@ inline constexpr int kLcdDataPins[16] = {
 inline constexpr int kCoreNetworkUsb = 0;  // Core 0: Wi-Fi, WSS, USB-Serial-JTAG transport
 inline constexpr int kCoreDisplayUi  = 1;  // Core 1: RGB Panel init/ISR + LVGL exclusively
 
-}  // namespace cyd::board::waveshare_lcd5b_1024x600
+}  // namespace openplaten::board::waveshare_lcd5b_1024x600

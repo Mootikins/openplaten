@@ -1,4 +1,4 @@
-# cyd-deck ESP-IDF 5.5 Defaults for Waveshare ESP32-S3-Touch-LCD-5 (N16R8)
+# OpenPlaten ESP-IDF 5.5 Defaults for Waveshare ESP32-S3-Touch-LCD-5 (N16R8)
 
 # Target & CPU
 CONFIG_IDF_TARGET="esp32s3"

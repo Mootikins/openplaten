@@ -8,15 +8,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-#include "cyd/state_machines.hpp"
+#include "openplaten/state_machines.hpp"
 
-namespace cyd::hal {
+namespace openplaten::hal {
 
 /// Single-owner IDF 5.5 `driver/i2c_master.h` driver for the CH422G I/O expander.
 ///
 /// Enforces:
 ///  - Exclusive ownership of CH422G write-only registers (`0x24` WR_SET, `0x38` WR_IO)
-///  - FreeRTOS mutex around every read-modify-write against `cyd::Ch422gShadow`
+///  - FreeRTOS mutex around every read-modify-write against `openplaten::Ch422gShadow`
 ///  - Explicit startup defaults (SD_CS deselected, LCD_BL off, EXIO5 untouched)
 class IoExpander {
 public:
@@ -67,4 +67,4 @@ private:
     bool initialized_ = false;
 };
 
-}  // namespace cyd::hal
+}  // namespace openplaten::hal
