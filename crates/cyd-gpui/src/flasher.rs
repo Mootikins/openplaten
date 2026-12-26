@@ -18,6 +18,7 @@ use espflash::image_format::Segment;
 use espflash::target::ProgressCallbacks;
 use serde::Deserialize;
 use serialport::{SerialPortType, UsbPortInfo};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Espressif Systems USB Vendor ID (`0x303A`).
 pub const VID_ESPRESSIF: u16 = 0x303A;
@@ -39,6 +40,178 @@ pub const DEFAULT_FLASH_BAUD: u32 = 921_600;
 
 /// Supported flashing baud rate quick-picks.
 pub const FLASH_BAUD_OPTIONS: [u32; 2] = [460_800, 921_600];
+
+/// NVS partition flash offset matching `firmware/partitions.csv` (`nvs, data, nvs, 0x9000, 0x10000`).
+pub const NVS_PARTITION_OFFSET: u32 = 0x9000;
+
+/// NVS partition size in bytes matching `firmware/partitions.csv` (`64 KiB`).
+pub const NVS_PARTITION_SIZE: usize = 0x10000;
+
+/// Parse a colon- or dash-separated 6-byte MAC address into a canonical `cyd-<12hex>` device ID.
+///
+/// Examples:
+/// - `"E8:F6:0A:A6:41:E0"` -> `Some("cyd-e8f60aa641e0")`
+/// - `"e8-f6-0a-a6-41-e0"` -> `Some("cyd-e8f60aa641e0")`
+///
+/// Rejects malformed MAC strings (wrong byte count, non-hex digits, mixed or missing separators).
+#[must_use]
+pub fn mac_to_device_id(mac: &str) -> Option<String> {
+    let trimmed = mac.trim();
+    let sep = if trimmed.contains(':') && !trimmed.contains('-') {
+        ':'
+    } else if trimmed.contains('-') && !trimmed.contains(':') {
+        '-'
+    } else {
+        return None;
+    };
+
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(4 + 12);
+    out.push_str("cyd-");
+    for part in parts {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        for b in part.bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+    }
+    Some(out)
+}
+
+/// Decode a 64-character hexadecimal string into a zeroizing 32-byte PSK buffer.
+pub fn decode_psk_hex(psk_hex: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let trimmed = psk_hex.trim();
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "Invalid PSK hex length {}: expected 64 hex characters.",
+            trimmed.len()
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        let hi = decode_hex_nibble(bytes[i * 2])
+            .ok_or_else(|| format!("Invalid hex character in PSK at offset {}.", i * 2))?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])
+            .ok_or_else(|| format!("Invalid hex character in PSK at offset {}.", i * 2 + 1))?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Pure-Rust IEEE CRC32 matching ESP-IDF NVS / Python `zlib.crc32(data, 0xFFFF_FFFF)`
+/// (initial register `0x0000_0000`, reflected polynomial `0xEDB8_8320`, final XOR `0xFFFF_FFFF`).
+fn nvs_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0x0000_0000;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn write_nvs_entry_crc(entry: &mut [u8]) {
+    let mut crc_input = [0u8; 28];
+    crc_input[0..4].copy_from_slice(&entry[0..4]);
+    crc_input[4..28].copy_from_slice(&entry[8..32]);
+    let crc = nvs_crc32(&crc_input);
+    entry[4..8].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Build a 64 KiB (`0x10000`) ESP-IDF NVS v2 binary partition image containing
+/// namespace `"cyd_auth"` and 32-byte blob `"psk"` = `psk`.
+pub fn build_nvs_auth_partition(psk: &[u8]) -> Result<Vec<u8>, String> {
+    if psk.len() != 32 {
+        return Err(format!(
+            "Invalid PSK length {}: expected exactly 32 bytes.",
+            psk.len()
+        ));
+    }
+
+    let mut out = vec![0xFFu8; NVS_PARTITION_SIZE];
+
+    // Page 0 header (bytes 0..32)
+    out[0..4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // ACTIVE page state
+    out[4..8].copy_from_slice(&0u32.to_le_bytes()); // sequence number 0
+    out[8] = 0xFE; // NVS v2 format version
+    // bytes 9..28 remain 0xFF (unused)
+    let hdr_crc = nvs_crc32(&out[4..28]);
+    out[28..32].copy_from_slice(&hdr_crc.to_le_bytes());
+
+    // Entry state bitmap (bytes 32..64): mark entries 0, 1, 2, 3 as WRITTEN (0b10 each -> 0xAA)
+    out[32] = 0xAA;
+
+    // Entry 0 (bytes 64..96): namespace "cyd_auth" -> namespace index 1
+    {
+        let e0 = &mut out[64..96];
+        e0[0] = 0; // ns = 0 (namespace definition)
+        e0[1] = 0x01; // type = U8
+        e0[2] = 1; // span = 1
+        e0[3] = 0xFF; // chunk_index = 0xFF
+        e0[8..24].fill(0);
+        e0[8..16].copy_from_slice(b"cyd_auth");
+        e0[24] = 1; // assigned namespace index = 1
+        // e0[25..32] remain 0xFF
+        write_nvs_entry_crc(e0);
+    }
+
+    // Entry 1 (bytes 96..128): BLOB_DATA header for key "psk" (32 bytes = 1 data entry, span = 2)
+    {
+        let psk_crc = nvs_crc32(psk);
+        let e1 = &mut out[96..128];
+        e1[0] = 1; // ns = 1 ("cyd_auth")
+        e1[1] = 0x42; // type = BLOB_DATA
+        e1[2] = 2; // span = 2 (this header + Entry 2 raw data)
+        e1[3] = 0; // chunk_index = 0
+        e1[8..24].fill(0);
+        e1[8..11].copy_from_slice(b"psk");
+        e1[24..26].copy_from_slice(&32u16.to_le_bytes()); // chunk data length
+        // e1[26..28] remain 0xFF
+        e1[28..32].copy_from_slice(&psk_crc.to_le_bytes());
+        write_nvs_entry_crc(e1);
+    }
+
+    // Entry 2 (bytes 128..160): raw 32-byte PSK blob data
+    out[128..160].copy_from_slice(psk);
+
+    // Entry 3 (bytes 160..192): BLOB_IDX entry for key "psk"
+    {
+        let e3 = &mut out[160..192];
+        e3[0] = 1; // ns = 1 ("cyd_auth")
+        e3[1] = 0x48; // type = BLOB_IDX
+        e3[2] = 1; // span = 1
+        e3[3] = 0xFF; // chunk_index = 0xFF
+        e3[8..24].fill(0);
+        e3[8..11].copy_from_slice(b"psk");
+        e3[24..28].copy_from_slice(&32u32.to_le_bytes()); // total blob size
+        e3[28] = 1; // chunk_count = 1
+        e3[29] = 0; // chunk_start = 0
+        // e3[30..32] remain 0xFF
+        write_nvs_entry_crc(e3);
+    }
+
+    Ok(out)
+}
 
 /// Serial port discovered via OS enumeration, enriched with USB VID/PID classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +255,17 @@ pub enum FlashProgressEvent {
         chip: String,
         mac: Option<String>,
         flash_size: String,
+    },
+    PairingDevice {
+        device_id: String,
+    },
+    PairedDevice {
+        device_id: String,
+        wrote_nvs: bool,
+    },
+    PlanUpdated {
+        total_segments: usize,
+        total_bytes: usize,
     },
     SegmentStart {
         idx: usize,
@@ -570,14 +754,38 @@ impl ProgressCallbacks for ChannelProgressCallbacks<'_> {
 /// Opens `port_name` at 115200 baud, connects with the RAM stub loader and upgrades to `baud`,
 /// flashes all segments in `plan`, performs a hard reset, closes the serial handle cleanly,
 /// and returns elapsed milliseconds. Panics are caught so callers can always reclaim Hub serial.
+#[allow(dead_code)]
 pub fn flash_firmware_blocking(
     port_name: &str,
     baud: u32,
     plan: &FirmwareImagePlan,
     tx: &Sender<FlashProgressEvent>,
 ) -> Result<u64, String> {
+    flash_firmware_blocking_with_hook(port_name, baud, plan, tx, |_, _| Ok(None))
+        .map(|(elapsed_ms, _)| elapsed_ms)
+}
+
+/// Blocking pure-Rust ESP32-S3 flashing operation with an `on_chip_detected` hook invoked right
+/// after reading the chip's real MAC address and before writing flash segments.
+///
+/// If `on_chip_detected` returns `Ok(Some(seg))`, that segment is merged into the flash segment
+/// list sorted by ascending offset (replacing any existing segment at the same offset) and a
+/// [`FlashProgressEvent::PlanUpdated`] event is emitted with the updated totals.
+///
+/// Returns `Ok((elapsed_ms, total_bytes_flashed))`. Panics are caught so callers can always
+/// reclaim Hub serial cleanly.
+pub fn flash_firmware_blocking_with_hook<F>(
+    port_name: &str,
+    baud: u32,
+    plan: &FirmwareImagePlan,
+    tx: &Sender<FlashProgressEvent>,
+    on_chip_detected: F,
+) -> Result<(u64, usize), String>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<Option<FlashSegment>, String>,
+{
     match catch_unwind(AssertUnwindSafe(|| {
-        flash_firmware_blocking_inner(port_name, baud, plan, tx)
+        flash_firmware_blocking_inner(port_name, baud, plan, tx, on_chip_detected)
     })) {
         Ok(res) => res,
         Err(payload) => {
@@ -591,12 +799,26 @@ pub fn flash_firmware_blocking(
     }
 }
 
-fn flash_firmware_blocking_inner(
+fn merge_flash_segment(segments: &mut Vec<FlashSegment>, extra: FlashSegment) -> usize {
+    if let Some(existing) = segments.iter_mut().find(|seg| seg.offset == extra.offset) {
+        *existing = extra;
+    } else {
+        segments.push(extra);
+    }
+    segments.sort_by_key(|seg| seg.offset);
+    segments.iter().map(|seg| seg.bytes.len()).sum()
+}
+
+fn flash_firmware_blocking_inner<F>(
     port_name: &str,
     baud: u32,
     plan: &FirmwareImagePlan,
     tx: &Sender<FlashProgressEvent>,
-) -> Result<u64, String> {
+    on_chip_detected: F,
+) -> Result<(u64, usize), String>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<Option<FlashSegment>, String>,
+{
     let trimmed_port = port_name.trim();
     if trimmed_port.is_empty() {
         return Err("No serial port selected.".to_owned());
@@ -641,32 +863,53 @@ fn flash_firmware_blocking_inner(
         ),
     };
     let _ = tx.send(FlashProgressEvent::ChipDetected {
-        chip: chip_str,
-        mac,
+        chip: chip_str.clone(),
+        mac: mac.clone(),
         flash_size: flash_size_str,
     });
 
-    let mut callbacks = ChannelProgressCallbacks::new(&plan.segments, tx);
-    if let [single] = plan.segments.as_slice() {
-        flasher
-            .write_bin_to_flash(single.offset, &single.bytes, &mut callbacks)
-            .map_err(|err| format_espflash_error("writing firmware image", &err))?;
-    } else {
-        let segments: Vec<Segment<'_>> = plan
-            .segments
-            .iter()
-            .map(|seg| padded_flash_segment(seg.offset, &seg.bytes))
-            .collect();
-        flasher
-            .write_bins_to_flash(&segments, &mut callbacks)
-            .map_err(|err| format_espflash_error("writing firmware segments", &err))?;
+    let mut segments = plan.segments.clone();
+    let mut total_bytes = plan.total_bytes;
+
+    if let Some(extra_seg) = on_chip_detected(&chip_str, mac.as_deref())? {
+        total_bytes = merge_flash_segment(&mut segments, extra_seg);
+        let _ = tx.send(FlashProgressEvent::PlanUpdated {
+            total_segments: segments.len(),
+            total_bytes,
+        });
+    }
+
+    let write_result = {
+        let mut callbacks = ChannelProgressCallbacks::new(&segments, tx);
+        if let [single] = segments.as_slice() {
+            flasher
+                .write_bin_to_flash(single.offset, &single.bytes, &mut callbacks)
+                .map_err(|err| format_espflash_error("writing firmware image", &err))
+        } else {
+            let wire_segments: Vec<Segment<'_>> = segments
+                .iter()
+                .map(|seg| padded_flash_segment(seg.offset, &seg.bytes))
+                .collect();
+            flasher
+                .write_bins_to_flash(&wire_segments, &mut callbacks)
+                .map_err(|err| format_espflash_error("writing firmware segments", &err))
+        }
+    };
+
+    // Scrub any NVS auth segment bytes (which contain device PSK material) from memory.
+    for seg in &mut segments {
+        if seg.offset == NVS_PARTITION_OFFSET {
+            seg.bytes.zeroize();
+        }
     }
 
     // Explicitly close the OS serial handle before returning so cyd-hub can reclaim immediately.
     drop(flasher);
 
+    write_result?;
+
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(elapsed_ms)
+    Ok((elapsed_ms, total_bytes))
 }
 
 fn padded_flash_segment(offset: u32, data: &[u8]) -> Segment<'_> {
@@ -903,5 +1146,189 @@ mod tests {
 
         let ordered: Vec<&str> = ports.iter().map(|p| p.port_name.as_str()).collect();
         assert_eq!(ordered, vec!["COM9", "COM3", "COM4", "COM1", "COM12"]);
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        let raw = hex.as_bytes();
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for i in (0..raw.len()).step_by(2) {
+            let hi = decode_hex_nibble(raw[i]).expect("valid hex hi");
+            let lo = decode_hex_nibble(raw[i + 1]).expect("valid hex lo");
+            out.push((hi << 4) | lo);
+        }
+        out
+    }
+
+    #[test]
+    fn mac_to_device_id_parses_colon_and_dash_and_rejects_malformed() {
+        assert_eq!(
+            mac_to_device_id("E8:F6:0A:A6:41:E0").as_deref(),
+            Some("cyd-e8f60aa641e0")
+        );
+        assert_eq!(
+            mac_to_device_id("  e8-f6-0a-a6-41-e0 ").as_deref(),
+            Some("cyd-e8f60aa641e0")
+        );
+        assert_eq!(mac_to_device_id(""), None);
+        assert_eq!(mac_to_device_id("E8:F6:0A:A6:41"), None);
+        assert_eq!(mac_to_device_id("E8:F6:0A:A6:41:E0:01"), None);
+        assert_eq!(mac_to_device_id("E8:F6-0A:A6:41:E0"), None);
+        assert_eq!(mac_to_device_id("ZZ:F6:0A:A6:41:E0"), None);
+        assert_eq!(mac_to_device_id("8:F6:0A:A6:41:E0"), None);
+        assert_eq!(mac_to_device_id("E8F60AA641E0"), None);
+    }
+
+    #[test]
+    fn build_nvs_auth_partition_matches_esp_idf_5_5_golden_vector() {
+        let psk = hex_bytes("00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef");
+        let out = build_nvs_auth_partition(&psk).expect("build NVS auth partition");
+
+        assert_eq!(out.len(), NVS_PARTITION_SIZE);
+        assert_eq!(out.len(), 65_536);
+        assert_eq!(
+            out[0..32],
+            hex_bytes("feffffff00000000feffffffffffffffffffffffffffffffffffffff842dbab9")[..]
+        );
+        assert_eq!(
+            out[32..64],
+            hex_bytes("aaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")[..]
+        );
+        assert_eq!(
+            out[64..96],
+            hex_bytes("000101ff0c317d6f6379645f61757468000000000000000001ffffffffffffff")[..]
+        );
+        assert_eq!(
+            out[96..128],
+            hex_bytes("01420200ab7b117870736b000000000000000000000000002000ffffcbb5d951")[..]
+        );
+        assert_eq!(
+            out[128..160],
+            hex_bytes("00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef")[..]
+        );
+        assert_eq!(
+            out[160..192],
+            hex_bytes("014801ffae89cc8f70736b00000000000000000000000000200000000100ffff")[..]
+        );
+        assert!(out[192..].iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn build_nvs_auth_partition_rejects_wrong_psk_length() {
+        assert!(build_nvs_auth_partition(&[0u8; 31]).is_err());
+        assert!(build_nvs_auth_partition(&[0u8; 33]).is_err());
+        assert!(build_nvs_auth_partition(&[]).is_err());
+    }
+
+    #[test]
+    fn merge_flash_segment_inserts_sorted_and_replaces_same_offset() {
+        let mut segs = vec![
+            FlashSegment {
+                offset: 0x0,
+                label: "bootloader.bin".to_owned(),
+                path: PathBuf::from("bootloader.bin"),
+                bytes: vec![1u8; 100],
+            },
+            FlashSegment {
+                offset: 0x20000,
+                label: "app.bin".to_owned(),
+                path: PathBuf::from("app.bin"),
+                bytes: vec![2u8; 200],
+            },
+        ];
+
+        let total = merge_flash_segment(
+            &mut segs,
+            FlashSegment {
+                offset: NVS_PARTITION_OFFSET,
+                label: "nvs (auto-pair PSK)".to_owned(),
+                path: PathBuf::from("nvs_auth.bin"),
+                bytes: vec![3u8; NVS_PARTITION_SIZE],
+            },
+        );
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].offset, 0x0);
+        assert_eq!(segs[1].offset, NVS_PARTITION_OFFSET);
+        assert_eq!(segs[2].offset, 0x20000);
+        assert_eq!(total, 100 + NVS_PARTITION_SIZE + 200);
+
+        // Replacing an existing segment at the same offset should not duplicate it.
+        let total2 = merge_flash_segment(
+            &mut segs,
+            FlashSegment {
+                offset: NVS_PARTITION_OFFSET,
+                label: "nvs replaced".to_owned(),
+                path: PathBuf::from("nvs_auth.bin"),
+                bytes: vec![4u8; 64],
+            },
+        );
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1].label, "nvs replaced");
+        assert_eq!(total2, 100 + 64 + 200);
+    }
+
+    #[test]
+    #[ignore = "requires live ESP32-S3 hardware on CYD_FLASH_TEST_PORT"]
+    fn live_hardware_flash_with_hub_handoff() {
+        let port = std::env::var("CYD_FLASH_TEST_PORT").expect("set CYD_FLASH_TEST_PORT");
+        let image = std::env::var("CYD_FLASH_TEST_IMAGE").expect("set CYD_FLASH_TEST_IMAGE");
+        let hub_url =
+            std::env::var("CYD_HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:4170".to_owned());
+        let token = std::env::var("CYD_HUB_API_TOKEN").expect("set CYD_HUB_API_TOKEN");
+
+        let client = crate::hub_client::HubClient::new(
+            crate::hub_client::LoopbackHubUrl::parse(&hub_url).expect("valid hub url"),
+            crate::hub_client::BearerToken::from_raw(token).expect("valid token"),
+        );
+        let plan = load_firmware_plan(Path::new(&image)).expect("load firmware plan");
+        println!(
+            "[LIVE FLASH] Loaded '{}' ({} segments, {} bytes)",
+            plan.title,
+            plan.segments.len(),
+            plan.total_bytes
+        );
+
+        let rel = client
+            .release_serial(&port, 180)
+            .expect("release_serial by raw port name");
+        println!(
+            "[LIVE FLASH] Hub released {}: closed_sessions={} all_handles_closed={}",
+            port, rel.closed_sessions, rel.all_handles_closed
+        );
+        std::thread::sleep(Duration::from_millis(250));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut detected_device_id = None;
+        let flash_res = flash_firmware_blocking_with_hook(
+            &port,
+            DEFAULT_FLASH_BAUD,
+            &plan,
+            &tx,
+            |chip, mac| {
+                println!("[LIVE FLASH] Hook chip={chip} mac={mac:?}");
+                detected_device_id = mac.and_then(mac_to_device_id);
+                // Preserve existing NVS/Wi-Fi on bench board during smoke test.
+                Ok(None)
+            },
+        );
+
+        let reclaim = client.reclaim_serial(&port);
+        println!("[LIVE FLASH] Hub reclaim_serial({port}) => {reclaim:?}");
+
+        while let Ok(evt) = rx.try_recv() {
+            if !matches!(evt, FlashProgressEvent::SegmentProgress { .. }) {
+                println!("[LIVE FLASH] Event: {evt:?}");
+            }
+        }
+
+        let (elapsed_ms, total_bytes) =
+            flash_res.expect("live espflash write_bins_to_flash must succeed");
+        println!(
+            "[LIVE FLASH] SUCCESS in {elapsed_ms} ms ({total_bytes} bytes)! detected_device_id={detected_device_id:?}"
+        );
+        assert!(
+            detected_device_id.is_some(),
+            "ESP32-S3 MAC -> device_id must be detected"
+        );
     }
 }

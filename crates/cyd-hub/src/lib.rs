@@ -83,15 +83,15 @@ pub use session::{
     HUB_SUPPORTED_CAPS, HubPairingInfo, HubState, LatencyStats, LiveLuaBindingValue,
     LiveMediaState, LiveStateSnapshot, MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES,
     MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT,
-    SLIDER_IDLE_TIMEOUT, SceneUpdateError, SessionControlError, SessionError, SessionOutcome,
-    SyncInstancesError, SyncInstancesRequest, SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON,
-    resolve_scene_icons, run_deck_session, run_deck_session_with_port,
+    PairDeviceError, PairDeviceOutcome, SLIDER_IDLE_TIMEOUT, SceneUpdateError, SessionControlError,
+    SessionError, SessionOutcome, SyncInstancesError, SyncInstancesRequest, SyncInstancesResponse,
+    UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons, run_deck_session, run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,
     MAX_PERSISTED_ASSETS_TOTAL_BYTES, MAX_STORE_FILE_BYTES, META_WIDGETS_FILE_NAME,
-    META_WIDGETS_SCHEMA_VERSION, PairedDeviceMeta, SCENE_FILE_NAME, StoreError, atomic_write_bytes,
-    atomic_write_json,
+    META_WIDGETS_SCHEMA_VERSION, PAIRED_DEVICE_KEYS_FILE_NAME, PAIRED_DEVICE_KEYS_SCHEMA_VERSION,
+    PairedDeviceMeta, SCENE_FILE_NAME, StoreError, atomic_write_bytes, atomic_write_json,
 };
 pub use tls::{
     HubTlsIdentity, TlsError, build_pinned_client_config, build_suggested_wss_urls,

@@ -1213,6 +1213,47 @@ pub struct ReclaimSerialResponse {
     pub had_lease: bool,
 }
 
+#[derive(Serialize)]
+struct PairDeviceRequest<'a> {
+    device_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    psk_hex: Option<&'a str>,
+}
+
+impl fmt::Debug for PairDeviceRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairDeviceRequest")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &self.psk_hex.map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Response from `POST /api/v1/devices/pair`.
+///
+/// Zeroizes `psk_hex` on drop and redacts it in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PairDeviceResponse {
+    pub device_id: String,
+    pub name: String,
+    pub psk_hex: String,
+    pub already_paired: bool,
+}
+
+impl fmt::Debug for PairDeviceResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairDeviceResponse")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &"[REDACTED]")
+            .field("already_paired", &self.already_paired)
+            .finish()
+    }
+}
+
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubPairingInfo {
@@ -1837,6 +1878,24 @@ impl HubClient {
         let id = validate_device_id(device_id)?;
         let path = format!("/api/v1/devices/{id}/reclaim-serial");
         self.post_json(&path, &serde_json::json!({}))
+    }
+
+    /// `POST /api/v1/devices/pair`
+    pub fn pair_device(
+        &self,
+        device_id: &str,
+        name: Option<&str>,
+        psk_hex: Option<&str>,
+    ) -> Result<PairDeviceResponse, HubClientError> {
+        let valid_id = validate_device_id(device_id)?;
+        self.post_json(
+            "/api/v1/devices/pair",
+            &PairDeviceRequest {
+                device_id: valid_id,
+                name,
+                psk_hex,
+            },
+        )
     }
 
     /// `POST /api/v1/devices/{id}/provision-net`
@@ -3907,5 +3966,69 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&live).expect("ser live"))
                 .expect("roundtrip live");
         assert_eq!(roundtripped.lua_bindings, live.lua_bindings);
+    }
+
+    #[test]
+    fn pair_device_response_redacts_psk_in_debug() {
+        let secret = "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
+        let resp = PairDeviceResponse {
+            device_id: "cyd-e8f60aa641e0".to_owned(),
+            name: "CYD Deck".to_owned(),
+            psk_hex: secret.to_owned(),
+            already_paired: false,
+        };
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("cyd-e8f60aa641e0"));
+    }
+
+    #[test]
+    fn pair_device_posts_to_devices_pair_and_deserializes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+        let port = listener.local_addr().expect("addr").port();
+        let expected_psk = "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req_text = read_full_http_request(&mut stream);
+            assert!(
+                req_text.starts_with("POST /api/v1/devices/pair HTTP/1.1"),
+                "unexpected request line: {req_text}"
+            );
+            assert!(
+                req_text.contains("\"device_id\":\"cyd-e8f60aa641e0\""),
+                "missing device_id in request: {req_text}"
+            );
+            assert!(
+                req_text.contains("\"name\":\"CYD Deck\""),
+                "missing name in request: {req_text}"
+            );
+
+            let body = format!(
+                r#"{{"device_id":"cyd-e8f60aa641e0","name":"CYD Deck","psk_hex":"{expected_psk}","already_paired":false}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write resp");
+            let _ = stream.flush();
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("tok-pair".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let paired = client
+            .pair_device("cyd-e8f60aa641e0", Some("CYD Deck"), None)
+            .expect("pair device");
+        assert_eq!(paired.device_id, "cyd-e8f60aa641e0");
+        assert_eq!(paired.name, "CYD Deck");
+        assert_eq!(paired.psk_hex, expected_psk);
+        assert!(!paired.already_paired);
+
+        server.join().expect("server thread");
     }
 }

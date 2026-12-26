@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cyd_assets::{EncodedAsset, parse_lvgl_header};
-use cyd_protocol::{AssetFormat, AssetTarget};
+use cyd_protocol::{AssetFormat, AssetTarget, MAX_PROVISION_PSK_LEN, MIN_PSK_LEN, Psk};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::assets::MAX_ENCODED_ASSET_BYTES;
 use crate::config::PairedDevice;
@@ -32,6 +33,9 @@ pub const SCENE_FILE_NAME: &str = "scene.json";
 /// Filename for the persisted non-secret paired device metadata inside `--data-dir`.
 pub const DEVICES_FILE_NAME: &str = "devices.json";
 
+/// Filename for the persisted dynamically paired device PSKs inside `--data-dir`.
+pub const PAIRED_DEVICE_KEYS_FILE_NAME: &str = "paired_device_keys.json";
+
 /// Filename for persisted user-created composable meta-widget templates inside `--data-dir`.
 pub const META_WIDGETS_FILE_NAME: &str = "meta_widgets.json";
 
@@ -40,6 +44,9 @@ pub const ASSETS_DIR_NAME: &str = "assets";
 
 /// Current on-disk schema version for `devices.json`.
 pub const DEVICES_SCHEMA_VERSION: u32 = 1;
+
+/// Current on-disk schema version for `paired_device_keys.json`.
+pub const PAIRED_DEVICE_KEYS_SCHEMA_VERSION: u32 = 1;
 
 /// Current on-disk schema version for `meta_widgets.json`.
 pub const META_WIDGETS_SCHEMA_VERSION: u32 = 1;
@@ -83,6 +90,10 @@ pub enum StoreError {
     /// Persisted or candidate meta-widget template failed validation.
     #[error("invalid meta-widget template: {0}")]
     InvalidMetaWidget(String),
+
+    /// Persisted paired device key entry failed validation.
+    #[error("invalid paired device key entry: {0}")]
+    InvalidPairedDeviceKey(String),
 }
 
 /// Non-secret paired device metadata persisted in `devices.json`.
@@ -109,6 +120,19 @@ impl From<&PairedDevice> for PairedDeviceMeta {
 struct PersistedDevicesFile {
     schema_version: u32,
     devices: Vec<PairedDeviceMeta>,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PersistedPairedDeviceKey {
+    device_id: String,
+    name: String,
+    psk_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PersistedPairedDeviceKeysFile {
+    schema_version: u32,
+    devices: Vec<PersistedPairedDeviceKey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +219,12 @@ impl HubStore {
     #[must_use]
     pub fn devices_path(&self) -> PathBuf {
         self.data_dir.join(DEVICES_FILE_NAME)
+    }
+
+    /// Path to `paired_device_keys.json`.
+    #[must_use]
+    pub fn paired_device_keys_path(&self) -> PathBuf {
+        self.data_dir.join(PAIRED_DEVICE_KEYS_FILE_NAME)
     }
 
     /// Path to `meta_widgets.json`.
@@ -373,6 +403,93 @@ impl HubStore {
             devices: devices.to_vec(),
         };
         atomic_write_json(&self.devices_path(), &payload)
+    }
+
+    /// Load dynamically paired device PSKs from `paired_device_keys.json`.
+    ///
+    /// Returns `Ok(Vec::new())` when `paired_device_keys.json` does not yet exist.
+    /// Zeroizes raw file contents and per-entry hex strings immediately after decoding each [`Psk`].
+    pub fn load_paired_device_keys(&self) -> Result<Vec<PairedDevice>, StoreError> {
+        let path = self.paired_device_keys_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = read_bounded_utf8_zeroizing(&path, MAX_STORE_FILE_BYTES)?;
+        let mut parsed: PersistedPairedDeviceKeysFile = serde_json::from_str(&raw)?;
+        drop(raw);
+
+        if parsed.schema_version != PAIRED_DEVICE_KEYS_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion(parsed.schema_version));
+        }
+
+        let mut devices = Vec::with_capacity(parsed.devices.len());
+        for entry in &mut parsed.devices {
+            let decode_res = hex::decode(entry.psk_hex.trim());
+            entry.psk_hex.zeroize();
+
+            let mut key_bytes = decode_res.map_err(|_| {
+                StoreError::InvalidPairedDeviceKey(format!(
+                    "device `{}` has malformed hex PSK",
+                    entry.device_id
+                ))
+            })?;
+
+            if !(MIN_PSK_LEN..=MAX_PROVISION_PSK_LEN).contains(&key_bytes.len()) {
+                let len = key_bytes.len();
+                key_bytes.zeroize();
+                return Err(StoreError::InvalidPairedDeviceKey(format!(
+                    "device `{}` PSK length {len} outside {MIN_PSK_LEN}..={MAX_PROVISION_PSK_LEN} bytes",
+                    entry.device_id
+                )));
+            }
+
+            let psk = match Psk::new(std::mem::take(&mut key_bytes)) {
+                Ok(psk) => psk,
+                Err(err) => {
+                    key_bytes.zeroize();
+                    return Err(StoreError::InvalidPairedDeviceKey(format!(
+                        "device `{}` invalid PSK: {err}",
+                        entry.device_id
+                    )));
+                }
+            };
+
+            let paired = PairedDevice::new(&entry.device_id, psk, &entry.name).map_err(|err| {
+                StoreError::InvalidPairedDeviceKey(format!(
+                    "device `{}` invalid metadata: {err}",
+                    entry.device_id
+                ))
+            })?;
+            devices.push(paired);
+        }
+
+        Ok(devices)
+    }
+
+    /// Atomically persist dynamically paired device PSKs to `paired_device_keys.json`
+    /// (`0o600` on Unix), zeroizing temporary serialized buffers and hex strings immediately.
+    pub fn save_paired_device_keys(&self, devices: &[PairedDevice]) -> Result<(), StoreError> {
+        let payload = PersistedPairedDeviceKeysFile {
+            schema_version: PAIRED_DEVICE_KEYS_SCHEMA_VERSION,
+            devices: devices
+                .iter()
+                .map(|dev| PersistedPairedDeviceKey {
+                    device_id: dev.device_id.clone(),
+                    name: dev.name.clone(),
+                    psk_hex: hex::encode(dev.psk.as_bytes()),
+                })
+                .collect(),
+        };
+        let serialized = Zeroizing::new(serde_json::to_vec_pretty(&payload)?);
+        drop(payload);
+
+        if (serialized.len() as u64) > MAX_STORE_FILE_BYTES {
+            return Err(StoreError::FileTooLarge {
+                path: self.paired_device_keys_path(),
+                max: MAX_STORE_FILE_BYTES,
+            });
+        }
+        atomic_write_bytes(&self.paired_device_keys_path(), &serialized)
     }
 
     /// Load and validate persisted user meta-widget templates from `meta_widgets.json` if present.
@@ -565,6 +682,25 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, StoreError> 
             format!("invalid UTF-8 in {}: {err}", path.display()),
         ))
     })
+}
+
+fn read_bounded_utf8_zeroizing(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Zeroizing<String>, StoreError> {
+    let buf = read_bounded_bytes(path, max_bytes)?;
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(err) => {
+            let msg = format!("invalid UTF-8 in {}: {err}", path.display());
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                msg,
+            )))
+        }
+    }
 }
 
 fn prune_persisted_assets(dir: &Path, keep_file_name: &str) {
@@ -948,6 +1084,89 @@ mod tests {
             1,
             "expected quarantined backup file meta_widgets.json.bad-<unix_secs>"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_paired_device_keys_persistence_roundtrips_and_validates() {
+        let dir =
+            std::env::temp_dir().join(format!("cyd-hub-store-paired-keys-{}", Uuid::new_v4()));
+        let store = HubStore::new(dir.clone()).expect("init store");
+
+        // Missing file returns empty Vec cleanly.
+        assert_eq!(
+            store.load_paired_device_keys().expect("missing keys file"),
+            Vec::new()
+        );
+
+        let psk1 = Psk::new(vec![0x11u8; 32]).expect("psk1");
+        let psk2 = Psk::new(vec![0xABu8; 16]).expect("psk2");
+        let devices = vec![
+            PairedDevice::new("deck-alpha", psk1, "Alpha Deck").expect("dev1"),
+            PairedDevice::new("deck-beta", psk2, "Beta Deck").expect("dev2"),
+        ];
+
+        store
+            .save_paired_device_keys(&devices)
+            .expect("save paired device keys");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(store.paired_device_keys_path())
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "paired_device_keys.json must be 0o600 on Unix");
+        }
+
+        let reloaded = store
+            .load_paired_device_keys()
+            .expect("reload paired device keys");
+        assert_eq!(reloaded, devices);
+
+        // Zero leftover `.tmp` files.
+        let tmp_count = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // Unsupported schema version is rejected cleanly.
+        fs::write(
+            store.paired_device_keys_path(),
+            r#"{"schema_version":99,"devices":[]}"#,
+        )
+        .expect("write bad schema");
+        assert!(matches!(
+            store.load_paired_device_keys(),
+            Err(StoreError::UnsupportedSchemaVersion(99))
+        ));
+
+        // Malformed hex PSK is rejected cleanly.
+        fs::write(
+            store.paired_device_keys_path(),
+            r#"{"schema_version":1,"devices":[{"device_id":"bad","name":"Bad","psk_hex":"not-hex"}]}"#,
+        )
+        .expect("write bad hex");
+        assert!(matches!(
+            store.load_paired_device_keys(),
+            Err(StoreError::InvalidPairedDeviceKey(_))
+        ));
+
+        // Out-of-bounds PSK length (< 16 bytes) is rejected cleanly.
+        fs::write(
+            store.paired_device_keys_path(),
+            r#"{"schema_version":1,"devices":[{"device_id":"short","name":"Short","psk_hex":"00112233"}]}"#,
+        )
+        .expect("write short psk");
+        assert!(matches!(
+            store.load_paired_device_keys(),
+            Err(StoreError::InvalidPairedDeviceKey(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

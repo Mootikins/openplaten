@@ -327,7 +327,6 @@ async fn shutdown_lua_cleanly(state: &HubState, lua_supervisor: Option<Arc<LuaSu
 fn init_store_and_scene(
     cli: &Cli,
     file_cfg: Option<&HubFileConfig>,
-    config: &HubConfig,
 ) -> Result<(Arc<HubStore>, cyd_hub::SceneDocument), Box<dyn std::error::Error>> {
     let data_dir = cli
         .data_dir
@@ -355,15 +354,6 @@ fn init_store_and_scene(
             default_phase1b_scene()
         }
     };
-
-    let device_meta: Vec<PairedDeviceMeta> = config
-        .paired_devices
-        .iter()
-        .map(PairedDeviceMeta::from)
-        .collect();
-    if let Err(err) = store.save_paired_devices(&device_meta) {
-        tracing::warn!(error = %err, "failed persisting paired devices metadata");
-    }
 
     Ok((store, initial_scene))
 }
@@ -408,14 +398,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("registered local standalone OS agent target `local`");
     }
 
-    let (store, initial_scene) = init_store_and_scene(&cli, file_cfg.as_ref(), &config)?;
+    let (store, initial_scene) = init_store_and_scene(&cli, file_cfg.as_ref())?;
 
     let state = Arc::new(HubState::with_store(
         config,
         targets,
         initial_scene,
-        Some(store),
+        Some(Arc::clone(&store)),
     )?);
+
+    let device_meta: Vec<PairedDeviceMeta> = state
+        .paired_devices_snapshot()
+        .iter()
+        .map(PairedDeviceMeta::from)
+        .collect();
+    if let Err(err) = store.save_paired_devices(&device_meta) {
+        tracing::warn!(error = %err, "failed persisting paired devices metadata");
+    }
+
     let cancel = CancellationToken::new();
 
     let listener = TcpListener::bind(bind_addr).await?;
@@ -431,7 +431,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind = %local_addr,
         serial_scan = state.config().serial_scan_enabled,
         explicit_port = ?cli.serial_port,
-        paired_devices = state.config().paired_devices.len(),
+        paired_devices = device_meta.len(),
         "cyd-hub started"
     );
 

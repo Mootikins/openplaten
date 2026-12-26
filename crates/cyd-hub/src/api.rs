@@ -48,8 +48,8 @@ use crate::serial::{
 };
 use crate::session::{
     DeleteMetaWidgetOutcome, DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot,
-    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, SceneUpdateError, SessionControlError,
-    SyncInstancesError, SyncInstancesRequest,
+    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PairDeviceError, SceneUpdateError,
+    SessionControlError, SyncInstancesError, SyncInstancesRequest,
 };
 
 /// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
@@ -98,6 +98,7 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
     let standard_api = Router::new()
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/devices", get(handle_list_devices))
+        .route("/api/v1/devices/pair", post(handle_pair_device))
         .route(
             "/api/v1/devices/{id}/release-serial",
             post(handle_release_serial),
@@ -476,6 +477,106 @@ async fn handle_list_devices(State(state): State<Arc<HubState>>) -> Json<Devices
     Json(DevicesResponse {
         devices: state.device_snapshots(),
     })
+}
+
+/// Request payload for `POST /api/v1/devices/pair`.
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PairDeviceRequest {
+    pub device_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub psk_hex: Option<String>,
+}
+
+impl std::fmt::Debug for PairDeviceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairDeviceRequest")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &self.psk_hex.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Response payload for `POST /api/v1/devices/pair`.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PairDeviceResponse {
+    pub device_id: String,
+    pub name: String,
+    pub psk_hex: String,
+    #[zeroize(skip)]
+    pub already_paired: bool,
+}
+
+impl std::fmt::Debug for PairDeviceResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairDeviceResponse")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &"[REDACTED]")
+            .field("already_paired", &self.already_paired)
+            .finish()
+    }
+}
+
+async fn handle_pair_device(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<PairDeviceRequest>,
+) -> Response {
+    let join_res = tokio::task::spawn_blocking(move || {
+        let mut body = body;
+        let res = state.pair_device(
+            &body.device_id,
+            body.name.as_deref(),
+            body.psk_hex.as_deref(),
+        );
+        body.zeroize();
+        res
+    })
+    .await;
+
+    match join_res {
+        Ok(Ok(mut outcome)) => {
+            let resp = PairDeviceResponse {
+                device_id: std::mem::take(&mut outcome.device_id),
+                name: std::mem::take(&mut outcome.name),
+                psk_hex: std::mem::take(&mut outcome.psk_hex),
+                already_paired: outcome.already_paired,
+            };
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Ok(Err(PairDeviceError::InvalidDeviceId(msg))) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_device_id", msg)
+        }
+        Ok(Err(PairDeviceError::InvalidName(msg))) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_device_name", msg)
+        }
+        Ok(Err(PairDeviceError::InvalidPsk(msg))) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_psk", msg)
+        }
+        Ok(Err(PairDeviceError::Persist(err))) => {
+            tracing::error!(error = %err, "failed persisting paired device keys");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persist_failed",
+                "failed to persist paired device keys",
+            )
+        }
+        Ok(Err(PairDeviceError::LockPoisoned)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "pair_device_failed",
+            "paired device registry temporarily unavailable",
+        ),
+        Err(err) => {
+            tracing::error!(error = %err, "pair device task failed");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "pair_device_failed",
+                "pair device task failed",
+            )
+        }
+    }
 }
 
 const fn default_ttl_secs() -> u64 {

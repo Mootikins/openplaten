@@ -4,7 +4,7 @@
 //! background polling (including `GET /api/v1/live-state`), 50-step Undo/Redo, global keyboard
 //! shortcuts, Deck & Studio mutations, and pure geometry/formatting helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -28,8 +28,9 @@ use crate::deck_ops::{
     set_tab_target_id, toggle_tab_scope,
 };
 use crate::flasher::{
-    DEFAULT_FLASH_BAUD, DetectedSerialPort, FirmwareImagePlan, FlashProgressEvent,
-    auto_detect_firmware_paths, flash_firmware_blocking, list_serial_ports, load_firmware_plan,
+    DEFAULT_FLASH_BAUD, DetectedSerialPort, FirmwareImagePlan, FlashProgressEvent, FlashSegment,
+    NVS_PARTITION_OFFSET, auto_detect_firmware_paths, build_nvs_auth_partition, decode_psk_hex,
+    flash_firmware_blocking_with_hook, list_serial_ports, load_firmware_plan, mac_to_device_id,
 };
 use crate::history::UndoHistory;
 use crate::hub_client::{
@@ -530,6 +531,7 @@ pub(crate) enum FlashPhase {
     Idle,
     ReleasingSerial,
     Connecting,
+    Pairing,
     Flashing,
     Resetting,
     ReclaimingSerial,
@@ -546,6 +548,7 @@ pub(crate) struct FlashModalState {
     pub(crate) firmware_path: String,
     pub(crate) parsed_plan: Option<Result<FirmwareImagePlan, String>>,
     pub(crate) baud: u32,
+    pub auto_pair_new_device: bool,
     pub(crate) phase: FlashPhase,
     pub(crate) chip_badge: Option<String>,
     pub(crate) current_segment_label: Option<String>,
@@ -571,6 +574,7 @@ impl FlashModalState {
             firmware_path: String::new(),
             parsed_plan: None,
             baud: DEFAULT_FLASH_BAUD,
+            auto_pair_new_device: true,
             phase: FlashPhase::Idle,
             chip_badge: None,
             current_segment_label: None,
@@ -592,6 +596,7 @@ impl FlashModalState {
             self.phase,
             FlashPhase::ReleasingSerial
                 | FlashPhase::Connecting
+                | FlashPhase::Pairing
                 | FlashPhase::Flashing
                 | FlashPhase::Resetting
                 | FlashPhase::ReclaimingSerial
@@ -602,7 +607,8 @@ impl FlashModalState {
         match self.phase {
             FlashPhase::Idle => 0.0,
             FlashPhase::ReleasingSerial => 0.04,
-            FlashPhase::Connecting => 0.10,
+            FlashPhase::Connecting => 0.09,
+            FlashPhase::Pairing => 0.11,
             FlashPhase::Flashing => {
                 let total = self.total_bytes.max(1);
                 let done =
@@ -622,6 +628,7 @@ impl FlashModalState {
             FlashPhase::Idle => "Ready to flash".to_owned(),
             FlashPhase::ReleasingSerial => "Releasing COM port from cyd-hub...".to_owned(),
             FlashPhase::Connecting => "Connecting to ESP32-S3 bootloader...".to_owned(),
+            FlashPhase::Pairing => "Auto-pairing new device with cyd-hub...".to_owned(),
             FlashPhase::Flashing => {
                 if let Some(ref seg) = self.current_segment_label {
                     format!(
@@ -2876,6 +2883,14 @@ impl ControlConsole {
         cx.notify();
     }
 
+    pub(crate) fn flash_toggle_auto_pair(&mut self, cx: &mut Context<Self>) {
+        if self.flash_modal.is_active() {
+            return;
+        }
+        self.flash_modal.auto_pair_new_device = !self.flash_modal.auto_pair_new_device;
+        cx.notify();
+    }
+
     pub(crate) fn flash_select_firmware_path(
         &mut self,
         path: &Path,
@@ -2937,14 +2952,23 @@ impl ControlConsole {
         };
 
         let baud = self.flash_modal.baud;
+        let auto_pair_new_device = self.flash_modal.auto_pair_new_device;
         let matched_device_id = self.flash_matched_hub_device_id();
+        let release_target = matched_device_id.clone().unwrap_or_else(|| {
+            if port_name.contains('/') || port_name.contains('\\') {
+                "all".to_owned()
+            } else {
+                port_name.clone()
+            }
+        });
+        let known_paired_ids: HashSet<String> = self
+            .devices
+            .iter()
+            .map(|d| d.device_id.to_ascii_lowercase())
+            .collect();
         let client = self.client.clone();
 
-        self.flash_modal.phase = if matched_device_id.is_some() {
-            FlashPhase::ReleasingSerial
-        } else {
-            FlashPhase::Connecting
-        };
+        self.flash_modal.phase = FlashPhase::ReleasingSerial;
         self.flash_modal.chip_badge = None;
         self.flash_modal.current_segment_label = None;
         self.flash_modal.current_segment_idx = 0;
@@ -2969,29 +2993,77 @@ impl ControlConsole {
         let spawn_res = std::thread::Builder::new()
             .name("cyd-espflash".to_owned())
             .spawn(move || {
-                if let Some(ref dev_id) = matched_device_id {
-                    let _ = tx.send(FlashProgressEvent::ReleasingHubSerial {
-                        device_id: dev_id.clone(),
-                    });
-                    if client.release_serial(dev_id, 180).is_ok() {
-                        // Brief settle delay so cyd-hub finishes closing the OS COM handle.
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+                // Always ask cyd-hub to release serial before opening espflash (non-fatal if Hub is offline).
+                let _ = tx.send(FlashProgressEvent::ReleasingHubSerial {
+                    device_id: release_target.clone(),
+                });
+                if client.release_serial(&release_target, 180).is_ok() {
+                    // Brief settle delay so cyd-hub finishes closing the OS COM handle.
+                    std::thread::sleep(Duration::from_millis(250));
                 }
 
-                let flash_res = flash_firmware_blocking(&thread_port, baud, &thread_plan, &tx);
+                let hook_client = client.clone();
+                let hook_tx = tx.clone();
+                let flash_res = flash_firmware_blocking_with_hook(
+                    &thread_port,
+                    baud,
+                    &thread_plan,
+                    &tx,
+                    move |_chip, mac_opt| {
+                        if !auto_pair_new_device {
+                            return Ok(None);
+                        }
+                        let Some(mac) = mac_opt else {
+                            return Ok(None);
+                        };
+                        let Some(device_id) = mac_to_device_id(mac) else {
+                            return Ok(None);
+                        };
+                        if known_paired_ids.contains(&device_id) {
+                            let _ = hook_tx.send(FlashProgressEvent::PairedDevice {
+                                device_id,
+                                wrote_nvs: false,
+                            });
+                            return Ok(None);
+                        }
 
-                if let Some(ref dev_id) = matched_device_id {
-                    let _ = tx.send(FlashProgressEvent::ReclaimingHubSerial {
-                        device_id: dev_id.clone(),
-                    });
-                    let _ = client.reclaim_serial(dev_id);
-                }
+                        let _ = hook_tx.send(FlashProgressEvent::PairingDevice {
+                            device_id: device_id.clone(),
+                        });
+                        let resp = hook_client
+                            .pair_device(&device_id, Some("CYD Deck"), None)
+                            .map_err(|err| {
+                                format!(
+                                    "Auto-pair failed for '{device_id}': {err}. Uncheck Auto-pair to flash offline."
+                                )
+                            })?;
+                        let psk_bytes = decode_psk_hex(&resp.psk_hex).map_err(|err| {
+                            format!("Auto-pair returned invalid PSK for '{device_id}': {err}")
+                        })?;
+                        let nvs_bytes = build_nvs_auth_partition(psk_bytes.as_slice())?;
+                        let _ = hook_tx.send(FlashProgressEvent::PairedDevice {
+                            device_id,
+                            wrote_nvs: true,
+                        });
+                        Ok(Some(FlashSegment {
+                            offset: NVS_PARTITION_OFFSET,
+                            label: "nvs (auto-pair PSK)".to_owned(),
+                            path: PathBuf::from("nvs_auth.bin"),
+                            bytes: nvs_bytes,
+                        }))
+                    },
+                );
+
+                // Unconditionally reclaim serial in cyd-hub even if flashing failed.
+                let _ = tx.send(FlashProgressEvent::ReclaimingHubSerial {
+                    device_id: release_target.clone(),
+                });
+                let _ = client.reclaim_serial(&release_target);
 
                 match flash_res {
-                    Ok(elapsed_ms) => {
+                    Ok((elapsed_ms, total_bytes)) => {
                         let _ = tx.send(FlashProgressEvent::Finished {
-                            total_bytes: thread_plan.total_bytes,
+                            total_bytes,
                             elapsed_ms,
                         });
                     }
@@ -3093,6 +3165,37 @@ impl ControlConsole {
                 };
                 self.flash_modal.push_log(format!("Connected: {badge}"));
                 self.flash_modal.chip_badge = Some(badge);
+                false
+            }
+            FlashProgressEvent::PairingDevice { device_id } => {
+                self.flash_modal.phase = FlashPhase::Pairing;
+                self.flash_modal.last_progress_fraction = self.flash_modal.progress_fraction();
+                self.flash_modal.push_log(format!(
+                    "Auto-pairing new device '{device_id}' with cyd-hub..."
+                ));
+                false
+            }
+            FlashProgressEvent::PairedDevice {
+                device_id,
+                wrote_nvs,
+            } => {
+                if wrote_nvs {
+                    self.flash_modal.push_log(format!(
+                        "Paired '{device_id}' — writing 64 KiB NVS PSK @ 0x{NVS_PARTITION_OFFSET:x}"
+                    ));
+                } else {
+                    self.flash_modal.push_log(format!(
+                        "Device '{device_id}' already paired — preserving existing NVS"
+                    ));
+                }
+                false
+            }
+            FlashProgressEvent::PlanUpdated {
+                total_segments,
+                total_bytes,
+            } => {
+                self.flash_modal.total_segments = total_segments;
+                self.flash_modal.total_bytes = total_bytes;
                 false
             }
             FlashProgressEvent::SegmentStart {

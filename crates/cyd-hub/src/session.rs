@@ -22,11 +22,11 @@ use cyd_protocol::{
     ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
     Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
-    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_PATCHES_PER_FRAME, MAX_WIRE_USB_FRAME,
-    PROTOCOL_VERSION, Payload, PingPong, PriorityScheduler, ProtoError, ProtoErrorCode,
-    ProtocolError, ProvisionNet, ProvisionNetAck, ReleaseReason, Superseded, Telemetry, Toast,
-    UsbCobsCodec, WidgetDelta, WidgetPatch, compute_transcript_mac, decode_envelope,
-    encode_envelope, verify_transcript_mac,
+    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN, MAX_PATCHES_PER_FRAME,
+    MAX_PROVISION_PSK_LEN, MAX_WIRE_USB_FRAME, MIN_PSK_LEN, PROTOCOL_VERSION, Payload, PingPong,
+    PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck,
+    Psk, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta, WidgetPatch,
+    compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
 };
 use futures_util::SinkExt;
 use rand::RngCore;
@@ -38,9 +38,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::codec::{Decoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::assets::{AssetMetadata, HubAssetError, HubAssetStore, parse_hash16_hex};
-use crate::config::{ConfigError, HubConfig};
+use crate::config::{ConfigError, HubConfig, PairedDevice};
 use crate::meta_widgets::{
     MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
     builtin_meta_widgets, from_lua_template, generate_lua_code, is_builtin_meta_widget_id,
@@ -52,7 +53,7 @@ use crate::scene::{
     TabScope, WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
-use crate::store::{HubStore, StoreError};
+use crate::store::{HubStore, PairedDeviceMeta, StoreError};
 
 /// Bitmask of protocol v1 capabilities supported by this Hub.
 pub const HUB_SUPPORTED_CAPS: u64 = 0x0000_FFFF;
@@ -200,6 +201,57 @@ pub enum SyncInstancesError {
     /// Atomic persistence to `--data-dir` failed.
     #[error("failed to persist synced scene: {0}")]
     Persist(#[from] StoreError),
+}
+
+/// Errors returned while dynamically pairing or updating a deck device at runtime.
+#[derive(Debug, Error)]
+pub enum PairDeviceError {
+    /// `device_id` failed validation (`1..=64` ASCII `[a-zA-Z0-9._:-]`).
+    #[error("invalid device_id: {0}")]
+    InvalidDeviceId(String),
+
+    /// Device display name failed validation.
+    #[error("invalid device name: {0}")]
+    InvalidName(String),
+
+    /// Supplied `psk_hex` failed hexadecimal decoding or length validation (`16..=64` bytes).
+    #[error("invalid psk_hex: {0}")]
+    InvalidPsk(String),
+
+    /// Atomic persistence to `HubStore` failed.
+    #[error("failed to persist paired device: {0}")]
+    Persist(#[from] StoreError),
+
+    /// Paired device registry lock was poisoned.
+    #[error("paired device registry lock poisoned")]
+    LockPoisoned,
+}
+
+/// Outcome returned by [`HubState::pair_device`].
+///
+/// Redacts `psk_hex` from `Debug` output and automatically zeroizes secret memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PairDeviceOutcome {
+    /// Paired persistent device identifier.
+    pub device_id: String,
+    /// Human-readable device display name.
+    pub name: String,
+    /// Lowercase hex-encoded pre-shared key (newly generated or supplied).
+    pub psk_hex: String,
+    /// `true` if `device_id` was already registered and updated; `false` if newly added.
+    #[zeroize(skip)]
+    pub already_paired: bool,
+}
+
+impl std::fmt::Debug for PairDeviceOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairDeviceOutcome")
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("psk_hex", &"[REDACTED]")
+            .field("already_paired", &self.already_paired)
+            .finish()
+    }
 }
 
 const fn default_true() -> bool {
@@ -953,6 +1005,7 @@ pub fn resolve_scene_icons(state: &HubState, scene: &mut SceneDocument) -> Resul
 /// `PUT /api/v1/scene` disk persistence without blocking readers or deck sessions).
 pub struct HubState {
     config: HubConfig,
+    paired_devices: RwLock<Vec<PairedDevice>>,
     targets: Arc<TargetRegistry>,
     serial_leases: Arc<SerialLeaseManager>,
     assets: Arc<HubAssetStore>,
@@ -984,6 +1037,42 @@ impl std::fmt::Debug for HubState {
     }
 }
 
+fn load_merged_paired_devices(
+    config_devices: &[PairedDevice],
+    store: Option<&HubStore>,
+) -> Vec<PairedDevice> {
+    let mut merged = config_devices.to_vec();
+    let Some(disk_store) = store else {
+        return merged;
+    };
+    match disk_store.load_paired_device_keys() {
+        Ok(persisted) => {
+            let loaded_count = persisted.len();
+            for dev in persisted {
+                if let Some(existing) = merged.iter_mut().find(|d| d.device_id == dev.device_id) {
+                    *existing = dev;
+                } else {
+                    merged.push(dev);
+                }
+            }
+            if loaded_count > 0 {
+                tracing::info!(
+                    count = loaded_count,
+                    path = %disk_store.paired_device_keys_path().display(),
+                    "preloaded persisted paired device keys"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed loading persisted paired_device_keys.json; continuing with configured devices"
+            );
+        }
+    }
+    merged
+}
+
 impl HubState {
     /// Construct and validate shared [`HubState`] without disk persistence.
     pub fn new(
@@ -1008,6 +1097,8 @@ impl HubState {
         let assets = Arc::new(HubAssetStore::default());
         let icon_cache = Arc::new(Mutex::new(IconLruCache::default()));
         let mut initial_user_meta_widgets = BTreeMap::new();
+        let initial_paired_devices =
+            load_merged_paired_devices(&config.paired_devices, store.as_deref());
         if let Some(ref disk_store) = store {
             match disk_store.load_asset_blobs() {
                 Ok(blobs) => {
@@ -1070,6 +1161,7 @@ impl HubState {
         };
         Ok(Self {
             config,
+            paired_devices: RwLock::new(initial_paired_devices),
             targets,
             serial_leases: Arc::new(SerialLeaseManager::new()),
             assets,
@@ -1096,6 +1188,143 @@ impl HubState {
     #[must_use]
     pub fn config(&self) -> &HubConfig {
         &self.config
+    }
+
+    /// Look up a paired device by `device_id` from the live runtime paired device registry.
+    #[must_use]
+    pub fn find_paired_device(&self, device_id: &str) -> Option<PairedDevice> {
+        self.paired_devices
+            .read()
+            .ok()?
+            .iter()
+            .find(|dev| dev.device_id == device_id)
+            .cloned()
+    }
+
+    /// Snapshot all currently paired devices (static config merged with runtime-paired devices).
+    #[must_use]
+    pub fn paired_devices_snapshot(&self) -> Vec<PairedDevice> {
+        self.paired_devices
+            .read()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Pair a new deck device (or update an existing device's name/PSK) live at runtime without
+    /// restarting `cyd-hub`, persisting atomically to `HubStore` when attached.
+    pub fn pair_device(
+        &self,
+        device_id: &str,
+        name: Option<&str>,
+        psk_hex: Option<&str>,
+    ) -> Result<PairDeviceOutcome, PairDeviceError> {
+        if device_id.is_empty() || device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(PairDeviceError::InvalidDeviceId(format!(
+                "device_id must be 1..={MAX_DEVICE_ID_LEN} ASCII characters"
+            )));
+        }
+        if !device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
+            return Err(PairDeviceError::InvalidDeviceId(
+                "device_id may only contain ASCII [a-zA-Z0-9._:-]".to_owned(),
+            ));
+        }
+
+        let explicit_name = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(trimmed) => {
+                if trimmed.len() > MAX_DEVICE_ID_LEN {
+                    return Err(PairDeviceError::InvalidName(format!(
+                        "name must be at most {MAX_DEVICE_ID_LEN} bytes"
+                    )));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err(PairDeviceError::InvalidName(
+                        "name cannot contain control characters".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let (psk, resolved_psk_hex): (Psk, Zeroizing<String>) = if let Some(raw_hex) = psk_hex {
+            let mut decoded = hex::decode(raw_hex.trim()).map_err(|_| {
+                PairDeviceError::InvalidPsk("psk_hex must be valid hexadecimal".to_owned())
+            })?;
+            if !(MIN_PSK_LEN..=MAX_PROVISION_PSK_LEN).contains(&decoded.len()) {
+                let len = decoded.len();
+                decoded.zeroize();
+                return Err(PairDeviceError::InvalidPsk(format!(
+                    "decoded PSK length {len} must be in {MIN_PSK_LEN}..={MAX_PROVISION_PSK_LEN} bytes"
+                )));
+            }
+            let normalized_hex = Zeroizing::new(hex::encode(&decoded));
+            let psk = match Psk::new(std::mem::take(&mut decoded)) {
+                Ok(psk) => psk,
+                Err(err) => {
+                    decoded.zeroize();
+                    return Err(PairDeviceError::InvalidPsk(err.to_string()));
+                }
+            };
+            (psk, normalized_hex)
+        } else {
+            let mut raw = [0u8; 32];
+            OsRng.fill_bytes(&mut raw);
+            let generated_hex = Zeroizing::new(hex::encode(raw));
+            let psk_res = Psk::new(raw.to_vec());
+            raw.zeroize();
+            let psk = psk_res.map_err(|err| PairDeviceError::InvalidPsk(err.to_string()))?;
+            (psk, generated_hex)
+        };
+
+        let mut guard = self
+            .paired_devices
+            .write()
+            .map_err(|_| PairDeviceError::LockPoisoned)?;
+
+        let mut next_devices = guard.clone();
+        let existing_pos = next_devices.iter().position(|d| d.device_id == device_id);
+        let already_paired = existing_pos.is_some();
+        let resolved_name = explicit_name.unwrap_or_else(|| {
+            existing_pos
+                .map(|idx| next_devices[idx].name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| device_id.to_owned())
+        });
+
+        let updated_entry = PairedDevice::new(device_id, psk, &resolved_name)
+            .map_err(|err| PairDeviceError::InvalidDeviceId(err.to_string()))?;
+
+        if let Some(idx) = existing_pos {
+            next_devices[idx] = updated_entry;
+        } else {
+            next_devices.push(updated_entry);
+        }
+
+        if let Some(ref store) = self.store {
+            store.save_paired_device_keys(&next_devices)?;
+            let meta: Vec<PairedDeviceMeta> =
+                next_devices.iter().map(PairedDeviceMeta::from).collect();
+            store.save_paired_devices(&meta)?;
+        }
+
+        *guard = next_devices;
+        drop(guard);
+
+        tracing::info!(
+            device_id = %device_id,
+            name = %resolved_name,
+            already_paired,
+            "paired deck device at runtime"
+        );
+
+        Ok(PairDeviceOutcome {
+            device_id: device_id.to_owned(),
+            name: resolved_name,
+            psk_hex: (*resolved_psk_hex).clone(),
+            already_paired,
+        })
     }
 
     /// Borrow the multi-target [`TargetRegistry`].
@@ -2460,8 +2689,9 @@ impl HubState {
         let active_map: HashMap<String, ActiveSessionHandle> =
             self.sessions.lock().map_or_default(|g| g.active.clone());
 
-        let mut snapshots = Vec::with_capacity(self.config.paired_devices.len());
-        for paired in &self.config.paired_devices {
+        let paired_devices = self.paired_devices_snapshot();
+        let mut snapshots = Vec::with_capacity(paired_devices.len());
+        for paired in &paired_devices {
             let active = active_map.get(&paired.device_id);
             let (
                 latest_telemetry,
@@ -3212,7 +3442,7 @@ where
         ));
     };
 
-    let Some(paired) = hub_state.config.find_device(&hello.device_id) else {
+    let Some(paired) = hub_state.find_paired_device(&hello.device_id) else {
         tracing::warn!(
             device_id = %hello.device_id,
             "rejecting Hello: unknown or unpaired device"

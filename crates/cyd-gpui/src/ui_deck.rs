@@ -3165,7 +3165,10 @@ impl ControlConsole {
                 .map(|line| {
                     let color = if line.starts_with("ERROR:") {
                         SEMANTIC_DANGER
-                    } else if line.starts_with("Flashed ") || line.starts_with("Connected:") {
+                    } else if line.starts_with("Flashed ")
+                        || line.starts_with("Connected:")
+                        || line.starts_with("Paired '")
+                    {
                         SEMANTIC_SUCCESS
                     } else {
                         TEXT_SECONDARY
@@ -3180,6 +3183,8 @@ impl ControlConsole {
                 })
                 .collect()
         };
+
+        let auto_pair = self.flash_modal.auto_pair_new_device;
 
         Some(
             div()
@@ -3398,6 +3403,82 @@ impl ControlConsole {
                                 .gap_2()
                                 .child(section_label("Flash Baud Rate"))
                                 .child(div().flex().items_center().gap_1().children(baud_chips)),
+                        )
+                        // Section 3b: Auto-pair new device toggle
+                        .child(
+                            div()
+                                .id("flash-auto-pair-toggle")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .bg(if auto_pair {
+                                    rgba(0x38bd_f814)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if auto_pair {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .when(!is_active, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.flash_toggle_auto_pair(cx);
+                                        }))
+                                })
+                                .child(
+                                    div()
+                                        .mt(px(1.5))
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(if auto_pair {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(BORDER_STRONG)
+                                        })
+                                        .bg(if auto_pair {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(BG_INSET)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(auto_pair, |el| {
+                                            el.child(ui_icon(IconName::CircleCheck, 10.5, BG_VOID))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_active {
+                                                    rgb(TEXT_MUTED)
+                                                } else {
+                                                    rgb(TEXT_PRIMARY)
+                                                })
+                                                .child("Auto-pair new device (write unique PSK to NVS if unpaired)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Preserves existing Wi-Fi & pairing on already-paired decks"),
+                                        ),
+                                ),
                         )
                         // Section 4: Live Progress & 5-Line Status Log
                         .child(
