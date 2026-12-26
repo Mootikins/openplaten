@@ -11,17 +11,19 @@ use gpui_component::IconName;
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 
+use crate::action_builder::friendly_action_summary;
 use crate::bindings::{
     friendly_binding_label, resolve_live_binding_permille, resolve_live_binding_text,
 };
-use crate::deck_ops::{DropFootprintKind, compute_drop_preview_state};
+use crate::deck_ops::{DropFootprintKind, TILE_STYLE_PRESETS, compute_drop_preview_state};
 use crate::flasher::{FLASH_BAUD_OPTIONS, firmware_build_chip_label};
 use crate::hub_client::{
-    ActiveTransport, DeviceSnapshot, MAX_HUB_WSS_URL_LEN, MAX_RGB_COLOR, MAX_WIFI_PASS_LEN,
-    MAX_WIFI_SSID_LEN, MetaWidgetSource, TabScope, WidgetDef, WidgetKind, summarize_action,
+    ActiveTransport, DeviceSnapshot, IconSpec, MAX_HUB_WSS_URL_LEN, MAX_RGB_COLOR,
+    MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MetaWidgetSource, TabScope, WidgetDef, WidgetKind,
 };
 use crate::icons::{HubIconAssetSource, render_lucide_icon, ui_icon};
 use crate::inputs::{compact_metric_input, labeled_input};
+use crate::presets::{BasicWidgetToDeckDrag, PresetCategory, PresetToDeckDrag, filter_presets};
 use crate::studio::{
     DeckWidgetDrag, DragGhost, HW_CHROME_H_PX, HW_GRID_GAP_PX, HW_GRID_PAD_PX, LivePreviewContext,
     SPAN_PRESETS, TemplateToDeckDrag, compute_real_card_pixels, render_composite_tree_readonly,
@@ -60,10 +62,273 @@ impl ControlConsole {
         layout: PaneLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let query = self.deck_library_query.trim();
+        let q_lower = query.to_ascii_lowercase();
+
+        // 1. Searchable Ready-to-Use Action Presets grouped by 4 categories
+        let presets_matched = filter_presets(query, None);
+        let mut preset_sections = div().flex().flex_col().gap_1p5();
+        for cat in PresetCategory::ALL {
+            let items: Vec<_> = presets_matched
+                .iter()
+                .filter(|p| p.category == cat)
+                .copied()
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let cards: Vec<_> = items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, preset)| {
+                    let pid = preset.id;
+                    let pid_click = preset.id;
+                    let label = preset.label;
+                    let cs = preset.col_span;
+                    let rs = preset.row_span;
+                    let accent = preset.active_bg_rgb.unwrap_or(preset.fg_rgb);
+                    let icon_spec = IconSpec::named(preset.icon);
+
+                    div()
+                        .id((pid, idx))
+                        .w_full()
+                        .px_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .cursor_grab()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_drag(
+                            PresetToDeckDrag {
+                                preset_id: pid,
+                                label,
+                                col_span: cs,
+                                row_span: rs,
+                                accent_rgb: accent,
+                            },
+                            |payload, _, _, cx| {
+                                cx.new(|_| DragGhost {
+                                    badge: format!("{}×{}", payload.col_span, payload.row_span),
+                                    title: payload.label.to_owned(),
+                                    accent_rgb: payload.accent_rgb,
+                                })
+                            },
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .size(px(22.0))
+                                        .flex_shrink_0()
+                                        .rounded_sm()
+                                        .bg(rgb(preset.bg_rgb))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_STRONG))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(render_lucide_icon(
+                                            &icon_spec,
+                                            13.0,
+                                            1.0,
+                                            preset.fg_rgb,
+                                            &self.asset_source,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(9.0))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child(if let Some(sub) = preset.sublabel {
+                                                    format!("{cs}×{rs} · {sub}")
+                                                } else {
+                                                    format!("{cs}×{rs}")
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            icon_step_btn((pid, 100usize + idx), IconName::Plus).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.deck_add_preset_auto(pid_click, window, cx);
+                                }),
+                            ),
+                        )
+                })
+                .collect();
+
+            preset_sections = preset_sections.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(cat.label()),
+                    )
+                    .child(div().flex().flex_col().gap_1().children(cards)),
+            );
+        }
+
+        // Helper closure for Composite Cards & My Saved Tiles
+        let build_tpl_cards = |items: Vec<(usize, &crate::hub_client::MetaWidgetTemplate)>,
+                               cx: &mut Context<Self>| {
+            items
+                .into_iter()
+                .map(|(idx, tpl)| {
+                    let tpl_id = tpl.id.clone();
+                    let tpl_id_click = tpl.id.clone();
+                    let tpl_name = tpl.name.clone();
+                    let cs = tpl.default_col_span;
+                    let rs = tpl.default_row_span;
+                    let src_color = if tpl.is_customized_starter() {
+                        ACCENT
+                    } else {
+                        match tpl.source {
+                            MetaWidgetSource::Builtin => TEXT_SECONDARY,
+                            MetaWidgetSource::Lua => SEMANTIC_LUA,
+                            MetaWidgetSource::User => SEMANTIC_SUCCESS,
+                        }
+                    };
+
+                    div()
+                        .id(("deck-sidebar-tpl", idx))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .cursor_grab()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .on_drag(
+                            TemplateToDeckDrag {
+                                template_id: tpl_id,
+                                name: tpl_name,
+                                col_span: cs,
+                                row_span: rs,
+                            },
+                            |payload, _, _, cx| {
+                                cx.new(|_| DragGhost {
+                                    badge: format!("{}×{}", payload.col_span, payload.row_span),
+                                    title: payload.name.clone(),
+                                    accent_rgb: SEMANTIC_SUCCESS,
+                                })
+                            },
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(tpl.name.clone()),
+                                )
+                                .child(
+                                    icon_step_btn(("deck-sidebar-tpl-add", idx), IconName::Plus)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.deck_add_template_auto(&tpl_id_click, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(9.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(
+                                    div()
+                                        .text_color(rgb(src_color))
+                                        .child(tpl.status_badge_label()),
+                                )
+                                .child(div().font_family("Consolas").child(format!("{cs}×{rs}"))),
+                        )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let tpl_matches = |tpl: &crate::hub_client::MetaWidgetTemplate| {
+            q_lower.is_empty()
+                || tpl.name.to_ascii_lowercase().contains(&q_lower)
+                || tpl.id.to_ascii_lowercase().contains(&q_lower)
+                || tpl.description.to_ascii_lowercase().contains(&q_lower)
+        };
+        let composite_items: Vec<_> = self
+            .studio
+            .library
+            .iter()
+            .enumerate()
+            .filter(|(_, tpl)| tpl.source != MetaWidgetSource::User && tpl_matches(tpl))
+            .collect();
+        let saved_items: Vec<_> = self
+            .studio
+            .library
+            .iter()
+            .enumerate()
+            .filter(|(_, tpl)| tpl.source == MetaWidgetSource::User && tpl_matches(tpl))
+            .collect();
+        let composite_count = composite_items.len();
+        let saved_count = saved_items.len();
+        let composite_cards = build_tpl_cards(composite_items, cx);
+        let saved_cards = build_tpl_cards(saved_items, cx);
+
+        // Draggable + clickable Blank Shapes (collapsed by default)
         let basic_widget_btns: Vec<_> = BASIC_WIDGET_CHOICES
             .iter()
             .enumerate()
+            .filter(|(_, (_, label))| {
+                q_lower.is_empty() || label.to_ascii_lowercase().contains(&q_lower)
+            })
             .map(|(i, &(kind, label))| {
+                let (cs, rs) = match kind {
+                    WidgetKind::Button | WidgetKind::Clock => (1u8, 1u8),
+                    WidgetKind::Slider => (1, 2),
+                    WidgetKind::Gauge => (2, 1),
+                    WidgetKind::MediaCard | WidgetKind::Composite => (2, 2),
+                };
                 div()
                     .id(("deck-add-basic", i))
                     .px_1p5()
@@ -72,7 +337,7 @@ impl ControlConsole {
                     .border_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .bg(rgb(BG_ELEVATED))
-                    .cursor_pointer()
+                    .cursor_grab()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -80,6 +345,21 @@ impl ControlConsole {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(TEXT_PRIMARY))
                     .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_drag(
+                        BasicWidgetToDeckDrag {
+                            kind,
+                            label,
+                            col_span: cs,
+                            row_span: rs,
+                        },
+                        |payload, _, _, cx| {
+                            cx.new(|_| DragGhost {
+                                badge: format!("{}×{}", payload.col_span, payload.row_span),
+                                title: payload.label.to_owned(),
+                                accent_rgb: ACCENT,
+                            })
+                        },
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.deck_add_basic_widget(kind, window, cx);
                     }))
@@ -88,95 +368,10 @@ impl ControlConsole {
             })
             .collect();
 
-        let library_cards: Vec<_> = self
-            .studio
-            .library
-            .iter()
-            .enumerate()
-            .map(|(idx, tpl)| {
-                let tpl_id = tpl.id.clone();
-                let tpl_id_click = tpl.id.clone();
-                let tpl_name = tpl.name.clone();
-                let cs = tpl.default_col_span;
-                let rs = tpl.default_row_span;
-                let src_color = if tpl.is_customized_starter() {
-                    ACCENT
-                } else {
-                    match tpl.source {
-                        MetaWidgetSource::Builtin => TEXT_SECONDARY,
-                        MetaWidgetSource::Lua => SEMANTIC_LUA,
-                        MetaWidgetSource::User => SEMANTIC_SUCCESS,
-                    }
-                };
-
-                div()
-                    .id(("deck-sidebar-tpl", idx))
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(rgb(BG_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .cursor_grab()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-                    .on_drag(
-                        TemplateToDeckDrag {
-                            template_id: tpl_id,
-                            name: tpl_name,
-                            col_span: cs,
-                            row_span: rs,
-                        },
-                        |payload, _, _, cx| {
-                            cx.new(|_| DragGhost {
-                                badge: format!("{}×{}", payload.col_span, payload.row_span),
-                                title: payload.name.clone(),
-                                accent_rgb: SEMANTIC_SUCCESS,
-                            })
-                        },
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(tpl.name.clone()),
-                            )
-                            .child(
-                                icon_step_btn(("deck-sidebar-tpl-add", idx), IconName::Plus)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        cx.stop_propagation();
-                                        view.deck_add_template_auto(&tpl_id_click, window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(9.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(
-                                div()
-                                    .text_color(rgb(src_color))
-                                    .child(tpl.status_badge_label()),
-                            )
-                            .child(div().font_family("Consolas").child(format!("{cs}×{rs}"))),
-                    )
-            })
-            .collect();
+        let show_presets = self.deck_presets_open || !query.is_empty();
+        let show_composites = self.deck_composites_open || !query.is_empty();
+        let show_saved = self.deck_saved_tiles_open || !query.is_empty();
+        let show_basics = self.deck_basic_shapes_open || !query.is_empty();
 
         div()
             .w(px(layout.deck_left_w))
@@ -190,42 +385,35 @@ impl ControlConsole {
             .border_color(rgb(BORDER_SUBTLE))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .overflow_hidden()
-            // Section 1: Add Basic Widgets
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(section_label("Quick Add"))
-                    .child(div().flex().flex_wrap().gap_1().children(basic_widget_btns)),
-            )
-            // Section 2: Draggable Widget Templates Library
+            // Search input (Ctrl+F focuses)
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(format!("Widget Library ({})", self.studio.library.len())),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&self.inputs.library_search).xsmall()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("drag or +"),
-                    ),
+                    .when(!self.deck_library_query.is_empty(), |row| {
+                        row.child(
+                            icon_action_btn("deck-lib-search-clear", IconName::Close, None, true)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.deck_library_query.clear();
+                                    view.inputs.library_search.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
+            // Scrollable Categorized Library Body
             .child(
                 div()
                     .flex_1()
@@ -245,25 +433,132 @@ impl ControlConsole {
                             .track_scroll(&self.deck_sidebar_scroll)
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_1p5()
                             .pb_2()
-                            .children(if library_cards.is_empty() {
-                                vec![
+                            // Section 1: Quick Actions (Presets)
+                            .child(
+                                disclosure_header(
+                                    "deck-lib-sec-presets",
+                                    "Quick Actions",
+                                    show_presets,
+                                    Some(presets_matched.len().to_string()),
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.deck_presets_open = !v.deck_presets_open;
+                                    cx.notify();
+                                })),
+                            )
+                            .when(show_presets, |el| {
+                                el.child(if presets_matched.is_empty() {
                                     div()
-                                        .id("deck-lib-empty")
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(rgb(BG_INSET))
-                                        .text_xs()
+                                        .px_2()
+                                        .py_1()
+                                        .text_size(px(10.0))
                                         .text_color(rgb(TEXT_MUTED))
-                                        .child("Connect to openplaten-hub to load meta-widget templates.")
-                                        .into_any_element(),
-                                ]
-                            } else {
-                                library_cards
-                                    .into_iter()
-                                    .map(IntoElement::into_any_element)
-                                    .collect()
+                                        .child("No matching action presets.")
+                                } else {
+                                    preset_sections
+                                })
+                            })
+                            // Section 2: Composite Cards (Builtin + Lua)
+                            .child(
+                                disclosure_header(
+                                    "deck-lib-sec-composites",
+                                    "Composite Cards",
+                                    show_composites,
+                                    Some(composite_count.to_string()),
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.deck_composites_open = !v.deck_composites_open;
+                                    cx.notify();
+                                })),
+                            )
+                            .when(show_composites, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(if composite_cards.is_empty() {
+                                            vec![
+                                                div()
+                                                    .p_1p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(BG_INSET))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(if query.is_empty() {
+                                                        "Connect to openplaten-hub to load composite cards."
+                                                    } else {
+                                                        "No matching composite cards."
+                                                    })
+                                                    .into_any_element(),
+                                            ]
+                                        } else {
+                                            composite_cards
+                                                .into_iter()
+                                                .map(IntoElement::into_any_element)
+                                                .collect()
+                                        }),
+                                )
+                            })
+                            // Section 3: My Saved Tiles (User templates)
+                            .child(
+                                disclosure_header(
+                                    "deck-lib-sec-saved",
+                                    "My Saved Tiles",
+                                    show_saved,
+                                    Some(saved_count.to_string()),
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.deck_saved_tiles_open = !v.deck_saved_tiles_open;
+                                    cx.notify();
+                                })),
+                            )
+                            .when(show_saved, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(if saved_cards.is_empty() {
+                                            vec![
+                                                div()
+                                                    .p_1p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(BG_INSET))
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .child(if query.is_empty() {
+                                                        "Right-click any tile -> Save to Library."
+                                                    } else {
+                                                        "No matching saved tiles."
+                                                    })
+                                                    .into_any_element(),
+                                            ]
+                                        } else {
+                                            saved_cards
+                                                .into_iter()
+                                                .map(IntoElement::into_any_element)
+                                                .collect()
+                                        }),
+                                )
+                            })
+                            // Section 4: Blank Shapes (collapsed by default; now draggable!)
+                            .child(
+                                disclosure_header(
+                                    "deck-lib-sec-basics",
+                                    "Blank Shapes",
+                                    show_basics,
+                                    None,
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.deck_basic_shapes_open = !v.deck_basic_shapes_open;
+                                    cx.notify();
+                                })),
+                            )
+                            .when(show_basics, |el| {
+                                el.child(div().flex().flex_wrap().gap_1().children(basic_widget_btns))
                             }),
                     )
                     .child(render_draggable_scrollbar_rail(
@@ -371,6 +666,7 @@ impl ControlConsole {
                 let is_active = active_tab_id == Some(tab.id.as_str());
                 let is_default = scene.active_tab == tab.id;
                 let tab_id = tab.id.clone();
+                let tab_id_ctx = tab.id.clone();
                 div()
                     .id(("tab-pill", idx))
                     .flex()
@@ -402,6 +698,19 @@ impl ControlConsole {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.select_tab(tab_id.clone(), window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.open_context_menu(
+                                ev.position,
+                                ContextMenuTarget::DeckTab {
+                                    tab_id: tab_id_ctx.clone(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
                     .when(is_default, |el| {
                         el.child(ui_icon(IconName::StarFill, 9.5, SEMANTIC_WARN))
                     })
@@ -745,6 +1054,39 @@ impl ControlConsole {
                                     }
                                 },
                             ))
+                            .on_drag_move::<PresetToDeckDrag>(cx.listener(
+                                move |view, ev: &gpui::DragMoveEvent<PresetToDeckDrag>, _, cx| {
+                                    if ev.bounds.contains(&ev.event.position) {
+                                        let p = ev.drag(cx);
+                                        let drag_meta = Some((None, p.col_span, p.row_span));
+                                        if view.deck_hover_cell != Some((c, r))
+                                            || view.deck_active_drag != drag_meta
+                                        {
+                                            view.deck_hover_cell = Some((c, r));
+                                            view.deck_active_drag = drag_meta;
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            ))
+                            .on_drag_move::<BasicWidgetToDeckDrag>(cx.listener(
+                                move |view,
+                                      ev: &gpui::DragMoveEvent<BasicWidgetToDeckDrag>,
+                                      _,
+                                      cx| {
+                                    if ev.bounds.contains(&ev.event.position) {
+                                        let b = ev.drag(cx);
+                                        let drag_meta = Some((None, b.col_span, b.row_span));
+                                        if view.deck_hover_cell != Some((c, r))
+                                            || view.deck_active_drag != drag_meta
+                                        {
+                                            view.deck_hover_cell = Some((c, r));
+                                            view.deck_active_drag = drag_meta;
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            ))
                             .on_drop(cx.listener(move |view, payload: &DeckWidgetDrag, _, cx| {
                                 let anchor_c = c.saturating_sub(view.deck_drag_grab_offset.0);
                                 let anchor_r = r.saturating_sub(view.deck_drag_grab_offset.1);
@@ -763,6 +1105,26 @@ impl ControlConsole {
                                         window,
                                         cx,
                                     );
+                                },
+                            ))
+                            .on_drop(cx.listener(
+                                move |view, payload: &PresetToDeckDrag, window, cx| {
+                                    view.deck_hover_cell = None;
+                                    view.deck_active_drag = None;
+                                    view.deck_drop_preset_at_cell(
+                                        payload.preset_id,
+                                        c,
+                                        r,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .on_drop(cx.listener(
+                                move |view, payload: &BasicWidgetToDeckDrag, window, cx| {
+                                    view.deck_hover_cell = None;
+                                    view.deck_active_drag = None;
+                                    view.deck_add_basic_widget_at(payload.kind, c, r, window, cx);
                                 },
                             )),
                     );
@@ -1229,6 +1591,15 @@ impl ControlConsole {
                                 ),
                             )
                         })
+                        .child(
+                            action_button("tab-duplicate", "Duplicate Tab", false).on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    if let Some(tid) = view.active_tab().map(|t| t.id.clone()) {
+                                        view.deck_duplicate_tab(&tid, window, cx);
+                                    }
+                                }),
+                            ),
+                        )
                         .when(can_delete_tab, |row| {
                             row.child(
                                 danger_button("tab-delete", IconName::Delete, "Delete Tab")
@@ -1299,7 +1670,22 @@ impl ControlConsole {
                                                 active_tab.map_or("—".to_owned(), |t| {
                                                     format!("/ {}", t.title)
                                                 }),
-                                            )),
+                                            ))
+                                            .when(self.preview_active, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgba(0xf59e_0b2b))
+                                                        .border_1()
+                                                        .border_color(rgb(SEMANTIC_WARN))
+                                                        .text_size(px(9.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(SEMANTIC_WARN))
+                                                        .child("ACTIVE PREVIEW"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1427,40 +1813,38 @@ impl ControlConsole {
         if let (Some(scene), Some(widget)) = (self.scene.as_ref(), self.selected_widget()) {
             let bg_val = widget.bg_rgb.unwrap_or(0x001E_293B) & MAX_RGB_COLOR;
             let fg_val = widget.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
-            let action_summary = summarize_action(scene.actions.get(&widget.id));
+            let action_summary = friendly_action_summary(scene.actions.get(&widget.id));
             let widget_lua_scripts = self
                 .live_state
                 .as_ref()
                 .and_then(|ls| ls.lua_handlers.get(&widget.id))
                 .map(Vec::as_slice);
-            let composite_lua_badge = if widget.kind == WidgetKind::Composite {
-                self.live_state.as_ref().and_then(|ls| {
+            let composite_lua_scripts: Vec<String> = if widget.kind == WidgetKind::Composite {
+                self.live_state.as_ref().map_or_default(|ls| {
                     let mut scripts: Vec<String> = Vec::new();
                     for node in &widget.nodes {
                         if let Some(ref nid) = node.id
                             && let Some(list) = ls.lua_handlers.get(nid)
                         {
                             for s in list {
-                                let fname = if std::path::Path::new(s)
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                                {
-                                    s.clone()
-                                } else {
-                                    format!("{s}.lua")
-                                };
+                                let fname = crate::ui_scripts::normalize_lua_script_path(s);
                                 if !scripts.contains(&fname) {
                                     scripts.push(fname);
                                 }
                             }
                         }
                     }
-                    (!scripts.is_empty())
-                        .then(|| format!("Handled by Lua script: {}", scripts.join(", ")))
+                    scripts
                 })
             } else {
-                None
+                Vec::new()
             };
+            let composite_lua_badge = (!composite_lua_scripts.is_empty()).then(|| {
+                format!(
+                    "Handled by Lua script: {}",
+                    composite_lua_scripts.join(", ")
+                )
+            });
             let supports_value = matches!(widget.kind, WidgetKind::Slider | WidgetKind::Gauge);
 
             let preset_swatches: Vec<_> = COLOR_PRESETS
@@ -1625,6 +2009,27 @@ impl ControlConsole {
                                     ),
                             )
                             .when_some(composite_lua_badge, |box_el, badge| {
+                                let single_script = composite_lua_scripts.len() == 1;
+                                let edit_buttons: Vec<_> = composite_lua_scripts
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, script_path)| {
+                                        let target = script_path.clone();
+                                        let btn_label = if single_script {
+                                            "Edit Script".to_owned()
+                                        } else {
+                                            let short = std::path::Path::new(script_path)
+                                                .file_name()
+                                                .and_then(|f| f.to_str())
+                                                .unwrap_or(script_path.as_str());
+                                            format!("Edit {short}")
+                                        };
+                                        action_button(("composite-edit-lua", i), btn_label, false)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.open_scripts_modal(Some(target.clone()), cx);
+                                            }))
+                                    })
+                                    .collect();
                                 box_el.child(
                                     div()
                                         .px_2()
@@ -1634,6 +2039,7 @@ impl ControlConsole {
                                         .border_1()
                                         .border_color(rgb(SEMANTIC_LUA))
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_1p5()
                                         .child(ui_icon(
@@ -1649,7 +2055,8 @@ impl ControlConsole {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(SEMANTIC_LUA))
                                                 .child(badge),
-                                        ),
+                                        )
+                                        .children(edit_buttons),
                                 )
                             }),
                     )
@@ -1729,6 +2136,28 @@ impl ControlConsole {
                                         ),
                                 ),
                         )
+                        .child(div().flex().flex_wrap().items_center().gap_1().children(
+                            TILE_STYLE_PRESETS.iter().enumerate().map(|(i, preset)| {
+                                let p = *preset;
+                                div()
+                                    .id(("deck-tile-style", i))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(preset.border_rgb))
+                                    .bg(rgb(preset.bg_rgb))
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(preset.fg_rgb))
+                                    .hover(|s| s.border_color(rgb(ACCENT)))
+                                    .on_click(cx.listener(move |v, _, window, cx| {
+                                        v.deck_apply_tile_style_preset(p, window, cx);
+                                    }))
+                                    .child(preset.label)
+                            }),
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -4076,6 +4505,24 @@ pub(crate) fn render_widget_tile(
                 asset_source,
             ));
         }
+    }
+
+    let has_active_override = widget.active_icon.is_some()
+        || widget.active_label.is_some()
+        || widget.active_bg_rgb.is_some()
+        || widget.active_fg_rgb.is_some();
+    if preview_active && has_active_override {
+        tile = tile.child(
+            div()
+                .absolute()
+                .top(px(4.0))
+                .right(px(4.0))
+                .size(px(7.0))
+                .rounded_full()
+                .bg(rgb(SEMANTIC_WARN))
+                .border_1()
+                .border_color(rgb(BG_VOID)),
+        );
     }
 
     tile

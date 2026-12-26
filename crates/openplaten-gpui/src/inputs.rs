@@ -52,9 +52,13 @@ pub struct ConsoleInputs {
     pub node_bind: Entity<InputState>,
 
     // Unified Action Builder fields
+    pub action_search: Entity<InputState>,
     pub action_primary: Entity<InputState>,
     pub action_secondary: Entity<InputState>,
     pub action_number: Entity<InputState>,
+
+    // Left Library search (Deck Console)
+    pub library_search: Entity<InputState>,
 
     // Icon Picker search
     pub icon_search: Entity<InputState>,
@@ -69,6 +73,13 @@ pub struct ConsoleInputs {
 
     // Interactive Studio Lua 5.4 code editor (tree-sitter-lua syntax highlighting + line numbers)
     pub lua_editor: Entity<EditorState>,
+
+    // In-app Modular Lua Script Editor modal (T1-8a)
+    pub script_editor: Entity<EditorState>,
+    pub script_new_name: Entity<InputState>,
+
+    // In-app Docs Reference modal live search (T1-8b)
+    pub docs_search: Entity<InputState>,
 }
 
 fn make_input<V: 'static>(
@@ -118,9 +129,12 @@ impl ConsoleInputs {
             node_border_hex: make_input("#2A3A54", window, cx),
             node_bind: make_input("e.g. sys.cpu_pct or lua:key", window, cx),
 
+            action_search: make_input("Search actions...", window, cx),
             action_primary: make_input("Value / key / command", window, cx),
             action_secondary: make_input("Args or app target (optional)", window, cx),
-            action_number: make_input("50", window, cx),
+            action_number: make_input("5", window, cx),
+
+            library_search: make_input("Search actions, cards, saved...", window, cx),
 
             icon_search: make_input("Search Lucide icons by name or tag...", window, cx),
 
@@ -143,6 +157,15 @@ impl ConsoleInputs {
                     .language("lua")
                     .line_number(true)
             }),
+
+            script_editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("lua")
+                    .line_number(true)
+            }),
+            script_new_name: make_input("new_component", window, cx),
+
+            docs_search: make_input("Search docs, endpoints, bindings...", window, cx),
         }
     }
 
@@ -182,18 +205,37 @@ impl ConsoleInputs {
             &self.node_fg_hex,
             &self.node_border_hex,
             &self.node_bind,
+            &self.action_search,
             &self.action_primary,
             &self.action_secondary,
             &self.action_number,
+            &self.library_search,
             &self.icon_search,
             &self.prov_ssid,
             &self.prov_pass,
             &self.prov_wss_url,
             &self.flash_path,
+            &self.script_new_name,
+            &self.docs_search,
         ];
         all.iter()
             .any(|ent| ent.read(cx).focus_handle(cx).is_focused(window))
             || self.lua_editor.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .script_editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    /// Replace the modular Lua Script Editor contents unconditionally.
+    pub fn set_script_editor_value(&self, content: String, window: &mut Window, cx: &mut App) {
+        if self.script_editor.read(cx).value().as_ref() == content.as_str() {
+            return;
+        }
+        self.script_editor.update(cx, |state, cx| {
+            state.set_value(content, window, cx);
+        });
     }
 
     /// Sync the Studio Lua 5.4 code editor contents without clobbering active typing unless `force` is set.
@@ -446,7 +488,7 @@ impl ConsoleInputs {
         );
     }
 
-    /// Sync Action Builder inputs from `draft`.
+    /// Sync Action Builder inputs from `draft`, presenting volume fields in human `%`.
     pub fn sync_action(&self, draft: &ActionDraft, force: bool, window: &mut Window, cx: &mut App) {
         sync_one(
             &self.action_primary,
@@ -462,13 +504,14 @@ impl ConsoleInputs {
             window,
             cx,
         );
-        sync_one(
-            &self.action_number,
-            draft.number.to_string(),
-            force,
-            window,
-            cx,
-        );
+        let num_str = match draft.kind {
+            crate::action_builder::ActionKindChoice::VolumeStep
+            | crate::action_builder::ActionKindChoice::VolumeSet => {
+                crate::action_builder::volume_wire_to_pct(draft.number).to_string()
+            }
+            _ => draft.number.to_string(),
+        };
+        sync_one(&self.action_number, num_str, force, window, cx);
     }
 }
 

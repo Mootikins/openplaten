@@ -42,14 +42,14 @@ use crate::meta_widgets::{
     MetaWidgetError, MetaWidgetTemplate, from_lua_template, is_builtin_meta_widget_id,
 };
 use crate::router::TargetInfo;
-use crate::scene::SceneDocument;
+use crate::scene::{ButtonAction, SceneDocument};
 use crate::serial::{
     DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
 };
 use crate::session::{
     DeleteMetaWidgetOutcome, DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot,
     MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PairDeviceError, SceneUpdateError,
-    SessionControlError, SyncInstancesError, SyncInstancesRequest,
+    ScriptApiError, SessionControlError, SyncInstancesError, SyncInstancesRequest,
 };
 
 /// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
@@ -133,10 +133,19 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
             post(handle_sync_meta_widget_instances),
         )
         .route("/api/v1/toast", post(handle_toast))
+        .route("/api/v1/actions/test", post(handle_test_action))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
         .route("/api/v1/icons", get(handle_search_icons))
         .route("/api/v1/icons/render", post(handle_render_icon))
         .route("/api/v1/icons/{name}", get(handle_get_icon_svg))
+        .route("/api/v1/scripts", get(handle_list_scripts))
+        .route("/api/v1/scripts/reload", post(handle_reload_scripts))
+        .route(
+            "/api/v1/scripts/{*path}",
+            get(handle_get_script)
+                .put(handle_put_script)
+                .delete(handle_delete_script),
+        )
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES));
 
     let asset_api = Router::new()
@@ -1547,6 +1556,146 @@ async fn handle_sync_meta_widget_instances(
             "persist_failed",
             err.to_string(),
         ),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScriptContentResponse {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutScriptRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LuaReloadErrorBody {
+    error: &'static str,
+    message: String,
+    line: Option<u32>,
+    saved: bool,
+    previous_generation_kept: bool,
+}
+
+fn script_api_error_response(err: ScriptApiError) -> Response {
+    match err {
+        ScriptApiError::ScriptsDirNotConfigured => json_error(
+            StatusCode::BAD_REQUEST,
+            "scripts_dir_not_configured",
+            "Hub was started without --scripts-dir",
+        ),
+        ScriptApiError::LuaNotConfigured => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lua_not_configured",
+            "Lua supervisor is not attached",
+        ),
+        ScriptApiError::InvalidPath(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_script_path", msg)
+        }
+        ScriptApiError::PathEscape(msg) => json_error(StatusCode::FORBIDDEN, "path_escape", msg),
+        ScriptApiError::NotFound(msg) => json_error(StatusCode::NOT_FOUND, "script_not_found", msg),
+        ScriptApiError::CannotDeleteEntry => json_error(
+            StatusCode::BAD_REQUEST,
+            "cannot_delete_entry",
+            "init.lua cannot be deleted",
+        ),
+        ScriptApiError::InvalidContent(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_script_content", msg)
+        }
+        ScriptApiError::BinaryBytecodeForbidden(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "binary_bytecode_forbidden", msg)
+        }
+        ScriptApiError::ContentTooLarge(msg) => {
+            json_error(StatusCode::PAYLOAD_TOO_LARGE, "script_too_large", msg)
+        }
+        ScriptApiError::ReloadFailed {
+            message,
+            line,
+            saved,
+            previous_generation_kept,
+        } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(LuaReloadErrorBody {
+                error: "lua_reload_failed",
+                message,
+                line,
+                saved,
+                previous_generation_kept,
+            }),
+        )
+            .into_response(),
+        ScriptApiError::Io(msg) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "script_io_error", msg)
+        }
+    }
+}
+
+async fn handle_list_scripts(State(state): State<Arc<HubState>>) -> Response {
+    match state.list_scripts() {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => script_api_error_response(err),
+    }
+}
+
+async fn handle_get_script(
+    State(state): State<Arc<HubState>>,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    match state.read_script(&path) {
+        Ok((rel_path, content)) => (
+            StatusCode::OK,
+            Json(ScriptContentResponse {
+                path: rel_path,
+                content,
+            }),
+        )
+            .into_response(),
+        Err(err) => script_api_error_response(err),
+    }
+}
+
+async fn handle_put_script(
+    State(state): State<Arc<HubState>>,
+    AxumPath(path): AxumPath<String>,
+    Json(body): Json<PutScriptRequest>,
+) -> Response {
+    match state.put_and_reload_script(&path, body.content).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => script_api_error_response(err),
+    }
+}
+
+async fn handle_delete_script(
+    State(state): State<Arc<HubState>>,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    match state.delete_and_reload_script(&path).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => script_api_error_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestActionRequest {
+    action: ButtonAction,
+}
+
+async fn handle_test_action(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<TestActionRequest>,
+) -> Response {
+    match state.test_action(&body.action).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(msg) => json_error(StatusCode::UNPROCESSABLE_ENTITY, "action_test_failed", msg),
+    }
+}
+
+async fn handle_reload_scripts(State(state): State<Arc<HubState>>) -> Response {
+    match state.reload_all_scripts().await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => script_api_error_response(err),
     }
 }
 

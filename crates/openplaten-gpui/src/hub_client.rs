@@ -115,6 +115,10 @@ pub enum HubClientError {
     #[error("invalid icon name: {0}")]
     InvalidIconName(&'static str),
 
+    /// Invalid relative Lua script path segment.
+    #[error("invalid script path: {0}")]
+    InvalidScriptPath(&'static str),
+
     /// Invalid Wi-Fi & WSS provisioning request payload.
     #[error("invalid provision request: {0}")]
     InvalidProvisionRequest(String),
@@ -998,6 +1002,158 @@ pub struct LiveStateSnapshot {
     pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
     #[serde(default)]
     pub lua_handlers: BTreeMap<String, Vec<String>>,
+}
+
+/// Request payload for `POST /api/v1/actions/test`.
+#[derive(Debug, Serialize)]
+struct TestActionRequest<'a> {
+    action: &'a serde_json::Value,
+}
+
+/// Outcome returned by `POST /api/v1/actions/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestActionOutcome {
+    pub ok: bool,
+    pub simulated: bool,
+    pub message: String,
+}
+
+/// Classification of a Lua file discovered inside `--scripts-dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKind {
+    Entry,
+    Component,
+    Lib,
+    Standalone,
+}
+
+impl ScriptKind {
+    /// Short uppercase badge label for the Script Editor file tree.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Entry => "ENTRY",
+            Self::Component => "COMP",
+            Self::Lib => "LIB",
+            Self::Standalone => "SCRIPT",
+        }
+    }
+}
+
+/// Metadata for a single Lua script file returned by `GET /api/v1/scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEntry {
+    pub path: String,
+    pub kind: ScriptKind,
+    pub size_bytes: u64,
+    pub loaded: bool,
+    #[serde(default)]
+    pub handlers: Vec<String>,
+    #[serde(default)]
+    pub timers: usize,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/scripts` and `POST /api/v1/scripts/reload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptsListResponse {
+    pub scripts_dir_configured: bool,
+    pub has_init_lua: bool,
+    #[serde(default)]
+    pub scripts: Vec<ScriptEntry>,
+}
+
+/// Response returned by `GET /api/v1/scripts/{*path}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptContentResponse {
+    pub path: String,
+    pub content: String,
+}
+
+/// Request payload for `PUT /api/v1/scripts/{*path}`.
+#[derive(Debug, Serialize)]
+struct PutScriptRequest<'a> {
+    content: &'a str,
+}
+
+/// Successful save + hot-reload response from `PUT /api/v1/scripts/{*path}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutScriptSavedResponse {
+    pub path: String,
+    pub saved: bool,
+    pub reloaded: bool,
+    #[serde(default)]
+    pub handlers: Vec<String>,
+    #[serde(default)]
+    pub timers: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct LuaReloadFailedBody {
+    #[serde(default)]
+    error: String,
+    message: String,
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default)]
+    saved: bool,
+    #[serde(default)]
+    previous_generation_kept: bool,
+}
+
+/// Structured outcome for `PUT /api/v1/scripts/{*path}` handling both `200 OK` and `422`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutScriptOutcome {
+    Saved(PutScriptSavedResponse),
+    ReloadFailed {
+        message: String,
+        line: Option<u32>,
+        saved: bool,
+        previous_generation_kept: bool,
+    },
+}
+
+/// Outcome returned by `DELETE /api/v1/scripts/{*path}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteScriptOutcome {
+    pub path: String,
+    pub deleted: bool,
+    #[serde(default)]
+    pub reloaded_scripts: Vec<String>,
+    #[serde(default)]
+    pub reload_errors: BTreeMap<String, String>,
+}
+
+/// Validate a relative Lua script path and percent-encode each segment while preserving `/`.
+pub fn encode_script_api_path(rel_path: &str) -> Result<String, HubClientError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(HubClientError::InvalidScriptPath(
+            "script path cannot be empty",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err(HubClientError::InvalidScriptPath(
+            "script path cannot start or end with `/`",
+        ));
+    }
+    if trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Err(HubClientError::InvalidScriptPath(
+            "script path cannot contain backslashes or control characters",
+        ));
+    }
+    let mut encoded_segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(HubClientError::InvalidScriptPath(
+                "script path cannot contain empty, `.`, or `..` segments",
+            ));
+        }
+        encoded_segments.push(percent_encode_query(seg));
+    }
+    Ok(format!("/api/v1/scripts/{}", encoded_segments.join("/")))
 }
 
 /// Response from `GET /api/v1/meta-widgets`.
@@ -2101,6 +2257,102 @@ impl HubClient {
             code,
             message,
         })
+    }
+
+    /// `POST /api/v1/actions/test`
+    ///
+    /// Live-tests a single `ButtonAction` JSON payload against the active target (or simulates
+    /// deck-local actions like `switch_tab`).
+    pub fn test_action(
+        &self,
+        action: &serde_json::Value,
+    ) -> Result<TestActionOutcome, HubClientError> {
+        self.post_json("/api/v1/actions/test", &TestActionRequest { action })
+    }
+
+    /// `GET /api/v1/scripts`
+    pub fn list_scripts(&self) -> Result<ScriptsListResponse, HubClientError> {
+        self.get_json("/api/v1/scripts")
+    }
+
+    /// `GET /api/v1/scripts/{*path}`
+    pub fn get_script(&self, path: &str) -> Result<ScriptContentResponse, HubClientError> {
+        let encoded = encode_script_api_path(path)?;
+        self.get_json(&encoded)
+    }
+
+    /// `PUT /api/v1/scripts/{*path}`
+    ///
+    /// Saves UTF-8 Lua content and transactionally hot-reloads affected scripts. Returns
+    /// [`PutScriptOutcome::ReloadFailed`] cleanly on HTTP `422` (`lua_reload_failed`).
+    pub fn put_script(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<PutScriptOutcome, HubClientError> {
+        let encoded = encode_script_api_path(path)?;
+        let auth = self.token.authorization_header();
+        let payload = serde_json::to_vec(&PutScriptRequest { content })?;
+        let mut response = self
+            .agent
+            .put(&self.endpoint(&encoded))
+            .header("Authorization", auth.as_str())
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .send(payload.as_slice())
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|err| HubClientError::Transport(err.to_string()))?;
+
+        if (200..300).contains(&status) {
+            let saved: PutScriptSavedResponse = serde_json::from_slice(&bytes)?;
+            return Ok(PutScriptOutcome::Saved(saved));
+        }
+        if status == 422
+            && let Ok(parsed) = serde_json::from_slice::<LuaReloadFailedBody>(&bytes)
+            && (parsed.error.is_empty() || parsed.error == "lua_reload_failed")
+        {
+            return Ok(PutScriptOutcome::ReloadFailed {
+                message: parsed.message,
+                line: parsed.line,
+                saved: parsed.saved,
+                previous_generation_kept: parsed.previous_generation_kept,
+            });
+        }
+
+        let (code, message) = if let Ok(api_err) = serde_json::from_slice::<ApiErrorBody>(&bytes) {
+            (api_err.error, api_err.message)
+        } else {
+            (
+                "http_error".to_owned(),
+                sanitize_fallback_error_body(&bytes, status),
+            )
+        };
+        if status == 401 || status == 403 {
+            return Err(HubClientError::AuthError { status, message });
+        }
+        Err(HubClientError::ApiError {
+            status,
+            code,
+            message,
+        })
+    }
+
+    /// `DELETE /api/v1/scripts/{*path}` (sends `Content-Type: application/json`).
+    pub fn delete_script(&self, path: &str) -> Result<DeleteScriptOutcome, HubClientError> {
+        let encoded = encode_script_api_path(path)?;
+        self.delete_json(&encoded)
+    }
+
+    /// `POST /api/v1/scripts/reload`
+    pub fn reload_scripts(&self) -> Result<ScriptsListResponse, HubClientError> {
+        self.post_json("/api/v1/scripts/reload", &serde_json::json!({}))
     }
 
     /// `POST /api/v1/icons/render`
@@ -4033,6 +4285,131 @@ mod tests {
         assert_eq!(paired.name, "OpenPlaten Deck");
         assert_eq!(paired.psk_hex, expected_psk);
         assert!(!paired.already_paired);
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn encode_script_api_path_preserves_slashes_encodes_segments_and_rejects_traversal() {
+        assert_eq!(
+            encode_script_api_path("init.lua").expect("init.lua"),
+            "/api/v1/scripts/init.lua"
+        );
+        assert_eq!(
+            encode_script_api_path("components/my widget.lua").expect("space segment"),
+            "/api/v1/scripts/components/my%20widget.lua"
+        );
+        assert_eq!(
+            encode_script_api_path("lib/foo#bar.lua").expect("hash segment"),
+            "/api/v1/scripts/lib/foo%23bar.lua"
+        );
+        for bad in [
+            "",
+            "/init.lua",
+            "components/",
+            "components//a.lua",
+            "../secret.lua",
+            "components/../init.lua",
+            "./init.lua",
+            "components\\a.lua",
+            "bad\nname.lua",
+        ] {
+            assert!(
+                encode_script_api_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn put_script_parses_422_lua_reload_failed_and_delete_sends_json_content_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = thread::spawn(move || {
+            // 1. PUT returning 422 lua_reload_failed
+            let (mut s1, _) = listener.accept().expect("accept put");
+            let req1 = read_full_http_request(&mut s1);
+            assert!(req1.starts_with("PUT /api/v1/scripts/components/pomodoro.lua HTTP/1.1"));
+            assert!(
+                req1.to_ascii_lowercase()
+                    .contains("content-type: application/json")
+            );
+            let body1 = r#"{"error":"lua_reload_failed","message":"unexpected symbol near ')'","line":14,"saved":true,"previous_generation_kept":true}"#;
+            let resp1 = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            s1.write_all(resp1.as_bytes()).expect("write 422");
+
+            // 2. DELETE verifying Content-Type: application/json
+            let (mut s2, _) = listener.accept().expect("accept delete");
+            let req2 = read_full_http_request(&mut s2);
+            assert!(req2.starts_with("DELETE /api/v1/scripts/components/pomodoro.lua HTTP/1.1"));
+            assert!(
+                req2.to_ascii_lowercase()
+                    .contains("content-type: application/json"),
+                "DELETE missing json content-type: {req2}"
+            );
+            let body2 = r#"{"path":"components/pomodoro.lua","deleted":true,"reloaded_scripts":["init.lua"],"reload_errors":{}}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            s2.write_all(resp2.as_bytes()).expect("write delete ok");
+
+            // 3. POST /api/v1/actions/test returning 422
+            let (mut s3, _) = listener.accept().expect("accept test");
+            let req3 = read_full_http_request(&mut s3);
+            assert!(req3.starts_with("POST /api/v1/actions/test HTTP/1.1"));
+            assert!(req3.contains(r#""action":{"action":"switch_tab""#));
+            let body3 = r#"{"error":"action_test_failed","message":"no active target"}"#;
+            let resp3 = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body3.len(),
+                body3
+            );
+            s3.write_all(resp3.as_bytes()).expect("write test 422");
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("tok-scripts".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        let put_res = client
+            .put_script("components/pomodoro.lua", "bad())")
+            .expect("422 parsed cleanly");
+        assert_eq!(
+            put_res,
+            PutScriptOutcome::ReloadFailed {
+                message: "unexpected symbol near ')'".to_owned(),
+                line: Some(14),
+                saved: true,
+                previous_generation_kept: true,
+            }
+        );
+
+        let del_res = client
+            .delete_script("components/pomodoro.lua")
+            .expect("delete ok");
+        assert!(del_res.deleted);
+        assert_eq!(del_res.reloaded_scripts, vec!["init.lua".to_owned()]);
+        assert!(del_res.reload_errors.is_empty());
+
+        let test_err = client
+            .test_action(&serde_json::json!({ "action": "switch_tab", "tab_id": "main" }))
+            .expect_err("422 returns ApiError");
+        match test_err {
+            HubClientError::ApiError {
+                status, message, ..
+            } => {
+                assert_eq!(status, 422);
+                assert_eq!(message, "no active target");
+            }
+            other => panic!("expected ApiError 422, got {other:?}"),
+        }
 
         server.join().expect("server thread");
     }

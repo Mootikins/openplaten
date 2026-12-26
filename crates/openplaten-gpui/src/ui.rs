@@ -12,19 +12,24 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, FocusHandle, Focusable as _, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task, Window, div, px, rgb,
+    App, ClipboardItem, Context, FocusHandle, Focusable as _, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task, Window, div, px,
+    rgb,
 };
 use gpui_component::input::InputEvent;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::action_builder::{ActionDraft, ActionKindChoice};
+use crate::action_builder::{
+    ActionDraft, ActionKindChoice, gpui_key_to_physical, volume_set_pct_to_wire,
+    volume_step_pct_to_wire,
+};
 use crate::deck_ops::{
-    MAX_GRID_COLS, MAX_GRID_ROWS, MIN_GRID_COLS, MIN_GRID_ROWS, WidgetStyleClipboard,
-    add_basic_widget_at_cell, add_basic_widget_to_tab, add_tab, collect_all_scene_ids,
-    copy_widget_style, delete_tab, delete_widget_from_tab, duplicate_widget_in_tab,
-    find_grid_shrink_blockers, is_valid_identifier, move_or_swap_widget_to_cell,
-    move_widget_to_tab, paste_widget_style, rename_tab, reset_widget_colors, set_default_tab,
+    MAX_GRID_COLS, MAX_GRID_ROWS, MIN_GRID_COLS, MIN_GRID_ROWS, TileStylePreset,
+    WidgetStyleClipboard, add_basic_widget_at_cell, add_basic_widget_to_tab, add_tab,
+    apply_tile_style_preset, collect_all_scene_ids, copy_node_style, copy_widget_style, delete_tab,
+    delete_widget_from_tab, duplicate_tab, duplicate_widget_in_tab, find_grid_shrink_blockers,
+    is_valid_identifier, move_or_swap_widget_to_cell, move_widget_to_tab, paste_node_style,
+    paste_widget_into_tab, paste_widget_style, rename_tab, reset_widget_colors, set_default_tab,
     set_tab_target_id, toggle_tab_scope,
 };
 use crate::flasher::{
@@ -48,6 +53,9 @@ use crate::icons::{
     collect_referenced_icon_names,
 };
 use crate::inputs::ConsoleInputs;
+use crate::presets::{
+    collect_preset_icon_names, find_preset, instantiate_preset_at_cell, instantiate_preset_auto,
+};
 use crate::studio::{
     LivePreviewContext, ScrollbarDragState, StudioState, TreeDropMode, allocate_unique_template_id,
     compute_scroll_offset_from_drag, delete_node_subtree, duplicate_node_subtree, ensure_node_id,
@@ -61,6 +69,8 @@ use crate::theme::{
     ACCENT, BG_VOID, BORDER_SUBTLE, SEMANTIC_DANGER, SEMANTIC_LUA, SEMANTIC_SUCCESS, SEMANTIC_WARN,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, apply_scene_theme_preset, parse_hex_rgb,
 };
+use crate::ui_docs::DocsModalState;
+use crate::ui_scripts::ScriptsModalState;
 
 /// Background polling cadence (2 seconds, non-blocking via GPUI background executor).
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -365,6 +375,7 @@ impl Default for WorkspaceUiState {
 pub(crate) enum ContextMenuTarget {
     DeckWidget { widget_id: String },
     DeckEmptyCell { col: u8, row: u8 },
+    DeckTab { tab_id: String },
     StudioNode { node_idx: usize },
 }
 
@@ -672,10 +683,10 @@ pub struct ControlConsole {
     pub(crate) inputs: ConsoleInputs,
     _input_subs: Vec<Subscription>,
     syncing_inputs: bool,
-    inputs_sync_needed: bool,
+    pub(crate) inputs_sync_needed: bool,
     inputs_force_sync_needed: bool,
     prov_wss_url_sync_needed: bool,
-    focus_root_needed: bool,
+    pub(crate) focus_root_needed: bool,
     pub(crate) active_page: ActivePage,
     pub(crate) status: ConnectionStatus,
     pub(crate) health: Option<HealthResponse>,
@@ -691,6 +702,8 @@ pub struct ControlConsole {
     pub(crate) pairing_expanded: bool,
     pub(crate) provision: ProvisionFormState,
     pub(crate) flash_modal: FlashModalState,
+    pub(crate) scripts_modal: ScriptsModalState,
+    pub(crate) docs_modal: DocsModalState,
     pub(crate) active_tab_id: Option<String>,
     pub(crate) selected_widget_id: Option<String>,
     pub(crate) preview_active: bool,
@@ -698,8 +711,21 @@ pub struct ControlConsole {
     pub(crate) live_preview_enabled: bool,
     pub(crate) action_draft: ActionDraft,
     pub(crate) action_builder_open: bool,
+    pub(crate) action_search_query: String,
+    pub(crate) action_advanced_open: bool,
+    pub(crate) hotkey_capture_active: bool,
+    pub(crate) hotkey_manual_open: bool,
     pub(crate) binding_picker_open: bool,
     pub(crate) tab_editor_open: bool,
+    pub(crate) deck_library_query: String,
+    pub(crate) deck_presets_open: bool,
+    pub(crate) deck_composites_open: bool,
+    pub(crate) deck_saved_tiles_open: bool,
+    pub(crate) deck_basic_shapes_open: bool,
+    pub(crate) auto_sync_enabled: bool,
+    pub(crate) auto_sync_pending: bool,
+    auto_sync_task: Option<Task<()>>,
+    pub(crate) theme_popover_open: bool,
     pub(crate) deck_hover_cell: Option<(u8, u8)>,
     /// Active drag footprint metadata `(Option<widget_id>, col_span, row_span)` for full-footprint ghost.
     pub(crate) deck_active_drag: Option<(Option<String>, u8, u8)>,
@@ -718,6 +744,7 @@ pub struct ControlConsole {
     pub(crate) workspace_ui: WorkspaceUiState,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) style_clipboard: Option<WidgetStyleClipboard>,
+    pub(crate) widget_clipboard: Option<(WidgetDef, BTreeMap<String, serde_json::Value>)>,
     lua_sync_needed: bool,
     lua_force_sync_needed: bool,
     lua_eval_task: Option<Task<()>>,
@@ -810,6 +837,8 @@ impl ControlConsole {
             pairing_expanded: false,
             provision: ProvisionFormState::new(),
             flash_modal: FlashModalState::new(),
+            scripts_modal: ScriptsModalState::new(),
+            docs_modal: DocsModalState::new(),
             active_tab_id: None,
             selected_widget_id: None,
             preview_active: false,
@@ -817,8 +846,21 @@ impl ControlConsole {
             live_preview_enabled: true,
             action_draft: ActionDraft::default(),
             action_builder_open: false,
+            action_search_query: String::new(),
+            action_advanced_open: false,
+            hotkey_capture_active: false,
+            hotkey_manual_open: false,
             binding_picker_open: false,
             tab_editor_open: false,
+            deck_library_query: String::new(),
+            deck_presets_open: true,
+            deck_composites_open: true,
+            deck_saved_tiles_open: true,
+            deck_basic_shapes_open: false,
+            auto_sync_enabled: true,
+            auto_sync_pending: false,
+            auto_sync_task: None,
+            theme_popover_open: false,
             deck_hover_cell: None,
             deck_active_drag: None,
             deck_drag_grab_offset: (0, 0),
@@ -836,6 +878,7 @@ impl ControlConsole {
             workspace_ui: WorkspaceUiState::default(),
             context_menu: None,
             style_clipboard: None,
+            widget_clipboard: None,
             lua_sync_needed: true,
             lua_force_sync_needed: false,
             lua_eval_task: None,
@@ -869,7 +912,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.label = val;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -900,7 +943,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.sublabel = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -946,7 +989,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.active_label = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -980,7 +1023,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.bg_rgb = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -1014,7 +1057,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.fg_rgb = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -1048,7 +1091,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.border_rgb = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -1079,7 +1122,7 @@ impl ControlConsole {
                         view.record_deck_undo();
                         if let Some(w) = view.selected_widget_mut() {
                             w.bind = next;
-                            view.mark_scene_dirty();
+                            view.mark_scene_dirty(cx);
                         }
                         cx.notify();
                     }
@@ -1857,6 +1900,20 @@ impl ControlConsole {
 
         // --- Action Builder Inputs ---
         subs.push(cx.subscribe_in(
+            &inputs.action_search,
+            window,
+            |view, state, ev: &InputEvent, _, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change) {
+                    view.action_search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
             &inputs.action_primary,
             window,
             |view, state, ev: &InputEvent, _, cx| {
@@ -1865,7 +1922,7 @@ impl ControlConsole {
                 }
                 if matches!(ev, InputEvent::Change) {
                     view.action_draft.primary = state.read(cx).value().to_string();
-                } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                } else if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     view.action_draft.primary = state.read(cx).value().to_string();
                     view.apply_current_action_draft(cx);
                 }
@@ -1881,7 +1938,7 @@ impl ControlConsole {
                 }
                 if matches!(ev, InputEvent::Change) {
                     view.action_draft.secondary = state.read(cx).value().to_string();
-                } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                } else if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     view.action_draft.secondary = state.read(cx).value().to_string();
                     view.apply_current_action_draft(cx);
                 }
@@ -1895,13 +1952,34 @@ impl ControlConsole {
                 if view.syncing_inputs {
                     return;
                 }
-                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. })
-                    && let Ok(n) = state.read(cx).value().trim().parse::<i32>()
+                if matches!(
+                    ev,
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur
+                ) && let Ok(n) = state.read(cx).value().trim().parse::<i32>()
                 {
-                    view.action_draft.number = n;
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                    view.action_draft.number = match view.action_draft.kind {
+                        ActionKindChoice::VolumeStep => volume_step_pct_to_wire(n),
+                        ActionKindChoice::VolumeSet => volume_set_pct_to_wire(n),
+                        _ => n,
+                    };
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                         view.apply_current_action_draft(cx);
                     }
+                }
+            },
+        ));
+
+        // --- Deck Left Library Search Input ---
+        subs.push(cx.subscribe_in(
+            &inputs.library_search,
+            window,
+            |view, state, ev: &InputEvent, _, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change) {
+                    view.deck_library_query = state.read(cx).value().to_string();
+                    cx.notify();
                 }
             },
         ));
@@ -2006,6 +2084,61 @@ impl ControlConsole {
                 {
                     let code = state.read(cx).value().to_string();
                     view.on_lua_editor_changed(code, cx);
+                }
+            },
+        ));
+
+        // --- Modular Lua Script Editor Modal (T1-8a) ---
+        subs.push(cx.subscribe_in(
+            &inputs.script_editor,
+            window,
+            |view, state, ev: &InputEvent, window, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change)
+                    && state.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let code = state.read(cx).value().to_string();
+                    view.on_script_editor_changed(&code, cx);
+                }
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &inputs.script_new_name,
+            window,
+            |view, state, ev: &InputEvent, _, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                match ev {
+                    InputEvent::Change => {
+                        view.scripts_modal.new_component_name = state.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        view.scripts_create_component(cx);
+                    }
+                    _ => {}
+                }
+            },
+        ));
+
+        // --- Docs Reference Modal Search (T1-8b) ---
+        subs.push(cx.subscribe_in(
+            &inputs.docs_search,
+            window,
+            |view, state, ev: &InputEvent, _, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change) {
+                    view.docs_modal.search_query = state.read(cx).value().to_string();
+                    view.docs_modal
+                        .scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
                 }
             },
         ));
@@ -2246,6 +2379,7 @@ impl ControlConsole {
             return;
         }
         let mut wanted = collect_referenced_icon_names(self.scene.as_ref(), &self.studio.draft);
+        wanted.extend(collect_preset_icon_names());
         wanted.extend(self.icon_picker.visible_icon_names());
         let batch = self
             .asset_source
@@ -2288,7 +2422,7 @@ impl ControlConsole {
                     && let Some(prev) = self.deck_history.undo(cur)
                 {
                     self.scene = Some(prev);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     self.reconcile_selection();
                     self.sync_all_inputs_now(true, window, cx);
                     self.set_banner(BannerTone::Info, "Undid last Deck Console edit");
@@ -2316,7 +2450,7 @@ impl ControlConsole {
                     && let Some(next) = self.deck_history.redo(cur)
                 {
                     self.scene = Some(next);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     self.reconcile_selection();
                     self.sync_all_inputs_now(true, window, cx);
                     self.set_banner(BannerTone::Info, "Redid Deck Console edit");
@@ -2351,13 +2485,92 @@ impl ControlConsole {
             }
             return;
         }
-        // NEVER hijack keystrokes while any gpui-component Input holds focus!
-        if self.inputs.any_focused(window, cx) {
+        if self.scripts_modal.open {
+            let ks = &ev.keystroke;
+            let cmd_or_ctrl = (ks.modifiers.control && !ks.modifiers.alt) || ks.modifiers.platform;
+            if ks.key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+                self.close_scripts_modal(cx);
+                return;
+            }
+            if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("s") {
+                cx.stop_propagation();
+                self.scripts_save_active(cx);
+                return;
+            }
+            if self.inputs.any_focused(window, cx) {
+                return;
+            }
+            return;
+        }
+        if self.docs_modal.open {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+                self.close_docs_modal(cx);
+            }
+            return;
+        }
+        // T1-4: Inline click-to-record hotkey capture intercepts keystrokes before global shortcuts.
+        if self.hotkey_capture_active {
+            cx.stop_propagation();
+            let ks = &ev.keystroke;
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.hotkey_capture_active = false;
+                self.set_banner(BannerTone::Info, "Shortcut recording cancelled");
+                cx.notify();
+                return;
+            }
+            if let Some(phys) = gpui_key_to_physical(&ks.key) {
+                let mut mods = Vec::new();
+                if ks.modifiers.control {
+                    mods.push("ctrl".to_owned());
+                }
+                if ks.modifiers.shift {
+                    mods.push("shift".to_owned());
+                }
+                if ks.modifiers.alt {
+                    mods.push("alt".to_owned());
+                }
+                if ks.modifiers.platform {
+                    mods.push("meta".to_owned());
+                }
+                self.action_draft.modifiers = mods;
+                self.action_draft.primary = phys;
+                self.hotkey_capture_active = false;
+                self.sync_action_inputs_now(true, window, cx);
+                self.apply_current_action_draft(cx);
+                cx.notify();
+            }
             return;
         }
         let ks = &ev.keystroke;
         let mods = ks.modifiers;
         let cmd_or_ctrl = (mods.control && !mods.alt) || mods.platform;
+
+        // T1-1: Ctrl+F focuses Left Library search in Deck Console even from most controls.
+        if cmd_or_ctrl
+            && !mods.shift
+            && ks.key.eq_ignore_ascii_case("f")
+            && self.active_page == ActivePage::DeckConsole
+            && !self
+                .inputs
+                .lua_editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            cx.stop_propagation();
+            self.workspace_ui.deck_sidebar_open = true;
+            let fh = self.inputs.library_search.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return;
+        }
+
+        // NEVER hijack keystrokes while any gpui-component Input holds focus!
+        if self.inputs.any_focused(window, cx) {
+            return;
+        }
 
         if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("z") {
             cx.stop_propagation();
@@ -2389,6 +2602,43 @@ impl ControlConsole {
             }
             return;
         }
+        // T1-5: Ctrl+Shift+C / Ctrl+Shift+V (Copy/Paste Style) and Ctrl+C / Ctrl+V (Copy/Paste Widget).
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("c") {
+            cx.stop_propagation();
+            if mods.shift {
+                match self.active_page {
+                    ActivePage::DeckConsole => {
+                        if let Some(wid) = self.selected_widget_id.clone() {
+                            self.deck_copy_widget_style(&wid, cx);
+                        }
+                    }
+                    ActivePage::MetaWidgetStudio => {
+                        self.studio_copy_node_style(self.studio.selected_node_idx, cx);
+                    }
+                }
+            } else if self.active_page == ActivePage::DeckConsole {
+                self.deck_copy_selected_widget(cx);
+            }
+            return;
+        }
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("v") {
+            cx.stop_propagation();
+            if mods.shift {
+                match self.active_page {
+                    ActivePage::DeckConsole => {
+                        if let Some(wid) = self.selected_widget_id.clone() {
+                            self.deck_paste_widget_style(&wid, window, cx);
+                        }
+                    }
+                    ActivePage::MetaWidgetStudio => {
+                        self.studio_paste_node_style(self.studio.selected_node_idx, window, cx);
+                    }
+                }
+            } else if self.active_page == ActivePage::DeckConsole {
+                self.deck_paste_widget(window, cx);
+            }
+            return;
+        }
 
         if !mods.control && !mods.alt && !mods.platform {
             match ks.key.as_str() {
@@ -2408,6 +2658,9 @@ impl ControlConsole {
                     cx.stop_propagation();
                     if self.context_menu.is_some() {
                         self.context_menu = None;
+                        cx.notify();
+                    } else if self.theme_popover_open {
+                        self.theme_popover_open = false;
                         cx.notify();
                     } else if self.workspace_ui.grid_popover_open {
                         self.workspace_ui.grid_popover_open = false;
@@ -2583,7 +2836,7 @@ impl ControlConsole {
                     if let Some(snap) = pending_snap.take() {
                         self.deck_history.push_snapshot(snap);
                     }
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     cx.notify();
                 } else if let Some(PointerDrag::DeckWidgetResize(rs_mut)) = &mut self.pointer_drag {
                     rs_mut.pre_resize_snapshot = pending_snap;
@@ -2593,10 +2846,14 @@ impl ControlConsole {
     }
 
     fn handle_root_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        let was_resize = matches!(self.pointer_drag, Some(PointerDrag::DeckWidgetResize(_)));
         if self.pointer_drag.take().is_some()
             || self.deck_hover_cell.take().is_some()
             || self.deck_active_drag.take().is_some()
         {
+            if was_resize && self.scene_dirty {
+                self.schedule_auto_sync(cx);
+            }
             cx.notify();
         }
     }
@@ -2727,10 +2984,82 @@ impl ControlConsole {
         self.poll_epoch = self.poll_epoch.wrapping_add(1);
     }
 
-    fn mark_scene_dirty(&mut self) {
+    fn mark_scene_dirty(&mut self, cx: &mut Context<Self>) {
         self.scene_dirty = true;
         self.scene_edit_gen = self.scene_edit_gen.wrapping_add(1);
         self.shrink_blockers.clear();
+        self.schedule_auto_sync(cx);
+    }
+
+    pub(crate) fn schedule_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_sync_enabled || self.active_page != ActivePage::DeckConsole {
+            self.auto_sync_task = None;
+            self.auto_sync_pending = false;
+            return;
+        }
+        let scheduled_gen = self.scene_edit_gen;
+        self.auto_sync_pending = true;
+        self.auto_sync_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+            loop {
+                let outcome = this.update(cx, |view, cx| {
+                    if !view.auto_sync_enabled
+                        || !view.scene_dirty
+                        || view.active_page != ActivePage::DeckConsole
+                        || view.scene_edit_gen != scheduled_gen
+                    {
+                        view.auto_sync_pending = false;
+                        return false;
+                    }
+                    if view.in_flight.mutation
+                        || view.pointer_drag.is_some()
+                        || cx.has_active_drag()
+                    {
+                        return true;
+                    }
+                    view.auto_sync_pending = false;
+                    view.push_scene(cx);
+                    false
+                });
+                match outcome {
+                    Ok(true) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(300))
+                            .await;
+                    }
+                    _ => break,
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
+        self.auto_sync_enabled = !self.auto_sync_enabled;
+        if self.auto_sync_enabled {
+            if self.scene_dirty && self.active_page == ActivePage::DeckConsole {
+                self.schedule_auto_sync(cx);
+            }
+            self.set_banner(
+                BannerTone::Info,
+                "Auto-Sync enabled — Deck edits push automatically after 800 ms",
+            );
+        } else {
+            self.auto_sync_task = None;
+            self.auto_sync_pending = false;
+            self.set_banner(
+                BannerTone::Info,
+                "Auto-Sync paused — click Push to Deck (Ctrl+S) when ready",
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
+        if self.banner.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn mark_studio_dirty(&mut self) {
@@ -2752,6 +3081,8 @@ impl ControlConsole {
             self.active_page = page;
             self.pointer_drag = None;
             self.context_menu = None;
+            self.theme_popover_open = false;
+            self.hotkey_capture_active = false;
             self.workspace_ui.grid_popover_open = false;
             self.deck_hover_cell = None;
             self.icon_picker.open = false;
@@ -3305,14 +3636,247 @@ impl ControlConsole {
             && *scene != before
         {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.inputs_sync_needed = true;
+            self.theme_popover_open = false;
             self.set_banner(
                 BannerTone::Info,
-                format!("Applied `{preset_id}` scene theme — click Push Scene to deploy"),
+                format!("Applied `{preset_id}` scene theme — click Push to Deck to deploy"),
             );
             cx.notify();
         }
+    }
+
+    pub(crate) fn deck_add_preset_auto(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preset) = find_preset(preset_id) else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match instantiate_preset_auto(scene, &tab_id, preset) {
+            Ok(wid) => {
+                self.deck_history.push_snapshot(before);
+                self.selected_widget_id = Some(wid.clone());
+                self.mark_scene_dirty(cx);
+                self.sync_all_inputs_now(true, window, cx);
+                self.prefetch_visible_icons(cx);
+                if preset.auto_open_action {
+                    self.workspace_ui.deck_inspector_open = true;
+                    self.action_builder_open = true;
+                }
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Added `{}` ({wid}) — Push to Deck to deploy", preset.label),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn deck_drop_preset_at_cell(
+        &mut self,
+        preset_id: &str,
+        col: u8,
+        row: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preset) = find_preset(preset_id) else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match instantiate_preset_at_cell(scene, &tab_id, preset, col, row) {
+            Ok(wid) => {
+                self.deck_history.push_snapshot(before);
+                self.selected_widget_id = Some(wid.clone());
+                self.mark_scene_dirty(cx);
+                self.sync_all_inputs_now(true, window, cx);
+                self.prefetch_visible_icons(cx);
+                if preset.auto_open_action {
+                    self.workspace_ui.deck_inspector_open = true;
+                    self.action_builder_open = true;
+                }
+                self.set_banner(
+                    BannerTone::Success,
+                    format!(
+                        "Dropped `{}` ({wid}) at ({col}, {row}) — Push to Deck to deploy",
+                        preset.label
+                    ),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn deck_apply_tile_style_preset(
+        &mut self,
+        preset: TileStylePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        if let Some(widget) = self.selected_widget_mut() {
+            apply_tile_style_preset(widget, preset);
+            if self.scene.as_ref() != Some(&before) {
+                self.deck_history.push_snapshot(before);
+                self.mark_scene_dirty(cx);
+                self.sync_all_inputs_now(true, window, cx);
+                self.set_banner(
+                    BannerTone::Info,
+                    format!("Applied `{}` tile style", preset.label),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn deck_copy_selected_widget(&mut self, cx: &mut Context<Self>) {
+        let Some(wid) = self.selected_widget_id.clone() else {
+            return;
+        };
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
+        let Some(widget) = self
+            .active_tab()
+            .and_then(|t| t.widgets.iter().find(|w| w.id == wid))
+            .cloned()
+        else {
+            return;
+        };
+        let mut actions = BTreeMap::new();
+        if let Some(act) = scene.actions.get(&widget.id).cloned() {
+            actions.insert(widget.id.clone(), act);
+        }
+        for node in &widget.nodes {
+            if let Some(ref nid) = node.id
+                && let Some(act) = scene.actions.get(nid).cloned()
+            {
+                actions.insert(nid.clone(), act);
+            }
+        }
+        let label = widget.label.clone();
+        self.widget_clipboard = Some((widget, actions));
+        self.set_banner(BannerTone::Info, format!("Copied widget \"{label}\""));
+        cx.notify();
+    }
+
+    pub(crate) fn deck_paste_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((orig, actions)) = self.widget_clipboard.clone() else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match paste_widget_into_tab(scene, &tab_id, &orig, &actions) {
+            Ok(new_id) => {
+                self.deck_history.push_snapshot(before);
+                self.selected_widget_id = Some(new_id.clone());
+                self.mark_scene_dirty(cx);
+                self.sync_all_inputs_now(true, window, cx);
+                self.prefetch_visible_icons(cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Pasted \"{}\" ({new_id})", orig.label),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn deck_duplicate_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        match duplicate_tab(scene, tab_id) {
+            Ok(new_id) => {
+                self.deck_history.push_snapshot(before);
+                self.active_tab_id = Some(new_id.clone());
+                self.reconcile_selection();
+                self.mark_scene_dirty(cx);
+                self.sync_all_inputs_now(true, window, cx);
+                self.prefetch_visible_icons(cx);
+                self.set_banner(
+                    BannerTone::Success,
+                    format!("Duplicated tab `{tab_id}` -> `{new_id}`"),
+                );
+            }
+            Err(msg) => self.set_banner(BannerTone::Error, msg),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn studio_copy_node_style(&mut self, node_idx: usize, cx: &mut Context<Self>) {
+        if let Some(node) = self.studio.draft.nodes.get(node_idx) {
+            self.style_clipboard = Some(copy_node_style(node));
+            self.set_banner(
+                BannerTone::Info,
+                format!("Copied style from node #{node_idx}"),
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn studio_paste_node_style(
+        &mut self,
+        node_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(style) = self.style_clipboard else {
+            return;
+        };
+        if node_idx >= self.studio.draft.nodes.len() {
+            return;
+        }
+        self.record_studio_undo();
+        paste_node_style(&mut self.studio.draft.nodes[node_idx], style);
+        self.mark_studio_dirty();
+        self.sync_all_inputs_now(true, window, cx);
+        self.set_banner(
+            BannerTone::Success,
+            format!("Pasted style onto node #{node_idx}"),
+        );
+        cx.notify();
     }
 
     pub(crate) fn deck_add_basic_widget(
@@ -3334,12 +3898,12 @@ impl ControlConsole {
             Ok(wid) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = Some(wid.clone());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Success,
                     format!(
-                        "Added {} `{wid}` — click Push Scene to deploy",
+                        "Added {} `{wid}` — click Push to Deck to deploy",
                         kind.display_name()
                     ),
                 );
@@ -3370,7 +3934,7 @@ impl ControlConsole {
             Ok(next_sel) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = next_sel;
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Info,
@@ -3403,7 +3967,7 @@ impl ControlConsole {
             Ok(dup_id) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = Some(dup_id.clone());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.prefetch_visible_icons(cx);
                 self.set_banner(
@@ -3533,7 +4097,7 @@ impl ControlConsole {
             Ok(wid) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = Some(wid.clone());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Success,
@@ -3582,7 +4146,7 @@ impl ControlConsole {
         }
         if let Some(lbl) = applied_label {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.sync_all_inputs_now(true, window, cx);
             self.set_banner(BannerTone::Success, format!("Pasted style onto \"{lbl}\""));
             cx.notify();
@@ -3611,7 +4175,7 @@ impl ControlConsole {
         }
         if let Some(lbl) = reset_label {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.sync_all_inputs_now(true, window, cx);
             self.set_banner(BannerTone::Info, format!("Reset colors on \"{lbl}\""));
             cx.notify();
@@ -3644,7 +4208,7 @@ impl ControlConsole {
                 self.deck_history.push_snapshot(before);
                 self.active_tab_id = Some(dest_tab_id.to_owned());
                 self.selected_widget_id = Some(widget_id.to_owned());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Success,
@@ -3890,7 +4454,7 @@ impl ControlConsole {
                 }
             }
             self.selected_widget_id = Some(candidate.to_owned());
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.sync_all_inputs_now(true, window, cx);
             cx.notify();
         }
@@ -3908,7 +4472,7 @@ impl ControlConsole {
         self.active_tab_id = Some(new_id.clone());
         self.selected_widget_id = None;
         self.tab_editor_open = true;
-        self.mark_scene_dirty();
+        self.mark_scene_dirty(cx);
         self.sync_all_inputs_now(true, window, cx);
         self.set_banner(BannerTone::Success, format!("Created new tab `{new_id}`"));
         cx.notify();
@@ -3930,7 +4494,7 @@ impl ControlConsole {
             Ok(final_id) => {
                 if *scene != before {
                     self.deck_history.push_snapshot(before);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                 }
                 self.active_tab_id = Some(final_id.clone());
                 self.sync_all_inputs_now(true, window, cx);
@@ -3952,7 +4516,7 @@ impl ControlConsole {
             && let Some(scope) = toggle_tab_scope(scene, &tab_id)
         {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.set_banner(
                 BannerTone::Info,
                 format!("Tab `{tab_id}` scope set to {}", scope.badge_label()),
@@ -3976,7 +4540,7 @@ impl ControlConsole {
             && set_tab_target_id(scene, &tab_id, target_id.map(ToOwned::to_owned))
         {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             let msg = match target_id {
                 Some(tid) => format!("Bound tab `{tab_id}` to target `{tid}`"),
                 None => format!("Cleared target binding on tab `{tab_id}`"),
@@ -3998,7 +4562,7 @@ impl ControlConsole {
             && set_default_tab(scene, &tab_id)
         {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.set_banner(
                 BannerTone::Info,
                 format!("Set `{tab_id}` as default boot tab"),
@@ -4023,7 +4587,7 @@ impl ControlConsole {
                 self.active_tab_id = Some(next_id);
                 self.tab_editor_open = false;
                 self.reconcile_selection();
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Info,
@@ -4068,10 +4632,10 @@ impl ControlConsole {
         match resize_tab_grid(tab, new_cols, new_rows) {
             Ok(()) => {
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.set_banner(
                     BannerTone::Info,
-                    format!("Tab grid updated to {new_cols}×{new_rows} — click Push Scene"),
+                    format!("Tab grid updated to {new_cols}×{new_rows} — click Push to Deck"),
                 );
             }
             Err(msg) => self.set_banner(BannerTone::Error, msg),
@@ -4126,12 +4690,12 @@ impl ControlConsole {
                 self.selected_widget_id = Some(widget_id.to_owned());
                 if prev_pos != Some((final_col, final_row)) {
                     self.deck_history.push_snapshot(before);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     let msg = if let Some(other) = swapped_id {
-                        format!("Swapped `{widget_id}` ↔ `{other}` — Push Scene to save")
+                        format!("Swapped `{widget_id}` ↔ `{other}` — Push to Deck to save")
                     } else {
                         format!(
-                            "Moved `{widget_id}` to ({final_col}, {final_row}) — Push Scene to save"
+                            "Moved `{widget_id}` to ({final_col}, {final_row}) — Push to Deck to save"
                         )
                     };
                     self.set_banner(BannerTone::Info, msg);
@@ -4166,7 +4730,7 @@ impl ControlConsole {
         match resize_widget_span(tab, &wid, new_col_span, new_row_span) {
             Ok(()) => {
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.set_banner(
                     BannerTone::Info,
                     format!("Resized `{wid}` to {new_col_span}×{new_row_span}"),
@@ -4202,7 +4766,7 @@ impl ControlConsole {
             if w.radius_px != next {
                 w.radius_px = next;
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 cx.notify();
             }
         }
@@ -4218,7 +4782,7 @@ impl ControlConsole {
             if w.border_px != next {
                 w.border_px = next;
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 cx.notify();
             }
         }
@@ -4254,13 +4818,13 @@ impl ControlConsole {
             Ok(wid) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = Some(wid.clone());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.prefetch_visible_icons(cx);
                 self.set_banner(
                     BannerTone::Success,
                     format!(
-                        "Dropped `{}` ({wid}) at ({col}, {row}) — Push Scene to deploy",
+                        "Dropped `{}` ({wid}) at ({col}, {row}) — Push to Deck to deploy",
                         tpl.name
                     ),
                 );
@@ -4298,7 +4862,7 @@ impl ControlConsole {
             Ok(wid) => {
                 self.deck_history.push_snapshot(before);
                 self.selected_widget_id = Some(wid.clone());
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.prefetch_visible_icons(cx);
                 self.set_banner(
@@ -4329,7 +4893,7 @@ impl ControlConsole {
                 {
                     w.bind.clone_from(&bind);
                     self.deck_history.push_snapshot(before);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                 }
             }
             ActivePage::MetaWidgetStudio => {
@@ -4369,8 +4933,7 @@ impl ControlConsole {
         self.apply_current_action_draft(cx);
     }
 
-    pub(crate) fn apply_current_action_draft(&mut self, cx: &mut Context<Self>) {
-        // Pull latest text from action inputs in case user clicked Apply without Enter
+    fn read_action_draft_from_inputs(&mut self, cx: &App) -> Option<serde_json::Value> {
         self.action_draft.primary = self.inputs.action_primary.read(cx).value().to_string();
         self.action_draft.secondary = self.inputs.action_secondary.read(cx).value().to_string();
         if let Ok(n) = self
@@ -4381,9 +4944,72 @@ impl ControlConsole {
             .trim()
             .parse::<i32>()
         {
-            self.action_draft.number = n;
+            self.action_draft.number = match self.action_draft.kind {
+                ActionKindChoice::VolumeStep => volume_step_pct_to_wire(n),
+                ActionKindChoice::VolumeSet => volume_set_pct_to_wire(n),
+                _ => n,
+            };
         }
-        let encoded = self.action_draft.to_json();
+        self.action_draft.to_json()
+    }
+
+    pub(crate) fn test_current_action_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.read_action_draft_from_inputs(cx) else {
+            self.set_banner(BannerTone::Info, "Select an action before testing");
+            cx.notify();
+            return;
+        };
+        if self.in_flight.mutation {
+            return;
+        }
+        self.in_flight.mutation = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.test_action(&action) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight.mutation = false;
+                match res {
+                    Ok(outcome) if outcome.ok && outcome.simulated => {
+                        view.set_banner(
+                            BannerTone::Info,
+                            format!("Simulated: {}", outcome.message),
+                        );
+                    }
+                    Ok(outcome) if outcome.ok => {
+                        view.set_banner(BannerTone::Success, outcome.message);
+                    }
+                    Ok(outcome) => {
+                        view.set_banner(BannerTone::Error, outcome.message);
+                    }
+                    Err(HubClientError::ApiError {
+                        status: 422,
+                        message,
+                        ..
+                    }) => {
+                        view.set_banner(
+                            BannerTone::Error,
+                            format!("Action test failed: {message}"),
+                        );
+                    }
+                    Err(HubClientError::ApiError { status: 404, .. }) => {
+                        view.set_banner(
+                            BannerTone::Error,
+                            "Hub does not support POST /api/v1/actions/test (HTTP 404)",
+                        );
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_current_action_draft(&mut self, cx: &mut Context<Self>) {
+        let encoded = self.read_action_draft_from_inputs(cx);
 
         match self.active_page {
             ActivePage::DeckConsole => {
@@ -4402,13 +5028,13 @@ impl ControlConsole {
                         scene.actions.insert(wid.clone(), val);
                         self.set_banner(
                             BannerTone::Info,
-                            format!("Updated action for `{wid}` — click Push Scene"),
+                            format!("Updated action for `{wid}` — click Push to Deck"),
                         );
                     } else {
                         scene.actions.remove(&wid);
                         self.set_banner(BannerTone::Info, format!("Cleared action for `{wid}`"));
                     }
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                 }
             }
             ActivePage::MetaWidgetStudio => {
@@ -4505,7 +5131,7 @@ impl ControlConsole {
                         false
                     } else {
                         self.deck_history.push_snapshot(before);
-                        self.mark_scene_dirty();
+                        self.mark_scene_dirty(cx);
                         true
                     }
                 } else {
@@ -4602,7 +5228,7 @@ impl ControlConsole {
                 {
                     w.active_bg_rgb = masked;
                     self.deck_history.push_snapshot(before);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     cx.notify();
                 }
             }
@@ -4638,7 +5264,7 @@ impl ControlConsole {
                 {
                     w.active_fg_rgb = masked;
                     self.deck_history.push_snapshot(before);
-                    self.mark_scene_dirty();
+                    self.mark_scene_dirty(cx);
                     cx.notify();
                 }
             }
@@ -4671,6 +5297,7 @@ impl ControlConsole {
         cx: &mut Context<Self>,
     ) {
         self.focus_root(window, cx);
+        self.hotkey_capture_active = false;
         self.active_tab_id = Some(tab_id);
         self.selected_widget_id = self
             .active_tab()
@@ -4687,6 +5314,7 @@ impl ControlConsole {
         cx: &mut Context<Self>,
     ) {
         self.focus_root(window, cx);
+        self.hotkey_capture_active = false;
         self.selected_widget_id = Some(widget_id);
         self.sync_all_inputs_now(true, window, cx);
         cx.notify();
@@ -4768,11 +5396,11 @@ impl ControlConsole {
             apply_color_preset(widget, preset_rgb);
             if self.scene.as_ref() != Some(&before) {
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Info,
-                    "Updated widget color locally — click Push Scene to apply to deck",
+                    "Updated widget color locally — click Push to Deck to apply to deck",
                 );
                 cx.notify();
             }
@@ -4788,7 +5416,7 @@ impl ControlConsole {
             && self.scene.as_ref() != Some(&before)
         {
             self.deck_history.push_snapshot(before);
-            self.mark_scene_dirty();
+            self.mark_scene_dirty(cx);
             self.inputs_sync_needed = true;
             cx.notify();
         }
@@ -4802,6 +5430,8 @@ impl ControlConsole {
         if let Some(ref server) = self.server_scene {
             self.scene = Some(server.clone());
             self.scene_dirty = false;
+            self.auto_sync_task = None;
+            self.auto_sync_pending = false;
             self.scene_edit_gen = self.scene_edit_gen.wrapping_add(1);
             self.shrink_blockers.clear();
             self.reconcile_selection();
@@ -4837,6 +5467,8 @@ impl ControlConsole {
                         if view.scene_edit_gen == pushed_gen {
                             view.scene = Some(updated);
                             view.scene_dirty = false;
+                            view.auto_sync_task = None;
+                            view.auto_sync_pending = false;
                             view.reconcile_selection();
                             view.inputs_sync_needed = true;
                             view.set_banner(
@@ -5220,6 +5852,7 @@ impl ControlConsole {
     ) {
         if idx < self.studio.draft.nodes.len() {
             self.focus_root(window, cx);
+            self.hotkey_capture_active = false;
             self.studio.selected_node_idx = idx;
             self.sync_all_inputs_now(true, window, cx);
             cx.notify();
@@ -6046,14 +6679,14 @@ impl ControlConsole {
         match instantiate_meta_widget_into_scene(scene, &tab_id, &tpl) {
             Ok(widget_id) => {
                 self.deck_history.push_snapshot(before);
-                self.mark_scene_dirty();
+                self.mark_scene_dirty(cx);
                 self.selected_widget_id = Some(widget_id.clone());
                 self.active_page = ActivePage::DeckConsole;
                 self.sync_all_inputs_now(true, window, cx);
                 self.set_banner(
                     BannerTone::Success,
                     format!(
-                        "Added `{}` ({widget_id}) to tab `{tab_id}` — click Push Scene to deploy!",
+                        "Added `{}` ({widget_id}) to tab `{tab_id}` — click Push to Deck to deploy!",
                         tpl.name
                     ),
                 );
@@ -6177,6 +6810,19 @@ impl Render for ControlConsole {
         } else if self.lua_sync_needed {
             self.sync_lua_editor_now(false, window, cx);
         }
+        if let Some(content) = self.scripts_modal.pending_editor_content.take() {
+            self.syncing_inputs = true;
+            self.inputs.set_script_editor_value(content, window, cx);
+            self.syncing_inputs = false;
+        }
+        if self.scripts_modal.pending_clear_new_name {
+            self.scripts_modal.pending_clear_new_name = false;
+            self.syncing_inputs = true;
+            self.inputs.script_new_name.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+            });
+            self.syncing_inputs = false;
+        }
 
         let vp = window.viewport_size();
         let layout = self
@@ -6273,10 +6919,13 @@ impl Render for ControlConsole {
                 }),
             )
             .child(self.render_header(cx))
-            .children(self.render_banner())
+            .children(self.render_banner(cx))
             .child(body)
+            .children(self.render_theme_popover_overlay(cx))
             .children(self.render_context_menu_overlay(vp, cx))
             .children(self.render_flash_modal(cx))
+            .children(self.render_scripts_modal(cx))
+            .children(self.render_docs_modal(cx))
     }
 }
 

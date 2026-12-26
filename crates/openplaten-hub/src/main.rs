@@ -15,8 +15,8 @@ use openplaten_hub::{
     ApiToken, DEFAULT_BIND_ADDR, DEFAULT_TELEMETRY_PATCH_INTERVAL, DEV_BENCH_PSK, HubConfig,
     HubFileConfig, HubLuaBridge, HubPairingInfo, HubState, HubStore, HubTlsIdentity,
     LocalAgentTarget, PairedDevice, PairedDeviceMeta, TargetAgent, TargetRegistry,
-    default_phase1b_scene, load_scripts_from_dir, run_usb_supervisor, serve_control_api,
-    serve_wss_hub_listener, spawn_telemetry_patch_loop,
+    default_phase1b_scene, load_scripts_from_dir_with_errors, run_usb_supervisor,
+    serve_control_api, serve_wss_hub_listener, spawn_telemetry_patch_loop,
 };
 use openplaten_lua::{LuaRuntimeConfig, LuaSupervisor};
 use openplaten_protocol::Psk;
@@ -296,12 +296,13 @@ async fn start_lua_if_configured(
     let Some(dir) = scripts_dir else {
         return Ok(None);
     };
+    state.set_scripts_dir(Some(dir.clone()));
     let mut cfg = LuaRuntimeConfig::default();
     cfg.sandbox.scripts_dir = Some(dir.clone());
     let bridge = Arc::new(HubLuaBridge::new(Arc::clone(state)));
     let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge)?);
-    let reports = load_scripts_from_dir(&supervisor, dir).await?;
-    state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
+    let (reports, errors) = load_scripts_from_dir_with_errors(&supervisor, dir).await?;
+    state.attach_lua_supervisor_with_errors(Arc::clone(&supervisor), &reports, errors);
     tracing::info!(
         dir = %dir.display(),
         loaded = reports.len(),

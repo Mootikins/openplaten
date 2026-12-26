@@ -51,8 +51,8 @@ pub use sandbox::{
     DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_PATTERN_LEN, DEFAULT_MAX_STRING_LEN,
     DEFAULT_MAX_SYNC_DURATION, DEFAULT_MAX_SYNC_INSTRUCTIONS, DEFAULT_MAX_TOTAL_INSTRUCTIONS,
     LUA_BYTECODE_PREFIX, LogSink, MAX_PATTERN_OPTIONAL_QUANTIFIERS, MAX_PATTERN_SUBJECT_LEN,
-    MAX_PATTERN_UNBOUNDED_QUANTIFIERS, MAX_TABLE_OP_SPAN, SandboxConfig, reject_binary_chunk,
-    resolve_sandboxed_module_path,
+    MAX_PATTERN_UNBOUNDED_QUANTIFIERS, MAX_TABLE_OP_SPAN, SandboxConfig, check_lua_syntax,
+    reject_binary_chunk, resolve_sandboxed_module_path,
 };
 pub use ui_builder::{
     DataBinding, FlexAlignCross, FlexAlignMain, IconPos, ImageFit, LAYOUT_FLAG_SCROLL_TEXT,

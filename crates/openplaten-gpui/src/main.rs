@@ -11,10 +11,13 @@ mod history;
 mod hub_client;
 mod icons;
 mod inputs;
+mod presets;
 mod studio;
 mod theme;
 mod ui;
 mod ui_deck;
+mod ui_docs;
+mod ui_scripts;
 mod ui_shared;
 mod ui_studio;
 

@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hub_client::{
-    MAX_COMPOSITE_NODES_PER_TAB, MAX_WIDGET_ID_LEN, SceneDocument, TabDef, TabScope, WidgetDef,
-    WidgetKind,
+    CompositeNode, MAX_COMPOSITE_NODES_PER_TAB, MAX_WIDGET_ID_LEN, SceneDocument, TabDef, TabScope,
+    WidgetDef, WidgetKind,
 };
 use crate::studio::is_grid_rect_open;
 
@@ -721,35 +721,330 @@ pub fn move_or_swap_widget_to_cell(
     Err("cannot move widget: target cells overlap another widget")
 }
 
-/// Visual styling properties copied by the Deck Widget right-click `Copy Style` / `Paste Style` menu.
+/// One-click cohesive tile style preset for Deck Console `Color & Size` (T1-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileStylePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub bg_rgb: u32,
+    pub fg_rgb: u32,
+    pub border_px: u8,
+    pub border_rgb: u32,
+    pub radius_px: u8,
+}
+
+/// Six curated quick tile styles for instant non-technical styling.
+pub const TILE_STYLE_PRESETS: [TileStylePreset; 6] = [
+    TileStylePreset {
+        id: "slate",
+        label: "Slate",
+        bg_rgb: 0x001E_293B,
+        fg_rgb: 0x00F8_FAFC,
+        border_px: 1,
+        border_rgb: 0x0033_4155,
+        radius_px: 10,
+    },
+    TileStylePreset {
+        id: "accent",
+        label: "Accent",
+        bg_rgb: 0x0025_63EB,
+        fg_rgb: 0x00F8_FAFC,
+        border_px: 1,
+        border_rgb: 0x0060_A5FA,
+        radius_px: 10,
+    },
+    TileStylePreset {
+        id: "success",
+        label: "Success",
+        bg_rgb: 0x0005_9669,
+        fg_rgb: 0x00F8_FAFC,
+        border_px: 1,
+        border_rgb: 0x0034_D399,
+        radius_px: 10,
+    },
+    TileStylePreset {
+        id: "amber",
+        label: "Amber",
+        bg_rgb: 0x00B4_5309,
+        fg_rgb: 0x00FF_FBEB,
+        border_px: 1,
+        border_rgb: 0x00F5_9E0B,
+        radius_px: 10,
+    },
+    TileStylePreset {
+        id: "danger",
+        label: "Danger",
+        bg_rgb: 0x0099_1B1B,
+        fg_rgb: 0x00FE_F2F2,
+        border_px: 1,
+        border_rgb: 0x00EF_4444,
+        radius_px: 10,
+    },
+    TileStylePreset {
+        id: "outline",
+        label: "Outline",
+        bg_rgb: 0x000F_172A,
+        fg_rgb: 0x00E2_E8F0,
+        border_px: 2,
+        border_rgb: 0x0038_BDF8,
+        radius_px: 12,
+    },
+];
+
+/// Apply a one-click [`TileStylePreset`] to a Deck widget.
+pub const fn apply_tile_style_preset(widget: &mut WidgetDef, preset: TileStylePreset) {
+    widget.bg_rgb = Some(preset.bg_rgb);
+    widget.fg_rgb = Some(preset.fg_rgb);
+    widget.border_px = Some(preset.border_px);
+    widget.border_rgb = Some(preset.border_rgb);
+    widget.radius_px = Some(preset.radius_px);
+}
+
+/// Visual styling properties copied by `Copy Style` / `Paste Style` (`Ctrl+Shift+C` / `V`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetStyleClipboard {
     pub bg_rgb: Option<u32>,
     pub fg_rgb: Option<u32>,
+    pub active_bg_rgb: Option<u32>,
+    pub active_fg_rgb: Option<u32>,
     pub radius_px: Option<u8>,
     pub border_px: Option<u8>,
     pub border_rgb: Option<u32>,
+    pub icon_color_rgb: Option<u32>,
+    pub icon_size_px: Option<u16>,
+    pub icon_stroke_x10: Option<u8>,
 }
 
-/// Snapshot visual styling from `widget` into a [`WidgetStyleClipboard`].
+/// Snapshot visual styling (including active colors & icon tint/size/stroke) from `widget`.
 #[must_use]
-pub const fn copy_widget_style(widget: &WidgetDef) -> WidgetStyleClipboard {
+pub fn copy_widget_style(widget: &WidgetDef) -> WidgetStyleClipboard {
+    let icon = widget.icon.as_ref().or(widget.active_icon.as_ref());
     WidgetStyleClipboard {
         bg_rgb: widget.bg_rgb,
         fg_rgb: widget.fg_rgb,
+        active_bg_rgb: widget.active_bg_rgb,
+        active_fg_rgb: widget.active_fg_rgb,
         radius_px: widget.radius_px,
         border_px: widget.border_px,
         border_rgb: widget.border_rgb,
+        icon_color_rgb: icon.and_then(|i| i.color_rgb),
+        icon_size_px: icon.and_then(|i| i.size_px),
+        icon_stroke_x10: icon.and_then(|i| i.stroke_width_x10),
     }
 }
 
-/// Apply copied visual styling onto `widget`.
-pub const fn paste_widget_style(widget: &mut WidgetDef, style: WidgetStyleClipboard) {
+/// Apply copied visual styling onto `widget`, preserving the target's icon glyphs and action.
+pub fn paste_widget_style(widget: &mut WidgetDef, style: WidgetStyleClipboard) {
     widget.bg_rgb = style.bg_rgb;
     widget.fg_rgb = style.fg_rgb;
+    widget.active_bg_rgb = style.active_bg_rgb;
+    widget.active_fg_rgb = style.active_fg_rgb;
     widget.radius_px = style.radius_px;
     widget.border_px = style.border_px;
     widget.border_rgb = style.border_rgb;
+    if let Some(ref mut icon) = widget.icon {
+        icon.color_rgb = style.icon_color_rgb;
+        icon.size_px = style.icon_size_px;
+        icon.stroke_width_x10 = style.icon_stroke_x10;
+    }
+    if let Some(ref mut active_icon) = widget.active_icon {
+        active_icon.color_rgb = style.icon_color_rgb;
+        active_icon.size_px = style.icon_size_px;
+        active_icon.stroke_width_x10 = style.icon_stroke_x10;
+    }
+}
+
+/// Snapshot visual styling from a Studio [`CompositeNode`] into a [`WidgetStyleClipboard`].
+#[must_use]
+pub fn copy_node_style(node: &CompositeNode) -> WidgetStyleClipboard {
+    let icon = node.icon.as_ref().or(node.active_icon.as_ref());
+    WidgetStyleClipboard {
+        bg_rgb: node.bg_rgb,
+        fg_rgb: node.fg_rgb,
+        active_bg_rgb: node.active_bg_rgb,
+        active_fg_rgb: node.active_fg_rgb,
+        radius_px: node.radius_px,
+        border_px: node.border_px,
+        border_rgb: node.border_rgb,
+        icon_color_rgb: icon.and_then(|i| i.color_rgb),
+        icon_size_px: icon.and_then(|i| i.size_px),
+        icon_stroke_x10: icon.and_then(|i| i.stroke_width_x10),
+    }
+}
+
+/// Apply copied visual styling onto a Studio [`CompositeNode`], preserving its icon glyphs.
+pub fn paste_node_style(node: &mut CompositeNode, style: WidgetStyleClipboard) {
+    node.bg_rgb = style.bg_rgb;
+    node.fg_rgb = style.fg_rgb;
+    node.active_bg_rgb = style.active_bg_rgb;
+    node.active_fg_rgb = style.active_fg_rgb;
+    node.radius_px = style.radius_px;
+    node.border_px = style.border_px;
+    node.border_rgb = style.border_rgb;
+    if let Some(ref mut icon) = node.icon {
+        icon.color_rgb = style.icon_color_rgb;
+        icon.size_px = style.icon_size_px;
+        icon.stroke_width_x10 = style.icon_stroke_x10;
+    }
+    if let Some(ref mut active_icon) = node.active_icon {
+        active_icon.color_rgb = style.icon_color_rgb;
+        active_icon.size_px = style.icon_size_px;
+        active_icon.stroke_width_x10 = style.icon_stroke_x10;
+    }
+}
+
+/// Paste a previously copied [`WidgetDef`] (with its associated `scene.actions` entries) into
+/// `tab_id` at the nearest open slot, assigning unique widget and sub-node IDs across `scene`.
+pub fn paste_widget_into_tab(
+    scene: &mut SceneDocument,
+    tab_id: &str,
+    orig: &WidgetDef,
+    orig_actions: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, &'static str> {
+    let tab_idx = scene
+        .tabs
+        .iter()
+        .position(|t| t.id == tab_id)
+        .ok_or("active tab not found")?;
+    if scene.tabs[tab_idx].widgets.len() >= MAX_WIDGETS_PER_TAB {
+        return Err("tab has reached the 24-widget protocol limit");
+    }
+    let existing_nodes: usize = scene.tabs[tab_idx]
+        .widgets
+        .iter()
+        .map(|w| w.nodes.len())
+        .sum();
+    if existing_nodes.saturating_add(orig.nodes.len()) > MAX_COMPOSITE_NODES_PER_TAB {
+        return Err("destination tab exceeds the 96 composite-node budget");
+    }
+
+    let tab = &scene.tabs[tab_idx];
+    let (col, row, col_span, row_span) = if let Some((c, r)) =
+        find_nearest_open_slot(tab, orig.col, orig.row, orig.col_span, orig.row_span)
+    {
+        (
+            c,
+            r,
+            orig.col_span.min(tab.cols),
+            orig.row_span.min(tab.rows),
+        )
+    } else if let Some((c, r)) = find_nearest_open_slot(tab, orig.col, orig.row, 1, 1) {
+        (c, r, 1, 1)
+    } else {
+        return Err("no open cell available on this tab — expand the grid or remove a widget");
+    };
+
+    let mut used = collect_all_scene_ids(scene);
+    let new_widget_id = next_unique_copy_id(&orig.id, &mut used);
+
+    let mut cloned = orig.clone();
+    cloned.id.clone_from(&new_widget_id);
+    cloned.col = col;
+    cloned.row = row;
+    cloned.col_span = col_span;
+    cloned.row_span = row_span;
+
+    if let Some(act) = orig_actions.get(&orig.id).cloned() {
+        scene.actions.insert(new_widget_id.clone(), act);
+    }
+
+    let mut sub_id_map: BTreeMap<String, String> = BTreeMap::new();
+    for node in &mut cloned.nodes {
+        if let Some(old_nid) = node.id.clone() {
+            let new_nid = next_unique_copy_id(&old_nid, &mut used);
+            if let Some(act) = orig_actions.get(&old_nid).cloned() {
+                scene.actions.insert(new_nid.clone(), act);
+            }
+            sub_id_map.insert(old_nid, new_nid.clone());
+            node.id = Some(new_nid);
+        }
+    }
+    if !cloned.template_node_ids.is_empty() {
+        for mapped_id in cloned.template_node_ids.values_mut() {
+            if let Some(new_nid) = sub_id_map.get(mapped_id.as_str()) {
+                mapped_id.clone_from(new_nid);
+            }
+        }
+    }
+
+    scene.tabs[tab_idx].widgets.push(cloned);
+    Ok(new_widget_id)
+}
+
+/// Deep-clone `tab_id` right after the source tab with fresh unique widget IDs, composite
+/// sub-node IDs, remapped `template_node_ids`, and cloned `scene.actions` entries.
+pub fn duplicate_tab(scene: &mut SceneDocument, tab_id: &str) -> Result<String, &'static str> {
+    let pos = scene
+        .tabs
+        .iter()
+        .position(|t| t.id == tab_id)
+        .ok_or("tab not found")?;
+    let orig_tab = scene.tabs[pos].clone();
+
+    let used_tabs: HashSet<String> = scene.tabs.iter().map(|t| t.id.clone()).collect();
+    let max_prefix = MAX_WIDGET_ID_LEN.saturating_sub(6);
+    let base = if orig_tab.id.len() > max_prefix {
+        &orig_tab.id[..max_prefix]
+    } else {
+        &orig_tab.id
+    };
+    let mut new_tab_id = format!("{base}_copy");
+    if used_tabs.contains(&new_tab_id) {
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}_{n}");
+            if !used_tabs.contains(&cand) {
+                new_tab_id = cand;
+                break;
+            }
+            n += 1;
+        }
+    }
+
+    let mut used_ids = collect_all_scene_ids(scene);
+    let mut new_widgets = Vec::with_capacity(orig_tab.widgets.len());
+    for orig_w in &orig_tab.widgets {
+        let new_wid = next_unique_copy_id(&orig_w.id, &mut used_ids);
+        let mut cloned = orig_w.clone();
+        cloned.id.clone_from(&new_wid);
+        if let Some(act) = scene.actions.get(&orig_w.id).cloned() {
+            scene.actions.insert(new_wid.clone(), act);
+        }
+        let mut sub_id_map: BTreeMap<String, String> = BTreeMap::new();
+        for node in &mut cloned.nodes {
+            if let Some(old_nid) = node.id.clone() {
+                let next_sub_id = next_unique_copy_id(&old_nid, &mut used_ids);
+                if let Some(act) = scene.actions.get(&old_nid).cloned() {
+                    scene.actions.insert(next_sub_id.clone(), act);
+                }
+                sub_id_map.insert(old_nid, next_sub_id.clone());
+                node.id = Some(next_sub_id);
+            }
+        }
+        if !cloned.template_node_ids.is_empty() {
+            for mapped_id in cloned.template_node_ids.values_mut() {
+                if let Some(new_nid) = sub_id_map.get(mapped_id.as_str()) {
+                    mapped_id.clone_from(new_nid);
+                }
+            }
+        }
+        new_widgets.push(cloned);
+    }
+
+    scene.tabs.insert(
+        pos + 1,
+        TabDef {
+            id: new_tab_id.clone(),
+            title: format!("{} Copy", orig_tab.title),
+            scope: orig_tab.scope,
+            target_id: orig_tab.target_id,
+            cols: orig_tab.cols,
+            rows: orig_tab.rows,
+            widgets: new_widgets,
+            extra: orig_tab.extra,
+        },
+    );
+    Ok(new_tab_id)
 }
 
 /// Reset all custom color overrides on `widget` back to clean defaults.
@@ -1072,5 +1367,89 @@ mod tests {
         assert_eq!(scene.tabs[1].widgets.len(), 1);
         assert_eq!(scene.tabs[1].widgets[0].id, btn_a);
         assert!(scene.actions.contains_key(&btn_a));
+    }
+
+    #[test]
+    fn extended_style_clipboard_preserves_active_colors_and_icon_styling_only() {
+        use crate::hub_client::{CompositeNodeKind, IconSpec};
+
+        let mut scene = test_scene();
+        let a = add_basic_widget_at_cell(&mut scene, "main", WidgetKind::Button, 0, 0).expect("a");
+        let b = add_basic_widget_at_cell(&mut scene, "main", WidgetKind::Button, 1, 0).expect("b");
+
+        let wa = &mut scene.tabs[0].widgets[0];
+        wa.bg_rgb = Some(0x0011_2233);
+        wa.fg_rgb = Some(0x00EE_EEFF);
+        wa.active_bg_rgb = Some(0x0099_1B1B);
+        wa.active_fg_rgb = Some(0x00FE_F2F2);
+        wa.border_px = Some(2);
+        wa.border_rgb = Some(0x0038_BDF8);
+        wa.radius_px = Some(14);
+        wa.icon = Some(IconSpec {
+            name: "play".to_owned(),
+            color_rgb: Some(0x0022_C55E),
+            size_px: Some(32),
+            stroke_width_x10: Some(25),
+        });
+        let clip = copy_widget_style(wa);
+
+        let wb = &mut scene.tabs[0].widgets[1];
+        wb.icon = Some(IconSpec::named("mic"));
+        paste_widget_style(wb, clip);
+
+        assert_eq!(wb.bg_rgb, Some(0x0011_2233));
+        assert_eq!(wb.fg_rgb, Some(0x00EE_EEFF));
+        assert_eq!(wb.active_bg_rgb, Some(0x0099_1B1B));
+        assert_eq!(wb.active_fg_rgb, Some(0x00FE_F2F2));
+        assert_eq!(wb.border_px, Some(2));
+        assert_eq!(wb.border_rgb, Some(0x0038_BDF8));
+        assert_eq!(wb.radius_px, Some(14));
+        // Target icon name stays "mic" while tint/size/stroke update!
+        let icon = wb.icon.as_ref().expect("icon");
+        assert_eq!(icon.name, "mic");
+        assert_eq!(icon.color_rgb, Some(0x0022_C55E));
+        assert_eq!(icon.size_px, Some(32));
+        assert_eq!(icon.stroke_width_x10, Some(25));
+
+        // Studio node paste works with the same clipboard
+        let mut node = CompositeNode::new(CompositeNodeKind::Button, Some(0));
+        node.icon = Some(IconSpec::named("pause"));
+        paste_node_style(&mut node, clip);
+        assert_eq!(node.active_bg_rgb, Some(0x0099_1B1B));
+        assert_eq!(node.radius_px, Some(14));
+        assert_eq!(node.icon.as_ref().expect("node icon").name, "pause");
+        assert_eq!(node.icon.as_ref().expect("node icon").size_px, Some(32));
+        let node_clip = copy_node_style(&node);
+        assert_eq!(node_clip, clip);
+
+        assert_eq!(scene.tabs[0].widgets[0].id, a);
+        assert_eq!(scene.tabs[0].widgets[1].id, b);
+    }
+
+    #[test]
+    fn duplicate_tab_and_paste_widget_remap_ids_and_clone_actions() {
+        let mut scene = test_scene();
+        let w1 = add_basic_widget_to_tab(&mut scene, "main", WidgetKind::Button).expect("w1");
+        scene.actions.insert(
+            w1.clone(),
+            serde_json::json!({ "action": "agent", "type": "media", "data": "play_pause" }),
+        );
+        let orig_w = scene.tabs[0].widgets[0].clone();
+        let orig_actions = scene.actions.clone();
+
+        let new_tab = duplicate_tab(&mut scene, "main").expect("dup tab");
+        assert_eq!(scene.tabs.len(), 2);
+        assert_eq!(scene.tabs[1].id, new_tab);
+        assert_eq!(scene.tabs[1].title, "Main Copy");
+        let cloned_wid = scene.tabs[1].widgets[0].id.clone();
+        assert_ne!(cloned_wid, w1);
+        assert_eq!(scene.actions.get(&cloned_wid), scene.actions.get(&w1));
+
+        let pasted_wid =
+            paste_widget_into_tab(&mut scene, &new_tab, &orig_w, &orig_actions).expect("paste");
+        assert_ne!(pasted_wid, w1);
+        assert_ne!(pasted_wid, cloned_wid);
+        assert_eq!(scene.tabs[1].widgets.len(), 2);
+        assert_eq!(scene.actions.get(&pasted_wid), scene.actions.get(&w1));
     }
 }

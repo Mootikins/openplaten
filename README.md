@@ -107,15 +107,16 @@ Then flash directly from the **OpenPlaten** desktop app (or `idf.py -B build_pha
 
 | Path | Description |
 |---|---|
-| `crates/openplaten-gpui` | Native GPUI desktop app, Widget Studio, and pure-Rust `espflash` flasher |
-| `crates/openplaten-hub` | Core hub daemon, USB/WSS transports, scene/asset sync, Control API |
-| `crates/openplaten-agent` | Cross-platform OS control & telemetry agent (Windows / Linux / macOS) |
-| `crates/openplaten-lua` | Sandboxed async Lua 5.4 runtime and meta-widget evaluator |
+| `crates/openplaten-gpui` | Native GPUI desktop app (`platen`), Widget Studio, Lua editor, and pure-Rust `espflash` flasher |
+| `crates/openplaten-hub` | Core hub daemon (`platen-hub`), USB/WSS transports, scene/asset sync, Control API |
+| `crates/openplaten-cli` | Headless CLI (`platen-cli`) for SSH / non-graphical hub management & scripting |
+| `crates/openplaten-agent` | Cross-platform OS control & telemetry agent (`platen-agent`) for Windows / Linux / macOS |
+| `crates/openplaten-lua` | Sandboxed async Lua 5.4 runtime (`init.lua` + `components/`) and meta-widget evaluator |
 | `crates/openplaten-assets` | Image transcoder (RGB565 / RGB565A8) and bundled Lucide icon pack |
 | `crates/openplaten-protocol` | Shared CBOR + COBS wire protocol and mutual HMAC-SHA256 auth |
 | `firmware/` | ESP-IDF 5.5 C++20 + LVGL 9.3 firmware and host test suite |
-| `scripts/` | Example userspace Lua 5.4 plugins |
-| `docs/ARCHITECTURE.md` | Full protocol, security, and system architecture specification |
+| `scripts/` | Modular Lua 5.4 entrypoint (`init.lua`) and example components (`components/*.lua`) |
+| `docs/` | [Control API](docs/API.md) · [Lua 5.4 API](docs/LUA_API.md) · [Headless CLI](docs/CLI.md) · [Architecture](docs/ARCHITECTURE.md) |
 
 ## License
 

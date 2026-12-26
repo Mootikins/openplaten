@@ -3027,3 +3027,175 @@ end)
         "expected Rust heap budget error, got: {err}"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn modular_require_components_lib_path_escape_and_handler_attribution() {
+    let temp = TempDirGuard::new("modular_require");
+    std::fs::create_dir_all(temp.path.join("components")).expect("mkdir components");
+    std::fs::create_dir_all(temp.path.join("lib")).expect("mkdir lib");
+
+    // Shared helper library under `<scripts_dir>/lib/math_util.lua`.
+    std::fs::write(
+        temp.path.join("lib").join("math_util.lua"),
+        "return { triple = function(x) return x * 3 end }",
+    )
+    .expect("write lib/math_util.lua");
+
+    // Component module under `<scripts_dir>/components/alpha.lua` using `require("lib.math_util")`.
+    std::fs::write(
+        temp.path.join("components").join("alpha.lua"),
+        r#"
+            local mu = require("lib.math_util")
+            deck:on("btn_alpha", function(ctx)
+                return { tripled = mu.triple(7) }
+            end)
+            deck:every(1000, { name = "alpha_tick" }, function(ctx) end)
+        "#,
+    )
+    .expect("write components/alpha.lua");
+
+    // Second component using backwards-compatible bare `require("math_util")`.
+    std::fs::write(
+        temp.path.join("components").join("beta.lua"),
+        r#"
+            local mu = require("math_util")
+            deck:on("btn_beta", function(ctx)
+                return { tripled = mu.triple(10) }
+            end)
+        "#,
+    )
+    .expect("write components/beta.lua");
+
+    // Binary bytecode file inside `components/` must be rejected.
+    std::fs::write(
+        temp.path.join("components").join("evil_bin.lua"),
+        b"\x1bLua\x54\x00\x19\x93\r\n\x1a\n",
+    )
+    .expect("write binary component");
+
+    // Secret file at scripts root and outside scripts_dir must never be loadable via require().
+    std::fs::write(temp.path.join("secret.lua"), "return 'top-secret'").expect("write secret");
+
+    // Direct resolver checks: valid modular paths resolve; escapes/traversals are rejected.
+    let resolved_alpha =
+        openplaten_lua::resolve_sandboxed_module_path(&temp.path, "components.alpha")
+            .expect("components.alpha should resolve");
+    assert!(resolved_alpha.ends_with(std::path::Path::new("components").join("alpha.lua")));
+
+    let resolved_lib_prefixed =
+        openplaten_lua::resolve_sandboxed_module_path(&temp.path, "lib.math_util")
+            .expect("lib.math_util should resolve");
+    let resolved_lib_bare = openplaten_lua::resolve_sandboxed_module_path(&temp.path, "math_util")
+        .expect("bare math_util should resolve");
+    assert_eq!(resolved_lib_prefixed, resolved_lib_bare);
+
+    for bad in [
+        "../secret",
+        "components/../secret",
+        "components/../../etc/passwd",
+        "components..alpha",
+        "components",
+        "secret",
+        "/etc/passwd",
+        "components.alpha\0evil",
+        "C:components.alpha",
+    ] {
+        assert!(
+            openplaten_lua::resolve_sandboxed_module_path(&temp.path, bad).is_err(),
+            "expected path-escape/invalid module `{bad}` to be rejected"
+        );
+    }
+
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(temp.path.clone());
+    let sup = LuaSupervisor::spawn(cfg, MockLuaHostBridge::new()).expect("spawn supervisor");
+
+    let init_src = r#"
+        require("components.alpha")
+        require("components.beta")
+
+        deck:on("btn_entry", function(ctx)
+            local ok_escape = pcall(require, "components/../secret")
+            local ok_bin = pcall(require, "components.evil_bin")
+            assert(not ok_escape, "path escape require must fail")
+            assert(not ok_bin, "binary component require must fail")
+            return { ok = true }
+        end)
+    "#;
+
+    let report = sup
+        .load_or_reload_script("init", init_src)
+        .await
+        .expect("load modular init.lua");
+
+    assert_eq!(report.script_id, "init");
+    assert_eq!(report.timer_count, 1);
+    assert_eq!(
+        report.handler_sources.get("btn_alpha").map(String::as_str),
+        Some("components/alpha.lua")
+    );
+    assert_eq!(
+        report.handler_sources.get("btn_beta").map(String::as_str),
+        Some("components/beta.lua")
+    );
+    assert_eq!(
+        report.handler_sources.get("btn_entry").map(String::as_str),
+        Some("init.lua")
+    );
+    assert_eq!(
+        report.timer_sources.get("components/alpha.lua").copied(),
+        Some(1)
+    );
+    assert_eq!(report.dependencies.len(), 3);
+
+    // Dependency tracking covers components AND lib modules for hot-reload cascades!
+    let alpha_deps = sup
+        .scripts_depending_on(&temp.path.join("components").join("alpha.lua"))
+        .await
+        .expect("dependents of components/alpha.lua");
+    assert_eq!(alpha_deps, vec!["init".to_owned()]);
+
+    let lib_deps = sup
+        .scripts_depending_on(&temp.path.join("lib").join("math_util.lua"))
+        .await
+        .expect("dependents of lib/math_util.lua");
+    assert_eq!(lib_deps, vec!["init".to_owned()]);
+
+    // Invoke handlers across components and entry script.
+    let a_out = sup
+        .invoke_widget_event(
+            "init",
+            "btn_alpha",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_alpha");
+    assert_eq!(a_out.value, Some(serde_json::json!({ "tripled": 21 })));
+
+    let b_out = sup
+        .invoke_widget_event(
+            "init",
+            "btn_beta",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_beta");
+    assert_eq!(b_out.value, Some(serde_json::json!({ "tripled": 30 })));
+
+    let e_out = sup
+        .invoke_widget_event(
+            "init",
+            "btn_entry",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_entry");
+    assert!(e_out.is_ok(), "unexpected error: {:?}", e_out.error);
+    assert_eq!(e_out.value, Some(serde_json::json!({ "ok": true })));
+
+    sup.shutdown().await;
+}

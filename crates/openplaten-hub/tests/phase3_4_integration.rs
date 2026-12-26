@@ -1,4 +1,4 @@
-//! Integration tests for Phase 1B/3/4 wiring in `openplaten-hub`:
+﻿//! Integration tests for Phase 1B/3/4 wiring in `openplaten-hub`:
 //! - Static Config SPA serving (`GET /`, `GET /assets/*`) with loopback `Host` enforcement
 //!   and strict Bearer protection retained on `/api/v1/*`
 //! - `HubLuaBridge` + `LuaSupervisor` executing Lua timers & widget handlers without `StaleContext`
@@ -662,6 +662,7 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn test_4_pomodoro_starter_lua_script_loads_and_toggles_on_deck_press() {
     let targets = Arc::new(TargetRegistry::new());
     targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
@@ -675,11 +676,26 @@ async fn test_4_pomodoro_starter_lua_script_loads_and_toggles_on_deck_press() {
     let reports = openplaten_hub::load_scripts_from_dir(&supervisor, &scripts_dir)
         .await
         .expect("load scripts dir");
-    assert!(
-        reports.iter().any(|r| r.script_id == "pomodoro"),
-        "expected scripts/pomodoro.lua to load cleanly: {reports:?}"
+    let init_report = reports
+        .iter()
+        .find(|r| r.script_id == "init")
+        .expect("expected modular scripts/init.lua to load cleanly");
+    assert_eq!(
+        init_report
+            .handler_sources
+            .get("btn_focus_pomo")
+            .map(String::as_str),
+        Some("components/pomodoro.lua"),
+        "expected btn_focus_pomo to be attributed to components/pomodoro.lua"
     );
     state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
+    assert_eq!(
+        state
+            .live_state_snapshot()
+            .lua_handlers
+            .get("btn_focus_pomo"),
+        Some(&vec!["components/pomodoro.lua".to_owned()])
+    );
 
     let (hub_stream, dev_stream) = tokio::io::duplex(32 * 1024);
     let cancel = CancellationToken::new();
@@ -785,9 +801,17 @@ async fn test_5_slider_move_and_slider_end_dispatch_to_quick_mixer_lua_handler()
     let reports = openplaten_hub::load_scripts_from_dir(&supervisor, &scripts_dir)
         .await
         .expect("load scripts dir");
-    assert!(
-        reports.iter().any(|r| r.script_id == "quick_mixer"),
-        "expected scripts/quick_mixer.lua to load cleanly"
+    let init_report = reports
+        .iter()
+        .find(|r| r.script_id == "init")
+        .expect("expected modular scripts/init.lua to load cleanly");
+    assert_eq!(
+        init_report
+            .handler_sources
+            .get("qm_slider")
+            .map(String::as_str),
+        Some("components/quick_mixer.lua"),
+        "expected qm_slider to be attributed to components/quick_mixer.lua"
     );
     state.attach_lua_supervisor(Arc::clone(&supervisor), &reports);
 
@@ -912,4 +936,324 @@ async fn test_5_slider_move_and_slider_end_dispatch_to_quick_mixer_lua_handler()
     }
     cancel.cancel();
     let _ = session_task.await;
+}
+
+async fn scripts_api_call(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<String>,
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:4170")
+        .header(header::AUTHORIZATION, format!("Bearer {TEST_API_TOKEN}"));
+    if matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let req = builder
+        .body(match body {
+            Some(s) => Body::from(s),
+            None => Body::empty(),
+        })
+        .expect("build request");
+    let resp = router.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_6_scripts_crud_and_transactional_hot_reload_api() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "openplaten-scripts-api-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let scripts_dir = tmp_root.join("scripts");
+    std::fs::create_dir_all(scripts_dir.join("components")).expect("mkdir components");
+    std::fs::create_dir_all(scripts_dir.join("lib")).expect("mkdir lib");
+
+    // Place a secret file outside `scripts_dir` to verify path-traversal rejection.
+    std::fs::write(tmp_root.join("secret.lua"), "return 'do_not_leak'").expect("write secret");
+
+    // Seed modular scripts dir (`init.lua` + `components/pomodoro.lua`).
+    std::fs::write(
+        scripts_dir.join("init.lua"),
+        "-- Entry\nrequire(\"components.pomodoro\")\n",
+    )
+    .expect("write init.lua");
+    std::fs::write(
+        scripts_dir.join("components").join("pomodoro.lua"),
+        r#"
+            deck:on("btn_focus_pomo", function(ctx)
+                return { version = 1 }
+            end)
+            deck:every(1000, { name = "pomo_tick" }, function(ctx) end)
+        "#,
+    )
+    .expect("write components/pomodoro.lua");
+
+    let targets = Arc::new(TargetRegistry::new());
+    targets.register(make_mock_target("local") as Arc<dyn TargetAgent>);
+    let state = make_hub_state(targets);
+    let router = build_router_with_port(Arc::clone(&state), Some(4170));
+
+    // 0. Before scripts_dir is configured: GET /api/v1/scripts reports scripts_dir_configured=false.
+    let (st, uncfg) = scripts_api_call(&router, Method::GET, "/api/v1/scripts", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(uncfg["scripts_dir_configured"], false);
+    assert_eq!(uncfg["has_init_lua"], false);
+    assert_eq!(uncfg["scripts"], serde_json::json!([]));
+
+    // Wire scripts_dir + LuaSupervisor.
+    state.set_scripts_dir(Some(scripts_dir.clone()));
+    let mut cfg = LuaRuntimeConfig::default();
+    cfg.sandbox.scripts_dir = Some(scripts_dir.clone());
+    let bridge = Arc::new(HubLuaBridge::new(Arc::clone(&state)));
+    let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge).expect("spawn lua"));
+    let (reports, errors) =
+        openplaten_hub::load_scripts_from_dir_with_errors(&supervisor, &scripts_dir)
+            .await
+            .expect("load scripts");
+    state.attach_lua_supervisor_with_errors(Arc::clone(&supervisor), &reports, errors);
+
+    // 1. GET /api/v1/scripts lists init.lua + components/pomodoro.lua with handlers & timers.
+    let (st, list_json) = scripts_api_call(&router, Method::GET, "/api/v1/scripts", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_json["scripts_dir_configured"], true);
+    assert_eq!(list_json["has_init_lua"], true);
+    let scripts_arr = list_json["scripts"].as_array().expect("scripts array");
+    let pomo_entry = scripts_arr
+        .iter()
+        .find(|s| s["path"] == "components/pomodoro.lua")
+        .expect("components/pomodoro.lua entry");
+    assert_eq!(pomo_entry["kind"], "component");
+    assert_eq!(pomo_entry["loaded"], true);
+    assert_eq!(
+        pomo_entry["handlers"],
+        serde_json::json!(["btn_focus_pomo"])
+    );
+    assert_eq!(pomo_entry["timers"], 1);
+    assert!(pomo_entry["error"].is_null());
+
+    // 2. GET /api/v1/scripts/components/pomodoro.lua returns source content.
+    let (st, read_json) = scripts_api_call(
+        &router,
+        Method::GET,
+        "/api/v1/scripts/components/pomodoro.lua",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_json["path"], "components/pomodoro.lua");
+    assert!(
+        read_json["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("btn_focus_pomo"))
+    );
+
+    // 3. Path traversal & invalid paths MUST be rejected (400/403).
+    for bad_uri in [
+        "/api/v1/scripts/../secret.lua",
+        "/api/v1/scripts/..%2Fsecret.lua",
+        "/api/v1/scripts/components/../../secret.lua",
+        "/api/v1/scripts/components/not_lua.txt",
+        "/api/v1/scripts/evil/foo.lua",
+    ] {
+        let (bad_st, _) = scripts_api_call(&router, Method::GET, bad_uri, None).await;
+        assert!(
+            matches!(bad_st, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "expected 400/403 for `{bad_uri}`, got {bad_st}"
+        );
+    }
+
+    // 4. PUT /api/v1/scripts/components/custom.lua + update init.lua -> live hot-reload!
+    let custom_v1 = r#"
+        deck:on("btn_custom_live", function(ctx)
+            return { status = "v1_live" }
+        end)
+    "#;
+    let (st, put_custom) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/components/custom.lua",
+        Some(serde_json::json!({ "content": custom_v1 }).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put custom v1 failed: {put_custom}");
+    assert_eq!(put_custom["path"], "components/custom.lua");
+    assert_eq!(put_custom["saved"], true);
+
+    let init_v2 = "-- Entry\nrequire(\"components.pomodoro\")\nrequire(\"components.custom\")\n";
+    let (st, put_init) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/init.lua",
+        Some(serde_json::json!({ "content": init_v2 }).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put init v2 failed: {put_init}");
+    assert_eq!(put_init["reloaded"], true);
+
+    // Verify `btn_custom_live` is live in supervisor AND attributed in live-state!
+    let out_v1 = supervisor
+        .invoke_widget_event(
+            "init",
+            "btn_custom_live",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_custom_live v1");
+    assert_eq!(
+        out_v1.value,
+        Some(serde_json::json!({ "status": "v1_live" }))
+    );
+    assert_eq!(
+        state
+            .live_state_snapshot()
+            .lua_handlers
+            .get("btn_custom_live"),
+        Some(&vec!["components/custom.lua".to_owned()])
+    );
+
+    // 5. PUT broken Lua syntax to components/custom.lua -> 422 AND previous live generation kept!
+    let custom_broken = "deck:on(\"btn_custom_live\", function(ctx)\n    return {{{ broken\nend)\n";
+    let (st, err_json) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/components/custom.lua",
+        Some(serde_json::json!({ "content": custom_broken }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 on syntax error, got: {err_json}"
+    );
+    assert_eq!(err_json["error"], "lua_reload_failed");
+    assert_eq!(err_json["saved"], true);
+    assert_eq!(err_json["previous_generation_kept"], true);
+    assert!(err_json["line"].as_u64().is_some());
+
+    // Confirm previous live generation still executes v1 cleanly!
+    let out_still_v1 = supervisor
+        .invoke_widget_event(
+            "init",
+            "btn_custom_live",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("previous live generation must keep running");
+    assert_eq!(
+        out_still_v1.value,
+        Some(serde_json::json!({ "status": "v1_live" }))
+    );
+
+    // 6. Fix syntax via PUT components/custom.lua -> 200 OK & live hot-reload switches to v2!
+    let custom_v2 = r#"
+        deck:on("btn_custom_live", function(ctx)
+            return { status = "v2_reloaded" }
+        end)
+    "#;
+    let (st, put_v2) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/components/custom.lua",
+        Some(serde_json::json!({ "content": custom_v2 }).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put custom v2 failed: {put_v2}");
+    assert_eq!(put_v2["saved"], true);
+    assert_eq!(put_v2["reloaded"], true);
+    assert_eq!(put_v2["handlers"], serde_json::json!(["btn_custom_live"]));
+
+    let out_v2 = supervisor
+        .invoke_widget_event(
+            "init",
+            "btn_custom_live",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_custom_live v2");
+    assert_eq!(
+        out_v2.value,
+        Some(serde_json::json!({ "status": "v2_reloaded" }))
+    );
+
+    // 7. Reject binary bytecode & NUL bytes in PUT content.
+    let (st_bin, _) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/components/evil.lua",
+        Some(serde_json::json!({ "content": "\u{001b}Lua54" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_bin, StatusCode::BAD_REQUEST);
+
+    let (st_nul, _) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/components/evil.lua",
+        Some(serde_json::json!({ "content": "local a = 1\u{0000}" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_nul, StatusCode::BAD_REQUEST);
+
+    // 8. DELETE /api/v1/scripts/init.lua MUST be refused (400).
+    let (st_del_init, _) =
+        scripts_api_call(&router, Method::DELETE, "/api/v1/scripts/init.lua", None).await;
+    assert_eq!(st_del_init, StatusCode::BAD_REQUEST);
+
+    // Remove require from init.lua, then DELETE components/custom.lua cleanly.
+    let init_v3 = "-- Entry\nrequire(\"components.pomodoro\")\n";
+    let (st, _) = scripts_api_call(
+        &router,
+        Method::PUT,
+        "/api/v1/scripts/init.lua",
+        Some(serde_json::json!({ "content": init_v3 }).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, del_custom) = scripts_api_call(
+        &router,
+        Method::DELETE,
+        "/api/v1/scripts/components/custom.lua",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_custom["deleted"], true);
+    assert!(!scripts_dir.join("components").join("custom.lua").exists());
+
+    // 9. POST /api/v1/scripts/reload reloads all scripts from disk and returns updated list.
+    let (st, reload_json) =
+        scripts_api_call(&router, Method::POST, "/api/v1/scripts/reload", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reload_json["scripts_dir_configured"], true);
+    assert_eq!(reload_json["has_init_lua"], true);
+    assert!(
+        !reload_json["scripts"]
+            .as_array()
+            .expect("scripts array")
+            .iter()
+            .any(|s| s["path"] == "components/custom.lua")
+    );
+
+    state.detach_lua_supervisor();
+    if let Ok(owned) = Arc::try_unwrap(supervisor) {
+        owned.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

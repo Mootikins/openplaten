@@ -41,7 +41,12 @@ pub use config::{
     DEFAULT_DECK_PING_INTERVAL, HubConfig, HubFileConfig, PairedAgent, PairedAgentFileEntry,
     PairedDevice, PairedDeviceFileEntry, validate_flasher_origin,
 };
-pub use lua_bridge::{HubLuaBridge, load_scripts_from_dir};
+pub use lua_bridge::{
+    DiscoveredScriptFile, HubLuaBridge, MAX_SCRIPT_REL_PATH_LEN, ScriptEntry, ScriptKind,
+    ScriptPathError, ScriptsListResponse, ValidatedScriptPath, discover_top_level_scripts,
+    enumerate_script_files, load_scripts_from_dir, load_scripts_from_dir_with_errors,
+    validate_script_rel_path,
+};
 pub use meta_widgets::{
     BUILTIN_META_WIDGET_IDS, MAX_TEMPLATE_DESCRIPTION_LEN, MAX_TEMPLATE_LUA_CODE_BYTES,
     MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
@@ -79,13 +84,15 @@ pub use serial::{
     UsbSessionGuard, clamp_release_ttl, normalize_port_name, open_usb_serial, scan_usb_candidates,
 };
 pub use session::{
-    DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeleteMetaWidgetOutcome, DeviceSnapshot,
-    HUB_SUPPORTED_CAPS, HubPairingInfo, HubState, LatencyStats, LiveLuaBindingValue,
-    LiveMediaState, LiveStateSnapshot, MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES,
-    MAX_DEVICE_KNOWN_ASSETS, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT,
-    PairDeviceError, PairDeviceOutcome, SLIDER_IDLE_TIMEOUT, SceneUpdateError, SessionControlError,
-    SessionError, SessionOutcome, SyncInstancesError, SyncInstancesRequest, SyncInstancesResponse,
-    UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons, run_deck_session, run_deck_session_with_port,
+    DEFAULT_ACTION_DEADLINE, DEFAULT_HANDSHAKE_TIMEOUT, DeleteMetaWidgetOutcome,
+    DeleteScriptOutcome, DeviceSnapshot, HUB_SUPPORTED_CAPS, HubPairingInfo, HubState,
+    LatencyStats, LiveLuaBindingValue, LiveMediaState, LiveStateSnapshot,
+    MAX_CONCURRENT_TRANSCODES, MAX_DEVICE_KNOWN_ASSET_BYTES, MAX_DEVICE_KNOWN_ASSETS,
+    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PROVISION_NET_TIMEOUT, PairDeviceError,
+    PairDeviceOutcome, PutScriptOutcome, SLIDER_IDLE_TIMEOUT, SceneUpdateError, ScriptApiError,
+    SessionControlError, SessionError, SessionOutcome, SyncInstancesError, SyncInstancesRequest,
+    SyncInstancesResponse, UNIFORM_AUTH_REJECT_REASON, resolve_scene_icons, run_deck_session,
+    run_deck_session_with_port,
 };
 pub use store::{
     ASSETS_DIR_NAME, DEVICES_FILE_NAME, DEVICES_SCHEMA_VERSION, HubStore, MAX_PERSISTED_ASSETS,

@@ -2,7 +2,7 @@
 //! and transactional hot-reload (`docs/ARCHITECTURE.md` §6.2 & §6.3).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -33,8 +33,8 @@ use crate::error::{
     extract_lua_line, is_memory_error,
 };
 use crate::sandbox::{
-    ActiveBudgetGuard, ActiveBudgetSlot, BudgetTracker, SandboxConfig, arm_coroutine_hook,
-    arm_main_thread_hook, create_sandboxed_vm, reject_binary_chunk,
+    ActiveBudgetGuard, ActiveBudgetSlot, BudgetTracker, ModuleFrame, SandboxConfig,
+    arm_coroutine_hook, arm_main_thread_hook, create_sandboxed_vm, reject_binary_chunk,
 };
 use crate::ui_builder::{
     LuaWidgetTemplateDef, MAX_WIDGET_TEMPLATES_PER_SCRIPT, UiNode, install_ui_builder_global,
@@ -192,11 +192,18 @@ pub struct LoadReport {
     pub handlers: Vec<String>,
     /// Number of active `deck:every(...)` timers started for this generation.
     pub timer_count: usize,
-    /// Canonicalized `scripts/lib` paths `require()`d during initialization.
+    /// Canonicalized `scripts/components` and `scripts/lib` paths `require()`d during initialization.
     pub dependencies: Vec<PathBuf>,
     /// Meta-widget templates defined via `deck:define_widget(...)` during initialization.
     #[serde(default)]
     pub widget_templates: Vec<LuaWidgetTemplateDef>,
+    /// Per-handler relative source file attribution (`widget_id -> relative_path`,
+    /// e.g. `"btn_focus_pomo" -> "components/pomodoro.lua"` or `"pomodoro.lua"`).
+    #[serde(default)]
+    pub handler_sources: BTreeMap<String, String>,
+    /// Count of `deck:every(...)` timers registered per relative source file.
+    #[serde(default)]
+    pub timer_sources: BTreeMap<String, usize>,
 }
 
 /// Handle to the dedicated-thread Lua 5.4 scripting supervisor.
@@ -636,9 +643,9 @@ async fn supervisor_loop(
 
 #[derive(Default)]
 struct StagingRegistry {
-    handlers: Vec<(String, ConcurrencyPolicy, RegistryKey)>,
-    timers: Vec<(String, u64, ConcurrencyPolicy, RegistryKey)>,
-    widget_templates: Vec<LuaWidgetTemplateDef>,
+    handlers: Vec<(String, ConcurrencyPolicy, RegistryKey, String)>,
+    timers: Vec<(String, u64, ConcurrencyPolicy, RegistryKey, String)>,
+    widget_templates: Vec<(LuaWidgetTemplateDef, String, Option<String>)>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -710,6 +717,7 @@ fn handle_load_or_reload(
         guard: guard.clone(),
         state_store: Arc::clone(&state.state_store),
         registry: Rc::clone(&registry),
+        module_stack: Rc::clone(&vm.module_stack),
         min_timer_interval_ms: state.config.min_timer_interval_ms,
         max_timers: state.config.max_timers_per_script,
         max_handlers: state.config.max_handlers_per_script,
@@ -800,9 +808,11 @@ fn handle_load_or_reload(
 
     // 4. Collect handlers from `deck:on(...)` AND optional returned table `{ on_press = fn }`.
     let mut handlers_map: HashMap<String, Rc<RefCell<HandlerSlot>>> = HashMap::new();
+    let mut handler_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut reg_borrow = registry.borrow_mut();
 
-    for (name, policy, key) in reg_borrow.handlers.drain(..) {
+    for (name, policy, key, source_path) in reg_borrow.handlers.drain(..) {
+        handler_sources.insert(name.clone(), source_path);
         handlers_map.insert(
             name.clone(),
             Rc::new(RefCell::new(HandlerSlot {
@@ -822,26 +832,55 @@ fn handle_load_or_reload(
         returned_value,
         state.config.max_handlers_per_script,
         &mut handlers_map,
+        &mut handler_sources,
     )?;
 
+    let mut timer_sources: BTreeMap<String, usize> = BTreeMap::new();
     let timers: Vec<RegisteredTimerSpec> = reg_borrow
         .timers
         .drain(..)
-        .map(|(name, interval_ms, policy, key)| RegisteredTimerSpec {
-            name,
-            interval_ms,
-            policy,
-            func_key: Rc::new(key),
+        .map(|(name, interval_ms, policy, key, source_path)| {
+            *timer_sources.entry(source_path).or_insert(0) += 1;
+            RegisteredTimerSpec {
+                name,
+                interval_ms,
+                policy,
+                func_key: Rc::new(key),
+            }
         })
         .collect();
-    let mut widget_templates: Vec<LuaWidgetTemplateDef> =
-        std::mem::take(&mut reg_borrow.widget_templates);
-    // Attach full script source only for single-template scripts <= 16 KiB; multi-template or
-    // larger scripts leave `lua_code = None` so Hub generates concise per-template Lua code.
-    if widget_templates.len() == 1 && source.len() <= DEFAULT_MAX_UI_PAYLOAD_BYTES {
-        widget_templates[0].lua_code = Some(source.to_owned());
-    }
+
+    let raw_templates = std::mem::take(&mut reg_borrow.widget_templates);
     drop(reg_borrow);
+
+    let top_level_rel = format!("{script_id}.lua");
+    let mut templates_per_file: HashMap<String, usize> = HashMap::new();
+    for (_, src_path, _) in &raw_templates {
+        *templates_per_file.entry(src_path.clone()).or_insert(0) += 1;
+    }
+    let widget_templates: Vec<LuaWidgetTemplateDef> = raw_templates
+        .into_iter()
+        .map(|(mut def, src_path, mod_source)| {
+            let count_in_file = templates_per_file
+                .get(src_path.as_str())
+                .copied()
+                .unwrap_or(0);
+            // Attach full script/module source only for single-template files <= 16 KiB;
+            // multi-template or larger files leave `lua_code = None` so Hub generates concise
+            // per-template Lua code.
+            if count_in_file == 1 {
+                if let Some(code) = mod_source {
+                    if code.len() <= DEFAULT_MAX_UI_PAYLOAD_BYTES {
+                        def.lua_code = Some(code);
+                    }
+                } else if src_path == top_level_rel && source.len() <= DEFAULT_MAX_UI_PAYLOAD_BYTES
+                {
+                    def.lua_code = Some(source.to_owned());
+                }
+            }
+            def
+        })
+        .collect();
 
     let dependencies = vm.dependencies.borrow().clone();
     let mut handler_names: Vec<String> = handlers_map.keys().cloned().collect();
@@ -898,6 +937,8 @@ fn handle_load_or_reload(
         timer_count,
         dependencies,
         widget_templates,
+        handler_sources,
+        timer_sources,
     })
 }
 
@@ -907,6 +948,7 @@ fn collect_returned_handlers(
     returned: Value,
     max_handlers: usize,
     out: &mut HashMap<String, Rc<RefCell<HandlerSlot>>>,
+    handler_sources: &mut BTreeMap<String, String>,
 ) -> Result<(), LuaRuntimeError> {
     match returned {
         Value::Nil => Ok(()),
@@ -985,6 +1027,7 @@ fn collect_returned_handlers(
                             message: format!("failed to register handler `{name}`: {e}"),
                         })?;
 
+                handler_sources.insert(name.clone(), format!("{script_id}.lua"));
                 out.insert(
                     name.clone(),
                     Rc::new(RefCell::new(HandlerSlot {
@@ -1447,9 +1490,20 @@ struct DeckHandle {
     guard: VmExecutionGuard,
     state_store: Arc<StateStore>,
     registry: Rc<RefCell<StagingRegistry>>,
+    module_stack: Rc<RefCell<Vec<ModuleFrame>>>,
     min_timer_interval_ms: u64,
     max_timers: usize,
     max_handlers: usize,
+}
+
+impl DeckHandle {
+    fn current_source_frame(&self) -> (String, Option<String>) {
+        if let Some(frame) = self.module_stack.borrow().last() {
+            (frame.rel_path.clone(), frame.source.clone())
+        } else {
+            (format!("{}.lua", self.guard.script_id), None)
+        }
+    }
 }
 
 impl UserData for DeckHandle {
@@ -1500,7 +1554,8 @@ impl UserData for DeckHandle {
                     )));
                 }
                 let key = lua.create_registry_value(func)?;
-                reg.handlers.push((event_name, policy, key));
+                let (source_path, _) = this.current_source_frame();
+                reg.handlers.push((event_name, policy, key, source_path));
                 Ok(())
             },
         );
@@ -1558,7 +1613,8 @@ impl UserData for DeckHandle {
                     .unwrap_or_else(|| format!("timer_{}", reg.timers.len()));
 
                 let key = lua.create_registry_value(func)?;
-                reg.timers.push((timer_name, ms, policy, key));
+                let (source_path, _) = this.current_source_frame();
+                reg.timers.push((timer_name, ms, policy, key, source_path));
                 Ok(())
             },
         );
@@ -1573,6 +1629,7 @@ impl UserData for DeckHandle {
                             .to_owned(),
                     ));
                 }
+                let (source_path, mod_source) = this.current_source_frame();
                 define_widget_into(
                     lua,
                     widget_id,
@@ -1580,7 +1637,12 @@ impl UserData for DeckHandle {
                     third,
                     |f| {
                         let reg = this.registry.borrow();
-                        f(&reg.widget_templates)
+                        let existing: Vec<LuaWidgetTemplateDef> = reg
+                            .widget_templates
+                            .iter()
+                            .map(|(def, _, _)| def.clone())
+                            .collect();
+                        f(&existing)
                     },
                     |def| {
                         let mut reg = this.registry.borrow_mut();
@@ -1589,13 +1651,13 @@ impl UserData for DeckHandle {
                                 "maximum widget template limit ({MAX_WIDGET_TEMPLATES_PER_SCRIPT}) exceeded"
                             )));
                         }
-                        if reg.widget_templates.iter().any(|t| t.id == def.id) {
+                        if reg.widget_templates.iter().any(|(t, _, _)| t.id == def.id) {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "duplicate widget template id `{}`",
                                 def.id
                             )));
                         }
-                        reg.widget_templates.push(def);
+                        reg.widget_templates.push((def, source_path, mod_source));
                         Ok(())
                     },
                     MAX_WIDGET_TEMPLATES_PER_SCRIPT,

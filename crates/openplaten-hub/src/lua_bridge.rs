@@ -8,11 +8,14 @@
 //! - Retains immutable captured [`ActionContext`] for widget handlers targeting `"active"`.
 //! - Validates `ui_patch` fields against protocol bounds before broadcasting `WidgetPatch` frames.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
 
 use openplaten_agent::{
     AgentCommand, HotkeyMode, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, Modifier,
@@ -368,13 +371,436 @@ impl LuaHostBridge for HubLuaBridge {
     }
 }
 
-/// Load all top-level `*.lua` scripts inside `dir` into `supervisor` in deterministic filename
-/// order, logging individual script errors without aborting the Hub.
-pub async fn load_scripts_from_dir(
-    supervisor: &LuaSupervisor,
+/// Maximum relative script path byte length accepted by the Scripts Control API.
+pub const MAX_SCRIPT_REL_PATH_LEN: usize = 128;
+
+/// Maximum nesting depth of segments in a relative script path (e.g. `components/a/b/c.lua`).
+const MAX_SCRIPT_PATH_SEGMENTS: usize = 4;
+
+/// Classification of a Lua file discovered inside `--scripts-dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKind {
+    /// Neovim-style modular entrypoint (`init.lua`).
+    Entry,
+    /// Modular component required by `init.lua` (`components/*.lua`).
+    Component,
+    /// Shared helper library (`lib/*.lua`).
+    Lib,
+    /// Standalone top-level `*.lua` script (other than `init.lua`).
+    Standalone,
+}
+
+/// Metadata for a single Lua script file returned by `GET /api/v1/scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEntry {
+    pub path: String,
+    pub kind: ScriptKind,
+    pub size_bytes: u64,
+    pub loaded: bool,
+    pub handlers: Vec<String>,
+    pub timers: usize,
+    pub error: Option<String>,
+}
+
+/// Response payload for `GET /api/v1/scripts` and `POST /api/v1/scripts/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptsListResponse {
+    pub scripts_dir_configured: bool,
+    pub has_init_lua: bool,
+    pub scripts: Vec<ScriptEntry>,
+}
+
+/// Validation or filesystem containment error for a Scripts Control API relative path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptPathError {
+    Invalid(String),
+    Escape(String),
+    NotFound(String),
+    Io(String),
+}
+
+/// Strictly validated relative `.lua` script path inside `<scripts_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedScriptPath {
+    pub rel_path: String,
+    pub kind: ScriptKind,
+    pub segments: Vec<String>,
+    pub stem: String,
+}
+
+/// Discovered Lua file on disk inside `<scripts_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredScriptFile {
+    pub rel_path: String,
+    pub kind: ScriptKind,
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+fn is_valid_script_ident(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strictly validates a Scripts Control API relative path (`init.lua`, `components/.../*.lua`,
+/// `lib/.../*.lua`, or top-level `<stem>.lua`).
+pub fn validate_script_rel_path(raw: &str) -> Result<ValidatedScriptPath, ScriptPathError> {
+    if raw.is_empty() || raw.len() > MAX_SCRIPT_REL_PATH_LEN {
+        return Err(ScriptPathError::Invalid(format!(
+            "script path must be 1..={MAX_SCRIPT_REL_PATH_LEN} bytes"
+        )));
+    }
+    if raw
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')))
+    {
+        return Err(ScriptPathError::Invalid(
+            "script path may only contain ASCII [a-zA-Z0-9._/-]".to_owned(),
+        ));
+    }
+    if raw.starts_with('/') || raw.starts_with('.') || raw.contains("..") || raw.contains("//") {
+        return Err(ScriptPathError::Invalid(
+            "script path must be a clean relative path without `..` or leading `/`".to_owned(),
+        ));
+    }
+    if Path::new(raw).extension().is_none_or(|ext| ext != "lua") {
+        return Err(ScriptPathError::Invalid(
+            "script path must end with `.lua`".to_owned(),
+        ));
+    }
+
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.is_empty() || parts.len() > MAX_SCRIPT_PATH_SEGMENTS {
+        return Err(ScriptPathError::Invalid(format!(
+            "script path depth exceeds maximum of {MAX_SCRIPT_PATH_SEGMENTS} segments"
+        )));
+    }
+
+    let file_seg = *parts.last().unwrap_or(&"");
+    let Some(stem) = file_seg.strip_suffix(".lua") else {
+        return Err(ScriptPathError::Invalid(
+            "script path must end with `.lua`".to_owned(),
+        ));
+    };
+    if !is_valid_script_ident(stem) {
+        return Err(ScriptPathError::Invalid(format!(
+            "invalid Lua filename `{file_seg}`; stem must match [a-zA-Z0-9_-]+"
+        )));
+    }
+
+    for &dir_seg in &parts[..parts.len() - 1] {
+        if !is_valid_script_ident(dir_seg) {
+            return Err(ScriptPathError::Invalid(format!(
+                "invalid directory segment `{dir_seg}`"
+            )));
+        }
+    }
+
+    let kind = match parts.as_slice() {
+        ["init.lua"] => ScriptKind::Entry,
+        [_single] => ScriptKind::Standalone,
+        ["components", ..] => ScriptKind::Component,
+        ["lib", ..] => ScriptKind::Lib,
+        [other, ..] => {
+            return Err(ScriptPathError::Invalid(format!(
+                "unsupported script subdirectory `{other}`; only `components/` and `lib/` are allowed"
+            )));
+        }
+        [] => unreachable!(),
+    };
+
+    Ok(ValidatedScriptPath {
+        rel_path: raw.to_owned(),
+        kind,
+        segments: parts.into_iter().map(str::to_owned).collect(),
+        stem: stem.to_owned(),
+    })
+}
+
+/// Resolves an existing regular script file strictly contained inside `scripts_dir`.
+pub fn resolve_existing_script_file(
+    scripts_dir: &Path,
+    validated: &ValidatedScriptPath,
+) -> Result<PathBuf, ScriptPathError> {
+    let canon_root = fs::canonicalize(scripts_dir)
+        .map_err(|err| ScriptPathError::Io(format!("failed to access scripts_dir: {err}")))?;
+    let mut candidate = canon_root.clone();
+    for seg in &validated.segments {
+        candidate.push(seg);
+    }
+
+    let sym_meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ScriptPathError::NotFound(format!(
+                "script `{}` not found",
+                validated.rel_path
+            )));
+        }
+        Err(err) => {
+            return Err(ScriptPathError::Io(format!(
+                "failed to stat `{}`: {err}",
+                validated.rel_path
+            )));
+        }
+    };
+
+    let canon_target = fs::canonicalize(&candidate).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ScriptPathError::NotFound(format!("script `{}` not found", validated.rel_path))
+        } else {
+            ScriptPathError::Io(format!(
+                "failed to canonicalize `{}`: {err}",
+                validated.rel_path
+            ))
+        }
+    })?;
+
+    if !canon_target.starts_with(&canon_root) {
+        return Err(ScriptPathError::Escape(format!(
+            "script `{}` resolves outside scripts_dir",
+            validated.rel_path
+        )));
+    }
+    if !canon_target.is_file() || sym_meta.is_dir() {
+        return Err(ScriptPathError::Invalid(format!(
+            "script `{}` is not a regular file",
+            validated.rel_path
+        )));
+    }
+
+    Ok(canon_target)
+}
+
+/// Validates ancestor containment, creates missing `components/` or `lib/` subdirectories if needed,
+/// and returns the verified write destination path strictly inside `scripts_dir`.
+pub fn prepare_script_write_target(
+    scripts_dir: &Path,
+    validated: &ValidatedScriptPath,
+) -> Result<PathBuf, ScriptPathError> {
+    let canon_root = fs::canonicalize(scripts_dir)
+        .map_err(|err| ScriptPathError::Io(format!("failed to access scripts_dir: {err}")))?;
+
+    let mut cur = canon_root.clone();
+    let dir_count = validated.segments.len().saturating_sub(1);
+    for seg in &validated.segments[..dir_count] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ScriptPathError::Escape(format!(
+                        "refusing to traverse symlinked directory `{seg}`"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(ScriptPathError::Invalid(format!(
+                        "path segment `{seg}` is not a directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|e| {
+                    ScriptPathError::Io(format!("failed to create directory `{seg}`: {e}"))
+                })?;
+            }
+            Err(err) => {
+                return Err(ScriptPathError::Io(format!(
+                    "failed to inspect directory `{seg}`: {err}"
+                )));
+            }
+        }
+        let canon_cur = fs::canonicalize(&cur).map_err(|e| {
+            ScriptPathError::Io(format!("failed to canonicalize directory `{seg}`: {e}"))
+        })?;
+        if !canon_cur.starts_with(&canon_root) {
+            return Err(ScriptPathError::Escape(format!(
+                "directory `{seg}` resolves outside scripts_dir"
+            )));
+        }
+        cur = canon_cur;
+    }
+
+    let file_name = validated
+        .segments
+        .last()
+        .ok_or_else(|| ScriptPathError::Invalid("missing filename".to_owned()))?;
+    let dest = cur.join(file_name);
+
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(ScriptPathError::Escape(format!(
+                "refusing to overwrite symlink `{}`",
+                validated.rel_path
+            )));
+        }
+        if !meta.is_file() {
+            return Err(ScriptPathError::Invalid(format!(
+                "target `{}` is not a regular file",
+                validated.rel_path
+            )));
+        }
+        let canon_dest = fs::canonicalize(&dest).map_err(|e| {
+            ScriptPathError::Io(format!(
+                "failed to canonicalize target `{}`: {e}",
+                validated.rel_path
+            ))
+        })?;
+        if !canon_dest.starts_with(&canon_root) {
+            return Err(ScriptPathError::Escape(format!(
+                "target `{}` resolves outside scripts_dir",
+                validated.rel_path
+            )));
+        }
+    }
+
+    Ok(dest)
+}
+
+fn collect_subdir_lua_files(
+    canon_root: &Path,
     dir: &Path,
-) -> Result<Vec<LoadReport>, std::io::Error> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?
+    rel_prefix: &str,
+    kind: ScriptKind,
+    depth: usize,
+    out: &mut Vec<DiscoveredScriptFile>,
+) {
+    if depth >= MAX_SCRIPT_PATH_SEGMENTS {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if sym_meta.is_dir() {
+            if !is_valid_script_ident(name) {
+                continue;
+            }
+            let Ok(canon_sub) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_sub.starts_with(canon_root) {
+                continue;
+            }
+            let next_prefix = format!("{rel_prefix}/{name}");
+            collect_subdir_lua_files(canon_root, &canon_sub, &next_prefix, kind, depth + 1, out);
+        } else if sym_meta.is_file() && Path::new(name).extension().is_some_and(|ext| ext == "lua")
+        {
+            let rel_path = format!("{rel_prefix}/{name}");
+            if validate_script_rel_path(&rel_path).is_err() {
+                continue;
+            }
+            let Ok(canon_file) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
+                continue;
+            }
+            out.push(DiscoveredScriptFile {
+                rel_path,
+                kind,
+                canonical_path: canon_file,
+                size_bytes: sym_meta.len(),
+            });
+        }
+    }
+}
+
+/// Enumerates all valid `.lua` files inside `scripts_dir` (`init.lua`, `components/**`, `lib/**`,
+/// and top-level standalone `*.lua`), returning `(has_init_lua, sorted_files)`.
+pub fn enumerate_script_files(
+    scripts_dir: &Path,
+) -> Result<(bool, Vec<DiscoveredScriptFile>), std::io::Error> {
+    let canon_root = fs::canonicalize(scripts_dir)?;
+    let mut files = Vec::new();
+    let mut has_init_lua = false;
+
+    let mut top_entries: Vec<PathBuf> = fs::read_dir(&canon_root)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    top_entries.sort();
+
+    for path in top_entries {
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if Path::new(name).extension().is_none_or(|ext| ext != "lua") {
+            continue;
+        }
+        let Ok(validated) = validate_script_rel_path(name) else {
+            continue;
+        };
+        let Ok(canon_file) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            continue;
+        }
+        if validated.kind == ScriptKind::Entry {
+            has_init_lua = true;
+        }
+        files.push(DiscoveredScriptFile {
+            rel_path: validated.rel_path,
+            kind: validated.kind,
+            canonical_path: canon_file,
+            size_bytes: sym_meta.len(),
+        });
+    }
+
+    for (subdir, kind) in [
+        ("components", ScriptKind::Component),
+        ("lib", ScriptKind::Lib),
+    ] {
+        let sub_path = canon_root.join(subdir);
+        if let Ok(meta) = fs::symlink_metadata(&sub_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && let Ok(canon_sub) = fs::canonicalize(&sub_path)
+            && canon_sub.starts_with(&canon_root)
+        {
+            collect_subdir_lua_files(&canon_root, &canon_sub, subdir, kind, 1, &mut files);
+        }
+    }
+
+    files.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok((has_init_lua, files))
+}
+
+/// Discovers top-level `*.lua` scripts to load into `LuaSupervisor`.
+///
+/// If `<dir>/init.lua` exists, returns `("init", init_path)` first followed by any extra
+/// standalone top-level `*.lua` files sorted alphabetically. Otherwise returns all top-level
+/// `*.lua` files sorted alphabetically (preserving legacy behavior).
+pub fn discover_top_level_scripts(dir: &Path) -> Result<Vec<(String, PathBuf)>, std::io::Error> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -387,18 +813,48 @@ pub async fn load_scripts_from_dir(
         .collect();
     entries.sort();
 
-    let mut reports = Vec::new();
+    let mut init_entry: Option<(String, PathBuf)> = None;
+    let mut others: Vec<(String, PathBuf)> = Vec::new();
     for path in entries {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        if stem == "init" {
+            init_entry = Some((stem.to_owned(), path));
+        } else {
+            others.push((stem.to_owned(), path));
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(others.len() + usize::from(init_entry.is_some()));
+    if let Some(init) = init_entry {
+        ordered.push(init);
+    }
+    ordered.extend(others);
+    Ok(ordered)
+}
+
+/// Load top-level `*.lua` scripts inside `dir` into `supervisor` (`init.lua` first when present,
+/// plus any extra standalone top-level `*.lua` files in deterministic alphabetical order),
+/// returning both successful [`LoadReport`]s and per-file error diagnostics.
+pub async fn load_scripts_from_dir_with_errors(
+    supervisor: &LuaSupervisor,
+    dir: &Path,
+) -> Result<(Vec<LoadReport>, BTreeMap<String, String>), std::io::Error> {
+    let entries = discover_top_level_scripts(dir)?;
+    let mut reports = Vec::new();
+    let mut errors = BTreeMap::new();
+
+    for (stem, path) in entries {
+        let rel_name = format!("{stem}.lua");
         match fs::read_to_string(&path) {
-            Ok(source) => match supervisor.load_or_reload_script(stem, source).await {
+            Ok(source) => match supervisor.load_or_reload_script(&stem, source).await {
                 Ok(report) => {
                     tracing::info!(
                         script_id = %report.script_id,
                         handlers = report.handlers.len(),
                         timers = report.timer_count,
+                        dependencies = report.dependencies.len(),
                         "loaded Lua script"
                     );
                     reports.push(report);
@@ -409,6 +865,7 @@ pub async fn load_scripts_from_dir(
                         error = %err,
                         "failed to load Lua script"
                     );
+                    errors.insert(rel_name, err.to_string());
                 }
             },
             Err(err) => {
@@ -417,9 +874,21 @@ pub async fn load_scripts_from_dir(
                     error = %err,
                     "failed to read Lua script file"
                 );
+                errors.insert(rel_name, err.to_string());
             }
         }
     }
+    Ok((reports, errors))
+}
+
+/// Load top-level `*.lua` scripts inside `dir` into `supervisor` (`init.lua` first when present,
+/// plus any extra standalone top-level `*.lua` files alphabetically), logging individual script
+/// errors without aborting the Hub.
+pub async fn load_scripts_from_dir(
+    supervisor: &LuaSupervisor,
+    dir: &Path,
+) -> Result<Vec<LoadReport>, std::io::Error> {
+    let (reports, _) = load_scripts_from_dir_with_errors(supervisor, dir).await?;
     Ok(reports)
 }
 

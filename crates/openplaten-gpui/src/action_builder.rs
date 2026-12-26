@@ -5,6 +5,39 @@
 
 use serde_json::{Value, json};
 
+/// Logical categories grouping [`ActionKindChoice`] inside the Action Builder (T1-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionCategory {
+    MediaVolume,
+    KeyboardText,
+    AppsCommands,
+    DeckPCs,
+    Safety,
+}
+
+impl ActionCategory {
+    /// All categories in UI display order.
+    pub const ALL: [Self; 5] = [
+        Self::MediaVolume,
+        Self::KeyboardText,
+        Self::AppsCommands,
+        Self::DeckPCs,
+        Self::Safety,
+    ];
+
+    /// Plain-English category heading.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MediaVolume => "Media & Volume",
+            Self::KeyboardText => "Keyboard & Text",
+            Self::AppsCommands => "Apps & Commands",
+            Self::DeckPCs => "Deck & PCs",
+            Self::Safety => "Safety",
+        }
+    }
+}
+
 /// Discriminant for the unified Action Builder type selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKindChoice {
@@ -73,6 +106,30 @@ impl ActionKindChoice {
         }
     }
 
+    /// Category group for this action kind inside the Action Builder.
+    #[must_use]
+    pub const fn category(self) -> ActionCategory {
+        match self {
+            Self::Media | Self::VolumeStep | Self::VolumeSet | Self::VolumeSlider => {
+                ActionCategory::MediaVolume
+            }
+            Self::NamedHotkey | Self::Hotkey | Self::HoldKey | Self::TypeText => {
+                ActionCategory::KeyboardText
+            }
+            Self::LaunchApp | Self::RunProcess | Self::RunShell => ActionCategory::AppsCommands,
+            Self::SwitchTab | Self::CycleTarget | Self::SwitchTarget | Self::GetStats => {
+                ActionCategory::DeckPCs
+            }
+            Self::None | Self::ReleaseAll => ActionCategory::Safety,
+        }
+    }
+
+    /// Returns `true` for power-user actions tucked behind the `Advanced` toggle.
+    #[must_use]
+    pub const fn is_advanced(self) -> bool {
+        matches!(self, Self::RunProcess | Self::RunShell)
+    }
+
     /// Plain-English 1-sentence explanation shown in the Action Builder.
     #[must_use]
     pub const fn description(self) -> &'static str {
@@ -84,10 +141,10 @@ impl ActionKindChoice {
                 "Controls media playback on the active PC (play/pause, next, previous, stop, or mute)."
             }
             Self::VolumeStep => {
-                "Adjusts system or app volume up or down by a fixed step on the active PC."
+                "Adjusts system or app volume up or down by a percentage step on the active PC."
             }
             Self::VolumeSet => {
-                "Sets system or app volume directly to a specific level (0-1000) on the active PC."
+                "Sets system or app volume directly to a percentage level (0%-100%) on the active PC."
             }
             Self::VolumeSlider => {
                 "Binds a slider directly to continuous master or per-app volume control on the active PC."
@@ -143,7 +200,21 @@ pub const HOTKEY_MODIFIERS: [(&str, &str); 4] = [
     ("meta", "Win/Cmd"),
 ];
 
+/// Friendly named hotkey catalog `(wire_id, plain_english_label)` matching `openplaten-hub`.
+pub const NAMED_HOTKEY_META: [(&str, &str); 9] = [
+    ("edit.copy", "Copy"),
+    ("edit.paste", "Paste"),
+    ("edit.cut", "Cut"),
+    ("edit.undo", "Undo"),
+    ("edit.redo", "Redo"),
+    ("media.mute", "Mute Mic"),
+    ("system.lock", "Lock Screen"),
+    ("system.screenshot", "Screenshot"),
+    ("window.switch", "Switch Window"),
+];
+
 /// Curated named hotkey IDs matching `openplaten-hub` / agent defaults.
+#[allow(dead_code)]
 pub const NAMED_HOTKEY_PRESETS: [&str; 8] = [
     "edit.copy",
     "edit.paste",
@@ -154,6 +225,267 @@ pub const NAMED_HOTKEY_PRESETS: [&str; 8] = [
     "window.switch",
     "media.mute",
 ];
+
+/// Quick-launch application presets shown inside the `Launch App` action editor.
+pub const APP_LAUNCH_PRESETS: [(&str, &str); 6] = [
+    ("spotify", "Spotify"),
+    ("discord", "Discord"),
+    ("obs", "OBS"),
+    ("browser", "Browser"),
+    ("terminal", "Terminal"),
+    ("explorer", "Explorer"),
+];
+
+/// Human percentage presets for `VolumeStep` (mapped to `delta` on `0..=1000` wire scale).
+pub const VOLUME_STEP_PCT_PRESETS: [i32; 4] = [-10, -5, 5, 10];
+
+/// Human percentage presets for `VolumeSet` (mapped to `level_0_to_1000` wire scale).
+pub const VOLUME_SET_PCT_PRESETS: [i32; 4] = [25, 50, 75, 100];
+
+/// Convert a wire volume delta/level (`-1000..=1000`, where `50` = `5%`) into rounded integer `%`.
+#[must_use]
+pub const fn volume_wire_to_pct(wire: i32) -> i32 {
+    if wire >= 0 {
+        (wire + 5) / 10
+    } else {
+        (wire - 5) / 10
+    }
+}
+
+/// Convert a percentage volume step (`-100..=100`) into the Hub wire delta (`-1000..=1000`).
+#[must_use]
+pub const fn volume_step_pct_to_wire(pct: i32) -> i32 {
+    let clamped = if pct < -100 {
+        -100
+    } else if pct > 100 {
+        100
+    } else {
+        pct
+    };
+    clamped * 10
+}
+
+/// Convert a percentage volume level (`0..=100`) into the Hub wire scale (`0..=1000`).
+#[must_use]
+pub const fn volume_set_pct_to_wire(pct: i32) -> i32 {
+    let clamped = if pct < 0 {
+        0
+    } else if pct > 100 {
+        100
+    } else {
+        pct
+    };
+    clamped * 10
+}
+
+/// Translate a raw named hotkey ID (e.g. `"edit.copy"`) into plain English (`"Copy"`).
+#[must_use]
+pub fn named_hotkey_friendly_label(id: &str) -> &str {
+    NAMED_HOTKEY_META
+        .iter()
+        .find(|&&(k, _)| k.eq_ignore_ascii_case(id.trim()))
+        .map_or(id, |&(_, label)| label)
+}
+
+/// Convert a GPUI `Keystroke.key` string into a canonical `openplaten_agent::PhysicalKey` token.
+/// Returns `None` for lone modifier keys (`ctrl`, `shift`, `alt`, `meta`, etc.) so click-to-record
+/// capture waits cleanly for a real non-modifier key.
+#[must_use]
+pub fn gpui_key_to_physical(key: &str) -> Option<String> {
+    let low = key.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    match low.as_str() {
+        "ctrl" | "control" | "left_control" | "right_control" | "shift" | "left_shift"
+        | "right_shift" | "alt" | "option" | "left_alt" | "right_alt" | "meta" | "super"
+        | "platform" | "command" | "cmd" | "win" | "left_meta" | "right_meta" | "function"
+        | "fn" => return None,
+        _ => {}
+    }
+    let mapped = match low.as_str() {
+        "-" | "minus" => "minus".to_owned(),
+        "=" | "equal" => "equal".to_owned(),
+        "[" | "bracketleft" => "bracket_left".to_owned(),
+        "]" | "bracketright" => "bracket_right".to_owned(),
+        "\\" | "backslash" => "backslash".to_owned(),
+        ";" | "semicolon" => "semicolon".to_owned(),
+        "'" | "quote" => "quote".to_owned(),
+        "`" | "backquote" => "backquote".to_owned(),
+        "," | "comma" => "comma".to_owned(),
+        "." | "period" => "period".to_owned(),
+        "/" | "slash" => "slash".to_owned(),
+        "pageup" => "page_up".to_owned(),
+        "pagedown" => "page_down".to_owned(),
+        "arrowup" => "arrow_up".to_owned(),
+        "arrowdown" => "arrow_down".to_owned(),
+        "arrowleft" => "arrow_left".to_owned(),
+        "arrowright" => "arrow_right".to_owned(),
+        other => canonicalize_physical_key(other),
+    };
+    Some(mapped)
+}
+
+/// Format a physical key token into a concise display label (e.g. `"key_m"` -> `"M"`).
+#[must_use]
+pub fn format_physical_key_label(key: &str) -> String {
+    let trimmed = key.trim();
+    if let Some(ch) = trimmed.strip_prefix("key_") {
+        return ch.to_ascii_uppercase();
+    }
+    if let Some(d) = trimmed.strip_prefix("digit") {
+        return d.to_owned();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "arrow_up" => "Up".to_owned(),
+        "arrow_down" => "Down".to_owned(),
+        "arrow_left" => "Left".to_owned(),
+        "arrow_right" => "Right".to_owned(),
+        "page_up" => "PgUp".to_owned(),
+        "page_down" => "PgDn".to_owned(),
+        "escape" => "Esc".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "space" => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        other => {
+            if other.len() >= 2
+                && other.starts_with('f')
+                && other[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                other.to_ascii_uppercase()
+            } else {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Format modifiers + key as a friendly chord string (e.g. `"Ctrl + Shift + M"`).
+#[must_use]
+pub fn format_hotkey_display(mods: &[String], key: &str) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(mods.len() + 1);
+    for m in mods {
+        let label = match m.as_str() {
+            "ctrl" => "Ctrl",
+            "shift" => "Shift",
+            "alt" => "Alt",
+            "meta" => "Win/Cmd",
+            other => other,
+        };
+        parts.push(label.to_owned());
+    }
+    let trimmed = key.trim();
+    if !trimmed.is_empty() {
+        let keys: Vec<String> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(format_physical_key_label)
+            .collect();
+        parts.extend(keys);
+    }
+    if parts.is_empty() {
+        "Unset".to_owned()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+/// Return a plain-English summary of an `openplaten-hub` `ButtonAction` JSON value (showing `%`
+/// for volume actions, friendly shortcut names instead of raw dotted IDs, and readable key chords).
+#[must_use]
+pub fn friendly_action_summary(action: Option<&Value>) -> String {
+    let Some(val) = action else {
+        return "Unbound (display only)".to_owned();
+    };
+    let draft = ActionDraft::from_json(Some(val));
+    match draft.kind {
+        ActionKindChoice::Media => {
+            let lbl = MEDIA_COMMANDS
+                .iter()
+                .find(|&&(k, _)| k == draft.primary)
+                .map_or(draft.primary.as_str(), |&(_, l)| l);
+            format!("Media: {lbl}")
+        }
+        ActionKindChoice::VolumeStep => {
+            let pct = volume_wire_to_pct(draft.number);
+            let target = if draft.secondary.trim().is_empty() {
+                "master"
+            } else {
+                draft.secondary.trim()
+            };
+            format!("Volume {pct:+}% ({target})")
+        }
+        ActionKindChoice::VolumeSet => {
+            let pct = volume_wire_to_pct(draft.number);
+            let target = if draft.secondary.trim().is_empty() {
+                "master"
+            } else {
+                draft.secondary.trim()
+            };
+            format!("Volume {pct}% ({target})")
+        }
+        ActionKindChoice::NamedHotkey => {
+            format!("Shortcut: {}", named_hotkey_friendly_label(&draft.primary))
+        }
+        ActionKindChoice::Hotkey => {
+            format!(
+                "Hotkey: {}",
+                format_hotkey_display(&draft.modifiers, &draft.primary)
+            )
+        }
+        ActionKindChoice::HoldKey => {
+            format!(
+                "Hold: {}",
+                format_hotkey_display(&draft.modifiers, &draft.primary)
+            )
+        }
+        ActionKindChoice::LaunchApp => {
+            let app = APP_LAUNCH_PRESETS
+                .iter()
+                .find(|&&(k, _)| k.eq_ignore_ascii_case(draft.primary.trim()))
+                .map_or(draft.primary.as_str(), |&(_, l)| l);
+            format!("Launch {app}")
+        }
+        _ => crate::hub_client::summarize_action(Some(val)),
+    }
+}
+
+/// Returns `true` when `choice` matches the Action Builder search query.
+#[must_use]
+pub fn action_kind_matches_search(choice: ActionKindChoice, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if choice.label().to_ascii_lowercase().contains(&q)
+        || choice.description().to_ascii_lowercase().contains(&q)
+        || choice.category().label().to_ascii_lowercase().contains(&q)
+    {
+        return true;
+    }
+    match choice {
+        ActionKindChoice::Media => MEDIA_COMMANDS
+            .iter()
+            .any(|&(k, l)| k.contains(&q) || l.to_ascii_lowercase().contains(&q)),
+        ActionKindChoice::NamedHotkey => NAMED_HOTKEY_META
+            .iter()
+            .any(|&(k, l)| k.contains(&q) || l.to_ascii_lowercase().contains(&q)),
+        ActionKindChoice::LaunchApp => APP_LAUNCH_PRESETS
+            .iter()
+            .any(|&(k, l)| k.contains(&q) || l.to_ascii_lowercase().contains(&q)),
+        ActionKindChoice::VolumeStep | ActionKindChoice::VolumeSet => {
+            "volume".contains(&q) || "audio".contains(&q) || "%".contains(&q)
+        }
+        _ => false,
+    }
+}
 
 /// Structured editable draft representing an `openplaten-hub` `ButtonAction`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -934,5 +1266,98 @@ mod tests {
                 .description()
                 .contains("Emergency key-release")
         );
+    }
+
+    #[test]
+    fn volume_percentage_conversions_map_exact_wire_scale() {
+        assert_eq!(volume_wire_to_pct(50), 5);
+        assert_eq!(volume_wire_to_pct(-50), -5);
+        assert_eq!(volume_wire_to_pct(100), 10);
+        assert_eq!(volume_wire_to_pct(-100), -10);
+        assert_eq!(volume_wire_to_pct(500), 50);
+        assert_eq!(volume_wire_to_pct(1000), 100);
+        assert_eq!(volume_wire_to_pct(0), 0);
+
+        assert_eq!(volume_step_pct_to_wire(5), 50);
+        assert_eq!(volume_step_pct_to_wire(-5), -50);
+        assert_eq!(volume_step_pct_to_wire(150), 1000);
+        assert_eq!(volume_step_pct_to_wire(-150), -1000);
+
+        assert_eq!(volume_set_pct_to_wire(25), 250);
+        assert_eq!(volume_set_pct_to_wire(50), 500);
+        assert_eq!(volume_set_pct_to_wire(75), 750);
+        assert_eq!(volume_set_pct_to_wire(100), 1000);
+        assert_eq!(volume_set_pct_to_wire(-5), 0);
+        assert_eq!(volume_set_pct_to_wire(120), 1000);
+    }
+
+    #[test]
+    fn gpui_key_to_physical_ignores_lone_modifiers_and_canonicalizes_keys() {
+        assert_eq!(gpui_key_to_physical("control"), None);
+        assert_eq!(gpui_key_to_physical("shift"), None);
+        assert_eq!(gpui_key_to_physical("alt"), None);
+        assert_eq!(gpui_key_to_physical("meta"), None);
+        assert_eq!(gpui_key_to_physical("super"), None);
+        assert_eq!(gpui_key_to_physical(""), None);
+
+        assert_eq!(gpui_key_to_physical("m"), Some("key_m".to_owned()));
+        assert_eq!(gpui_key_to_physical("5"), Some("digit5".to_owned()));
+        assert_eq!(gpui_key_to_physical("f13"), Some("f13".to_owned()));
+        assert_eq!(gpui_key_to_physical("esc"), Some("escape".to_owned()));
+        assert_eq!(gpui_key_to_physical("pageup"), Some("page_up".to_owned()));
+        assert_eq!(gpui_key_to_physical("arrowup"), Some("arrow_up".to_owned()));
+        assert_eq!(gpui_key_to_physical("-"), Some("minus".to_owned()));
+
+        assert_eq!(
+            format_hotkey_display(&["ctrl".to_owned(), "shift".to_owned()], "key_m"),
+            "Ctrl + Shift + M"
+        );
+        assert_eq!(
+            format_hotkey_display(&["alt".to_owned()], "digit5"),
+            "Alt + 5"
+        );
+    }
+
+    #[test]
+    fn friendly_labels_categories_and_summaries_avoid_raw_jargon() {
+        assert_eq!(named_hotkey_friendly_label("edit.copy"), "Copy");
+        assert_eq!(named_hotkey_friendly_label("media.mute"), "Mute Mic");
+        assert_eq!(named_hotkey_friendly_label("system.lock"), "Lock Screen");
+        assert!(ActionKindChoice::RunProcess.is_advanced());
+        assert!(ActionKindChoice::RunShell.is_advanced());
+        assert!(!ActionKindChoice::LaunchApp.is_advanced());
+
+        assert_eq!(
+            friendly_action_summary(Some(&json!({
+                "action": "agent",
+                "type": "named_hotkey",
+                "data": { "id": "edit.copy", "press_or_tap": "tap" }
+            }))),
+            "Shortcut: Copy"
+        );
+        assert_eq!(
+            friendly_action_summary(Some(&json!({
+                "action": "agent",
+                "type": "volume_step",
+                "data": { "target": "master", "delta": 50 }
+            }))),
+            "Volume +5% (master)"
+        );
+        assert_eq!(
+            friendly_action_summary(Some(&json!({
+                "action": "agent",
+                "type": "volume_set",
+                "data": { "target": "master", "level_0_to_1000": 500 }
+            }))),
+            "Volume 50% (master)"
+        );
+        assert!(action_kind_matches_search(
+            ActionKindChoice::NamedHotkey,
+            "copy"
+        ));
+        assert!(action_kind_matches_search(
+            ActionKindChoice::LaunchApp,
+            "spotify"
+        ));
     }
 }

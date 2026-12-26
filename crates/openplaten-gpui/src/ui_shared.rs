@@ -11,7 +11,10 @@ use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 
 use crate::action_builder::{
-    ActionKindChoice, HOTKEY_MODIFIERS, MEDIA_COMMANDS, NAMED_HOTKEY_PRESETS,
+    APP_LAUNCH_PRESETS, ActionCategory, ActionKindChoice, HOTKEY_MODIFIERS, MEDIA_COMMANDS,
+    NAMED_HOTKEY_META, VOLUME_SET_PCT_PRESETS, VOLUME_STEP_PCT_PRESETS, action_kind_matches_search,
+    format_hotkey_display, named_hotkey_friendly_label, volume_set_pct_to_wire,
+    volume_step_pct_to_wire, volume_wire_to_pct,
 };
 use crate::bindings::{
     BindingCategory, DATA_BINDINGS, friendly_binding_label, resolve_live_binding_text,
@@ -172,54 +175,16 @@ impl ControlConsole {
             })
             .collect();
 
-        let active_theme = self.scene.as_ref().and_then(|s| s.theme.as_deref());
-        let theme_pills: Vec<_> = SCENE_THEME_PRESETS
-            .iter()
-            .enumerate()
-            .map(|(i, preset)| {
-                let is_cur = active_theme == Some(preset.id);
-                let pid = preset.id;
-                div()
-                    .id(("scene-theme-pill", i))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(10.0))
-                    .bg(if is_cur {
-                        rgba(0x38bd_f81e)
-                    } else {
-                        rgb(BG_INSET)
-                    })
-                    .border_color(if is_cur {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(BORDER_SUBTLE)
-                    })
-                    .text_color(if is_cur {
-                        rgb(TEXT_PRIMARY)
-                    } else {
-                        rgb(TEXT_SECONDARY)
-                    })
-                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.deck_apply_scene_theme(pid, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(rgb(preset.accent_bg))
-                            .border_1()
-                            .border_color(rgb(preset.card_bg)),
-                    )
-                    .child(preset.name)
-            })
-            .collect();
+        let active_theme_preset = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.theme.as_deref())
+            .and_then(|id| SCENE_THEME_PRESETS.iter().find(|p| p.id == id))
+            .unwrap_or(&SCENE_THEME_PRESETS[0]);
+        let theme_pop_open = self.theme_popover_open;
+        let auto_sync_on = self.auto_sync_enabled;
+        let sync_busy = self.in_flight.mutation && self.scene_dirty;
+        let sync_dirty = self.scene_dirty;
 
         div()
             .h(px(40.0))
@@ -466,19 +431,205 @@ impl ControlConsole {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    // Scene Theme Preset quick switcher (Deck Console)
+                    // Compact Theme ▾ popover trigger + Always-Visible Push to Deck / Auto split pill
                     .when(is_console && self.scene.is_some(), |el| {
                         el.child(
                             div()
+                                .id("hdr-theme-btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(ui_icon(IconName::Palette, 12.0, TEXT_MUTED))
-                                .children(theme_pills),
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if theme_pop_open {
+                                    rgba(0x38bd_f81e)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if theme_pop_open {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.theme_popover_open = !view.theme_popover_open;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .bg(rgb(active_theme_preset.accent_bg))
+                                        .border_1()
+                                        .border_color(rgb(active_theme_preset.card_bg)),
+                                )
+                                .child("Theme")
+                                .child(ui_icon(
+                                    if theme_pop_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    10.5,
+                                    TEXT_SECONDARY,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if sync_dirty {
+                                    rgb(SEMANTIC_WARN)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("hdr-push-to-deck")
+                                        .px_2()
+                                        .py_0p5()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(if sync_dirty {
+                                            rgb(ACCENT_CTA)
+                                        } else {
+                                            rgb(BG_ELEVATED)
+                                        })
+                                        .text_color(if sync_dirty {
+                                            rgb(TEXT_PRIMARY)
+                                        } else {
+                                            rgb(TEXT_SECONDARY)
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if sync_dirty {
+                                                rgba(0x2563_ebdd)
+                                            } else {
+                                                rgba(0x1f2a_3aff)
+                                            })
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.push_scene(cx);
+                                        }))
+                                        .child(div().size(px(6.0)).rounded_full().bg(rgb(
+                                            if sync_dirty {
+                                                SEMANTIC_WARN
+                                            } else {
+                                                SEMANTIC_SUCCESS
+                                            },
+                                        )))
+                                        .child(if sync_busy {
+                                            "Syncing..."
+                                        } else if sync_dirty {
+                                            "Push to Deck"
+                                        } else {
+                                            "Synced"
+                                        }),
+                                )
+                                .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(BORDER_SUBTLE)))
+                                .child(
+                                    div()
+                                        .id("hdr-auto-sync")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(if auto_sync_on {
+                                            rgba(0x22c5_5e22)
+                                        } else {
+                                            rgb(BG_INSET)
+                                        })
+                                        .text_color(if auto_sync_on {
+                                            rgb(SEMANTIC_SUCCESS)
+                                        } else {
+                                            rgb(TEXT_MUTED)
+                                        })
+                                        .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_auto_sync(cx);
+                                        }))
+                                        .child("Auto"),
+                                ),
                         )
                         .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER_SUBTLE)))
                     })
                     .child(self.render_live_data_pill("hdr-live-data", cx))
+                    .child(
+                        div()
+                            .id("hdr-scripts-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(if self.scripts_modal.open {
+                                rgba(0xa855_f722)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if self.scripts_modal.open {
+                                rgb(SEMANTIC_LUA)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_scripts_modal(None, cx);
+                            }))
+                            .child(ui_icon(IconName::SquareTerminal, 11.5, SEMANTIC_LUA))
+                            .child("Scripts"),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-docs-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .bg(if self.docs_modal.open {
+                                rgba(0x38bd_f822)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if self.docs_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(if self.docs_modal.open {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(TEXT_PRIMARY)
+                            })
+                            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_docs_modal(None, cx);
+                            }))
+                            .child("?"),
+                    )
                     // Connection Status Indicator
                     .child(
                         div()
@@ -519,7 +670,124 @@ impl ControlConsole {
             )
     }
 
-    pub(crate) fn render_banner(&self) -> Option<impl IntoElement> {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_theme_popover_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        if !self.theme_popover_open || self.active_page != ActivePage::DeckConsole {
+            return None;
+        }
+        let active_theme = self.scene.as_ref().and_then(|s| s.theme.as_deref());
+        let rows: Vec<_> = SCENE_THEME_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, preset)| {
+                let is_cur = active_theme == Some(preset.id);
+                let pid = preset.id;
+                div()
+                    .id(("scene-theme-pop-item", i))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(if is_cur {
+                        rgba(0x38bd_f81e)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_color(if is_cur {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.deck_apply_scene_theme(pid, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .size(px(10.0))
+                                    .rounded_full()
+                                    .bg(rgb(preset.accent_bg))
+                                    .border_1()
+                                    .border_color(rgb(preset.card_bg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(if is_cur {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(preset.name),
+                            ),
+                    )
+                    .when(is_cur, |el| {
+                        el.child(ui_icon(IconName::CircleCheck, 11.0, ACCENT))
+                    })
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("theme-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        view.theme_popover_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("theme-popover-card")
+                        .absolute()
+                        .top(px(48.0))
+                        .right(px(210.0))
+                        .w(px(196.0))
+                        .p_2()
+                        .rounded_lg()
+                        .bg(rgb(BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER_STRONG))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pb_0p5()
+                                .child(ui_icon(IconName::Palette, 11.0, ACCENT))
+                                .child(section_label("Scene Theme")),
+                        )
+                        .children(rows),
+                ),
+        )
+    }
+
+    pub(crate) fn render_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (tone, msg) = self.banner.as_ref()?;
         let (border_c, text_c, bg_rgba, icon) = match tone {
             BannerTone::Info => (BORDER_SUBTLE, TEXT_SECONDARY, 0x1016_1fff, IconName::Info),
@@ -547,11 +815,31 @@ impl ControlConsole {
                 .border_color(rgb(border_c))
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_1p5()
                 .text_size(px(11.0))
                 .text_color(rgb(text_c))
-                .child(ui_icon(icon, 13.0, text_c))
-                .child(msg.clone()),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w(px(0.0))
+                        .child(ui_icon(icon, 13.0, text_c))
+                        .child(msg.clone()),
+                )
+                .child(
+                    div()
+                        .id("banner-dismiss")
+                        .p_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0x3344_5c55)))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.dismiss_banner(cx);
+                        }))
+                        .child(ui_icon(IconName::Close, 11.0, TEXT_MUTED)),
+                ),
         )
     }
 
@@ -792,15 +1080,7 @@ impl ControlConsole {
                             )
                         }),
                 )
-            })
-            .child(
-                div().flex().items_center().gap_1().child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Input::new(bind_input).xsmall()),
-                ),
-            );
+            });
 
         if self.binding_picker_open {
             let categories = [
@@ -898,6 +1178,23 @@ impl ControlConsole {
                         .child(div().flex().flex_wrap().gap_1().children(pills)),
                 );
             }
+            cat_blocks = cat_blocks.child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Custom key (advanced / lua:*)"),
+                    )
+                    .child(Input::new(bind_input).xsmall()),
+            );
             section = section.child(cat_blocks);
         }
 
@@ -918,25 +1215,24 @@ impl ControlConsole {
         let kind = draft.kind;
         let kind_desc = kind.description();
         let is_release_all = kind == ActionKindChoice::ReleaseAll;
-        let lua_badge_text = lua_scripts
+        let normalized_lua_scripts: Vec<String> = lua_scripts
             .filter(|scripts| !scripts.is_empty())
-            .map(|scripts| {
-                let files = scripts
-                    .iter()
-                    .map(|s| {
-                        if std::path::Path::new(s)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                        {
-                            s.clone()
-                        } else {
-                            format!("{s}.lua")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("Handled by Lua script: {files}")
+            .map_or_default(|scripts| {
+                let mut out: Vec<String> = Vec::new();
+                for s in scripts {
+                    let p = crate::ui_scripts::normalize_lua_script_path(s);
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+                out
             });
+        let lua_badge_text = (!normalized_lua_scripts.is_empty()).then(|| {
+            format!(
+                "Handled by Lua script: {}",
+                normalized_lua_scripts.join(", ")
+            )
+        });
         let render_desc_card = || {
             div()
                 .px_2()
@@ -983,46 +1279,117 @@ impl ControlConsole {
                 )
         };
 
-        let kind_pills: Vec<_> = ActionKindChoice::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, &choice)| {
-                let is_sel = kind == choice;
+        let search_q = self.action_search_query.trim();
+        let show_advanced = self.action_advanced_open || kind.is_advanced() || !search_q.is_empty();
+        let mut category_groups = div().flex().flex_col().gap_1p5();
+        let mut any_match = false;
+        for cat in ActionCategory::ALL {
+            let items: Vec<_> = ActionKindChoice::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.category() == cat)
+                .filter(|(_, c)| show_advanced || !c.is_advanced())
+                .filter(|(_, c)| action_kind_matches_search(**c, search_q))
+                .collect();
+            let has_hidden_advanced = cat == ActionCategory::AppsCommands && !show_advanced;
+            if items.is_empty() && !has_hidden_advanced {
+                continue;
+            }
+            if !items.is_empty() {
+                any_match = true;
+            }
+            let pills: Vec<_> = items
+                .into_iter()
+                .map(|(i, &choice)| {
+                    let is_sel = kind == choice;
+                    div()
+                        .id((id_prefix, 2000usize + i))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(9.5))
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if is_sel {
+                            rgb(ACCENT_CTA)
+                        } else {
+                            rgb(BG_ELEVATED)
+                        })
+                        .border_color(if is_sel {
+                            rgb(ACCENT)
+                        } else {
+                            rgb(BORDER_SUBTLE)
+                        })
+                        .text_color(if is_sel {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        })
+                        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.hotkey_capture_active = false;
+                            view.select_action_builder_kind(choice, window, cx);
+                        }))
+                        .child(choice.label())
+                })
+                .collect();
+
+            category_groups = category_groups.child(
                 div()
-                    .id((id_prefix, 2000usize + i))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(9.5))
-                    .font_weight(if is_sel {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if is_sel {
-                        rgb(ACCENT_CTA)
-                    } else {
-                        rgb(BG_ELEVATED)
-                    })
-                    .border_color(if is_sel {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(BORDER_SUBTLE)
-                    })
-                    .text_color(if is_sel {
-                        rgb(TEXT_PRIMARY)
-                    } else {
-                        rgb(TEXT_SECONDARY)
-                    })
-                    .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select_action_builder_kind(choice, window, cx);
-                    }))
-                    .child(choice.label())
-            })
-            .collect();
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(cat.label()),
+                            )
+                            .when(
+                                cat == ActionCategory::AppsCommands && search_q.is_empty(),
+                                |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id((id_prefix, 2098usize))
+                                            .cursor_pointer()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(ACCENT))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.action_advanced_open =
+                                                    !view.action_advanced_open;
+                                                cx.notify();
+                                            }))
+                                            .child(if show_advanced {
+                                                "Hide Advanced"
+                                            } else {
+                                                "Advanced ▸"
+                                            }),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(pills)),
+            );
+        }
+        if !any_match {
+            category_groups = category_groups.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("No matching actions found."),
+            );
+        }
 
         let mut section = div()
             .pt_2()
@@ -1059,6 +1426,9 @@ impl ControlConsole {
                             .text_color(rgb(TEXT_PRIMARY))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.action_builder_open = !view.action_builder_open;
+                                if !view.action_builder_open {
+                                    view.hotkey_capture_active = false;
+                                }
                                 cx.notify();
                             }))
                             .child(if self.action_builder_open {
@@ -1094,6 +1464,28 @@ impl ControlConsole {
                     .child(summary),
             )
             .when_some(lua_badge_text, |el, badge| {
+                let single_script = normalized_lua_scripts.len() == 1;
+                let edit_buttons: Vec<_> = normalized_lua_scripts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, script_path)| {
+                        let target = script_path.clone();
+                        let btn_label = if single_script {
+                            "Edit Script".to_owned()
+                        } else {
+                            let short = std::path::Path::new(script_path)
+                                .file_name()
+                                .and_then(|f| f.to_str())
+                                .unwrap_or(script_path.as_str());
+                            format!("Edit {short}")
+                        };
+                        action_button((id_prefix, 1950usize + i), btn_label, false).on_click(
+                            cx.listener(move |view, _, _, cx| {
+                                view.open_scripts_modal(Some(target.clone()), cx);
+                            }),
+                        )
+                    })
+                    .collect();
                 el.child(
                     div()
                         .px_2()
@@ -1103,6 +1495,7 @@ impl ControlConsole {
                         .border_1()
                         .border_color(rgb(SEMANTIC_LUA))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_1p5()
                         .child(ui_icon(IconName::SquareTerminal, 11.0, SEMANTIC_LUA))
@@ -1114,7 +1507,8 @@ impl ControlConsole {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(SEMANTIC_LUA))
                                 .child(badge),
-                        ),
+                        )
+                        .children(edit_buttons),
                 )
             })
             .when(!self.action_builder_open, |el| el.child(render_desc_card()));
@@ -1129,7 +1523,38 @@ impl ControlConsole {
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .child(div().flex().flex_wrap().gap_1().children(kind_pills))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Input::new(&self.inputs.action_search).xsmall()),
+                        )
+                        .when(!self.action_search_query.is_empty(), |row| {
+                            row.child(
+                                icon_action_btn(
+                                    (id_prefix, 2099usize),
+                                    IconName::Close,
+                                    None,
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.action_search_query.clear();
+                                        view.inputs.action_search.update(cx, |s, cx| {
+                                            s.set_value(String::new(), window, cx);
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .child(category_groups)
                 .child(render_desc_card());
 
             // Variant-specific parameters
@@ -1178,11 +1603,11 @@ impl ControlConsole {
                     body = body.child(div().flex().flex_wrap().gap_1().children(media_pills));
                 }
                 ActionKindChoice::NamedHotkey => {
-                    let presets: Vec<_> = NAMED_HOTKEY_PRESETS
+                    let presets: Vec<_> = NAMED_HOTKEY_META
                         .iter()
                         .enumerate()
-                        .map(|(i, &hk)| {
-                            let is_sel = draft.primary == hk;
+                        .map(|(i, &(hk_id, friendly))| {
+                            let is_sel = draft.primary == hk_id;
                             div()
                                 .id((id_prefix, 2150usize + i))
                                 .px_1p5()
@@ -1190,8 +1615,12 @@ impl ControlConsole {
                                 .rounded_sm()
                                 .border_1()
                                 .cursor_pointer()
-                                .font_family("Consolas")
-                                .text_size(px(9.5))
+                                .text_size(px(10.0))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
                                 .bg(if is_sel {
                                     rgba(0x38bd_f822)
                                 } else {
@@ -1204,22 +1633,28 @@ impl ControlConsole {
                                 })
                                 .text_color(rgb(TEXT_PRIMARY))
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    hk.clone_into(&mut view.action_draft.primary);
+                                    hk_id.clone_into(&mut view.action_draft.primary);
                                     view.sync_action_inputs_now(true, window, cx);
                                     view.apply_current_action_draft(cx);
                                 }))
-                                .child(hk)
+                                .child(friendly)
                         })
                         .collect();
+                    let cur_friendly = named_hotkey_friendly_label(&draft.primary).to_owned();
                     body = body
                         .child(div().flex().flex_wrap().gap_1().children(presets))
-                        .child(labeled_input(
-                            "Named Hotkey ID",
-                            &self.inputs.action_primary,
-                        ));
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("Selected: {cur_friendly}")),
+                        );
                 }
                 ActionKindChoice::Hotkey | ActionKindChoice::HoldKey => {
                     let is_hold = draft.kind == ActionKindChoice::HoldKey;
+                    let listening = self.hotkey_capture_active;
+                    let manual_open = self.hotkey_manual_open;
+                    let chord_display = format_hotkey_display(&draft.modifiers, &draft.primary);
                     let mod_pills: Vec<_> = HOTKEY_MODIFIERS
                         .iter()
                         .enumerate()
@@ -1263,17 +1698,133 @@ impl ControlConsole {
                         "Physical Key (e.g. f13, c, 5, space)"
                     };
                     body = body
-                        .child(div().flex().flex_wrap().gap_1().children(mod_pills))
-                        .child(labeled_input(label, &self.inputs.action_primary));
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_STRONG))
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(chord_display),
+                                )
+                                .child(
+                                    div()
+                                        .id((id_prefix, 2210usize))
+                                        .flex_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(if listening {
+                                            rgba(0xf59e_0b24)
+                                        } else {
+                                            rgb(ACCENT_CTA)
+                                        })
+                                        .border_color(if listening {
+                                            rgb(SEMANTIC_WARN)
+                                        } else {
+                                            rgb(ACCENT)
+                                        })
+                                        .text_color(if listening {
+                                            rgb(SEMANTIC_WARN)
+                                        } else {
+                                            rgb(TEXT_PRIMARY)
+                                        })
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.hotkey_capture_active =
+                                                !view.hotkey_capture_active;
+                                            if view.hotkey_capture_active {
+                                                view.focus_root(window, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if listening {
+                                            "Listening... Press keys (Esc cancels)"
+                                        } else {
+                                            "Record Shortcut"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id((id_prefix, 2211usize))
+                                .cursor_pointer()
+                                .text_size(px(9.0))
+                                .text_color(rgb(ACCENT))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.hotkey_manual_open = !view.hotkey_manual_open;
+                                    cx.notify();
+                                }))
+                                .child(if manual_open {
+                                    "Hide manual key entry"
+                                } else {
+                                    "Type manually ▸"
+                                }),
+                        )
+                        .when(manual_open, |el| {
+                            el.child(div().flex().flex_wrap().gap_1().children(mod_pills))
+                                .child(labeled_input(label, &self.inputs.action_primary))
+                        });
                 }
                 ActionKindChoice::TypeText => {
                     body = body.child(labeled_input("Text to Type", &self.inputs.action_primary));
                 }
                 ActionKindChoice::LaunchApp => {
-                    body = body.child(labeled_input(
-                        "App ID or Name (e.g. spotify, obs)",
-                        &self.inputs.action_primary,
-                    ));
+                    let app_pills: Vec<_> = APP_LAUNCH_PRESETS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(id, lbl))| {
+                            let is_sel = draft.primary.eq_ignore_ascii_case(id);
+                            div()
+                                .id((id_prefix, 2220usize + i))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .bg(if is_sel {
+                                    rgba(0x38bd_f822)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if is_sel {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    id.clone_into(&mut view.action_draft.primary);
+                                    view.sync_action_inputs_now(true, window, cx);
+                                    view.apply_current_action_draft(cx);
+                                }))
+                                .child(lbl)
+                        })
+                        .collect();
+                    body = body
+                        .child(div().flex().flex_wrap().gap_1().children(app_pills))
+                        .child(labeled_input(
+                            "App ID or Name (e.g. spotify, obs)",
+                            &self.inputs.action_primary,
+                        ));
                 }
                 ActionKindChoice::RunProcess => {
                     body = body
@@ -1290,31 +1841,100 @@ impl ControlConsole {
                     body = body.child(labeled_input("Shell Command", &self.inputs.action_primary));
                 }
                 ActionKindChoice::VolumeStep => {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .gap_1p5()
-                            .child(labeled_input(
-                                "Delta (-1000..1000)",
-                                &self.inputs.action_number,
-                            ))
-                            .child(labeled_input(
-                                "Target App (blank = master)",
-                                &self.inputs.action_secondary,
-                            )),
-                    );
+                    let cur_pct = volume_wire_to_pct(draft.number);
+                    let step_pills: Vec<_> = VOLUME_STEP_PCT_PRESETS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &pct)| {
+                            let is_sel = cur_pct == pct;
+                            div()
+                                .id((id_prefix, 2230usize + i))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .cursor_pointer()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .bg(if is_sel {
+                                    rgba(0x38bd_f822)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if is_sel {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.action_draft.number = volume_step_pct_to_wire(pct);
+                                    view.sync_action_inputs_now(true, window, cx);
+                                    view.apply_current_action_draft(cx);
+                                }))
+                                .child(format!("{pct:+}%"))
+                        })
+                        .collect();
+                    body = body
+                        .child(div().flex().flex_wrap().gap_1().children(step_pills))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .child(labeled_input("Step (%)", &self.inputs.action_number))
+                                .child(labeled_input(
+                                    "Target App (blank = master)",
+                                    &self.inputs.action_secondary,
+                                )),
+                        );
                 }
                 ActionKindChoice::VolumeSet => {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .gap_1p5()
-                            .child(labeled_input("Level (0..1000)", &self.inputs.action_number))
-                            .child(labeled_input(
-                                "Target App (blank = master)",
-                                &self.inputs.action_secondary,
-                            )),
-                    );
+                    let cur_pct = volume_wire_to_pct(draft.number);
+                    let level_pills: Vec<_> = VOLUME_SET_PCT_PRESETS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &pct)| {
+                            let is_sel = cur_pct == pct;
+                            div()
+                                .id((id_prefix, 2240usize + i))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .cursor_pointer()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .bg(if is_sel {
+                                    rgba(0x38bd_f822)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if is_sel {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.action_draft.number = volume_set_pct_to_wire(pct);
+                                    view.sync_action_inputs_now(true, window, cx);
+                                    view.apply_current_action_draft(cx);
+                                }))
+                                .child(format!("{pct}%"))
+                        })
+                        .collect();
+                    body = body
+                        .child(div().flex().flex_wrap().gap_1().children(level_pills))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .child(labeled_input("Level (%)", &self.inputs.action_number))
+                                .child(labeled_input(
+                                    "Target App (blank = master)",
+                                    &self.inputs.action_secondary,
+                                )),
+                        );
                 }
                 ActionKindChoice::VolumeSlider => {
                     body = body.child(labeled_input(
@@ -1403,13 +2023,30 @@ impl ControlConsole {
                 }
             }
 
-            body = body.child(div().flex().justify_end().child(
-                action_button((id_prefix, 2399usize), "Apply Action", true).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        view.apply_current_action_draft(cx);
-                    },
-                )),
-            ));
+            let can_test_action = draft.to_json().is_some();
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1p5()
+                    .when(can_test_action, |row| {
+                        row.child(
+                            action_button((id_prefix, 2398usize), "▶ Test", false).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.test_current_action_draft(cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        action_button((id_prefix, 2399usize), "Apply Action", true).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.apply_current_action_draft(cx);
+                            }),
+                        ),
+                    ),
+            );
 
             section = section.child(body);
         }
@@ -1951,10 +2588,102 @@ impl ControlConsole {
             })
             .collect();
 
+        let is_preview_active = self.preview_active;
         let mut section = div()
             .flex()
             .flex_col()
             .gap_1p5()
+            // T1-6: Inline segmented [ Default | Active ] preview switcher synced to `self.preview_active`
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(if is_preview_active {
+                                rgb(SEMANTIC_WARN)
+                            } else {
+                                rgb(TEXT_MUTED)
+                            })
+                            .child(if is_preview_active {
+                                "Showing Active look on canvas"
+                            } else {
+                                "Previewing Default look"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p_0p5()
+                            .rounded_md()
+                            .bg(rgb(BG_INSET))
+                            .border_1()
+                            .border_color(if is_preview_active {
+                                rgb(SEMANTIC_WARN)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .id((id_prefix, 610usize))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if is_preview_active {
+                                        rgba(0x0000_0000)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .text_color(if is_preview_active {
+                                        rgb(TEXT_MUTED)
+                                    } else {
+                                        rgb(TEXT_PRIMARY)
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.preview_active {
+                                            view.preview_active = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Default"),
+                            )
+                            .child(
+                                div()
+                                    .id((id_prefix, 611usize))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if is_preview_active {
+                                        rgba(0xf59e_0b2b)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .text_color(if is_preview_active {
+                                        rgb(SEMANTIC_WARN)
+                                    } else {
+                                        rgb(TEXT_MUTED)
+                                    })
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if !view.preview_active {
+                                            view.preview_active = true;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Active"),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -2187,18 +2916,24 @@ impl ControlConsole {
                     .child(ctx_menu_divider())
                     .child({
                         let wid_c = wid.clone();
-                        ctx_menu_item("ctx-dw-copy-style", "Copy Style", None, false, true)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.close_context_menu(cx);
-                                v.deck_copy_widget_style(&wid_c, cx);
-                            }))
+                        ctx_menu_item(
+                            "ctx-dw-copy-style",
+                            "Copy Style",
+                            Some("Ctrl+Shift+C"),
+                            false,
+                            true,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.close_context_menu(cx);
+                            v.deck_copy_widget_style(&wid_c, cx);
+                        }))
                     })
                     .child({
                         let wid_p = wid.clone();
                         ctx_menu_item(
                             "ctx-dw-paste-style",
                             "Paste Style",
-                            None,
+                            Some("Ctrl+Shift+V"),
                             false,
                             has_style_clip,
                         )
@@ -2315,8 +3050,70 @@ impl ControlConsole {
                     );
                 (224.0f32, 260.0f32, col)
             }
+            ContextMenuTarget::DeckTab { tab_id } => {
+                let tid = tab_id.clone();
+                let is_default = self.scene.as_ref().is_some_and(|s| s.active_tab == tid);
+                let can_delete = self.scene.as_ref().is_some_and(|s| s.tabs.len() > 1);
+                let tab_title = self
+                    .scene
+                    .as_ref()
+                    .and_then(|s| s.tabs.iter().find(|t| t.id == tid))
+                    .map_or_else(|| tid.clone(), |t| t.title.clone());
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(ctx_menu_heading(tab_title))
+                    .child({
+                        let tid_dup = tid.clone();
+                        ctx_menu_item("ctx-tab-dup", "Duplicate Tab", None, false, true).on_click(
+                            cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.deck_duplicate_tab(&tid_dup, window, cx);
+                            }),
+                        )
+                    })
+                    .child({
+                        let tid_ren = tid.clone();
+                        ctx_menu_item("ctx-tab-rename", "Rename / Settings", None, false, true)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.select_tab(tid_ren.clone(), window, cx);
+                                v.tab_editor_open = true;
+                                let tab = v.active_tab().cloned();
+                                v.inputs.sync_tab(tab.as_ref(), true, window, cx);
+                                cx.notify();
+                            }))
+                    });
+                if !is_default {
+                    let tid_def = tid.clone();
+                    col = col.child(
+                        ctx_menu_item("ctx-tab-default", "Set as Default Tab", None, false, true)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.select_tab(tid_def.clone(), window, cx);
+                                v.deck_set_default_tab(cx);
+                            })),
+                    );
+                }
+                col = col.child(ctx_menu_divider()).child({
+                    let tid_del = tid;
+                    ctx_menu_item("ctx-tab-del", "Delete Tab", None, true, can_delete).when(
+                        can_delete,
+                        |el| {
+                            el.on_click(cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.select_tab(tid_del.clone(), window, cx);
+                                v.deck_delete_active_tab(window, cx);
+                            }))
+                        },
+                    )
+                });
+                (210.0f32, 165.0f32, col)
+            }
             ContextMenuTarget::StudioNode { node_idx } => {
                 let idx = *node_idx;
+                let has_style_clip = self.style_clipboard.is_some();
                 let node = self.studio.draft.nodes.get(idx);
                 let is_container = node.is_some_and(|n| n.kind.is_container());
                 let is_non_root = idx > 0;
@@ -2402,26 +3199,55 @@ impl ControlConsole {
                             })),
                     );
                 }
-                col =
-                    col.child(ctx_menu_divider())
-                        .child(ctx_menu_heading(add_heading))
-                        .child(
-                            div()
-                                .px_1()
-                                .py_0p5()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(add_chips),
+                col = col
+                    .child(ctx_menu_divider())
+                    .child(ctx_menu_heading(add_heading))
+                    .child(
+                        div()
+                            .px_1()
+                            .py_0p5()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(add_chips),
+                    )
+                    .child(ctx_menu_divider())
+                    .child(
+                        ctx_menu_item(
+                            "ctx-sn-copy-style",
+                            "Copy Style",
+                            Some("Ctrl+Shift+C"),
+                            false,
+                            true,
                         )
-                        .child(ctx_menu_divider())
-                        .child(
-                            ctx_menu_item("ctx-sn-reset", "Reset Styling", None, false, true)
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    v.close_context_menu(cx);
-                                    v.studio_reset_node_styling(idx, window, cx);
-                                })),
-                        );
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.close_context_menu(cx);
+                            v.studio_copy_node_style(idx, cx);
+                        })),
+                    )
+                    .child(
+                        ctx_menu_item(
+                            "ctx-sn-paste-style",
+                            "Paste Style",
+                            Some("Ctrl+Shift+V"),
+                            false,
+                            has_style_clip,
+                        )
+                        .when(has_style_clip, |el| {
+                            el.on_click(cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.studio_paste_node_style(idx, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        ctx_menu_item("ctx-sn-reset", "Reset Styling", None, false, true).on_click(
+                            cx.listener(move |v, _, window, cx| {
+                                v.close_context_menu(cx);
+                                v.studio_reset_node_styling(idx, window, cx);
+                            }),
+                        ),
+                    );
                 if is_non_root {
                     col = col.child(
                         ctx_menu_item("ctx-sn-del", "Delete Node", Some("Del"), true, true)

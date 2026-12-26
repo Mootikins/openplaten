@@ -6,6 +6,7 @@ members = [
     "crates/openplaten-assets",
     "crates/openplaten-lua",
     "crates/openplaten-hub",
+    "crates/openplaten-cli",
 ]
 exclude = ["crates/openplaten-gpui"]
 

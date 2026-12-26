@@ -74,7 +74,8 @@ pub struct SandboxConfig {
     pub max_pattern_len: usize,
     /// Maximum chunk byte length for `load()` and `require()`.
     pub max_chunk_bytes: usize,
-    /// Optional scripts root directory; `require()` is strictly confined to `<scripts_dir>/lib/`.
+    /// Optional scripts root directory; `require()` is strictly confined to
+    /// `<scripts_dir>/components/` (`components.*`) and `<scripts_dir>/lib/` (`lib.*` or bare names).
     pub scripts_dir: Option<PathBuf>,
     /// Optional callback invoked on Lua `print(...)`.
     pub log_sink: Option<LogSink>,
@@ -337,11 +338,21 @@ impl Drop for ActiveBudgetGuard {
     }
 }
 
+/// Active `require()` module frame tracked without exposing Lua `debug`.
+#[derive(Clone, Debug)]
+pub(crate) struct ModuleFrame {
+    /// Relative path inside `scripts_dir` using forward slashes (e.g. `"components/pomodoro.lua"`).
+    pub(crate) rel_path: String,
+    /// Optional UTF-8 module source (retained only when within template source size limits).
+    pub(crate) source: Option<String>,
+}
+
 /// Components returned by [`create_sandboxed_vm`].
 pub(crate) struct SandboxedVm {
     pub(crate) lua: Rc<Lua>,
     pub(crate) active_budget: ActiveBudgetSlot,
     pub(crate) dependencies: Rc<RefCell<Vec<PathBuf>>>,
+    pub(crate) module_stack: Rc<RefCell<Vec<ModuleFrame>>>,
 }
 
 /// Explicit allowlist of top-level global identifiers permitted inside sandboxed script VMs.
@@ -392,6 +403,7 @@ pub(crate) fn create_sandboxed_vm(
     let lua = Lua::new_with(stdlib, LuaOptions::default())?;
     let active_budget = ActiveBudgetSlot::new();
     let dependencies: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let module_stack: Rc<RefCell<Vec<ModuleFrame>>> = Rc::new(RefCell::new(Vec::new()));
 
     // 1. Harden `os` to ONLY { time, date, clock, difftime }.
     install_safe_os(&lua)?;
@@ -408,12 +420,13 @@ pub(crate) fn create_sandboxed_vm(
     // 5. Install hardened text-only `load`.
     install_text_only_load(&lua, config.max_chunk_bytes)?;
 
-    // 6. Install canonicalized `require` confined strictly to `<scripts_dir>/lib/`.
+    // 6. Install canonicalized `require` confined strictly to `<scripts_dir>/components/` & `lib/`.
     install_canonicalized_require(
         &lua,
         config.scripts_dir.clone(),
         config.max_chunk_bytes,
         Rc::clone(&dependencies),
+        Rc::clone(&module_stack),
     )?;
 
     // 7. Wrap `pcall`, `xpcall`, `coroutine.resume`, and `coroutine.wrap` in yieldable Lua
@@ -442,6 +455,7 @@ pub(crate) fn create_sandboxed_vm(
         lua: Rc::new(lua),
         active_budget,
         dependencies,
+        module_stack,
     })
 }
 
@@ -451,6 +465,30 @@ pub fn reject_binary_chunk(source: &[u8]) -> Result<(), String> {
         return Err("binary Lua bytecode chunks are forbidden in sandbox".to_owned());
     }
     Ok(())
+}
+
+/// Validates that `source` is valid UTF-8 Lua 5.4 text syntax (rejecting binary bytecode chunks)
+/// without executing any Lua code.
+pub fn check_lua_syntax(chunk_name: &str, source: &str) -> Result<(), (Option<u32>, String)> {
+    if let Err(msg) = reject_binary_chunk(source.as_bytes()) {
+        return Err((None, msg));
+    }
+    let lua = Lua::new_with(StdLib::NONE, LuaOptions::default()).map_err(|e| {
+        (
+            None,
+            format!("failed to initialize Lua syntax checker: {e}"),
+        )
+    })?;
+    let _ = lua.set_memory_limit(2 * 1024 * 1024);
+    lua.load(source)
+        .set_name(format!("@{chunk_name}"))
+        .set_mode(ChunkMode::Text)
+        .into_function()
+        .map(|_| ())
+        .map_err(|e| {
+            let msg = e.to_string();
+            (crate::error::extract_lua_line(&msg), msg)
+        })
 }
 
 fn install_safe_os(lua: &Lua) -> mlua::Result<()> {
@@ -1241,11 +1279,34 @@ fn install_text_only_load(lua: &Lua, max_chunk_bytes: usize) -> mlua::Result<()>
     Ok(())
 }
 
+struct ModuleStackGuard {
+    stack: Rc<RefCell<Vec<ModuleFrame>>>,
+}
+
+impl Drop for ModuleStackGuard {
+    fn drop(&mut self) {
+        self.stack.borrow_mut().pop();
+    }
+}
+
+fn canonical_relative_posix_path(canon_root: &Path, canon_file: &Path) -> Option<String> {
+    let rel = canon_file.strip_prefix(canon_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 fn install_canonicalized_require(
     lua: &Lua,
     scripts_dir: Option<PathBuf>,
     max_chunk_bytes: usize,
     dependencies: Rc<RefCell<Vec<PathBuf>>>,
+    module_stack: Rc<RefCell<Vec<ModuleFrame>>>,
 ) -> mlua::Result<()> {
     let loaded_cache = lua.create_table()?;
     let loading_set: Rc<RefCell<HashSet<PathBuf>>> = Rc::new(RefCell::new(HashSet::new()));
@@ -1288,12 +1349,31 @@ fn install_canonicalized_require(
             })?;
             reject_binary_chunk(&bytes).map_err(mlua::Error::RuntimeError)?;
 
-            let chunk_name = format!("@lib/{modname}.lua");
+            let rel_path = std::fs::canonicalize(root)
+                .ok()
+                .and_then(|canon_root| canonical_relative_posix_path(&canon_root, &resolved_path))
+                .unwrap_or_else(|| format!("lib/{modname}.lua"));
+            let module_source = if bytes.len() <= crate::runtime::DEFAULT_MAX_UI_PAYLOAD_BYTES {
+                std::str::from_utf8(&bytes).ok().map(str::to_owned)
+            } else {
+                None
+            };
+
+            let chunk_name = format!("@{rel_path}");
             let func = lua
                 .load(&bytes)
                 .set_name(chunk_name)
                 .set_mode(ChunkMode::Text)
                 .into_function()?;
+
+            module_stack.borrow_mut().push(ModuleFrame {
+                rel_path,
+                source: module_source,
+            });
+            let _frame_guard = ModuleStackGuard {
+                stack: Rc::clone(&module_stack),
+            };
+
             let result: Value = func.call(modname.clone())?;
             let stored = if result.is_nil() {
                 Value::Boolean(true)
@@ -1317,8 +1397,71 @@ fn install_canonicalized_require(
     Ok(())
 }
 
-/// Resolves a Lua module name strictly inside `<scripts_dir>/lib/`, rejecting `..`,
-/// absolute paths, null bytes, invalid characters, and symlinks escaping `<scripts_dir>/lib/`.
+fn resolve_under_subdir(
+    canon_scripts: &Path,
+    subdir: &str,
+    rel_parts: &[&str],
+    modname: &str,
+) -> Result<PathBuf, String> {
+    let target_dir = canon_scripts.join(subdir);
+    let canon_sub = std::fs::canonicalize(&target_dir).map_err(|_| {
+        format!(
+            "scripts {subdir} directory `{}` does not exist",
+            target_dir.display()
+        )
+    })?;
+    if !canon_sub.starts_with(canon_scripts) {
+        return Err(format!(
+            "scripts {subdir} directory resolves outside scripts_dir (symlink escape blocked)"
+        ));
+    }
+
+    // Try `<sub_dir>/<parts>.lua`, then `<sub_dir>/<parts>/init.lua`.
+    let mut direct = None;
+    if !rel_parts.is_empty() {
+        let mut p = canon_sub.clone();
+        for (idx, part) in rel_parts.iter().enumerate() {
+            if idx + 1 == rel_parts.len() {
+                p.push(format!("{part}.lua"));
+            } else {
+                p.push(part);
+            }
+        }
+        direct = Some(p);
+    }
+
+    let mut init_path = canon_sub.clone();
+    for part in rel_parts {
+        init_path.push(part);
+    }
+    init_path.push("init.lua");
+
+    let candidate = if let Some(p) = direct.filter(|p| p.exists()) {
+        p
+    } else if init_path.exists() {
+        init_path
+    } else {
+        return Err(format!("module `{modname}` not found in scripts/{subdir}"));
+    };
+
+    let canon_candidate = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("failed to canonicalize module `{modname}`: {e}"))?;
+
+    if !canon_candidate.starts_with(&canon_sub) || !canon_candidate.starts_with(canon_scripts) {
+        return Err(format!(
+            "module `{modname}` resolves outside scripts/{subdir} (symlink escape blocked)"
+        ));
+    }
+    if !canon_candidate.is_file() {
+        return Err(format!("module `{modname}` is not a regular file"));
+    }
+
+    Ok(canon_candidate)
+}
+
+/// Resolves a Lua module name strictly inside `<scripts_dir>/components/` (for `components.*`)
+/// or `<scripts_dir>/lib/` (for `lib.*` or bare module names), rejecting `..`, absolute paths,
+/// null bytes, invalid characters, and symlinks escaping `<scripts_dir>`.
 pub fn resolve_sandboxed_module_path(scripts_dir: &Path, modname: &str) -> Result<PathBuf, String> {
     if modname.is_empty() || modname.len() > 256 {
         return Err("invalid module name length".to_owned());
@@ -1355,51 +1498,27 @@ pub fn resolve_sandboxed_module_path(scripts_dir: &Path, modname: &str) -> Resul
         rel_parts.push(segment);
     }
 
-    let lib_dir = scripts_dir.join("lib");
-    let canon_lib = std::fs::canonicalize(&lib_dir).map_err(|_| {
+    let canon_scripts = std::fs::canonicalize(scripts_dir).map_err(|_| {
         format!(
-            "scripts lib directory `{}` does not exist",
-            lib_dir.display()
+            "scripts directory `{}` does not exist",
+            scripts_dir.display()
         )
     })?;
 
-    // Try `<lib>/<parts>.lua`, then `<lib>/<parts>/init.lua`.
-    let mut direct = canon_lib.clone();
-    for (idx, part) in rel_parts.iter().enumerate() {
-        if idx + 1 == rel_parts.len() {
-            direct.push(format!("{part}.lua"));
-        } else {
-            direct.push(part);
+    match rel_parts.as_slice() {
+        ["components", rest @ ..] => {
+            if rest.is_empty() {
+                return Err(format!(
+                    "module `{modname}` must specify a module inside components/"
+                ));
+            }
+            resolve_under_subdir(&canon_scripts, "components", rest, modname)
         }
+        ["lib", rest @ ..] if !rest.is_empty() => {
+            resolve_under_subdir(&canon_scripts, "lib", rest, modname)
+        }
+        _ => resolve_under_subdir(&canon_scripts, "lib", &rel_parts, modname),
     }
-
-    let mut init_path = canon_lib.clone();
-    for part in &rel_parts {
-        init_path.push(part);
-    }
-    init_path.push("init.lua");
-
-    let candidate = if direct.exists() {
-        direct
-    } else if init_path.exists() {
-        init_path
-    } else {
-        return Err(format!("module `{modname}` not found in scripts/lib"));
-    };
-
-    let canon_candidate = std::fs::canonicalize(&candidate)
-        .map_err(|e| format!("failed to canonicalize module `{modname}`: {e}"))?;
-
-    if !canon_candidate.starts_with(&canon_lib) {
-        return Err(format!(
-            "module `{modname}` resolves outside scripts/lib (symlink escape blocked)"
-        ));
-    }
-    if !canon_candidate.is_file() {
-        return Err(format!("module `{modname}` is not a regular file"));
-    }
-
-    Ok(canon_candidate)
 }
 
 /// Arms the sticky instruction/wall-clock budget hook on the main Lua state thread.

@@ -4,8 +4,9 @@
 //!
 //! Matches `protocol/schema.cddl` and `docs/ARCHITECTURE.md` §2.4, §4.2, §4.3, §4.4, §8.2.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,7 +19,7 @@ use openplaten_assets::{
     AssetError, EncodedAsset, IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX,
     MIN_STROKE_WIDTH_X10, normalize_icon_name, transcode_lucide_icon,
 };
-use openplaten_lua::{InteractionMeta, LoadReport, LuaSupervisor};
+use openplaten_lua::{InteractionMeta, LoadReport, LuaRuntimeError, LuaSupervisor};
 use openplaten_protocol::{
     ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
@@ -42,6 +43,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::assets::{AssetMetadata, HubAssetError, HubAssetStore, parse_hash16_hex};
 use crate::config::{ConfigError, HubConfig, PairedDevice};
+use crate::lua_bridge::{
+    ScriptEntry, ScriptKind, ScriptPathError, ScriptsListResponse, discover_top_level_scripts,
+    enumerate_script_files, prepare_script_write_target, resolve_existing_script_file,
+    validate_script_rel_path,
+};
 use crate::meta_widgets::{
     MAX_USER_META_WIDGETS, MetaWidgetError, MetaWidgetSource, MetaWidgetTemplate,
     builtin_meta_widgets, from_lua_template, generate_lua_code, is_builtin_meta_widget_id,
@@ -53,7 +59,7 @@ use crate::scene::{
     TabScope, WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
-use crate::store::{HubStore, PairedDeviceMeta, StoreError};
+use crate::store::{HubStore, PairedDeviceMeta, StoreError, atomic_write_bytes};
 
 /// Bitmask of protocol v1 capabilities supported by this Hub.
 pub const HUB_SUPPORTED_CAPS: u64 = 0x0000_FFFF;
@@ -201,6 +207,17 @@ pub enum SyncInstancesError {
     /// Atomic persistence to `--data-dir` failed.
     #[error("failed to persist synced scene: {0}")]
     Persist(#[from] StoreError),
+}
+
+/// Result returned by [`HubState::test_action`] (`POST /api/v1/actions/test`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TestActionOutcome {
+    /// Whether the test execution succeeded.
+    pub ok: bool,
+    /// `true` when the action was validated/simulated without firing a live OS command.
+    pub simulated: bool,
+    /// Human-readable status summary for UI toasts and CLI output.
+    pub message: String,
 }
 
 /// Errors returned while dynamically pairing or updating a deck device at runtime.
@@ -647,10 +664,122 @@ pub struct DeviceSnapshot {
     pub events_deduplicated: u64,
 }
 
+/// Error returned by Hub Scripts CRUD & Hot-Reload operations.
+#[derive(Debug)]
+pub enum ScriptApiError {
+    ScriptsDirNotConfigured,
+    LuaNotConfigured,
+    InvalidPath(String),
+    PathEscape(String),
+    NotFound(String),
+    CannotDeleteEntry,
+    InvalidContent(String),
+    BinaryBytecodeForbidden(String),
+    ContentTooLarge(String),
+    ReloadFailed {
+        message: String,
+        line: Option<u32>,
+        saved: bool,
+        previous_generation_kept: bool,
+    },
+    Io(String),
+}
+
+impl From<ScriptPathError> for ScriptApiError {
+    fn from(err: ScriptPathError) -> Self {
+        match err {
+            ScriptPathError::Invalid(m) => Self::InvalidPath(m),
+            ScriptPathError::Escape(m) => Self::PathEscape(m),
+            ScriptPathError::NotFound(m) => Self::NotFound(m),
+            ScriptPathError::Io(m) => Self::Io(m),
+        }
+    }
+}
+
+/// Outcome returned by [`HubState::put_and_reload_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutScriptOutcome {
+    pub path: String,
+    pub saved: bool,
+    pub reloaded: bool,
+    pub handlers: Vec<String>,
+    pub timers: usize,
+}
+
+/// Outcome returned by [`HubState::delete_and_reload_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteScriptOutcome {
+    pub path: String,
+    pub deleted: bool,
+    pub reloaded_scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reload_errors: BTreeMap<String, String>,
+}
+
 struct LuaDispatchTable {
     supervisor: Arc<LuaSupervisor>,
     handlers: HashMap<String, Vec<String>>,
+    handler_files: BTreeMap<String, Vec<String>>,
+    reports: BTreeMap<String, LoadReport>,
+    errors: BTreeMap<String, String>,
     cancel: CancellationToken,
+}
+
+struct BuiltLuaDispatch {
+    handlers: HashMap<String, Vec<String>>,
+    handler_files: BTreeMap<String, Vec<String>>,
+    lua_templates: BTreeMap<String, MetaWidgetTemplate>,
+}
+
+fn build_lua_dispatch_and_templates(reports: &BTreeMap<String, LoadReport>) -> BuiltLuaDispatch {
+    let mut handlers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut handler_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lua_templates: BTreeMap<String, MetaWidgetTemplate> = BTreeMap::new();
+    for report in reports.values() {
+        for handler in &report.handlers {
+            let script_list = handlers.entry(handler.clone()).or_default();
+            if !script_list.iter().any(|s| s == &report.script_id) {
+                script_list.push(report.script_id.clone());
+            }
+            let rel_file = report
+                .handler_sources
+                .get(handler)
+                .cloned()
+                .unwrap_or_else(|| format!("{}.lua", report.script_id));
+            let file_list = handler_files.entry(handler.clone()).or_default();
+            if !file_list.iter().any(|f| f == &rel_file) {
+                file_list.push(rel_file);
+            }
+        }
+        for def in &report.widget_templates {
+            if is_builtin_meta_widget_id(&def.id) {
+                tracing::warn!(
+                    script_id = %report.script_id,
+                    template_id = %def.id,
+                    "ignoring Lua widget template conflicting with built-in meta-widget"
+                );
+                continue;
+            }
+            match from_lua_template(def) {
+                Ok(tpl) => {
+                    lua_templates.insert(tpl.id.clone(), tpl);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        script_id = %report.script_id,
+                        template_id = %def.id,
+                        error = %err,
+                        "ignoring invalid Lua widget template"
+                    );
+                }
+            }
+        }
+    }
+    BuiltLuaDispatch {
+        handlers,
+        handler_files,
+        lua_templates,
+    }
 }
 
 /// Cache key for transcoded Lucide icons: `(normalized_name, color_rgb, size_px, stroke_width_x10)`.
@@ -1021,6 +1150,8 @@ pub struct HubState {
     user_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
     lua_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
     meta_widgets_mutation_lock: tokio::sync::Mutex<()>,
+    scripts_dir: RwLock<Option<PathBuf>>,
+    lua_reload_lock: tokio::sync::Mutex<()>,
     lua_dispatch: RwLock<Option<Arc<LuaDispatchTable>>>,
     next_session_id: AtomicU64,
     next_patch_seq: AtomicU64,
@@ -1177,6 +1308,8 @@ impl HubState {
             user_meta_widgets: RwLock::new(initial_user_meta_widgets),
             lua_meta_widgets: RwLock::new(BTreeMap::new()),
             meta_widgets_mutation_lock: tokio::sync::Mutex::new(()),
+            scripts_dir: RwLock::new(None),
+            lua_reload_lock: tokio::sync::Mutex::new(()),
             lua_dispatch: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_patch_seq: AtomicU64::new(1),
@@ -1419,57 +1552,561 @@ impl HubState {
         .map_err(|_| HubAssetError::LockPoisoned)?
     }
 
+    /// Configure the active Lua scripts directory exposed by the Scripts Control API.
+    pub fn set_scripts_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut guard) = self.scripts_dir.write() {
+            *guard = dir;
+        }
+    }
+
+    /// Return the configured Lua scripts directory, if any.
+    #[must_use]
+    pub fn scripts_dir(&self) -> Option<PathBuf> {
+        self.scripts_dir.read().ok().and_then(|g| g.clone())
+    }
+
     /// Attach a running [`LuaSupervisor`] and its loaded script handler index so deck widget
     /// presses (such as `btn_focus_pomo`) automatically invoke matching `deck:on(widget_id, ...)`
     /// Lua handlers, and any `deck:define_widget(...)` templates are published into the Hub's
     /// meta-widget library (`source: "lua"`).
     pub fn attach_lua_supervisor(&self, supervisor: Arc<LuaSupervisor>, reports: &[LoadReport]) {
-        let mut handlers: HashMap<String, Vec<String>> = HashMap::new();
-        let mut lua_templates: BTreeMap<String, MetaWidgetTemplate> = BTreeMap::new();
+        self.attach_lua_supervisor_with_errors(supervisor, reports, BTreeMap::new());
+    }
+
+    /// Attach a running [`LuaSupervisor`], its loaded [`LoadReport`]s, and any initial per-file
+    /// load error diagnostics.
+    pub fn attach_lua_supervisor_with_errors(
+        &self,
+        supervisor: Arc<LuaSupervisor>,
+        reports: &[LoadReport],
+        errors: BTreeMap<String, String>,
+    ) {
+        let mut reports_map: BTreeMap<String, LoadReport> = BTreeMap::new();
         for report in reports {
-            for handler in &report.handlers {
-                handlers
-                    .entry(handler.clone())
-                    .or_default()
-                    .push(report.script_id.clone());
-            }
-            for def in &report.widget_templates {
-                if is_builtin_meta_widget_id(&def.id) {
-                    tracing::warn!(
-                        script_id = %report.script_id,
-                        template_id = %def.id,
-                        "ignoring Lua widget template conflicting with built-in meta-widget"
-                    );
-                    continue;
-                }
-                match from_lua_template(def) {
-                    Ok(tpl) => {
-                        lua_templates.insert(tpl.id.clone(), tpl);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            script_id = %report.script_id,
-                            template_id = %def.id,
-                            error = %err,
-                            "ignoring invalid Lua widget template"
-                        );
-                    }
-                }
-            }
+            reports_map.insert(report.script_id.clone(), report.clone());
         }
+        self.publish_lua_dispatch(supervisor, reports_map, errors);
+    }
+
+    fn publish_lua_dispatch(
+        &self,
+        supervisor: Arc<LuaSupervisor>,
+        reports: BTreeMap<String, LoadReport>,
+        errors: BTreeMap<String, String>,
+    ) {
+        let BuiltLuaDispatch {
+            handlers,
+            handler_files,
+            lua_templates,
+        } = build_lua_dispatch_and_templates(&reports);
         if let Ok(mut guard) = self.lua_meta_widgets.write() {
             *guard = lua_templates;
         }
         if let Ok(mut guard) = self.lua_dispatch.write() {
-            if let Some(prev) = guard.take() {
-                prev.cancel.cancel();
-            }
+            let cancel = match guard.take() {
+                Some(prev) if Arc::ptr_eq(&prev.supervisor, &supervisor) => prev.cancel.clone(),
+                Some(prev) => {
+                    prev.cancel.cancel();
+                    CancellationToken::new()
+                }
+                None => CancellationToken::new(),
+            };
             *guard = Some(Arc::new(LuaDispatchTable {
                 supervisor,
                 handlers,
-                cancel: CancellationToken::new(),
+                handler_files,
+                reports,
+                errors,
+                cancel,
             }));
         }
+    }
+
+    fn record_lua_script_error(&self, rel_path: &str, message: String) {
+        if let Ok(mut guard) = self.lua_dispatch.write()
+            && let Some(prev) = guard.as_ref()
+        {
+            let mut next_errors = prev.errors.clone();
+            next_errors.insert(rel_path.to_owned(), message);
+            *guard = Some(Arc::new(LuaDispatchTable {
+                supervisor: Arc::clone(&prev.supervisor),
+                handlers: prev.handlers.clone(),
+                handler_files: prev.handler_files.clone(),
+                reports: prev.reports.clone(),
+                errors: next_errors,
+                cancel: prev.cancel.clone(),
+            }));
+        }
+    }
+
+    fn clear_lua_script_error(&self, rel_path: &str) {
+        if let Ok(mut guard) = self.lua_dispatch.write()
+            && let Some(prev) = guard.as_ref()
+            && prev.errors.contains_key(rel_path)
+        {
+            let mut next_errors = prev.errors.clone();
+            next_errors.remove(rel_path);
+            *guard = Some(Arc::new(LuaDispatchTable {
+                supervisor: Arc::clone(&prev.supervisor),
+                handlers: prev.handlers.clone(),
+                handler_files: prev.handler_files.clone(),
+                reports: prev.reports.clone(),
+                errors: next_errors,
+                cancel: prev.cancel.clone(),
+            }));
+        }
+    }
+
+    /// Enumerate Lua scripts in `scripts_dir` enriched with live load state, handler attribution,
+    /// timer counts, and any recorded diagnostics (`GET /api/v1/scripts`).
+    #[allow(clippy::too_many_lines)]
+    pub fn list_scripts(&self) -> Result<ScriptsListResponse, ScriptApiError> {
+        let Some(dir) = self.scripts_dir() else {
+            return Ok(ScriptsListResponse {
+                scripts_dir_configured: false,
+                has_init_lua: false,
+                scripts: Vec::new(),
+            });
+        };
+
+        let (has_init_lua, discovered) = enumerate_script_files(&dir)
+            .map_err(|err| ScriptApiError::Io(format!("failed to scan scripts_dir: {err}")))?;
+        let dispatch = self.lua_dispatch_snapshot();
+        let scripts = discovered
+            .into_iter()
+            .map(|file| {
+                let (loaded, handlers, timers, error) = if let Some(ref disp) = dispatch {
+                    let err = disp.errors.get(&file.rel_path).cloned();
+                    match file.kind {
+                        ScriptKind::Entry => {
+                            let loaded = disp.reports.contains_key("init");
+                            let mut h: Vec<String> = disp.reports.get("init").map_or_default(|r| {
+                                r.handlers
+                                    .iter()
+                                    .filter(|name| {
+                                        r.handler_sources
+                                            .get(*name)
+                                            .is_none_or(|src| src == "init.lua")
+                                    })
+                                    .cloned()
+                                    .collect()
+                            });
+                            h.sort();
+                            let t = disp
+                                .reports
+                                .get("init")
+                                .and_then(|r| r.timer_sources.get("init.lua").copied())
+                                .unwrap_or(0);
+                            (loaded, h, t, err)
+                        }
+                        ScriptKind::Standalone => {
+                            let stem = file.rel_path.strip_suffix(".lua").unwrap_or(&file.rel_path);
+                            let loaded = disp.reports.contains_key(stem);
+                            let mut h: Vec<String> = disp.reports.get(stem).map_or_default(|r| {
+                                r.handlers
+                                    .iter()
+                                    .filter(|name| {
+                                        r.handler_sources
+                                            .get(*name)
+                                            .is_none_or(|src| src == &file.rel_path)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            });
+                            h.sort();
+                            let t = disp
+                                .reports
+                                .get(stem)
+                                .and_then(|r| r.timer_sources.get(&file.rel_path).copied())
+                                .unwrap_or(0);
+                            (loaded, h, t, err)
+                        }
+                        ScriptKind::Component | ScriptKind::Lib => {
+                            let mut loaded = false;
+                            let mut h_set = BTreeSet::new();
+                            let mut timers = 0usize;
+                            for r in disp.reports.values() {
+                                if r.dependencies.iter().any(|dep| dep == &file.canonical_path) {
+                                    loaded = true;
+                                }
+                                for (handler_name, src) in &r.handler_sources {
+                                    if src == &file.rel_path {
+                                        h_set.insert(handler_name.clone());
+                                    }
+                                }
+                                timers = timers.saturating_add(
+                                    r.timer_sources.get(&file.rel_path).copied().unwrap_or(0),
+                                );
+                            }
+                            (loaded, h_set.into_iter().collect(), timers, err)
+                        }
+                    }
+                } else {
+                    (false, Vec::new(), 0, None)
+                };
+
+                ScriptEntry {
+                    path: file.rel_path,
+                    kind: file.kind,
+                    size_bytes: file.size_bytes,
+                    loaded,
+                    handlers,
+                    timers,
+                    error,
+                }
+            })
+            .collect();
+
+        Ok(ScriptsListResponse {
+            scripts_dir_configured: true,
+            has_init_lua,
+            scripts,
+        })
+    }
+
+    /// Read a validated `.lua` script file inside `scripts_dir` (`GET /api/v1/scripts/{*path}`).
+    pub fn read_script(&self, raw_path: &str) -> Result<(String, String), ScriptApiError> {
+        let dir = self
+            .scripts_dir()
+            .ok_or(ScriptApiError::ScriptsDirNotConfigured)?;
+        let validated = validate_script_rel_path(raw_path)?;
+        let canon_file = resolve_existing_script_file(&dir, &validated)?;
+        let meta = std::fs::metadata(&canon_file)
+            .map_err(|e| ScriptApiError::Io(format!("failed to read metadata: {e}")))?;
+        if meta.len() > openplaten_lua::DEFAULT_MAX_CHUNK_BYTES as u64 {
+            return Err(ScriptApiError::ContentTooLarge(format!(
+                "script `{}` exceeds maximum readable size ({} bytes)",
+                validated.rel_path,
+                openplaten_lua::DEFAULT_MAX_CHUNK_BYTES
+            )));
+        }
+        let content = std::fs::read_to_string(&canon_file)
+            .map_err(|e| ScriptApiError::Io(format!("failed to read script: {e}")))?;
+        Ok((validated.rel_path, content))
+    }
+
+    /// Atomically save a `.lua` script inside `scripts_dir` and transactionally hot-reload all
+    /// affected script VMs in [`LuaSupervisor`] (`PUT /api/v1/scripts/{*path}`).
+    #[allow(clippy::too_many_lines)]
+    pub async fn put_and_reload_script(
+        &self,
+        raw_path: &str,
+        content: String,
+    ) -> Result<PutScriptOutcome, ScriptApiError> {
+        let dir = self
+            .scripts_dir()
+            .ok_or(ScriptApiError::ScriptsDirNotConfigured)?;
+        let validated = validate_script_rel_path(raw_path)?;
+
+        if content.len() > crate::api::MAX_API_BODY_BYTES {
+            return Err(ScriptApiError::ContentTooLarge(format!(
+                "script content ({} bytes) exceeds maximum ({} bytes)",
+                content.len(),
+                crate::api::MAX_API_BODY_BYTES
+            )));
+        }
+        if let Err(msg) = openplaten_lua::reject_binary_chunk(content.as_bytes()) {
+            return Err(ScriptApiError::BinaryBytecodeForbidden(msg));
+        }
+        if content.as_bytes().contains(&0) {
+            return Err(ScriptApiError::InvalidContent(
+                "script content cannot contain embedded NUL bytes".to_owned(),
+            ));
+        }
+
+        let _reload_guard = self.lua_reload_lock.lock().await;
+
+        let dest = prepare_script_write_target(&dir, &validated)?;
+        atomic_write_bytes(&dest, content.as_bytes())
+            .map_err(|e| ScriptApiError::Io(format!("failed to write script: {e}")))?;
+
+        let canon_dest = std::fs::canonicalize(&dest).unwrap_or(dest);
+        let Some(dispatch) = self.lua_dispatch_snapshot() else {
+            return Ok(PutScriptOutcome {
+                path: validated.rel_path,
+                saved: true,
+                reloaded: false,
+                handlers: Vec::new(),
+                timers: 0,
+            });
+        };
+
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        match validated.kind {
+            ScriptKind::Entry => {
+                affected.insert("init".to_owned());
+            }
+            ScriptKind::Standalone => {
+                affected.insert(validated.stem.clone());
+            }
+            ScriptKind::Component | ScriptKind::Lib => {
+                if let Ok(deps) = dispatch.supervisor.scripts_depending_on(&canon_dest).await {
+                    affected.extend(deps);
+                }
+                for (sid, report) in &dispatch.reports {
+                    if report.dependencies.iter().any(|p| p == &canon_dest) {
+                        affected.insert(sid.clone());
+                    }
+                }
+                // If `init.lua` exists on disk and previously failed (or is not yet loaded),
+                // retry reloading `init` so fixing/adding a required component recovers cleanly.
+                if !affected.contains("init")
+                    && dir.join("init.lua").is_file()
+                    && (!dispatch.reports.contains_key("init")
+                        || dispatch.errors.contains_key("init.lua")
+                        || dispatch.errors.contains_key(&validated.rel_path))
+                {
+                    affected.insert("init".to_owned());
+                }
+            }
+        }
+
+        // Unreferenced component/lib file: still validate Lua syntax so broken drafts surface 422!
+        if affected.is_empty() {
+            if let Err((line, message)) =
+                openplaten_lua::check_lua_syntax(&validated.rel_path, &content)
+            {
+                self.record_lua_script_error(&validated.rel_path, message.clone());
+                return Err(ScriptApiError::ReloadFailed {
+                    message,
+                    line,
+                    saved: true,
+                    previous_generation_kept: true,
+                });
+            }
+            self.clear_lua_script_error(&validated.rel_path);
+            return Ok(PutScriptOutcome {
+                path: validated.rel_path,
+                saved: true,
+                reloaded: false,
+                handlers: Vec::new(),
+                timers: 0,
+            });
+        }
+
+        let canon_root = std::fs::canonicalize(&dir)
+            .map_err(|e| ScriptApiError::Io(format!("failed to access scripts_dir: {e}")))?;
+
+        let mut next_reports = dispatch.reports.clone();
+        let mut next_errors = dispatch.errors.clone();
+
+        for script_id in &affected {
+            let script_path = canon_root.join(format!("{script_id}.lua"));
+            let script_src = std::fs::read_to_string(&script_path).map_err(|e| {
+                ScriptApiError::Io(format!("failed to read `{script_id}.lua` for reload: {e}"))
+            })?;
+            match dispatch
+                .supervisor
+                .load_or_reload_script(script_id, script_src)
+                .await
+            {
+                Ok(report) => {
+                    next_errors.remove(&format!("{script_id}.lua"));
+                    next_reports.insert(script_id.clone(), report);
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let line = match &err {
+                        LuaRuntimeError::CompileError { line, .. }
+                        | LuaRuntimeError::InitError { line, .. } => *line,
+                        _ => None,
+                    }
+                    .or_else(|| openplaten_lua::extract_lua_line(&message));
+                    self.record_lua_script_error(&validated.rel_path, message.clone());
+                    return Err(ScriptApiError::ReloadFailed {
+                        message,
+                        line,
+                        saved: true,
+                        previous_generation_kept: true,
+                    });
+                }
+            }
+        }
+
+        next_errors.remove(&validated.rel_path);
+        self.publish_lua_dispatch(
+            Arc::clone(&dispatch.supervisor),
+            next_reports.clone(),
+            next_errors,
+        );
+
+        let (handlers, timers) = match validated.kind {
+            ScriptKind::Entry => next_reports
+                .get("init")
+                .map_or_default(|r| (r.handlers.clone(), r.timer_count)),
+            ScriptKind::Standalone => next_reports
+                .get(&validated.stem)
+                .map_or_default(|r| (r.handlers.clone(), r.timer_count)),
+            ScriptKind::Component | ScriptKind::Lib => {
+                let mut h_set = BTreeSet::new();
+                let mut t_sum = 0usize;
+                for r in next_reports.values() {
+                    for (h_name, src) in &r.handler_sources {
+                        if src == &validated.rel_path {
+                            h_set.insert(h_name.clone());
+                        }
+                    }
+                    t_sum = t_sum.saturating_add(
+                        r.timer_sources
+                            .get(&validated.rel_path)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                }
+                (h_set.into_iter().collect(), t_sum)
+            }
+        };
+
+        Ok(PutScriptOutcome {
+            path: validated.rel_path,
+            saved: true,
+            reloaded: true,
+            handlers,
+            timers,
+        })
+    }
+
+    /// Delete a component, lib, or standalone `.lua` script (refusing `init.lua`) and reload/unload
+    /// affected scripts (`DELETE /api/v1/scripts/{*path}`).
+    pub async fn delete_and_reload_script(
+        &self,
+        raw_path: &str,
+    ) -> Result<DeleteScriptOutcome, ScriptApiError> {
+        let dir = self
+            .scripts_dir()
+            .ok_or(ScriptApiError::ScriptsDirNotConfigured)?;
+        let validated = validate_script_rel_path(raw_path)?;
+        if validated.kind == ScriptKind::Entry {
+            return Err(ScriptApiError::CannotDeleteEntry);
+        }
+
+        let _reload_guard = self.lua_reload_lock.lock().await;
+        let canon_file = resolve_existing_script_file(&dir, &validated)?;
+        let dispatch = self.lua_dispatch_snapshot();
+
+        let mut dependents: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref disp) = dispatch
+            && matches!(validated.kind, ScriptKind::Component | ScriptKind::Lib)
+        {
+            if let Ok(deps) = disp.supervisor.scripts_depending_on(&canon_file).await {
+                dependents.extend(deps);
+            }
+            for (sid, report) in &disp.reports {
+                if report.dependencies.iter().any(|p| p == &canon_file) {
+                    dependents.insert(sid.clone());
+                }
+            }
+        }
+
+        std::fs::remove_file(&canon_file)
+            .map_err(|e| ScriptApiError::Io(format!("failed to delete script: {e}")))?;
+
+        let mut reloaded_scripts = Vec::new();
+        let mut reload_errors = BTreeMap::new();
+
+        if let Some(disp) = dispatch {
+            let mut next_reports = disp.reports.clone();
+            let mut next_errors = disp.errors.clone();
+            next_errors.remove(&validated.rel_path);
+
+            match validated.kind {
+                ScriptKind::Standalone => {
+                    let _ = disp.supervisor.unload_script(&validated.stem).await;
+                    next_reports.remove(&validated.stem);
+                }
+                ScriptKind::Component | ScriptKind::Lib => {
+                    let canon_root = std::fs::canonicalize(&dir).map_err(|e| {
+                        ScriptApiError::Io(format!("failed to access scripts_dir: {e}"))
+                    })?;
+                    for script_id in dependents {
+                        let script_path = canon_root.join(format!("{script_id}.lua"));
+                        match std::fs::read_to_string(&script_path) {
+                            Ok(src) => {
+                                match disp.supervisor.load_or_reload_script(&script_id, src).await {
+                                    Ok(report) => {
+                                        next_errors.remove(&format!("{script_id}.lua"));
+                                        next_reports.insert(script_id.clone(), report);
+                                        reloaded_scripts.push(script_id);
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        next_errors.insert(format!("{script_id}.lua"), msg.clone());
+                                        reload_errors.insert(script_id, msg);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                next_errors.insert(format!("{script_id}.lua"), msg.clone());
+                                reload_errors.insert(script_id, msg);
+                            }
+                        }
+                    }
+                }
+                ScriptKind::Entry => unreachable!(),
+            }
+
+            self.publish_lua_dispatch(Arc::clone(&disp.supervisor), next_reports, next_errors);
+        }
+
+        Ok(DeleteScriptOutcome {
+            path: validated.rel_path,
+            deleted: true,
+            reloaded_scripts,
+            reload_errors,
+        })
+    }
+
+    /// Reload all top-level scripts from `scripts_dir` into [`LuaSupervisor`] and return the
+    /// refreshed scripts list (`POST /api/v1/scripts/reload`).
+    pub async fn reload_all_scripts(&self) -> Result<ScriptsListResponse, ScriptApiError> {
+        let dir = self
+            .scripts_dir()
+            .ok_or(ScriptApiError::ScriptsDirNotConfigured)?;
+        let dispatch = self
+            .lua_dispatch_snapshot()
+            .ok_or(ScriptApiError::LuaNotConfigured)?;
+
+        let _reload_guard = self.lua_reload_lock.lock().await;
+
+        let entries = discover_top_level_scripts(&dir)
+            .map_err(|e| ScriptApiError::Io(format!("failed to scan scripts_dir: {e}")))?;
+        let current_ids: BTreeSet<String> = entries.iter().map(|(s, _)| s.clone()).collect();
+
+        // Unload any previously loaded top-level scripts whose file no longer exists on disk.
+        let mut next_reports = BTreeMap::new();
+        for (old_id, old_report) in &dispatch.reports {
+            if current_ids.contains(old_id) {
+                next_reports.insert(old_id.clone(), old_report.clone());
+            } else {
+                let _ = dispatch.supervisor.unload_script(old_id).await;
+            }
+        }
+
+        let mut next_errors = BTreeMap::new();
+        for (stem, path) in entries {
+            let rel_name = format!("{stem}.lua");
+            match std::fs::read_to_string(&path) {
+                Ok(source) => match dispatch
+                    .supervisor
+                    .load_or_reload_script(&stem, source)
+                    .await
+                {
+                    Ok(report) => {
+                        next_reports.insert(stem, report);
+                    }
+                    Err(err) => {
+                        next_errors.insert(rel_name, err.to_string());
+                    }
+                },
+                Err(err) => {
+                    next_errors.insert(rel_name, err.to_string());
+                }
+            }
+        }
+
+        self.publish_lua_dispatch(Arc::clone(&dispatch.supervisor), next_reports, next_errors);
+        self.list_scripts()
     }
 
     /// Cancel any in-flight Lua widget dispatch tasks and detach [`LuaSupervisor`] prior to
@@ -2071,11 +2708,7 @@ impl HubState {
         }
         snap.active_target = self.targets.active_target_id();
         if let Some(dispatch) = self.lua_dispatch_snapshot() {
-            snap.lua_handlers = dispatch
-                .handlers
-                .iter()
-                .map(|(wid, scripts)| (wid.clone(), scripts.clone()))
-                .collect();
+            snap.lua_handlers = dispatch.handler_files.clone();
         }
         snap
     }
@@ -2621,6 +3254,125 @@ impl HubState {
             .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
 
         Ok(self.scene_snapshot().revision)
+    }
+
+    /// Execute (or safely simulate) a [`ButtonAction`] from the Control API (`POST /api/v1/actions/test`).
+    ///
+    /// Converts press-and-hold key actions into single key taps during testing so a test press
+    /// can never leave a physical modifier or key stuck down.
+    pub async fn test_action(&self, action: &ButtonAction) -> Result<TestActionOutcome, String> {
+        let scene = self.scene_snapshot();
+        match action {
+            ButtonAction::HoldKey { keys, mods, .. }
+            | ButtonAction::Agent(AgentCommand::KeyHold { keys, mods, .. }) => {
+                let target_id = self
+                    .dispatch_test_key_tap(scene.revision, keys, mods)
+                    .await?;
+                Ok(TestActionOutcome {
+                    ok: true,
+                    simulated: false,
+                    message: format!("Sent test hold+release tap to target '{target_id}'"),
+                })
+            }
+            ButtonAction::Agent(cmd) => {
+                let deadline = SystemTime::now() + DEFAULT_ACTION_DEADLINE;
+                let ctx = self
+                    .targets
+                    .resolve_action_context("platen-test", scene.revision, None, Some(deadline))
+                    .map_err(|err| err.to_string())?;
+                self.targets
+                    .dispatch(&ctx, cmd.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok(TestActionOutcome {
+                    ok: true,
+                    simulated: false,
+                    message: format!("Executed action on target '{}'", ctx.target_id),
+                })
+            }
+            ButtonAction::SwitchTarget { target_id } => {
+                let active_id = self
+                    .targets
+                    .set_active_target(target_id)
+                    .map_err(|err| err.to_string())?;
+                self.notify_active_target_changed();
+                let _ = self.sync_target_bound_tab(&active_id);
+                Ok(TestActionOutcome {
+                    ok: true,
+                    simulated: false,
+                    message: format!("Switched active target to '{active_id}'"),
+                })
+            }
+            ButtonAction::CycleTarget => match self.targets.cycle_active_target() {
+                Some(active_id) => {
+                    self.notify_active_target_changed();
+                    let _ = self.sync_target_bound_tab(&active_id);
+                    Ok(TestActionOutcome {
+                        ok: true,
+                        simulated: false,
+                        message: format!("Cycled active target to '{active_id}'"),
+                    })
+                }
+                None => Err("no targets configured to cycle".to_string()),
+            },
+            ButtonAction::SwitchTab { tab_id } => {
+                if !scene.has_tab(tab_id) {
+                    return Err(format!(
+                        "tab '{tab_id}' does not exist in the current scene"
+                    ));
+                }
+                let sent = self.broadcast_active_tab(tab_id);
+                if sent > 0 {
+                    Ok(TestActionOutcome {
+                        ok: true,
+                        simulated: false,
+                        message: format!("Switched {sent} connected deck(s) to tab '{tab_id}'"),
+                    })
+                } else {
+                    Ok(TestActionOutcome {
+                        ok: true,
+                        simulated: true,
+                        message: format!(
+                            "Validated tab switch to '{tab_id}' (no deck currently connected)"
+                        ),
+                    })
+                }
+            }
+            ButtonAction::VolumeSlider { .. } => Ok(TestActionOutcome {
+                ok: true,
+                simulated: true,
+                message: "Volume slider is continuous (drag on deck to adjust)".to_string(),
+            }),
+        }
+    }
+
+    async fn dispatch_test_key_tap(
+        &self,
+        scene_revision: u64,
+        keys: &[openplaten_agent::KeyCode],
+        mods: &[openplaten_agent::Modifier],
+    ) -> Result<String, String> {
+        let deadline = SystemTime::now() + DEFAULT_ACTION_DEADLINE;
+        let ctx = self
+            .targets
+            .resolve_action_context("platen-test", scene_revision, None, Some(deadline))
+            .map_err(|err| err.to_string())?;
+        let lease_id = Uuid::new_v4();
+        let cmd = AgentCommand::KeyHold {
+            lease_id,
+            keys: keys.to_vec(),
+            mods: mods.to_vec(),
+            ttl_ms: Some(250),
+        };
+        self.targets
+            .dispatch(&ctx, cmd)
+            .await
+            .map_err(|err| err.to_string())?;
+        let _ = self
+            .targets
+            .dispatch(&ctx, AgentCommand::KeyRelease { lease_id })
+            .await;
+        Ok(ctx.target_id)
     }
 
     /// Send an authenticated USB-only [`ProvisionNet`] request to `device_id` and await its

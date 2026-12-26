@@ -1,0 +1,21 @@
+[package]
+name = "openplaten-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI client for managing OpenPlaten Hub over its loopback Control API"
+
+[[bin]]
+name = "platen-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "3.6", default-features = false, features = ["json"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true
