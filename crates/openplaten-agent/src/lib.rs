@@ -27,7 +27,8 @@ pub use actions::{
     ResolvedModifier, TargetOs, VolumeState, VolumeTarget, WindowsScancode, resolve_modifiers,
 };
 pub use backend::{
-    MockEvent, MockOsBackend, NativeBackend, OsBackend, OsBackend as AgentBackend, SysinfoCollector,
+    MockEvent, MockOsBackend, NativeBackend, OsBackend, OsBackend as AgentBackend,
+    SysinfoCollector, is_accessibility_trusted,
 };
 pub use capabilities::{
     AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityPolicy, CapabilityState,

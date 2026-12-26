@@ -38,7 +38,8 @@ Pushing any `v*` tag triggers `.github/workflows/release.yml`, which:
    - Desktop bundles (single unified `platen` / `platen.exe` binary with GUI + embedded Hub + CLI, plus `scripts/`, `docs/`, `assets/`, `packaging/`):
      - `windows-x86_64` → `openplaten-windows-x86_64.zip`
      - `linux-x86_64` → `openplaten-linux-x86_64.tar.gz`
-     - `macos-aarch64` → `openplaten-macos-aarch64.tar.gz`
+     - `macos-aarch64` → `openplaten-macos-aarch64.tar.gz` (contains `Platen.app` bundle + `scripts/`, `docs/`, `assets/`, `packaging/`, keeping `release-manifest.json` keyed on `macos-aarch64`) and `openplaten-macos-aarch64.dmg` (compressed `UDZO` drag-to-Applications disk image with `Platen.icns`, hashed in `SHA256SUMS.txt`).
+     - *(Note: macOS bundles are built with `packaging/macos/build_app_bundle.sh` and ad-hoc signed via `codesign --force --deep --sign - --identifier io.openplaten.platen`; first-run Gatekeeper clearance for unsigned downloads uses `xattr -dr com.apple.quarantine /Applications/Platen.app`.)*
    - Headless Linux server bundle (zero-GPU `platen-hub`, `platen-agent`, `platen-cli`):
      - `openplaten-headless-linux-x86_64.tar.gz`
 2. Builds production ESP32-S3 firmware (`espressif/idf:v5.5` with `sdkconfig.defaults`, keeping dev bench PSK disabled) for both supported boards:

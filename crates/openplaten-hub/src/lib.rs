@@ -7,6 +7,7 @@ pub mod api;
 pub mod assets;
 pub mod config;
 pub mod lua_bridge;
+pub mod macos_integration;
 pub mod meta_widgets;
 pub mod platform_integration;
 pub mod remote_agent;

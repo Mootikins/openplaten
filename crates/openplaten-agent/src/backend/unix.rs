@@ -1,11 +1,12 @@
-//! Cross-platform Unix (`Linux`/`macOS`) [`OsBackend`] providing real `sysinfo` host health
+//! Linux and non-macOS Unix [`OsBackend`] providing real `sysinfo` host health
 //! telemetry (`CPU`, `RAM`, uptime, hostname, OS version) plus structured `#[cfg]` platform
 //! hooks for per-app audio, microphone mute, foreground window detection, focus-or-launch,
 //! and native desktop notifications.
 //!
+//! macOS uses [`crate::backend::macos::MacOsBackend`] instead.
+//!
 //! Each platform hook returns explicit [`AgentError::Unsupported`] until its native
-//! daemon/API adapter (`wpctl`/`pactl`/`hyprctl`/`xdotool`/`notify-send` on Linux;
-//! `CoreAudio`/`osascript`/`NSWorkspace`/`AXUIElement`/`UserNotifications` on macOS) is enabled.
+//! daemon/API adapter (`wpctl`/`pactl`/`hyprctl`/`xdotool`/`notify-send` on Linux) is enabled.
 
 use crate::actions::{
     AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo, HostStats, KeyCode, MediaCmd, NowPlayingInfo,
@@ -186,107 +187,7 @@ mod platform_hooks {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod platform_hooks {
-    use crate::actions::{
-        AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo, MediaCmd, VolumeState, VolumeTarget,
-    };
-    use crate::capabilities::{AgentError, ApprovedApp, Capability};
-
-    pub(super) fn media_command(cmd: MediaCmd) -> Result<(), AgentError> {
-        let hint = match cmd {
-            MediaCmd::MicMuteToggle => "CoreAudio AudioObjectSetPropertyData (default input mute)",
-            _ => "MediaRemote / osascript",
-        };
-        Err(AgentError::Unsupported {
-            capability: Capability::MediaControl,
-            reason: format!("macOS media/mic hook `{cmd:?}` not wired yet (scaffold: {hint})"),
-        })
-    }
-
-    pub(super) fn volume_set(
-        target: &VolumeTarget,
-        _level_0_to_1000: u16,
-    ) -> Result<VolumeState, AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            reason: format!(
-                "macOS volume_set for `{target:?}` not wired yet (scaffold: CoreAudio / osascript)"
-            ),
-        })
-    }
-
-    pub(super) fn volume_step(
-        target: &VolumeTarget,
-        _delta: i16,
-    ) -> Result<VolumeState, AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            reason: format!(
-                "macOS volume_step for `{target:?}` not wired yet (scaffold: CoreAudio / osascript)"
-            ),
-        })
-    }
-
-    pub(super) fn get_master_volume() -> Result<(f32, bool), AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            reason: "macOS master volume query not wired yet (scaffold: CoreAudio kAudioDevicePropertyVolumeScalar)".to_owned(),
-        })
-    }
-
-    pub(super) fn get_mic_volume() -> Result<(f32, bool), AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            reason:
-                "macOS mic volume query not wired yet (scaffold: CoreAudio default input device)"
-                    .to_owned(),
-        })
-    }
-
-    pub(super) fn set_mic_muted(_muted: bool) -> Result<bool, AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::VolumeControl,
-            reason: "macOS mic mute control not wired yet (scaffold: CoreAudio kAudioDevicePropertyMute)".to_owned(),
-        })
-    }
-
-    pub(super) fn list_audio_apps() -> Result<Vec<AudioAppInfo>, AgentError> {
-        // Scaffold: AudioHardwareCreateProcessTap / per-app mixer integration on macOS 14.2+.
-        Ok(Vec::new())
-    }
-
-    pub(super) fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AgentError> {
-        // Scaffold: enumerate kAudioHardwarePropertyDevices via CoreAudio.
-        Ok(Vec::new())
-    }
-
-    pub(super) fn show_notification(_title: &str, _body: &str) -> Result<(), AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::HealthTelemetry,
-            reason: "macOS notification hook not wired yet (scaffold: UNUserNotificationCenter / osascript)".to_owned(),
-        })
-    }
-
-    pub(super) fn launch_app(app: &ApprovedApp) -> Result<(), AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::ApprovedAppLaunch,
-            reason: format!(
-                "macOS focus-or-launch for `{}` not wired yet (scaffold: NSWorkspace / open -a)",
-                app.id
-            ),
-        })
-    }
-
-    pub(super) fn foreground_app() -> Result<Option<ForegroundAppInfo>, AgentError> {
-        Err(AgentError::Unsupported {
-            capability: Capability::WindowMetadata,
-            reason: "macOS foreground window metadata not wired yet (scaffold: NSWorkspace.frontmostApplication + AXUIElement)".to_owned(),
-        })
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 mod platform_hooks {
     use crate::actions::{
         AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo, MediaCmd, VolumeState, VolumeTarget,

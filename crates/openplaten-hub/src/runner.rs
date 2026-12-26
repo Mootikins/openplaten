@@ -131,7 +131,7 @@ pub struct HubCliArgs {
     #[arg(long, default_value_t = false)]
     pub autostart_status: bool,
 
-    /// Run with a native system tray icon (currently Windows Win32).
+    /// Run with a native system tray / menu bar icon (Windows Win32 / macOS `NSStatusItem`).
     #[arg(long, default_value_t = false)]
     pub tray: bool,
 
@@ -263,8 +263,9 @@ fn dir_has_lua_file(dir: &Path) -> bool {
 
 /// Auto-discover the default Lua `scripts/` directory when `--scripts-dir` is omitted.
 ///
-/// Checks `<data_dir>/scripts`, `<exe_dir>/scripts`, and `./scripts` in order, preferring
-/// directories containing `init.lua` and falling back to directories containing any `*.lua` file.
+/// Checks `<data_dir>/scripts`, `<exe_dir>/scripts`, `<app_bundle>/Contents/Resources/scripts`,
+/// and `./scripts` in order, preferring directories containing `init.lua` and falling back to
+/// directories containing any `*.lua` file.
 #[must_use]
 pub fn discover_default_scripts_dir(data_dir: &Path) -> Option<PathBuf> {
     let mut candidates = vec![data_dir.join("scripts")];
@@ -272,6 +273,12 @@ pub fn discover_default_scripts_dir(data_dir: &Path) -> Option<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("scripts"));
+        if dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+            && let Some(contents) = dir.parent()
+            && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        {
+            candidates.push(contents.join("Resources").join("scripts"));
+        }
     }
     candidates.push(PathBuf::from("scripts"));
 
@@ -619,11 +626,20 @@ fn handle_autostart_flags(args: &HubCliArgs) -> Result<bool, String> {
 ///
 /// When `ready_tx` is provided, sends [`EmbeddedHubReady`] immediately after binding the
 /// loopback Control API socket so an embedded desktop shell can connect with zero race condition.
-#[allow(clippy::too_many_lines)]
 pub async fn run_hub_with_shutdown(
     args: HubCliArgs,
     cancel: CancellationToken,
     ready_tx: Option<oneshot::Sender<EmbeddedHubReady>>,
+) -> Result<(), String> {
+    run_hub_with_menubar_state(args, cancel, ready_tx, None).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_hub_with_menubar_state(
+    args: HubCliArgs,
+    cancel: CancellationToken,
+    ready_tx: Option<oneshot::Sender<EmbeddedHubReady>>,
+    hub_state_tx: Option<std::sync::mpsc::SyncSender<Arc<HubState>>>,
 ) -> Result<(), String> {
     if handle_autostart_flags(&args)? {
         return Ok(());
@@ -739,7 +755,12 @@ pub async fn run_hub_with_shutdown(
     let api_task =
         tokio::spawn(async move { serve_control_api(listener, api_state, api_cancel).await });
 
-    let mut tray_handle = if args.tray {
+    let external_menubar = hub_state_tx.is_some();
+    if let Some(tx) = hub_state_tx {
+        let _ = tx.send(Arc::clone(&state));
+    }
+
+    let mut tray_handle = if args.tray && !external_menubar {
         match platform_integration::spawn_system_tray(
             Arc::clone(&state),
             cancel.clone(),
@@ -796,19 +817,33 @@ pub fn init_tracing() {
         .try_init();
 }
 
-/// Parse standalone `platen-hub` CLI arguments and run the Hub until shutdown.
-pub fn run_cli() -> Result<(), String> {
-    init_tracing();
-    let cli = StandaloneCli::parse();
+/// Run parsed [`HubCliArgs`] with platform-appropriate event-loop placement:
+/// - On macOS with `--tray`, runs `NSApplication` + `NSStatusItem` on the main thread and the
+///   Tokio Hub runtime on a background thread.
+/// - On Windows with `--tray`, runs Tokio on the main thread and spawns the Win32 tray thread.
+/// - On all other targets / headless runs, runs Tokio directly until shutdown.
+pub fn run_hub_cli(args: HubCliArgs) -> Result<(), String> {
+    if handle_autostart_flags(&args)? {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    if args.tray {
+        return crate::macos_integration::run_hub_with_macos_menubar(args);
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("failed to create Tokio runtime: {err}"))?;
-    runtime.block_on(run_hub_with_shutdown(
-        cli.hub,
-        CancellationToken::new(),
-        None,
-    ))
+    runtime.block_on(run_hub_with_shutdown(args, CancellationToken::new(), None))
+}
+
+/// Parse standalone `platen-hub` CLI arguments and run the Hub until shutdown.
+pub fn run_cli() -> Result<(), String> {
+    init_tracing();
+    let cli = StandaloneCli::parse();
+    run_hub_cli(cli.hub)
 }
 
 #[cfg(test)]

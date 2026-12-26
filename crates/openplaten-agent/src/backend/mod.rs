@@ -13,17 +13,24 @@ use crate::actions::{
 };
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
 
+pub mod macos;
 pub mod stub;
 pub mod unix;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use macos::is_accessibility_trusted;
+
 /// Platform-native backend type for the current compilation target.
 #[cfg(target_os = "windows")]
 pub type NativeBackend = windows::WindowsBackend;
 
-/// Platform-native backend type for non-Windows targets (live `sysinfo` health telemetry).
-#[cfg(not(target_os = "windows"))]
+/// Platform-native backend type for macOS (CoreAudio, CoreGraphics, ApplicationServices).
+#[cfg(target_os = "macos")]
+pub type NativeBackend = macos::MacOsBackend;
+
+/// Platform-native backend type for Linux/non-macOS Unix targets (live `sysinfo` health telemetry).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub type NativeBackend = unix::UnixBackend;
 
 /// Synchronous OS backend trait invoked by [`crate::AgentExecutor`] off the async reactor

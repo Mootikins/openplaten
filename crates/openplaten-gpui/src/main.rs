@@ -44,7 +44,7 @@ use gpui::{
 use gpui_component::Root;
 use openplaten_hub::runner::{
     DEFAULT_EMBEDDED_WSS_BIND, EmbeddedHubReady, HubCliArgs, RunMode, ensure_default_hub_config,
-    init_tracing, run_hub_with_shutdown,
+    init_tracing, run_hub_cli, run_hub_with_shutdown,
 };
 use openplaten_hub::store::HubStore;
 use tokio::sync::oneshot;
@@ -130,7 +130,7 @@ struct GuiArgs {
     #[arg(long)]
     wss_bind: Option<SocketAddr>,
 
-    /// Show a native system tray icon when launching the embedded Hub (currently Windows Win32).
+    /// Show a native system tray / menu bar icon when launching the embedded Hub (Windows Win32 / macOS `NSStatusItem`).
     #[arg(long, default_value_t = false)]
     tray: bool,
 }
@@ -265,22 +265,7 @@ fn spawn_embedded_hub(
 
 fn run_hub_subcommand(hub_args: HubCliArgs) -> ExitCode {
     init_tracing();
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("error: failed to create Tokio runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match runtime.block_on(run_hub_with_shutdown(
-        hub_args,
-        CancellationToken::new(),
-        None,
-    )) {
+    match run_hub_cli(hub_args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");

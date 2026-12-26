@@ -160,6 +160,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BUILD_HEADLESS: ${{ matrix.build_headless }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -167,8 +168,16 @@ jobs:
           STAGE="dist/openplaten-${TARGET}"
           mkdir -p "${STAGE}" release-out
 
-          cp crates/openplaten-gpui/target/release/platen "${STAGE}/"
-          chmod +x "${STAGE}/platen"
+          if [ "${TARGET}" = "macos-aarch64" ]; then
+            bash packaging/macos/build_app_bundle.sh \
+              --binary crates/openplaten-gpui/target/release/platen \
+              --version "${RELEASE_VERSION}" \
+              --out "${STAGE}/Platen.app" \
+              --dmg "release-out/openplaten-macos-aarch64.dmg"
+          else
+            cp crates/openplaten-gpui/target/release/platen "${STAGE}/"
+            chmod +x "${STAGE}/platen"
+          fi
 
           cp -R scripts "${STAGE}/scripts"
           cp -R docs "${STAGE}/docs"
@@ -350,7 +359,8 @@ jobs:
           | Windows (x86_64) | \`openplaten-windows-x86_64.zip\` | \`platen.exe\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
           | Linux (x86_64) | \`openplaten-linux-x86_64.tar.gz\` | \`platen\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
           | Linux Headless (x86_64) | \`openplaten-headless-linux-x86_64.tar.gz\` | \`platen-hub\`, \`platen-agent\`, \`platen-cli\` |
-          | macOS (Apple Silicon) | \`openplaten-macos-aarch64.tar.gz\` | \`platen\` (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
+          | macOS (Apple Silicon) | \`openplaten-macos-aarch64.dmg\` | Drag-to-Applications \`Platen.app\` bundle (ad-hoc signed, \`Platen.icns\`) |
+          | macOS Archive (Apple Silicon) | \`openplaten-macos-aarch64.tar.gz\` | \`Platen.app\` bundle (GUI + Hub + CLI), \`scripts/\`, \`docs/\`, \`assets/\`, \`packaging/\` |
 
           ### ESP32-S3 Firmware
 

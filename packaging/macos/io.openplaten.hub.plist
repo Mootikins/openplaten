@@ -6,10 +6,12 @@
     <string>io.openplaten.hub</string>
     <key>ProgramArguments</key>
     <array>
+        <!-- For user-local install, replace /Applications with ~/Applications (expanded absolute path). -->
         <!-- For standalone headless platen-hub, replace platen + hub with platen-hub. -->
-        <string>/usr/local/bin/platen</string>
+        <string>/Applications/Platen.app/Contents/MacOS/platen</string>
         <string>hub</string>
         <string>--standalone-preset</string>
+        <string>--tray</string>
         <string>--wss-bind</string>
         <string>0.0.0.0:4171</string>
     </array>

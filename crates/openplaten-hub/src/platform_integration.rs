@@ -7,7 +7,9 @@
 //!   (`~/.config/autostart/openplaten-hub.desktop`) scaffolding (+ pure `systemd --user` unit
 //!   generator helper).
 //! - **macOS (`#[cfg(target_os = "macos")]`):** `launchd` user `LaunchAgent` plist
-//!   (`~/Library/LaunchAgents/io.openplaten.hub.plist`) scaffolding.
+//!   (`~/Library/LaunchAgents/io.openplaten.hub.plist`) with best-effort `launchctl`
+//!   `bootout`/`bootstrap`, and native `AppKit` `NSStatusItem` menu bar icon (implemented in
+//!   [`crate::macos_integration`]).
 //!
 //! All file/command formatters are pure cross-platform functions unit-tested on every OS.
 
@@ -59,10 +61,10 @@ pub const fn autostart_supported() -> bool {
     ))
 }
 
-/// Whether this platform currently implements a native system tray UI.
+/// Whether this platform currently implements a native system tray / menu bar UI.
 #[must_use]
 pub const fn tray_supported() -> bool {
-    cfg!(target_os = "windows")
+    cfg!(any(target_os = "windows", target_os = "macos"))
 }
 
 /// Canonical OS identifier string reported by `GET /api/v1/system/platform`.
@@ -298,11 +300,14 @@ mod os_impl {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod os_impl {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     use super::{MACOS_LAUNCH_AGENT_PLIST, format_launchd_plist};
+    use crate::macos_integration::parse_launchd_uid_domain;
     use crate::store::atomic_write_bytes;
 
     fn launch_agent_plist_path() -> Result<PathBuf, String> {
@@ -314,6 +319,64 @@ mod os_impl {
             .join("Library")
             .join("LaunchAgents")
             .join(MACOS_LAUNCH_AGENT_PLIST))
+    }
+
+    fn current_gui_domain() -> String {
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        parse_launchd_uid_domain(uid)
+    }
+
+    fn run_launchctl_bootout(domain: &str, plist_path: &Path) {
+        match Command::new("launchctl")
+            .args(["bootout", domain])
+            .arg(plist_path)
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                tracing::debug!(
+                    domain = %domain,
+                    path = %plist_path.display(),
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "launchctl bootout returned non-zero (agent may not be loaded)"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    domain = %domain,
+                    error = %err,
+                    "launchctl unavailable during bootout"
+                );
+            }
+        }
+    }
+
+    fn run_launchctl_bootstrap(domain: &str, plist_path: &Path) {
+        match Command::new("launchctl")
+            .args(["bootstrap", domain])
+            .arg(plist_path)
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                tracing::warn!(
+                    domain = %domain,
+                    path = %plist_path.display(),
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "launchctl bootstrap failed (headless session?); LaunchAgent plist remains installed"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    domain = %domain,
+                    error = %err,
+                    "failed to invoke launchctl bootstrap; LaunchAgent plist remains installed"
+                );
+            }
+        }
     }
 
     pub fn is_autostart_enabled() -> Result<bool, String> {
@@ -331,15 +394,19 @@ mod os_impl {
 
     pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
         let path = launch_agent_plist_path()?;
+        let domain = current_gui_domain();
         if enabled {
             let exe = std::env::current_exe()
                 .map_err(|err| format!("failed to resolve current_exe path: {err}"))?;
-            let args = super::windows_integration::default_autostart_args(false);
+            let args = super::windows_integration::default_autostart_args(true);
             let content = format_launchd_plist(&exe, &args)?;
             atomic_write_bytes(&path, content.as_bytes())
                 .map_err(|err| format!("failed writing {}: {err}", path.display()))?;
+            run_launchctl_bootout(&domain, &path);
+            run_launchctl_bootstrap(&domain, &path);
             Ok(true)
         } else {
+            run_launchctl_bootout(&domain, &path);
             if path.exists() {
                 fs::remove_file(&path)
                     .map_err(|err| format!("failed removing {}: {err}", path.display()))?;
