@@ -65,5 +65,11 @@ platen hub --autostart-status      # Reports plist status
 platen hub --uninstall-autostart   # Runs launchctl bootout gui/$UID and removes plist
 ```
 
-See `crates/openplaten-agent/src/backend/unix.rs` for the CoreAudio / `osascript` / `NSWorkspace` /
-`AXUIElement` / `UNUserNotificationCenter` backend hook scaffolding.
+See `crates/openplaten-agent/src/backend/macos.rs` for the native macOS backend
+(`CoreAudio`, `CoreGraphics`, `ApplicationServices` Accessibility, `CGEvent`, `open`, and
+`osascript` notifications).
+
+> **Xcode 26+ Metal shaders note:** `openplaten-gpui` enables `macos-runtime-shaders` by default
+> so `cargo build` compiles Metal shaders at runtime via macOS's built-in Metal framework without
+> requiring Xcode's optional offline `MetalToolchain` component. Pass `--no-default-features` if
+> you have `MetalToolchain` installed and prefer precompiled `.metallib` shaders.

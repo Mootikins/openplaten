@@ -7708,6 +7708,7 @@ pub(crate) fn local_clock_hh_mm() -> String {
 #[allow(unsafe_code)]
 pub(crate) fn local_clock_hh_mm() -> String {
     #[repr(C)]
+    #[allow(clippy::struct_field_names)]
     struct PosixTm {
         tm_sec: i32,
         tm_min: i32,
