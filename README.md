@@ -1,4 +1,8 @@
-# OpenPlaten
+<p align="center">
+  <img src="assets/branding/openplaten-logo-256.png" alt="OpenPlaten Logo" width="128" height="128" />
+</p>
+
+<h1 align="center">OpenPlaten</h1>
 
 **OpenPlaten** is an open-source, Wi-Fi and USB touch deck & live system dashboard for ESP32-S3 touchscreens — with a native GPU-accelerated desktop designer (**GPUI**), multi-computer control (**Windows, macOS, Linux**), and a sandboxed **Lua 5.4** widget & plugin runtime.
 

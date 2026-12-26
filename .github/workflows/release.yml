@@ -147,6 +147,7 @@ jobs:
           Copy-Item "crates/openplaten-gpui/target/release/platen.exe" $stage
           Copy-Item -Recurse "scripts" (Join-Path $stage "scripts")
           Copy-Item -Recurse "docs" (Join-Path $stage "docs")
+          Copy-Item -Recurse "assets" (Join-Path $stage "assets")
           Copy-Item "README.md" $stage
           Get-ChildItem -Path . -Filter "LICENSE*" -File -ErrorAction SilentlyContinue |
             ForEach-Object { Copy-Item $_.FullName $stage }
@@ -176,6 +177,7 @@ jobs:
 
           cp -R scripts "${STAGE}/scripts"
           cp -R docs "${STAGE}/docs"
+          cp -R assets "${STAGE}/assets"
           cp README.md "${STAGE}/README.md"
           for lic in LICENSE*; do
             if [ -f "${lic}" ]; then

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- OpenPlaten Dock / Tray Icon: Candidate 8B Isometric 3x3 Bento Silhouette (Strokes Only) -->
+  <!-- Outer chamfered isometric platen silhouette (centered vertically in 64x64) -->
+  <polygon
+    points="32,12 58,27 58,36 32,51 6,36 6,27"
+    stroke="#CBD5E1"
+    stroke-width="2.6"
+    stroke-linejoin="round"
+    stroke-linecap="round"/>
+
+  <!-- Bottom slab edge stroke -->
+  <polyline
+    points="6.6,29.5 32,44.2 57.4,29.5"
+    stroke="#64748B"
+    stroke-width="2.0"
+    stroke-linejoin="round"
+    stroke-linecap="round"/>
+
+  <!-- Candidate 8B 3x3 Bento Tiles (exact 2x2 + 1x2 + 2x1 + 1x1 stroke geometry): -->
+  <!-- 1) 2x2 Hero Tile -->
+  <polygon
+    points="32,16.8 43.8,23.6 32,30.4 20.2,23.6"
+    stroke="#E2E8F0"
+    stroke-width="2.1"
+    stroke-linejoin="round"/>
+
+  <!-- 2) 1x2 Side Tile (right) -->
+  <polygon
+    points="47.2,25.5 52.0,28.3 40.2,35.1 35.4,32.3"
+    stroke="#E2E8F0"
+    stroke-width="2.1"
+    stroke-linejoin="round"/>
+
+  <!-- 3) 2x1 Front-Left Accent Tile (electric cyan stroke) -->
+  <polygon
+    points="16.8,25.5 28.6,32.3 23.8,35.1 12.0,28.3"
+    stroke="#38BDF8"
+    stroke-width="2.3"
+    stroke-linejoin="round"/>
+
+  <!-- 4) 1x1 Front-Corner Accent Tile (warm amber stroke) -->
+  <polygon
+    points="32,34.2 36.8,37.0 32,39.8 27.2,37.0"
+    stroke="#F59E0B"
+    stroke-width="2.3"
+    stroke-linejoin="round"/>
+</svg>

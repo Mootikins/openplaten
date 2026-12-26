@@ -322,6 +322,135 @@ mod win32_impl {
         tooltip_cache: String,
     }
 
+    fn blend_tray_segment(
+        buf: &mut [u32],
+        p0: (f32, f32),
+        p1: (f32, f32),
+        half_w: f32,
+        rgb: (u8, u8, u8),
+        alpha_scale: f32,
+    ) {
+        const DIM: u8 = 32;
+        let abx = p1.0 - p0.0;
+        let aby = p1.1 - p0.1;
+        let len_sq = (abx * abx + aby * aby).max(1e-6);
+        for py in 0..DIM {
+            let cy = (f32::from(py) + 0.5) * 2.0;
+            for px in 0..DIM {
+                let cx = (f32::from(px) + 0.5) * 2.0;
+                let proj = (((cx - p0.0) * abx + (cy - p0.1) * aby) / len_sq).clamp(0.0, 1.0);
+                let seg_dist = (cx - (p0.0 + proj * abx)).hypot(cy - (p0.1 + proj * aby));
+                let cov = ((half_w + 1.1 - seg_dist) / 2.2).clamp(0.0, 1.0) * alpha_scale;
+                if cov <= 0.001 {
+                    continue;
+                }
+                let idx = usize::from(py) * usize::from(DIM) + usize::from(px);
+                let prev = buf[idx];
+                let da = f32::from(((prev >> 24) & 0xFF) as u8) / 255.0;
+                let dr = f32::from(((prev >> 16) & 0xFF) as u8) / 255.0;
+                let dg = f32::from(((prev >> 8) & 0xFF) as u8) / 255.0;
+                let db = f32::from((prev & 0xFF) as u8) / 255.0;
+                let out_a = cov + da * (1.0 - cov);
+                if out_a <= 1e-5 {
+                    continue;
+                }
+                let blend = |sc: u8, dc: f32| -> u32 {
+                    let src_f = f32::from(sc) / 255.0;
+                    let out = (src_f * cov + dc * da * (1.0 - cov)) / out_a;
+                    (out.clamp(0.0, 1.0) * 255.0).round() as u32
+                };
+                let oa = (out_a.clamp(0.0, 1.0) * 255.0).round() as u32;
+                buf[idx] = (oa << 24)
+                    | (blend(rgb.0, dr) << 16)
+                    | (blend(rgb.1, dg) << 8)
+                    | blend(rgb.2, db);
+            }
+        }
+    }
+
+    fn paint_tray_icon_bgra(pixels: &mut [u32]) {
+        pixels.fill(0);
+        let draw_poly = |buf: &mut [u32],
+                         pts: &[(f32, f32)],
+                         closed: bool,
+                         half_w: f32,
+                         rgb: (u8, u8, u8),
+                         alpha_scale: f32| {
+            let count = if closed {
+                pts.len()
+            } else {
+                pts.len().saturating_sub(1)
+            };
+            for i in 0..count {
+                blend_tray_segment(
+                    buf,
+                    pts[i],
+                    pts[(i + 1) % pts.len()],
+                    half_w,
+                    rgb,
+                    alpha_scale,
+                );
+            }
+        };
+
+        // Candidate 8B isometric Bento platen silhouette/strokes (64x64 viewBox)
+        draw_poly(
+            pixels,
+            &[
+                (32.0, 12.0),
+                (58.0, 27.0),
+                (58.0, 36.0),
+                (32.0, 51.0),
+                (6.0, 36.0),
+                (6.0, 27.0),
+            ],
+            true,
+            1.6,
+            (203, 213, 225),
+            1.0,
+        );
+        draw_poly(
+            pixels,
+            &[(6.6, 29.5), (32.0, 44.2), (57.4, 29.5)],
+            false,
+            1.25,
+            (100, 116, 139),
+            0.88,
+        );
+        draw_poly(
+            pixels,
+            &[(32.0, 16.8), (43.8, 23.6), (32.0, 30.4), (20.2, 23.6)],
+            true,
+            1.35,
+            (226, 232, 240),
+            0.96,
+        );
+        draw_poly(
+            pixels,
+            &[(47.2, 25.5), (52.0, 28.3), (40.2, 35.1), (35.4, 32.3)],
+            true,
+            1.35,
+            (226, 232, 240),
+            0.96,
+        );
+        draw_poly(
+            pixels,
+            &[(16.8, 25.5), (28.6, 32.3), (23.8, 35.1), (12.0, 28.3)],
+            true,
+            1.5,
+            (56, 189, 248),
+            1.0,
+        );
+        draw_poly(
+            pixels,
+            &[(32.0, 34.2), (36.8, 37.0), (32.0, 39.8), (27.2, 37.0)],
+            true,
+            1.5,
+            (245, 158, 11),
+            1.0,
+        );
+    }
+
     fn create_openplaten_tray_icon() -> Result<HICON, String> {
         const SIZE: i32 = 32;
         let bmi = BITMAPINFO {
@@ -348,51 +477,9 @@ mod win32_impl {
             return Err("CreateDIBSection returned null pixel buffer".to_owned());
         }
 
-        // Paint a crisp rounded dark-slate badge with a 2x2 cyan/teal deck tile motif.
         let pixels =
             unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize) };
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let dx = if x < 6 {
-                    6 - x
-                } else if x >= SIZE - 6 {
-                    x - (SIZE - 7)
-                } else {
-                    0
-                };
-                let dy = if y < 6 {
-                    6 - y
-                } else if y >= SIZE - 6 {
-                    y - (SIZE - 7)
-                } else {
-                    0
-                };
-                let inside = dx * dx + dy * dy <= 36;
-                let pixel = if inside {
-                    let is_border = x == 0 || x == SIZE - 1 || y == 0 || y == SIZE - 1;
-                    let tl = (6..=14).contains(&x) && (6..=14).contains(&y);
-                    let tr = (17..=25).contains(&x) && (6..=14).contains(&y);
-                    let bl = (6..=14).contains(&x) && (17..=25).contains(&y);
-                    let br = (17..=25).contains(&x) && (17..=25).contains(&y);
-                    if tl {
-                        0xFF38_BDF8 // sky-400
-                    } else if tr {
-                        0xFF2D_D4BF // teal-400
-                    } else if bl {
-                        0xFF33_4155 // slate-700
-                    } else if br {
-                        0xFF0E_A5E9 // sky-500
-                    } else if is_border {
-                        0xFF33_4155
-                    } else {
-                        0xFF0F_172A // slate-900
-                    }
-                } else {
-                    0x0000_0000
-                };
-                pixels[(y * SIZE + x) as usize] = pixel;
-            }
-        }
+        paint_tray_icon_bgra(pixels);
 
         let mask_bytes = [0u8; (SIZE * SIZE / 8) as usize];
         let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast())) };

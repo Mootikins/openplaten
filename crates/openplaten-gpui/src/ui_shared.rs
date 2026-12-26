@@ -217,7 +217,7 @@ impl ControlConsole {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(ui_icon(IconName::LayoutDashboard, 13.0, ACCENT))
+                            .child(crate::icons::brand_icon(16.0, ACCENT))
                             .child(
                                 div()
                                     .text_size(px(11.0))

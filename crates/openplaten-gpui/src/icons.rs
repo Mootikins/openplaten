@@ -285,8 +285,14 @@ impl CombinedAssetSource {
     }
 }
 
+const OPENPLATEN_BRAND_SVG: &[u8] =
+    include_bytes!("../../../assets/branding/openplaten-dock-mono.svg");
+
 impl AssetSource for CombinedAssetSource {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "branding/openplaten-dock-mono.svg" {
+            return Ok(Some(Cow::Borrowed(OPENPLATEN_BRAND_SVG)));
+        }
         if path.starts_with("lucide/") {
             return self.hub.load(path);
         }
@@ -303,6 +309,16 @@ impl AssetSource for CombinedAssetSource {
         }
         Ok(items)
     }
+}
+
+/// Render the official `OpenPlaten` 8B silhouette/strokes mark at `size_px` tinted with `color_rgb`.
+#[must_use]
+pub fn brand_icon(size_px: f32, color_rgb: u32) -> Svg {
+    svg()
+        .path("branding/openplaten-dock-mono.svg")
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color_rgb & MAX_RGB_COLOR))
 }
 
 /// Render a crisp bundled Lucide UI icon (from `gpui-kit-assets`) at `size_px` tinted with `color_rgb`.

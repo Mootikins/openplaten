@@ -59,7 +59,7 @@ foreach ($Bin in $OptionalBins) {
     }
 }
 
-foreach ($DirName in @("scripts", "docs")) {
+foreach ($DirName in @("scripts", "docs", "assets")) {
     $SrcDir = Join-Path $RepoRoot $DirName
     if (-not (Test-Path $SrcDir)) {
         $SrcDir = Join-Path $SourceDir $DirName
@@ -106,12 +106,14 @@ if (-not $NoShortcuts) {
     New-Item -ItemType Directory -Force -Path $ShortcutFolder | Out-Null
 
     $Shell = New-Object -ComObject WScript.Shell
+    $IconPath = Join-Path $InstallDir "assets\branding\openplaten.ico"
     $HubExe = Join-Path $InstallDir "platen-hub.exe"
     $HubShortcut = $Shell.CreateShortcut((Join-Path $ShortcutFolder "Platen Hub.lnk"))
     $HubShortcut.TargetPath = $HubExe
     $HubShortcut.Arguments = "--standalone-preset --tray"
     $HubShortcut.WorkingDirectory = $InstallDir
     $HubShortcut.Description = "OpenPlaten Hub daemon with system tray"
+    if (Test-Path $IconPath) { $HubShortcut.IconLocation = "$IconPath,0" }
     $HubShortcut.Save()
     Write-Host "  Created Start Menu shortcut: Platen Hub"
 
@@ -121,6 +123,7 @@ if (-not $NoShortcuts) {
         $AppShortcut.TargetPath = $PlatenExe
         $AppShortcut.WorkingDirectory = $InstallDir
         $AppShortcut.Description = "OpenPlaten desktop studio"
+        if (Test-Path $IconPath) { $AppShortcut.IconLocation = "$IconPath,0" }
         $AppShortcut.Save()
         Write-Host "  Created Start Menu shortcut: Platen"
     }
