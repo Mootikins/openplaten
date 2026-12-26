@@ -996,6 +996,8 @@ pub struct LiveStateSnapshot {
     pub media: LiveMediaSnapshot,
     #[serde(default)]
     pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
+    #[serde(default)]
+    pub lua_handlers: BTreeMap<String, Vec<String>>,
 }
 
 /// Response from `GET /api/v1/meta-widgets`.

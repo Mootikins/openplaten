@@ -343,6 +343,8 @@ pub struct LiveStateSnapshot {
     pub media: LiveMediaState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lua_bindings: BTreeMap<String, LiveLuaBindingValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lua_handlers: BTreeMap<String, Vec<String>>,
 }
 
 /// Public TLS pinning metadata exposed by `GET /api/v1/hub/pairing` for provisioning Wi-Fi decks.
@@ -2068,6 +2070,13 @@ impl HubState {
             snap.clock_date = d;
         }
         snap.active_target = self.targets.active_target_id();
+        if let Some(dispatch) = self.lua_dispatch_snapshot() {
+            snap.lua_handlers = dispatch
+                .handlers
+                .iter()
+                .map(|(wid, scripts)| (wid.clone(), scripts.clone()))
+                .collect();
+        }
         snap
     }
 

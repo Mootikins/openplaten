@@ -18,12 +18,18 @@ use crate::hub_client::{
     MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES_PER_TAB, MAX_NODE_GAP_PX, MAX_NODE_GROW,
     MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR,
     MAX_WIDGET_ID_LEN, MetaWidgetSource, MetaWidgetTemplate, SceneDocument, TabDef, WidgetDef,
-    WidgetKind,
+    WidgetKind, generate_lua_preview,
 };
 use crate::icons::{HubIconAssetSource, render_lucide_icon};
 
 /// Protected built-in meta-widget template IDs (matching `crates/openplaten-hub/src/meta_widgets.rs`).
 pub const BUILTIN_TEMPLATE_IDS: [&str; 3] = ["media_player", "sys_monitor", "volume_strip"];
+
+/// Maximum default column span for a saved meta-widget template (`protocol/schema.cddl`).
+pub const MAX_TEMPLATE_COL_SPAN: u8 = 16;
+
+/// Maximum default row span for a saved meta-widget template (`protocol/schema.cddl`).
+pub const MAX_TEMPLATE_ROW_SPAN: u8 = 12;
 
 /// Maximum widgets allowed on a single tab (`protocol/schema.cddl`).
 const MAX_WIDGETS_PER_TAB: usize = 24;
@@ -521,6 +527,175 @@ fn sanitize_slug(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn sanitize_template_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !out.is_empty() && !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// Convert any placed Deck [`WidgetDef`] (Button, Slider, Gauge, Clock, `MediaCard`, or Composite)
+/// into a reusable [`MetaWidgetTemplate`] ready to persist via `PUT /api/v1/meta-widgets/{id}`
+/// and open cleanly in Widget Studio.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn widget_to_meta_widget_template(
+    widget: &WidgetDef,
+    actions: &BTreeMap<String, serde_json::Value>,
+    existing_ids: &[String],
+) -> MetaWidgetTemplate {
+    let slug_from_label = sanitize_template_id(widget.label.trim());
+    let base_slug = if slug_from_label.is_empty() {
+        let slug_from_id = sanitize_template_id(widget.id.trim());
+        if slug_from_id.is_empty() {
+            "saved_widget".to_owned()
+        } else {
+            slug_from_id
+        }
+    } else {
+        slug_from_label
+    };
+
+    let taken: HashSet<&str> = existing_ids.iter().map(String::as_str).collect();
+    let id = if !is_builtin_id(&base_slug) && !taken.contains(base_slug.as_str()) {
+        base_slug
+    } else {
+        let mut chosen = None;
+        for n in 2..10_000usize {
+            let suffix = format!("_{n}");
+            let max_prefix = 48usize.saturating_sub(suffix.len());
+            let prefix = base_slug[..base_slug.len().min(max_prefix)].trim_end_matches('_');
+            let prefix = if prefix.is_empty() { "w" } else { prefix };
+            let candidate = format!("{prefix}{suffix}");
+            if !is_builtin_id(&candidate) && !taken.contains(candidate.as_str()) {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        chosen.unwrap_or_else(|| "saved_widget".to_owned())
+    };
+
+    let clean_text = |raw: &str| -> String {
+        let mut s: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+        while s.len() > 128 {
+            s.pop();
+        }
+        s
+    };
+    let label_name = clean_text(&widget.label);
+    let name = if label_name.is_empty() {
+        let id_name = clean_text(&widget.id);
+        if id_name.is_empty() {
+            "Saved Widget".to_owned()
+        } else {
+            id_name
+        }
+    } else {
+        label_name
+    };
+
+    let bg_rgb = widget.bg_rgb.map(|c| c & MAX_RGB_COLOR);
+    let fg_rgb = widget.fg_rgb.map(|c| c & MAX_RGB_COLOR);
+
+    let (nodes, default_actions) = if widget.kind == WidgetKind::Composite {
+        let nodes = if widget.nodes.is_empty() {
+            vec![CompositeNode {
+                pad_px: Some(0),
+                gap_px: Some(0),
+                ..CompositeNode::new(CompositeNodeKind::Col, None)
+            }]
+        } else {
+            widget.nodes.clone()
+        };
+        let mut default_actions = BTreeMap::new();
+        for node in &nodes {
+            if let Some(ref node_id) = node.id
+                && !node_id.is_empty()
+                && let Some(action) = actions.get(node_id)
+            {
+                default_actions.insert(node_id.clone(), action.clone());
+            }
+        }
+        (nodes, default_actions)
+    } else {
+        let child_kind = match widget.kind {
+            WidgetKind::Button => CompositeNodeKind::Button,
+            WidgetKind::Slider => CompositeNodeKind::Slider,
+            WidgetKind::Gauge => CompositeNodeKind::Bar,
+            WidgetKind::Clock | WidgetKind::MediaCard => CompositeNodeKind::Label,
+            WidgetKind::Composite => unreachable!(),
+        };
+        let child_id = if widget.id.trim().is_empty() {
+            "widget_1".to_owned()
+        } else {
+            widget.id.clone()
+        };
+        let root = CompositeNode {
+            pad_px: Some(0),
+            gap_px: Some(0),
+            ..CompositeNode::new(CompositeNodeKind::Col, None)
+        };
+        let child = CompositeNode {
+            id: Some(child_id.clone()),
+            text: (!widget.label.is_empty()).then(|| widget.label.clone()),
+            active_label: widget.active_label.clone(),
+            bg_rgb,
+            fg_rgb,
+            active_bg_rgb: widget.active_bg_rgb.map(|c| c & MAX_RGB_COLOR),
+            active_fg_rgb: widget.active_fg_rgb.map(|c| c & MAX_RGB_COLOR),
+            border_px: widget.border_px,
+            border_rgb: widget.border_rgb.map(|c| c & MAX_RGB_COLOR),
+            radius_px: widget.radius_px,
+            icon: widget.icon.clone(),
+            active_icon: widget.active_icon.clone(),
+            bind: widget.bind.clone(),
+            min_value: widget.min_value,
+            max_value: widget.max_value,
+            value: widget.value,
+            grow: Some(1),
+            ..CompositeNode::new(child_kind, Some(0))
+        };
+        let mut default_actions = BTreeMap::new();
+        if let Some(action) = actions.get(&widget.id) {
+            default_actions.insert(child_id, action.clone());
+        }
+        (vec![root, child], default_actions)
+    };
+
+    let mut tpl = MetaWidgetTemplate {
+        id,
+        name,
+        description: format!("Saved from Deck ({})", widget.kind.display_name()),
+        default_col_span: widget.col_span.clamp(1, MAX_TEMPLATE_COL_SPAN),
+        default_row_span: widget.row_span.clamp(1, MAX_TEMPLATE_ROW_SPAN),
+        bg_rgb,
+        fg_rgb,
+        nodes,
+        default_actions,
+        source: MetaWidgetSource::User,
+        has_builtin_default: false,
+        lua_code: None,
+        revision: 0,
+        extra: BTreeMap::new(),
+    };
+    tpl.lua_code = Some(generate_lua_preview(&tpl));
+    tpl
 }
 
 // --- Pure Flat Pre-Order Composite Tree Operations ---
@@ -4625,5 +4800,155 @@ mod tests {
             col.h,
             inner_h
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn widget_to_meta_widget_template_converts_button_and_composite_with_unique_ids() {
+        let pomo_btn = WidgetDef {
+            id: "btn_focus_pomo".to_owned(),
+            kind: WidgetKind::Button,
+            label: "Focus 25m".to_owned(),
+            sublabel: None,
+            row: 0,
+            col: 0,
+            row_span: 1,
+            col_span: 2,
+            bg_rgb: Some(0x001E_293B),
+            fg_rgb: Some(0x00F8_FAFC),
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+            img_hash16: None,
+            icon: Some(IconSpec::named("timer")),
+            active_icon: Some(IconSpec::named("flame")),
+            active_label: Some("Running".to_owned()),
+            active_bg_rgb: Some(0x0099_1B1B),
+            active_fg_rgb: Some(0x00FF_FFFF),
+            bind: Some("lua:pomo_status".to_owned()),
+            radius_px: Some(10),
+            border_px: Some(2),
+            border_rgb: Some(0x0038_BDF8),
+            nodes: Vec::new(),
+            template_id: None,
+            template_revision: None,
+            template_node_ids: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "btn_focus_pomo".to_owned(),
+            ActionPreset::CycleTarget.to_action_json(),
+        );
+        actions.insert(
+            "btn_play".to_owned(),
+            ActionPreset::MediaPlayPause.to_action_json(),
+        );
+
+        // 1. Pomodoro button conversion preserves visual styling, binding, icons, action & Lua code
+        let tpl = widget_to_meta_widget_template(&pomo_btn, &actions, &[]);
+        assert_eq!(tpl.id, "focus_25m");
+        assert_eq!(tpl.name, "Focus 25m");
+        assert_eq!(tpl.default_col_span, 2);
+        assert_eq!(tpl.default_row_span, 1);
+        assert_eq!(tpl.bg_rgb, Some(0x001E_293B));
+        assert_eq!(tpl.fg_rgb, Some(0x00F8_FAFC));
+        assert_eq!(tpl.nodes.len(), 2);
+        assert_eq!(tpl.nodes[0].kind, CompositeNodeKind::Col);
+        assert_eq!(tpl.nodes[0].pad_px, Some(0));
+        assert_eq!(tpl.nodes[0].gap_px, Some(0));
+        let child = &tpl.nodes[1];
+        assert_eq!(child.kind, CompositeNodeKind::Button);
+        assert_eq!(child.parent_idx, Some(0));
+        assert_eq!(child.id.as_deref(), Some("btn_focus_pomo"));
+        assert_eq!(child.text.as_deref(), Some("Focus 25m"));
+        assert_eq!(child.active_label.as_deref(), Some("Running"));
+        assert_eq!(child.active_bg_rgb, Some(0x0099_1B1B));
+        assert_eq!(child.active_fg_rgb, Some(0x00FF_FFFF));
+        assert_eq!(child.border_px, Some(2));
+        assert_eq!(child.border_rgb, Some(0x0038_BDF8));
+        assert_eq!(child.radius_px, Some(10));
+        assert_eq!(child.icon.as_ref().map(|i| i.name.as_str()), Some("timer"));
+        assert_eq!(
+            child.active_icon.as_ref().map(|i| i.name.as_str()),
+            Some("flame")
+        );
+        assert_eq!(child.bind.as_deref(), Some("lua:pomo_status"));
+        assert_eq!(child.grow, Some(1));
+        assert_eq!(
+            tpl.default_actions.get("btn_focus_pomo"),
+            Some(&ActionPreset::CycleTarget.to_action_json())
+        );
+        assert!(
+            tpl.lua_code
+                .as_deref()
+                .is_some_and(|code| code.contains("deck:define_widget(\"focus_25m\""))
+        );
+
+        // 2. Duplicate ID collision disambiguation (_2, _3) & built-in ID avoidance
+        let tpl_dup2 =
+            widget_to_meta_widget_template(&pomo_btn, &actions, &["focus_25m".to_owned()]);
+        assert_eq!(tpl_dup2.id, "focus_25m_2");
+        let tpl_dup3 = widget_to_meta_widget_template(
+            &pomo_btn,
+            &actions,
+            &["focus_25m".to_owned(), "focus_25m_2".to_owned()],
+        );
+        assert_eq!(tpl_dup3.id, "focus_25m_3");
+
+        let mut builtin_collide = pomo_btn.clone();
+        builtin_collide.label = "Media Player".to_owned();
+        let tpl_builtin = widget_to_meta_widget_template(&builtin_collide, &actions, &[]);
+        assert_eq!(tpl_builtin.id, "media_player_2");
+
+        // 3. Composite widget clones nodes & copies matching sub-node actions
+        let comp = WidgetDef {
+            id: "mw_custom_1".to_owned(),
+            kind: WidgetKind::Composite,
+            label: "Mini Deck".to_owned(),
+            sublabel: None,
+            row: 0,
+            col: 0,
+            row_span: 2,
+            col_span: 3,
+            bg_rgb: Some(0x000F_172A),
+            fg_rgb: Some(0x00F8_FAFC),
+            min_value: None,
+            max_value: None,
+            value: None,
+            long_press_ms: None,
+            img_hash16: None,
+            icon: None,
+            active_icon: None,
+            active_label: None,
+            active_bg_rgb: None,
+            active_fg_rgb: None,
+            bind: None,
+            radius_px: None,
+            border_px: None,
+            border_rgb: None,
+            nodes: vec![
+                CompositeNode::new(CompositeNodeKind::Col, None),
+                CompositeNode {
+                    id: Some("btn_play".to_owned()),
+                    text: Some("Play".to_owned()),
+                    ..CompositeNode::new(CompositeNodeKind::Button, Some(0))
+                },
+            ],
+            template_id: None,
+            template_revision: None,
+            template_node_ids: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        let comp_tpl = widget_to_meta_widget_template(&comp, &actions, &[]);
+        assert_eq!(comp_tpl.id, "mini_deck");
+        assert_eq!(comp_tpl.nodes, comp.nodes);
+        assert_eq!(comp_tpl.default_actions.len(), 1);
+        assert_eq!(
+            comp_tpl.default_actions.get("btn_play"),
+            Some(&ActionPreset::MediaPlayPause.to_action_json())
+        );
+        assert!(comp_tpl.lua_code.is_some());
     }
 }

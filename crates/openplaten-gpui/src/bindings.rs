@@ -377,6 +377,7 @@ mod tests {
                 art_hash16_hex: None,
             },
             lua_bindings: BTreeMap::new(),
+            lua_handlers: BTreeMap::new(),
         };
 
         assert_eq!(

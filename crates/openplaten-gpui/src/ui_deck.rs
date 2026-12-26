@@ -1428,6 +1428,39 @@ impl ControlConsole {
             let bg_val = widget.bg_rgb.unwrap_or(0x001E_293B) & MAX_RGB_COLOR;
             let fg_val = widget.fg_rgb.unwrap_or(0x00F8_FAFC) & MAX_RGB_COLOR;
             let action_summary = summarize_action(scene.actions.get(&widget.id));
+            let widget_lua_scripts = self
+                .live_state
+                .as_ref()
+                .and_then(|ls| ls.lua_handlers.get(&widget.id))
+                .map(Vec::as_slice);
+            let composite_lua_badge = if widget.kind == WidgetKind::Composite {
+                self.live_state.as_ref().and_then(|ls| {
+                    let mut scripts: Vec<String> = Vec::new();
+                    for node in &widget.nodes {
+                        if let Some(ref nid) = node.id
+                            && let Some(list) = ls.lua_handlers.get(nid)
+                        {
+                            for s in list {
+                                let fname = if std::path::Path::new(s)
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                                {
+                                    s.clone()
+                                } else {
+                                    format!("{s}.lua")
+                                };
+                                if !scripts.contains(&fname) {
+                                    scripts.push(fname);
+                                }
+                            }
+                        }
+                    }
+                    (!scripts.is_empty())
+                        .then(|| format!("Handled by Lua script: {}", scripts.join(", ")))
+                })
+            } else {
+                None
+            };
             let supports_value = matches!(widget.kind, WidgetKind::Slider | WidgetKind::Gauge);
 
             let preset_swatches: Vec<_> = COLOR_PRESETS
@@ -1525,74 +1558,53 @@ impl ControlConsole {
             let live_open = self.workspace_ui.deck_live_state_open;
             let adv_open = self.workspace_ui.deck_advanced_open;
 
-            panel =
-                panel
-                    // --- OPEN BY DEFAULT: Basics (80–90% everyday tasks) ---
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(rgb(BORDER_SUBTLE))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ACCENT))
-                                    .child(widget.kind.display_name()),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Consolas")
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("{}×{}", widget.col_span, widget.row_span)),
-                            ),
-                    )
-                    .child(labeled_input("Label", &self.inputs.widget_label))
-                    // Default Icon picker inline (non-composite widgets)
-                    .when(widget.kind != WidgetKind::Composite, |el| {
-                        el.child(self.render_default_icon_editor(
-                            "deck-icon",
-                            widget.icon.as_ref(),
-                            cx,
-                        ))
-                    })
-                    // What It Does (Action) — non-composite widgets
-                    .when(widget.kind != WidgetKind::Composite, |el| {
-                        el.child(self.render_action_builder("deck-act", action_summary, cx))
-                    })
-                    // Composite quick link to Studio
-                    .when(widget.kind == WidgetKind::Composite, |el| {
-                        el.child(
+            panel = panel
+                // --- OPEN BY DEFAULT: Basics (80–90% everyday tasks) ---
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
                             div()
-                                .pt_1()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(
-                                    format!("Custom card · {} elements", widget.nodes.len()),
-                                ))
-                                .child(
-                                    action_button("btn-edit-in-studio", "Edit Layout", true)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.edit_selected_composite_in_studio(window, cx);
-                                        })),
-                                ),
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(BG_ELEVATED))
+                                .border_1()
+                                .border_color(rgb(BORDER_SUBTLE))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ACCENT))
+                                .child(widget.kind.display_name()),
                         )
-                    })
-                    // Color & Size (Swatches + W×H Span)
-                    .child(
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(format!("{}×{}", widget.col_span, widget.row_span)),
+                        ),
+                )
+                .child(labeled_input("Label", &self.inputs.widget_label))
+                // Default Icon picker inline (non-composite widgets)
+                .when(widget.kind != WidgetKind::Composite, |el| {
+                    el.child(self.render_default_icon_editor("deck-icon", widget.icon.as_ref(), cx))
+                })
+                // What It Does (Action) — non-composite widgets
+                .when(widget.kind != WidgetKind::Composite, |el| {
+                    el.child(self.render_action_builder(
+                        "deck-act",
+                        action_summary,
+                        widget_lua_scripts,
+                        cx,
+                    ))
+                })
+                // Composite quick link to Studio
+                .when(widget.kind == WidgetKind::Composite, |el| {
+                    el.child(
                         div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .pt_1()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -1601,242 +1613,405 @@ impl ControlConsole {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(section_label("Color & Size"))
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(
+                                        format!("Custom card · {} elements", widget.nodes.len()),
+                                    ))
+                                    .child(
+                                        action_button("btn-edit-in-studio", "Edit Layout", true)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.edit_selected_composite_in_studio(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when_some(composite_lua_badge, |box_el, badge| {
+                                box_el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(rgba(0xa855_f71a))
+                                        .border_1()
+                                        .border_color(rgb(SEMANTIC_LUA))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(ui_icon(
+                                            IconName::SquareTerminal,
+                                            11.0,
+                                            SEMANTIC_LUA,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(SEMANTIC_LUA))
+                                                .child(badge),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+                // Color & Size (Swatches + W×H Span)
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_label("Color & Size"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("W"),
+                                        )
+                                        .child(
+                                            icon_step_btn("w-cspan-dec", IconName::Minus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_selected_span(-1, 0, cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(10.5))
+                                                .child(widget.col_span.to_string()),
+                                        )
+                                        .child(
+                                            icon_step_btn("w-cspan-inc", IconName::Plus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_selected_span(1, 0, cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pl_1()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("H"),
+                                        )
+                                        .child(
+                                            icon_step_btn("w-rspan-dec", IconName::Minus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_selected_span(0, -1, cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(10.5))
+                                                .child(widget.row_span.to_string()),
+                                        )
+                                        .child(
+                                            icon_step_btn("w-rspan-inc", IconName::Plus).on_click(
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.deck_step_selected_span(0, 1, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .children(preset_swatches),
+                        )
+                        .child(div().flex().flex_wrap().gap_1().children(span_pills)),
+                )
+                // Quick Tile Actions + Deploy CTA Row
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            action_button("btn-push-scene", "Push to Deck", true).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.push_scene(cx);
+                                }),
+                            ),
+                        )
+                        .when(self.scene_dirty, |row| {
+                            row.child(
+                                action_button("btn-discard-scene", "Discard", false).on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.discard_local_scene_edits(window, cx);
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            icon_action_btn(
+                                "btn-dup-widget",
+                                IconName::Copy,
+                                Some("Duplicate".to_owned()),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.deck_duplicate_selected_widget(window, cx);
+                                },
+                            )),
+                        )
+                        .child({
+                            let wid_save = widget.id.clone();
+                            icon_action_btn(
+                                "btn-save-widget-library",
+                                IconName::BookOpen,
+                                Some("Save to Library".to_owned()),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.deck_save_widget_to_library(&wid_save, cx);
+                                },
+                            ))
+                        })
+                        .child(
+                            danger_button("btn-delete-widget", IconName::Delete, "Delete Widget")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.deck_delete_selected_widget(window, cx);
+                                })),
+                        ),
+                )
+                // --- COLLAPSED BY DEFAULT: Live Data & Active State ---
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            disclosure_header(
+                                "deck-acc-live-state",
+                                "Live Data & Active State",
+                                live_open,
+                                live_state_summary,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.workspace_ui.deck_live_state_open =
+                                    !v.workspace_ui.deck_live_state_open;
+                                cx.notify();
+                            })),
+                        )
+                        .when(live_open, |el| {
+                            el.child(
+                                div()
+                                    .p_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(self.render_binding_picker(
+                                        "deck-bind",
+                                        widget.bind.as_deref(),
+                                        false,
+                                        cx,
+                                    ))
+                                    .when(widget.kind != WidgetKind::Composite, |inner| {
+                                        inner.child(
+                                            div()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(rgb(BORDER_SUBTLE))
+                                                .child(self.render_active_state_editor(
+                                                    "deck-act-state",
+                                                    widget.active_icon.as_ref(),
+                                                    widget.active_bg_rgb,
+                                                    widget.active_fg_rgb,
+                                                    false,
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                // --- COLLAPSED BY DEFAULT: Advanced Style & Technical ---
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            disclosure_header(
+                                "deck-acc-advanced",
+                                "Advanced Style & Technical",
+                                adv_open,
+                                advanced_summary,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.workspace_ui.deck_advanced_open =
+                                    !v.workspace_ui.deck_advanced_open;
+                                cx.notify();
+                            })),
+                        )
+                        .when(adv_open, |el| {
+                            el.child(
+                                div()
+                                    .p_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(BG_INSET))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1p5()
+                                            .child(labeled_input(
+                                                "Widget ID",
+                                                &self.inputs.widget_id,
+                                            ))
+                                            .child(labeled_input(
+                                                "Sublabel",
+                                                &self.inputs.widget_sublabel,
+                                            )),
+                                    )
+                                    .child(kv_row(
+                                        "Grid Position",
+                                        format!("Col {}, Row {}", widget.col, widget.row),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(compact_metric_input(
+                                                "BG #Hex",
+                                                &self.inputs.widget_bg_hex,
+                                            ))
+                                            .child(compact_metric_input(
+                                                "FG #Hex",
+                                                &self.inputs.widget_fg_hex,
+                                            ))
+                                            .child(compact_metric_input(
+                                                "Border #Hex",
+                                                &self.inputs.widget_border_hex,
+                                            )),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
+                                            .justify_between()
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(TEXT_MUTED))
-                                                    .child("W"),
-                                            )
-                                            .child(
-                                                icon_step_btn("w-cspan-dec", IconName::Minus)
-                                                    .on_click(cx.listener(|v, _, _, cx| {
-                                                        v.deck_step_selected_span(-1, 0, cx);
-                                                    })),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .child("Radius"),
+                                                    )
+                                                    .child(
+                                                        icon_step_btn("w-rad-dec", IconName::Minus)
+                                                            .on_click(cx.listener(
+                                                                |v, _, _, cx| {
+                                                                    v.deck_step_widget_radius(
+                                                                        -2, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family("Consolas")
+                                                            .text_size(px(10.0))
+                                                            .child(
+                                                                widget.radius_px.map_or(
+                                                                    "Auto".to_owned(),
+                                                                    |r| format!("{r}px"),
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        icon_step_btn("w-rad-inc", IconName::Plus)
+                                                            .on_click(cx.listener(
+                                                                |v, _, _, cx| {
+                                                                    v.deck_step_widget_radius(
+                                                                        2, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.5))
-                                                    .child(widget.col_span.to_string()),
-                                            )
-                                            .child(
-                                                icon_step_btn("w-cspan-inc", IconName::Plus)
-                                                    .on_click(cx.listener(|v, _, _, cx| {
-                                                        v.deck_step_selected_span(1, 0, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .pl_1()
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(TEXT_MUTED))
-                                                    .child("H"),
-                                            )
-                                            .child(
-                                                icon_step_btn("w-rspan-dec", IconName::Minus)
-                                                    .on_click(cx.listener(|v, _, _, cx| {
-                                                        v.deck_step_selected_span(0, -1, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.5))
-                                                    .child(widget.row_span.to_string()),
-                                            )
-                                            .child(
-                                                icon_step_btn("w-rspan-inc", IconName::Plus)
-                                                    .on_click(cx.listener(|v, _, _, cx| {
-                                                        v.deck_step_selected_span(0, 1, cx);
-                                                    })),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(TEXT_MUTED))
+                                                            .child("Border"),
+                                                    )
+                                                    .child(
+                                                        icon_step_btn("w-brd-dec", IconName::Minus)
+                                                            .on_click(cx.listener(
+                                                                |v, _, _, cx| {
+                                                                    v.deck_step_widget_border(
+                                                                        -1, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family("Consolas")
+                                                            .text_size(px(10.0))
+                                                            .child(
+                                                                widget.border_px.map_or(
+                                                                    "Auto".to_owned(),
+                                                                    |b| format!("{b}px"),
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        icon_step_btn("w-brd-inc", IconName::Plus)
+                                                            .on_click(cx.listener(
+                                                                |v, _, _, cx| {
+                                                                    v.deck_step_widget_border(
+                                                                        1, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .children(preset_swatches),
-                            )
-                            .child(div().flex().flex_wrap().gap_1().children(span_pills)),
-                    )
-                    // Quick Tile Actions + Deploy CTA Row
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                action_button("btn-push-scene", "Push to Deck", true).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        view.push_scene(cx);
-                                    }),
-                                ),
-                            )
-                            .when(self.scene_dirty, |row| {
-                                row.child(
-                                    action_button("btn-discard-scene", "Discard", false).on_click(
-                                        cx.listener(|view, _, window, cx| {
-                                            view.discard_local_scene_edits(window, cx);
-                                        }),
-                                    ),
-                                )
-                            })
-                            .child(
-                                icon_action_btn(
-                                    "btn-dup-widget",
-                                    IconName::Copy,
-                                    Some("Duplicate".to_owned()),
-                                    true,
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.deck_duplicate_selected_widget(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                danger_button("btn-delete-widget", IconName::Delete, "Delete")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.deck_delete_selected_widget(window, cx);
-                                    })),
-                            ),
-                    )
-                    // --- COLLAPSED BY DEFAULT: Live Data & Active State ---
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                disclosure_header(
-                                    "deck-acc-live-state",
-                                    "Live Data & Active State",
-                                    live_open,
-                                    live_state_summary,
-                                )
-                                .on_click(cx.listener(
-                                    |v, _, _, cx| {
-                                        v.workspace_ui.deck_live_state_open =
-                                            !v.workspace_ui.deck_live_state_open;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .when(live_open, |el| {
-                                el.child(
-                                    div()
-                                        .p_1p5()
-                                        .rounded_md()
-                                        .bg(rgb(BG_INSET))
-                                        .border_1()
-                                        .border_color(rgb(BORDER_SUBTLE))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(self.render_binding_picker(
-                                            "deck-bind",
-                                            widget.bind.as_deref(),
-                                            false,
-                                            cx,
-                                        ))
-                                        .when(widget.kind != WidgetKind::Composite, |inner| {
-                                            inner.child(
-                                                div()
-                                                    .pt_2()
-                                                    .border_t_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
-                                                    .child(self.render_active_state_editor(
-                                                        "deck-act-state",
-                                                        widget.active_icon.as_ref(),
-                                                        widget.active_bg_rgb,
-                                                        widget.active_fg_rgb,
-                                                        false,
-                                                        cx,
-                                                    )),
-                                            )
-                                        }),
-                                )
-                            }),
-                    )
-                    // --- COLLAPSED BY DEFAULT: Advanced Style & Technical ---
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                disclosure_header(
-                                    "deck-acc-advanced",
-                                    "Advanced Style & Technical",
-                                    adv_open,
-                                    advanced_summary,
-                                )
-                                .on_click(cx.listener(
-                                    |v, _, _, cx| {
-                                        v.workspace_ui.deck_advanced_open =
-                                            !v.workspace_ui.deck_advanced_open;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .when(adv_open, |el| {
-                                el.child(
-                                    div()
-                                        .p_1p5()
-                                        .rounded_md()
-                                        .bg(rgb(BG_INSET))
-                                        .border_1()
-                                        .border_color(rgb(BORDER_SUBTLE))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_1p5()
-                                                .child(labeled_input(
-                                                    "Widget ID",
-                                                    &self.inputs.widget_id,
-                                                ))
-                                                .child(labeled_input(
-                                                    "Sublabel",
-                                                    &self.inputs.widget_sublabel,
-                                                )),
-                                        )
-                                        .child(kv_row(
-                                            "Grid Position",
-                                            format!("Col {}, Row {}", widget.col, widget.row),
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_1()
-                                                .child(compact_metric_input(
-                                                    "BG #Hex",
-                                                    &self.inputs.widget_bg_hex,
-                                                ))
-                                                .child(compact_metric_input(
-                                                    "FG #Hex",
-                                                    &self.inputs.widget_fg_hex,
-                                                ))
-                                                .child(compact_metric_input(
-                                                    "Border #Hex",
-                                                    &self.inputs.widget_border_hex,
-                                                )),
-                                        )
-                                        .child(
+                                    )
+                                    .when(supports_value, |inner| {
+                                        inner.child(
                                             div()
                                                 .flex()
                                                 .items_center()
@@ -1844,42 +2019,9 @@ impl ControlConsole {
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(9.5))
-                                                                .text_color(rgb(TEXT_MUTED))
-                                                                .child("Radius"),
-                                                        )
-                                                        .child(
-                                                            icon_step_btn(
-                                                                "w-rad-dec",
-                                                                IconName::Minus,
-                                                            )
-                                                            .on_click(cx.listener(|v, _, _, cx| {
-                                                                v.deck_step_widget_radius(-2, cx);
-                                                            })),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family("Consolas")
-                                                                .text_size(px(10.0))
-                                                                .child(widget.radius_px.map_or(
-                                                                    "Auto".to_owned(),
-                                                                    |r| format!("{r}px"),
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            icon_step_btn(
-                                                                "w-rad-inc",
-                                                                IconName::Plus,
-                                                            )
-                                                            .on_click(cx.listener(|v, _, _, cx| {
-                                                                v.deck_step_widget_radius(2, cx);
-                                                            })),
-                                                        ),
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .child("Value"),
                                                 )
                                                 .child(
                                                     div()
@@ -1887,116 +2029,59 @@ impl ControlConsole {
                                                         .items_center()
                                                         .gap_1()
                                                         .child(
-                                                            div()
-                                                                .text_size(px(9.5))
-                                                                .text_color(rgb(TEXT_MUTED))
-                                                                .child("Border"),
-                                                        )
-                                                        .child(
-                                                            icon_step_btn(
-                                                                "w-brd-dec",
-                                                                IconName::Minus,
-                                                            )
-                                                            .on_click(cx.listener(|v, _, _, cx| {
-                                                                v.deck_step_widget_border(-1, cx);
-                                                            })),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family("Consolas")
-                                                                .text_size(px(10.0))
-                                                                .child(widget.border_px.map_or(
-                                                                    "Auto".to_owned(),
-                                                                    |b| format!("{b}px"),
+                                                            mini_step_btn("val-m10", "-10%")
+                                                                .on_click(cx.listener(
+                                                                    |v, _, _, cx| {
+                                                                        v.step_selected_value(
+                                                                            -10, cx,
+                                                                        );
+                                                                    },
                                                                 )),
                                                         )
                                                         .child(
-                                                            icon_step_btn(
-                                                                "w-brd-inc",
-                                                                IconName::Plus,
-                                                            )
-                                                            .on_click(cx.listener(|v, _, _, cx| {
-                                                                v.deck_step_widget_border(1, cx);
-                                                            })),
+                                                            mini_step_btn("val-m5", "-5%")
+                                                                .on_click(cx.listener(
+                                                                    |v, _, _, cx| {
+                                                                        v.step_selected_value(
+                                                                            -5, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            mini_step_btn("val-p5", "+5%")
+                                                                .on_click(cx.listener(
+                                                                    |v, _, _, cx| {
+                                                                        v.step_selected_value(
+                                                                            5, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            mini_step_btn("val-p10", "+10%")
+                                                                .on_click(cx.listener(
+                                                                    |v, _, _, cx| {
+                                                                        v.step_selected_value(
+                                                                            10, cx,
+                                                                        );
+                                                                    },
+                                                                )),
                                                         ),
                                                 ),
                                         )
-                                        .when(supports_value, |inner| {
-                                            inner.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(9.5))
-                                                            .text_color(rgb(TEXT_MUTED))
-                                                            .child("Value"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .child(
-                                                                mini_step_btn("val-m10", "-10%")
-                                                                    .on_click(cx.listener(
-                                                                        |v, _, _, cx| {
-                                                                            v.step_selected_value(
-                                                                                -10, cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                mini_step_btn("val-m5", "-5%")
-                                                                    .on_click(cx.listener(
-                                                                        |v, _, _, cx| {
-                                                                            v.step_selected_value(
-                                                                                -5, cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                mini_step_btn("val-p5", "+5%")
-                                                                    .on_click(cx.listener(
-                                                                        |v, _, _, cx| {
-                                                                            v.step_selected_value(
-                                                                                5, cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                mini_step_btn("val-p10", "+10%")
-                                                                    .on_click(cx.listener(
-                                                                        |v, _, _, cx| {
-                                                                            v.step_selected_value(
-                                                                                10, cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            ),
-                                                    ),
-                                            )
-                                        })
-                                        .child(
-                                            div().flex().justify_end().child(
-                                                action_button(
-                                                    "btn-resync-all",
-                                                    "Resync Deck",
-                                                    false,
-                                                )
+                                    })
+                                    .child(
+                                        div().flex().justify_end().child(
+                                            action_button("btn-resync-all", "Resync Deck", false)
                                                 .on_click(cx.listener(|view, _, _, cx| {
                                                     view.resync_all_connected(cx);
                                                 })),
-                                            ),
                                         ),
-                                )
-                            }),
-                    );
+                                    ),
+                            )
+                        }),
+                );
         } else {
             panel = panel
                 .child(

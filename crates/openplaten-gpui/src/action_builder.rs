@@ -72,6 +72,56 @@ impl ActionKindChoice {
             Self::ReleaseAll => "Release All",
         }
     }
+
+    /// Plain-English 1-sentence explanation shown in the Action Builder.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::None => {
+                "No built-in action assigned. Pressing does nothing unless handled by a Lua script."
+            }
+            Self::Media => {
+                "Controls media playback on the active PC (play/pause, next, previous, stop, or mute)."
+            }
+            Self::VolumeStep => {
+                "Adjusts system or app volume up or down by a fixed step on the active PC."
+            }
+            Self::VolumeSet => {
+                "Sets system or app volume directly to a specific level (0-1000) on the active PC."
+            }
+            Self::VolumeSlider => {
+                "Binds a slider directly to continuous master or per-app volume control on the active PC."
+            }
+            Self::NamedHotkey => {
+                "Triggers a cross-platform named shortcut (such as copy, paste, undo, or lock screen) on the active PC."
+            }
+            Self::Hotkey => {
+                "Presses and releases a keyboard key combination (optional modifiers plus a key) on the active PC."
+            }
+            Self::HoldKey => {
+                "Holds a key combination down while your finger stays pressed and releases it on lift (ideal for push-to-talk)."
+            }
+            Self::TypeText => {
+                "Types a fixed text string directly into the focused window on the active PC."
+            }
+            Self::LaunchApp => {
+                "Launches or focuses an installed application by name or ID on the active PC."
+            }
+            Self::RunProcess => {
+                "Runs an executable directly with optional arguments on the active PC without invoking a shell."
+            }
+            Self::RunShell => "Executes a shell command string on the active PC.",
+            Self::SwitchTab => "Switches the touchscreen deck directly to the chosen tab.",
+            Self::CycleTarget => "Cycles the active target PC to the next connected agent.",
+            Self::SwitchTarget => "Routes deck actions directly to a specific target PC agent.",
+            Self::GetStats => {
+                "Requests an immediate CPU, RAM, and host telemetry refresh from the active PC."
+            }
+            Self::ReleaseAll => {
+                "Emergency key-release: immediately releases every held keyboard key on the active PC (fixes stuck Shift/Ctrl/PTT keys)."
+            }
+        }
+    }
 }
 
 /// Supported `AgentCommand::Media` sub-commands (matching `openplaten_agent::MediaCmd` 1:1).
@@ -862,6 +912,27 @@ mod tests {
         assert_eq!(
             ActionDraft::default_for_kind(ActionKindChoice::ReleaseAll).to_json(),
             Some(json!({ "action": "agent", "type": "release_all" }))
+        );
+    }
+
+    #[test]
+    fn every_action_kind_has_nonempty_plain_english_description() {
+        assert_eq!(ActionKindChoice::ALL.len(), 17);
+        for &kind in &ActionKindChoice::ALL {
+            let desc = kind.description().trim();
+            assert!(
+                !desc.is_empty(),
+                "description for {kind:?} must not be empty"
+            );
+            assert!(
+                desc.len() >= 20,
+                "description for {kind:?} should be a full plain-English sentence, got `{desc}`"
+            );
+        }
+        assert!(
+            ActionKindChoice::ReleaseAll
+                .description()
+                .contains("Emergency key-release")
         );
     }
 }

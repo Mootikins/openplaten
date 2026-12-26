@@ -25,8 +25,8 @@ use crate::inputs::labeled_input;
 use crate::studio::render_draggable_scrollbar_rail;
 use crate::theme::{
     ACCENT, ACCENT_CTA, BG_ELEVATED, BG_INSET, BG_SURFACE, BG_VOID, BORDER_STRONG, BORDER_SUBTLE,
-    SCENE_THEME_PRESETS, SEMANTIC_DANGER, SEMANTIC_SUCCESS, SEMANTIC_WARN, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    SCENE_THEME_PRESETS, SEMANTIC_DANGER, SEMANTIC_LUA, SEMANTIC_SUCCESS, SEMANTIC_WARN,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{ActivePage, BannerTone, ContextMenuTarget, ControlConsole, PaneSplitAxis};
 
@@ -911,10 +911,77 @@ impl ControlConsole {
         &self,
         id_prefix: &'static str,
         summary: String,
+        lua_scripts: Option<&[String]>,
         cx: &mut Context<Self>,
     ) -> Div {
         let draft = &self.action_draft;
         let kind = draft.kind;
+        let kind_desc = kind.description();
+        let is_release_all = kind == ActionKindChoice::ReleaseAll;
+        let lua_badge_text = lua_scripts
+            .filter(|scripts| !scripts.is_empty())
+            .map(|scripts| {
+                let files = scripts
+                    .iter()
+                    .map(|s| {
+                        if std::path::Path::new(s)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                        {
+                            s.clone()
+                        } else {
+                            format!("{s}.lua")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Handled by Lua script: {files}")
+            });
+        let render_desc_card = || {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(if is_release_all {
+                    rgba(0xf59e_0b14)
+                } else {
+                    rgba(0x161f_2c88)
+                })
+                .border_1()
+                .border_color(if is_release_all {
+                    rgb(SEMANTIC_WARN)
+                } else {
+                    rgb(BORDER_SUBTLE)
+                })
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .child(div().pt(px(1.0)).child(ui_icon(
+                    if is_release_all {
+                        IconName::TriangleAlert
+                    } else {
+                        IconName::Info
+                    },
+                    11.0,
+                    if is_release_all {
+                        SEMANTIC_WARN
+                    } else {
+                        TEXT_MUTED
+                    },
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(10.0))
+                        .text_color(if is_release_all {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        })
+                        .child(kind_desc),
+                )
+        };
 
         let kind_pills: Vec<_> = ActionKindChoice::ALL
             .iter()
@@ -1025,7 +1092,32 @@ impl ControlConsole {
                         rgb(TEXT_PRIMARY)
                     })
                     .child(summary),
-            );
+            )
+            .when_some(lua_badge_text, |el, badge| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgba(0xa855_f71a))
+                        .border_1()
+                        .border_color(rgb(SEMANTIC_LUA))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(ui_icon(IconName::SquareTerminal, 11.0, SEMANTIC_LUA))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(SEMANTIC_LUA))
+                                .child(badge),
+                        ),
+                )
+            })
+            .when(!self.action_builder_open, |el| el.child(render_desc_card()));
 
         if self.action_builder_open {
             let mut body = div()
@@ -1037,7 +1129,8 @@ impl ControlConsole {
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .child(div().flex().flex_wrap().gap_1().children(kind_pills));
+                .child(div().flex().flex_wrap().gap_1().children(kind_pills))
+                .child(render_desc_card());
 
             // Variant-specific parameters
             match kind {
@@ -2062,7 +2155,7 @@ impl ControlConsole {
                 });
 
                 let mut col = div().flex().flex_col().gap_0p5();
-                let mut rows = 5usize;
+                let mut rows = 6usize;
 
                 if is_composite {
                     rows += 1;
@@ -2083,6 +2176,14 @@ impl ControlConsole {
                                 v.deck_duplicate_selected_widget(window, cx);
                             })),
                     )
+                    .child({
+                        let wid_save = wid.clone();
+                        ctx_menu_item("ctx-dw-save-lib", "Save to Library", None, false, true)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.close_context_menu(cx);
+                                v.deck_save_widget_to_library(&wid_save, cx);
+                            }))
+                    })
                     .child(ctx_menu_divider())
                     .child({
                         let wid_c = wid.clone();
@@ -2143,7 +2244,7 @@ impl ControlConsole {
                 }
 
                 col = col.child(ctx_menu_divider()).child(
-                    ctx_menu_item("ctx-dw-del", "Delete", Some("Del"), true, true).on_click(
+                    ctx_menu_item("ctx-dw-del", "Delete Widget", Some("Del"), true, true).on_click(
                         cx.listener(|v, _, window, cx| {
                             v.close_context_menu(cx);
                             v.deck_delete_selected_widget(window, cx);

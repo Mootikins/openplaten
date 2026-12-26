@@ -507,7 +507,7 @@ impl ControlConsole {
                                     danger_button(
                                         "studio-btn-delete-tpl",
                                         IconName::Delete,
-                                        "Delete",
+                                        "Delete Template",
                                     )
                                     .on_click(cx.listener(
                                         |view, _, window, cx| {
@@ -1907,7 +1907,21 @@ impl ControlConsole {
                 })
                 // 4. What It Does (Action, Button / Slider)
                 .when(is_interactive, |el| {
-                    el.child(self.render_action_builder("studio-act", action_summary, cx))
+                    let node_lua_scripts = node
+                        .id
+                        .as_deref()
+                        .and_then(|nid| {
+                            self.live_state
+                                .as_ref()
+                                .and_then(|ls| ls.lua_handlers.get(nid))
+                        })
+                        .map(Vec::as_slice);
+                    el.child(self.render_action_builder(
+                        "studio-act",
+                        action_summary,
+                        node_lua_scripts,
+                        cx,
+                    ))
                 })
                 // 5. Size & Align + Swatches
                 .child(

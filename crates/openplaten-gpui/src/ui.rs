@@ -54,7 +54,8 @@ use crate::studio::{
     flip_container_direction, insert_node, insert_node_at, instantiate_meta_widget_at,
     instantiate_meta_widget_into_scene, is_builtin_id, is_grid_rect_open, move_node_sibling,
     reparent_or_reorder_node, reset_node_styling, set_node_gap, set_node_grow, set_node_h_px,
-    set_node_pad, set_node_w_px, step_node_value, unwrap_container_node, wrap_node_in_container,
+    set_node_pad, set_node_w_px, step_node_value, unwrap_container_node,
+    widget_to_meta_widget_template, wrap_node_in_container,
 };
 use crate::theme::{
     ACCENT, BG_VOID, BORDER_SUBTLE, SEMANTIC_DANGER, SEMANTIC_LUA, SEMANTIC_SUCCESS, SEMANTIC_WARN,
@@ -3413,6 +3414,70 @@ impl ControlConsole {
             Err(msg) => self.set_banner(BannerTone::Error, msg),
         }
         cx.notify();
+    }
+
+    /// Save ANY placed Deck widget (Button, Slider, Gauge, Clock, `MediaCard`, or Composite)
+    /// into the reusable Hub Meta-Widget Library via `PUT /api/v1/meta-widgets/{id}`,
+    /// expand the left Library sidebar so the user immediately sees it, and display a confirmation banner.
+    pub(crate) fn deck_save_widget_to_library(&mut self, widget_id: &str, cx: &mut Context<Self>) {
+        if self.in_flight.mutation {
+            return;
+        }
+        let Some((widget, actions)) = self.scene.as_ref().and_then(|scene| {
+            let tab = self.active_tab()?;
+            let found = tab.widgets.iter().find(|w| w.id == widget_id)?.clone();
+            Some((found, scene.actions.clone()))
+        }) else {
+            self.set_banner(
+                BannerTone::Error,
+                format!("Widget `{widget_id}` not found on active tab"),
+            );
+            cx.notify();
+            return;
+        };
+
+        let existing_ids: Vec<String> = self.studio.library.iter().map(|t| t.id.clone()).collect();
+        let tpl = widget_to_meta_widget_template(&widget, &actions, &existing_ids);
+        let save_id = tpl.id.clone();
+
+        self.in_flight.mutation = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved = client.put_meta_widget(&save_id, &tpl)?;
+                    let refreshed = client.list_meta_widgets().ok().map(|r| r.templates);
+                    Ok::<_, HubClientError>((saved.template, refreshed))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight.mutation = false;
+                match res {
+                    Ok((saved, maybe_list)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = maybe_list {
+                            view.studio.library = list;
+                        } else if let Some(slot) =
+                            view.studio.library.iter_mut().find(|t| t.id == saved.id)
+                        {
+                            *slot = saved.clone();
+                        } else {
+                            view.studio.library.push(saved.clone());
+                        }
+                        view.workspace_ui.deck_sidebar_open = true;
+                        view.prefetch_visible_icons(cx);
+                        view.set_banner(
+                            BannerTone::Success,
+                            format!("Saved \"{}\" to Library", saved.name),
+                        );
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- Floating Context Menu & Quick Operations ---
