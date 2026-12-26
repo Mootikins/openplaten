@@ -27,3 +27,6 @@ Thumbs.db
 .env
 hub-config.json
 paired_device_keys.json
+
+__pycache__/
+*.pyc
