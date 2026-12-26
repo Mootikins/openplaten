@@ -108,6 +108,19 @@ impl ControlConsole {
                     ),
                 )
             })
+            .when(!self.workspace_ui.studio_sidebar_open, |el| {
+                el.child(
+                    crate::ui_shared::collapsed_side_pane_rail(
+                        "studio-expand-left-rail",
+                        IconName::ChevronRight,
+                        IconName::PanelLeft,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.workspace_ui.studio_sidebar_open = true;
+                        cx.notify();
+                    })),
+                )
+            })
             .child(self.render_studio_center_column(layout, cx))
             .when(self.workspace_ui.studio_inspector_open, |el| {
                 el.child(self.render_splitter_bar(
@@ -117,6 +130,19 @@ impl ControlConsole {
                     cx,
                 ))
                 .child(self.render_studio_right_column(layout, cx))
+            })
+            .when(!self.workspace_ui.studio_inspector_open, |el| {
+                el.child(
+                    crate::ui_shared::collapsed_side_pane_rail(
+                        "studio-expand-right-rail",
+                        IconName::ChevronLeft,
+                        IconName::Inspector,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.workspace_ui.studio_inspector_open = true;
+                        cx.notify();
+                    })),
+                )
             })
     }
 
@@ -329,10 +355,26 @@ impl ControlConsole {
                             .child(section_label("Add Elements"))
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(ACCENT))
-                                    .child(target_hint),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(ACCENT))
+                                            .child(target_hint),
+                                    )
+                                    .child(
+                                        crate::ui_shared::pane_collapse_btn(
+                                            "studio-collapse-left",
+                                            IconName::ChevronLeft,
+                                        )
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.workspace_ui.studio_sidebar_open = false;
+                                            cx.notify();
+                                        })),
+                                    ),
                             ),
                     )
                     .child(
@@ -2663,20 +2705,38 @@ impl ControlConsole {
                     .items_center()
                     .justify_between()
                     .child(section_label("Element"))
-                    .when_some(sel_node, |el, n| {
-                        el.child(
-                            div()
-                                .font_family("Consolas")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(BG_INSET))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(ACCENT))
-                                .child(format!("#{sel_idx} {}", n.kind.short_tag())),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when_some(sel_node, |el, n| {
+                                el.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(BG_INSET))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child(format!("#{sel_idx} {}", n.kind.short_tag())),
+                                )
+                            })
+                            .child(
+                                crate::ui_shared::pane_collapse_btn(
+                                    "studio-collapse-right",
+                                    IconName::ChevronRight,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.workspace_ui.studio_inspector_open = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
             )
             .child(
                 div()

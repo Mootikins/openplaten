@@ -387,6 +387,26 @@ impl ControlConsole {
             .flex_col()
             .gap_1p5()
             .overflow_hidden()
+            // Pane Header with inline collapse control
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(section_label("Library"))
+                    .child(
+                        crate::ui_shared::pane_collapse_btn(
+                            "deck-collapse-left",
+                            IconName::ChevronLeft,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.workspace_ui.deck_sidebar_open = false;
+                            cx.notify();
+                        })),
+                    ),
+            )
             // Search input (Ctrl+F focuses)
             .child(
                 div()
@@ -624,12 +644,12 @@ impl ControlConsole {
         let left_w = if self.workspace_ui.deck_sidebar_open {
             layout.deck_left_w + 8.0
         } else {
-            0.0
+            30.0
         };
         let right_w = if self.workspace_ui.deck_inspector_open {
             layout.deck_right_w + 8.0
         } else {
-            0.0
+            30.0
         };
         let bottom_h = if self.workspace_ui.devices_drawer_open {
             layout.deck_bottom_h + 10.0
@@ -1792,22 +1812,39 @@ impl ControlConsole {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .child(section_label("Inspector"))
-                .when(self.scene_dirty, |el| {
-                    el.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgba(0xf59e_0b1c))
-                            .border_1()
-                            .border_color(rgb(SEMANTIC_WARN))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(SEMANTIC_WARN))
-                            .child("Unsaved"),
-                    )
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(self.scene_dirty, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(0xf59e_0b1c))
+                                    .border_1()
+                                    .border_color(rgb(SEMANTIC_WARN))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(SEMANTIC_WARN))
+                                    .child("Unsaved"),
+                            )
+                        })
+                        .child(
+                            crate::ui_shared::pane_collapse_btn(
+                                "deck-collapse-right",
+                                IconName::ChevronRight,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.workspace_ui.deck_inspector_open = false;
+                                cx.notify();
+                            })),
+                        ),
+                ),
         );
 
         if let (Some(scene), Some(widget)) = (self.scene.as_ref(), self.selected_widget()) {
@@ -3050,7 +3087,7 @@ impl ControlConsole {
             .collect();
 
         div()
-            .h(px(layout.deck_bottom_h.max(150.0)))
+            .h(px(layout.deck_bottom_h))
             .flex_shrink_0()
             .p_2()
             .rounded_lg()

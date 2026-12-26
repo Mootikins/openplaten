@@ -346,63 +346,6 @@ impl ControlConsole {
                                 ),
                             ),
                     )
-                    // Workspace panel visibility toggles (Left Library + Right Inspector)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child({
-                                let left_open = if is_console {
-                                    self.workspace_ui.deck_sidebar_open
-                                } else {
-                                    self.workspace_ui.studio_sidebar_open
-                                };
-                                panel_toggle_btn(
-                                    "hdr-toggle-left",
-                                    IconName::PanelLeft,
-                                    "Library",
-                                    left_open,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        if is_console {
-                                            view.workspace_ui.deck_sidebar_open =
-                                                !view.workspace_ui.deck_sidebar_open;
-                                        } else {
-                                            view.workspace_ui.studio_sidebar_open =
-                                                !view.workspace_ui.studio_sidebar_open;
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                            })
-                            .child({
-                                let right_open = if is_console {
-                                    self.workspace_ui.deck_inspector_open
-                                } else {
-                                    self.workspace_ui.studio_inspector_open
-                                };
-                                panel_toggle_btn(
-                                    "hdr-toggle-right",
-                                    IconName::Inspector,
-                                    "Inspector",
-                                    right_open,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        if is_console {
-                                            view.workspace_ui.deck_inspector_open =
-                                                !view.workspace_ui.deck_inspector_open;
-                                        } else {
-                                            view.workspace_ui.studio_inspector_open =
-                                                !view.workspace_ui.studio_inspector_open;
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                    )
                     // Inline Targets on Deck Console
                     .when(is_console, |el| {
                         el.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(BORDER_SUBTLE)))
@@ -3309,46 +3252,51 @@ impl ControlConsole {
 
 // --- Shared Operate-Mode Atomic UI Controls ---
 
-pub(crate) fn panel_toggle_btn(
+/// Compact collapse icon button placed directly inside a pane's own header row.
+pub(crate) fn pane_collapse_btn(
     id: impl Into<gpui::ElementId>,
     icon: IconName,
-    label: &'static str,
-    active: bool,
 ) -> gpui::Stateful<Div> {
     div()
         .id(id)
-        .px_1p5()
-        .py_0p5()
-        .rounded_md()
+        .size(px(20.0))
+        .flex_shrink_0()
+        .rounded_sm()
         .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .bg(rgb(BG_ELEVATED))
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap_1()
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .bg(if active {
-            rgba(0x38bd_f818)
-        } else {
-            rgb(BG_ELEVATED)
-        })
-        .border_color(if active {
-            rgb(ACCENT)
-        } else {
-            rgb(BORDER_SUBTLE)
-        })
-        .text_color(if active {
-            rgb(TEXT_PRIMARY)
-        } else {
-            rgb(TEXT_SECONDARY)
-        })
-        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-        .child(ui_icon(
-            icon,
-            12.0,
-            if active { ACCENT } else { TEXT_MUTED },
-        ))
-        .child(label)
+        .justify_center()
+        .hover(|s| s.border_color(rgb(BORDER_STRONG)).bg(rgb(BG_INSET)))
+        .child(ui_icon(icon, 12.0, TEXT_SECONDARY))
+}
+
+/// Slim edge rail shown when a Left or Right pane is collapsed so one click re-opens it.
+pub(crate) fn collapsed_side_pane_rail(
+    id: impl Into<gpui::ElementId>,
+    chevron_icon: IconName,
+    pane_icon: IconName,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(28.0))
+        .flex_shrink_0()
+        .h_full()
+        .py_2()
+        .rounded_lg()
+        .bg(rgb(BG_SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(BG_ELEVATED)))
+        .child(ui_icon(chevron_icon, 13.0, TEXT_SECONDARY))
+        .child(ui_icon(pane_icon, 13.0, ACCENT))
 }
 
 pub(crate) fn disclosure_header(

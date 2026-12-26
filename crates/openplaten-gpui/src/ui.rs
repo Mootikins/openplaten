@@ -169,17 +169,20 @@ impl PaneLayout {
     }
 
     /// `(min_px, max_px)` clamp bounds for `axis`.
+    ///
+    /// Upper bounds are intentionally unbounded (`4096px`) so panes can expand freely across
+    /// ultrawide and high-res monitors; viewport clamping preserves only a small workable center.
     #[must_use]
     pub const fn bounds(axis: PaneSplitAxis) -> (f32, f32) {
+        const UNBOUNDED_MAX: f32 = 4096.0;
         match axis {
-            PaneSplitAxis::DeckLeft => (160.0, 340.0),
-            PaneSplitAxis::DeckRight => (270.0, 520.0),
-            PaneSplitAxis::DeckBottom => (84.0, 280.0),
-            PaneSplitAxis::StudioLeft => (176.0, 360.0),
-            PaneSplitAxis::StudioRight => (264.0, 520.0),
-            PaneSplitAxis::StudioCanvas => (136.0, 440.0),
-            PaneSplitAxis::StudioLua => (110.0, 380.0),
-            PaneSplitAxis::StudioPalette => (124.0, 320.0),
+            PaneSplitAxis::DeckLeft => (160.0, UNBOUNDED_MAX),
+            PaneSplitAxis::DeckRight | PaneSplitAxis::StudioRight => (240.0, UNBOUNDED_MAX),
+            PaneSplitAxis::DeckBottom => (96.0, UNBOUNDED_MAX),
+            PaneSplitAxis::StudioLeft => (170.0, UNBOUNDED_MAX),
+            PaneSplitAxis::StudioCanvas => (120.0, UNBOUNDED_MAX),
+            PaneSplitAxis::StudioLua => (100.0, UNBOUNDED_MAX),
+            PaneSplitAxis::StudioPalette => (110.0, UNBOUNDED_MAX),
         }
     }
 
@@ -199,103 +202,121 @@ impl PaneLayout {
         }
     }
 
-    /// Return a viewport-clamped copy of `self` so `left_w + right_w` always leaves at least
-    /// `300px` for the center column and vertical splits never exceed `vp_h - chrome - sibling_min_h`.
+    /// Return a viewport-clamped copy of `self` accounting for which side panes are open
+    /// (`deck_sides = (left_open, right_open)`, `studio_sides = (left_open, right_open)`),
+    /// leaving at least `200px` for the center column and `120px` for sibling vertical panes.
     #[must_use]
-    pub fn clamped_for_viewport(self, vp_w: f32, vp_h: f32) -> Self {
-        const MIN_CENTER_W: f32 = 300.0;
+    pub fn clamped_for_viewport(
+        self,
+        vp_w: f32,
+        vp_h: f32,
+        deck_sides: (bool, bool),
+        studio_sides: (bool, bool),
+    ) -> Self {
+        const MIN_CENTER_W: f32 = 200.0;
         const HORIZ_CHROME_PX: f32 = 28.0;
         const VERT_CHROME_PX: f32 = 88.0;
 
-        fn clamp_pair(
-            left: f32,
-            right: f32,
-            left_axis: PaneSplitAxis,
-            right_axis: PaneSplitAxis,
-            avail_side_w: f32,
-        ) -> (f32, f32) {
-            let (l_min, l_max) = PaneLayout::bounds(left_axis);
-            let (r_min, r_max) = PaneLayout::bounds(right_axis);
-            let mut l = left.clamp(l_min, l_max);
-            let mut r = right.clamp(r_min, r_max);
-            let budget = avail_side_w.max(0.0);
-            if l + r > budget {
-                let total = (l + r).max(1.0);
-                let scale = budget / total;
-                l = (l * scale).floor().max(0.0);
-                r = (budget - l).max(0.0);
-            }
-            (l, r)
-        }
-
-        fn clamp_vertical(
-            value: f32,
-            axis: PaneSplitAxis,
-            body_h: f32,
-            sibling_reserve: f32,
-            floor_cap: f32,
-        ) -> f32 {
-            let (min_h, max_h) = PaneLayout::bounds(axis);
-            let cap = (body_h - sibling_reserve).max(floor_cap).min(max_h);
-            value.clamp(min_h.min(cap), cap)
-        }
-
         let avail_side_w = (vp_w - HORIZ_CHROME_PX - MIN_CENTER_W).max(0.0);
-        let (deck_left_w, deck_right_w) = clamp_pair(
+        let (deck_left_w, deck_right_w) = Self::clamp_horiz_pair(
             self.deck_left_w,
             self.deck_right_w,
             PaneSplitAxis::DeckLeft,
             PaneSplitAxis::DeckRight,
+            deck_sides,
             avail_side_w,
         );
-        let (studio_left_w, studio_right_w) = clamp_pair(
+        let (studio_left_w, studio_right_w) = Self::clamp_horiz_pair(
             self.studio_left_w,
             self.studio_right_w,
             PaneSplitAxis::StudioLeft,
             PaneSplitAxis::StudioRight,
+            studio_sides,
             avail_side_w,
         );
 
         let body_h = (vp_h - VERT_CHROME_PX).max(160.0);
-        let deck_bottom_h = clamp_vertical(
-            self.deck_bottom_h,
-            PaneSplitAxis::DeckBottom,
-            body_h,
-            180.0,
-            60.0,
-        );
-        let studio_canvas_h = clamp_vertical(
-            self.studio_canvas_h,
-            PaneSplitAxis::StudioCanvas,
-            body_h,
-            196.0,
-            80.0,
-        );
-        let studio_lua_h = clamp_vertical(
-            self.studio_lua_h,
-            PaneSplitAxis::StudioLua,
-            body_h,
-            160.0,
-            80.0,
-        );
-        let studio_palette_h = clamp_vertical(
-            self.studio_palette_h,
-            PaneSplitAxis::StudioPalette,
-            body_h,
-            120.0,
-            80.0,
-        );
-
         Self {
             deck_left_w,
             deck_right_w,
-            deck_bottom_h,
+            deck_bottom_h: Self::clamp_vertical(
+                self.deck_bottom_h,
+                PaneSplitAxis::DeckBottom,
+                body_h,
+                120.0,
+                60.0,
+            ),
             studio_left_w,
             studio_right_w,
-            studio_canvas_h,
-            studio_lua_h,
-            studio_palette_h,
+            studio_canvas_h: Self::clamp_vertical(
+                self.studio_canvas_h,
+                PaneSplitAxis::StudioCanvas,
+                body_h,
+                120.0,
+                80.0,
+            ),
+            studio_lua_h: Self::clamp_vertical(
+                self.studio_lua_h,
+                PaneSplitAxis::StudioLua,
+                body_h,
+                120.0,
+                80.0,
+            ),
+            studio_palette_h: Self::clamp_vertical(
+                self.studio_palette_h,
+                PaneSplitAxis::StudioPalette,
+                body_h,
+                100.0,
+                80.0,
+            ),
         }
+    }
+
+    fn clamp_horiz_pair(
+        left: f32,
+        right: f32,
+        left_axis: PaneSplitAxis,
+        right_axis: PaneSplitAxis,
+        sides_open: (bool, bool),
+        base_avail_w: f32,
+    ) -> (f32, f32) {
+        const COLLAPSED_RAIL_W: f32 = 30.0;
+        let (l_min, l_max) = Self::bounds(left_axis);
+        let (r_min, r_max) = Self::bounds(right_axis);
+        let mut l = left.clamp(l_min, l_max);
+        let mut r = right.clamp(r_min, r_max);
+        match sides_open {
+            (true, true) => {
+                let budget = base_avail_w.max(0.0);
+                if l + r > budget {
+                    let scale = budget / (l + r).max(1.0);
+                    l = (l * scale).floor().max(0.0);
+                    r = (budget - l).max(0.0);
+                }
+            }
+            (true, false) => {
+                let budget = (base_avail_w - COLLAPSED_RAIL_W).max(l_min.min(base_avail_w));
+                l = l.min(budget.max(0.0));
+            }
+            (false, true) => {
+                let budget = (base_avail_w - COLLAPSED_RAIL_W).max(r_min.min(base_avail_w));
+                r = r.min(budget.max(0.0));
+            }
+            (false, false) => {}
+        }
+        (l, r)
+    }
+
+    fn clamp_vertical(
+        value: f32,
+        axis: PaneSplitAxis,
+        body_h: f32,
+        sibling_reserve: f32,
+        floor_cap: f32,
+    ) -> f32 {
+        let (min_h, max_h) = Self::bounds(axis);
+        let cap = (body_h - sibling_reserve).max(floor_cap).min(max_h);
+        value.clamp(min_h.min(cap), cap)
     }
 }
 
@@ -2710,6 +2731,22 @@ impl ControlConsole {
 
     // --- Window-Wide Pointer Capture (Splitters, Scrollbars, Deck Widget Resize) ---
 
+    fn clamped_pane_layout(&self, window: &Window) -> PaneLayout {
+        let vp = window.viewport_size();
+        self.pane_layout.clamped_for_viewport(
+            f32::from(vp.width),
+            f32::from(vp.height),
+            (
+                self.workspace_ui.deck_sidebar_open,
+                self.workspace_ui.deck_inspector_open,
+            ),
+            (
+                self.workspace_ui.studio_sidebar_open,
+                self.workspace_ui.studio_inspector_open,
+            ),
+        )
+    }
+
     pub(crate) fn start_splitter_drag(
         &mut self,
         axis: PaneSplitAxis,
@@ -2717,10 +2754,7 @@ impl ControlConsole {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let vp = window.viewport_size();
-        let clamped = self
-            .pane_layout
-            .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+        let clamped = self.clamped_pane_layout(window);
         self.pointer_drag = Some(PointerDrag::Splitter(SplitterDragState {
             axis,
             start_x: f32::from(ev.position.x),
@@ -2786,10 +2820,7 @@ impl ControlConsole {
                     PaneSplitAxis::DeckBottom | PaneSplitAxis::StudioLua => start_y - px_y,
                 };
                 self.pane_layout.apply_delta(axis, start_val, delta);
-                let vp = window.viewport_size();
-                self.pane_layout = self
-                    .pane_layout
-                    .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+                self.pane_layout = self.clamped_pane_layout(window);
                 cx.notify();
             }
             PointerDrag::Scrollbar(sb) => {
@@ -6825,9 +6856,7 @@ impl Render for ControlConsole {
         }
 
         let vp = window.viewport_size();
-        let layout = self
-            .pane_layout
-            .clamped_for_viewport(f32::from(vp.width), f32::from(vp.height));
+        let layout = self.clamped_pane_layout(window);
 
         let body = match self.active_page {
             ActivePage::DeckConsole => div()
@@ -6847,6 +6876,19 @@ impl Render for ControlConsole {
                             true,
                             cx,
                         ),
+                    )
+                })
+                .when(!self.workspace_ui.deck_sidebar_open, |el| {
+                    el.child(
+                        crate::ui_shared::collapsed_side_pane_rail(
+                            "deck-expand-left-rail",
+                            gpui_component::IconName::ChevronRight,
+                            gpui_component::IconName::PanelLeft,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.workspace_ui.deck_sidebar_open = true;
+                            cx.notify();
+                        })),
                     )
                 })
                 .child(
@@ -6881,6 +6923,19 @@ impl Render for ControlConsole {
                         cx,
                     ))
                     .child(self.render_inspector_and_pairing(layout, cx))
+                })
+                .when(!self.workspace_ui.deck_inspector_open, |el| {
+                    el.child(
+                        crate::ui_shared::collapsed_side_pane_rail(
+                            "deck-expand-right-rail",
+                            gpui_component::IconName::ChevronLeft,
+                            gpui_component::IconName::Inspector,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.workspace_ui.deck_inspector_open = true;
+                            cx.notify();
+                        })),
+                    )
                 })
                 .into_any_element(),
             ActivePage::MetaWidgetStudio => self.render_studio_page(layout, cx).into_any_element(),
@@ -8164,22 +8219,28 @@ mod tests {
         }
 
         let huge = PaneLayout {
-            deck_left_w: 340.0,
-            deck_right_w: 520.0,
-            deck_bottom_h: 280.0,
-            studio_left_w: 360.0,
-            studio_right_w: 520.0,
-            studio_canvas_h: 440.0,
-            studio_lua_h: 380.0,
-            studio_palette_h: 320.0,
+            deck_left_w: 900.0,
+            deck_right_w: 1100.0,
+            deck_bottom_h: 900.0,
+            studio_left_w: 900.0,
+            studio_right_w: 1100.0,
+            studio_canvas_h: 900.0,
+            studio_lua_h: 900.0,
+            studio_palette_h: 900.0,
         };
-        let narrow = huge.clamped_for_viewport(800.0, 560.0);
-        assert!(narrow.deck_left_w + narrow.deck_right_w <= 800.0 - 300.0 - 28.0 + 1e-3);
-        assert!(narrow.studio_left_w + narrow.studio_right_w <= 800.0 - 300.0 - 28.0 + 1e-3);
-        assert!(narrow.deck_bottom_h <= 560.0 - 88.0 - 180.0 + 1e-3);
-        assert!(narrow.studio_canvas_h <= 560.0 - 88.0 - 196.0 + 1e-3);
-        assert!(narrow.studio_lua_h <= 560.0 - 88.0 - 160.0 + 1e-3);
-        assert!(narrow.studio_palette_h <= 560.0 - 88.0 - 120.0 + 1e-3);
+        let narrow = huge.clamped_for_viewport(800.0, 560.0, (true, true), (true, true));
+        assert!(narrow.deck_left_w + narrow.deck_right_w <= 800.0 - 200.0 - 28.0 + 1e-3);
+        assert!(narrow.studio_left_w + narrow.studio_right_w <= 800.0 - 200.0 - 28.0 + 1e-3);
+        assert!(narrow.deck_bottom_h <= 560.0 - 88.0 - 120.0 + 1e-3);
+        assert!(narrow.studio_canvas_h <= 560.0 - 88.0 - 120.0 + 1e-3);
+        assert!(narrow.studio_lua_h <= 560.0 - 88.0 - 120.0 + 1e-3);
+        assert!(narrow.studio_palette_h <= 560.0 - 88.0 - 100.0 + 1e-3);
+
+        // On wide viewports, panes can expand far past old narrow caps (e.g., 900px)
+        let wide = huge.clamped_for_viewport(2400.0, 1400.0, (true, false), (false, true));
+        assert!(wide.deck_left_w >= 899.0);
+        assert!(wide.deck_bottom_h >= 899.0);
+        assert!(wide.studio_right_w >= 1099.0);
 
         let mut label = String::new();
         push_bounded_utf8(&mut label, "Mic Off\r\n", MAX_ACTIVE_LABEL_LEN, false);
