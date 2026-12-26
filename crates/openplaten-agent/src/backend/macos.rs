@@ -366,7 +366,7 @@ pub(crate) const fn physical_modifier_cg_flag(key: PhysicalKey) -> u64 {
 /// Converts a slice of [`Modifier`] values into a macOS `CGEventFlags` bitmask.
 ///
 /// Resolves [`Modifier::Mod`] against [`TargetOs::MacOs`] (`Command` / `kCGEventFlagMaskCommand`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn modifiers_to_cg_flags(mods: &[Modifier]) -> u64 {
     mods.iter().fold(0u64, |acc, modifier| {

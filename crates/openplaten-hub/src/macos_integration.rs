@@ -232,8 +232,8 @@ mod appkit_impl {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{
-        AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-        sel,
+        AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+        msg_send, sel,
     };
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBitmapFormat, NSBitmapImageRep,
