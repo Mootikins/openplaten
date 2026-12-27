@@ -897,13 +897,14 @@ impl SceneDocument {
 
     /// Project this scene document to its wire-only visual representation (`protocol/schema.cddl`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_wire(&self) -> WireSceneDocument {
         let tabs = self
             .tabs
             .iter()
             .map(|tab| WireTab {
                 id: tab.id.clone(),
-                title: tab.title.clone(),
+                title: sanitize_lvgl_text(&tab.title, MAX_LABEL_LEN),
                 cols: tab.cols,
                 rows: tab.rows,
                 widgets: tab
@@ -916,8 +917,11 @@ impl SceneDocument {
                         row: w.row,
                         col_span: w.col_span,
                         row_span: w.row_span,
-                        label: w.label.clone(),
-                        sublabel: w.sublabel.clone(),
+                        label: sanitize_lvgl_text(&w.label, MAX_LABEL_LEN),
+                        sublabel: w
+                            .sublabel
+                            .as_deref()
+                            .map(|s| sanitize_lvgl_text(s, MAX_LABEL_LEN)),
                         bg_rgb: w.bg_rgb.unwrap_or(0x001E_293B),
                         fg_rgb: w.fg_rgb.unwrap_or(0x00F8_FAFC),
                         initial_value: w.value,
@@ -935,7 +939,10 @@ impl SceneDocument {
                                         kind: n.kind,
                                         parent_idx: n.parent_idx,
                                         id: n.id.clone(),
-                                        text: n.text.clone(),
+                                        text: n
+                                            .text
+                                            .as_deref()
+                                            .map(|s| sanitize_lvgl_text(s, MAX_LABEL_LEN)),
                                         bg_rgb: n.bg_rgb,
                                         fg_rgb: n.fg_rgb,
                                         grow: n.grow,
@@ -1001,6 +1008,110 @@ impl SceneDocument {
             active_tab_index,
         }
     }
+}
+
+/// Transliterate common typographic Unicode punctuation, spaces, symbols, and Latin diacritics
+/// into glyphs present in the ESP32-S3 firmware's LVGL `lv_font_montserrat_*` fonts
+/// (`0x20..=0x7E`, `U+00B0` `°`, `U+2022` `•`, and LVGL `FontAwesome` `U+F000..=U+F8FF`).
+///
+/// Prevents missing-glyph tofu boxes (`□`) on hardware displays (e.g., YouTube/Spotify smart
+/// apostrophes `’` `U+2019`, curly quotes, em-dashes, or ellipses) while keeping full UTF-8 in
+/// the Hub's JSON/GPUI desktop state. Always respects `max_bytes` on a UTF-8 character boundary.
+#[must_use]
+pub(crate) fn sanitize_lvgl_text(input: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    let push_str_bounded = |buf: &mut String, s: &str| {
+        if buf.len().saturating_add(s.len()) <= max_bytes {
+            buf.push_str(s);
+        }
+    };
+    let push_char_bounded = |buf: &mut String, ch: char| {
+        if buf.len().saturating_add(ch.len_utf8()) <= max_bytes {
+            buf.push(ch);
+        }
+    };
+
+    for ch in input.chars() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        match ch {
+            // Printable ASCII + newline + Montserrat native symbols (°, •, FontAwesome)
+            '\n' | ' '..='~' | '\u{00B0}' | '\u{2022}' | '\u{F000}'..='\u{F8FF}' => {
+                push_char_bounded(&mut out, ch);
+            }
+            // Smart / curly / modifier apostrophes & single quotes -> ASCII '
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{02BC}'
+            | '\u{02B9}' | '\u{02BB}' | '\u{00B4}' | '\u{FF07}' => {
+                push_char_bounded(&mut out, '\'');
+            }
+            // Smart / guillemet double quotes -> ASCII "
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{00AB}'
+            | '\u{00BB}' | '\u{FF02}' => {
+                push_char_bounded(&mut out, '"');
+            }
+            // En-dash, em-dash, figure dash, non-breaking hyphen, minus -> ASCII -
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => {
+                push_char_bounded(&mut out, '-');
+            }
+            // Ellipsis -> ...
+            '\u{2026}' => push_str_bounded(&mut out, "..."),
+            // Middle dots / interpuncts -> Montserrat native bullet •
+            '\u{00B7}' | '\u{2219}' | '\u{30FB}' => push_char_bounded(&mut out, '\u{2022}'),
+            // Unicode whitespace -> ASCII space
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+                push_char_bounded(&mut out, ' ');
+            }
+            // Zero-width / soft-hyphen invisibles & control chars -> drop
+            '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}' => {}
+            c if c.is_control() => {}
+            // Fullwidth ASCII forms -> ASCII
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32(u32::from(ch) - 0xFEE0) {
+                    push_char_bounded(&mut out, ascii);
+                }
+            }
+            // Common arrows / math / trade / currency symbols
+            '\u{2192}' => push_str_bounded(&mut out, "->"),
+            '\u{2190}' => push_str_bounded(&mut out, "<-"),
+            '\u{2194}' => push_str_bounded(&mut out, "<->"),
+            '\u{00D7}' => push_char_bounded(&mut out, 'x'),
+            '\u{00F7}' => push_char_bounded(&mut out, '/'),
+            '\u{00B1}' => push_str_bounded(&mut out, "+/-"),
+            '\u{2122}' => push_str_bounded(&mut out, "TM"),
+            '\u{00A9}' => push_str_bounded(&mut out, "(c)"),
+            '\u{00AE}' => push_str_bounded(&mut out, "(R)"),
+            '\u{20AC}' => push_str_bounded(&mut out, "EUR"),
+            '\u{00A3}' => push_str_bounded(&mut out, "GBP"),
+            '\u{00A5}' => push_str_bounded(&mut out, "JPY"),
+            // Common Latin diacritics (frequent in music track & artist titles)
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => push_char_bounded(&mut out, 'A'),
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => push_char_bounded(&mut out, 'a'),
+            'Ç' => push_char_bounded(&mut out, 'C'),
+            'ç' => push_char_bounded(&mut out, 'c'),
+            'È' | 'É' | 'Ê' | 'Ë' => push_char_bounded(&mut out, 'E'),
+            'è' | 'é' | 'ê' | 'ë' => push_char_bounded(&mut out, 'e'),
+            'Ì' | 'Í' | 'Î' | 'Ï' => push_char_bounded(&mut out, 'I'),
+            'ì' | 'í' | 'î' | 'ï' => push_char_bounded(&mut out, 'i'),
+            'Ñ' => push_char_bounded(&mut out, 'N'),
+            'ñ' => push_char_bounded(&mut out, 'n'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => push_char_bounded(&mut out, 'O'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => push_char_bounded(&mut out, 'o'),
+            'Ù' | 'Ú' | 'Û' | 'Ü' => push_char_bounded(&mut out, 'U'),
+            'ù' | 'ú' | 'û' | 'ü' => push_char_bounded(&mut out, 'u'),
+            'Ý' | 'Ÿ' => push_char_bounded(&mut out, 'Y'),
+            'ý' | 'ÿ' => push_char_bounded(&mut out, 'y'),
+            'Æ' => push_str_bounded(&mut out, "AE"),
+            'æ' => push_str_bounded(&mut out, "ae"),
+            'Œ' => push_str_bounded(&mut out, "OE"),
+            'œ' => push_str_bounded(&mut out, "oe"),
+            'ß' => push_str_bounded(&mut out, "ss"),
+            // Preserve any other character unchanged (non-Latin scripts etc.)
+            other => push_char_bounded(&mut out, other),
+        }
+    }
+    out
 }
 
 pub(crate) fn validate_action_no_nul(action: &ButtonAction) -> Result<(), SceneError> {
@@ -2471,5 +2582,23 @@ mod tests {
                 "expected invalid composite node to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_lvgl_text_transliterates_smart_punctuation_and_diacritics() {
+        assert_eq!(
+            sanitize_lvgl_text("You won\u{2019}t win this Argument", 128),
+            "You won't win this Argument"
+        );
+        assert_eq!(
+            sanitize_lvgl_text(
+                "\u{201C}Caf\u{00E9}\u{201D} \u{2014} 22\u{00B0}C \u{00B7} live\u{2026}",
+                128
+            ),
+            "\"Cafe\" - 22\u{00B0}C \u{2022} live..."
+        );
+        // Preserves byte bound safely without panicking on multi-byte boundaries
+        let capped = sanitize_lvgl_text("A\u{2026}B", 3);
+        assert!(capped.len() <= 3);
     }
 }

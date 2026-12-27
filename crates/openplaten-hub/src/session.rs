@@ -3125,8 +3125,10 @@ impl HubState {
         message: impl Into<String>,
         duration_ms: u32,
     ) -> Result<(), SessionControlError> {
-        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
-        let msg = truncate_utf8(cleaned, openplaten_protocol::MAX_MESSAGE_LEN);
+        let msg = crate::scene::sanitize_lvgl_text(
+            &message.into(),
+            openplaten_protocol::MAX_MESSAGE_LEN,
+        );
         if msg.trim().is_empty() {
             return Ok(());
         }
@@ -3386,8 +3388,10 @@ impl HubState {
     /// Sanitizes control characters, clamps duration to `250..=10_000 ms`, and truncates `message`
     /// safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
     pub fn broadcast_toast(&self, message: impl Into<String>, duration_ms: u32) -> usize {
-        let cleaned: String = message.into().chars().filter(|c| !c.is_control()).collect();
-        let msg = truncate_utf8(cleaned, openplaten_protocol::MAX_MESSAGE_LEN);
+        let msg = crate::scene::sanitize_lvgl_text(
+            &message.into(),
+            openplaten_protocol::MAX_MESSAGE_LEN,
+        );
         if msg.trim().is_empty() {
             return 0;
         }
@@ -5629,7 +5633,19 @@ fn split_widget_deltas_by_frame_budget(
     let mut batches: Vec<Vec<WidgetDelta>> = Vec::new();
     let mut current: Vec<WidgetDelta> = Vec::new();
 
-    for delta in deltas {
+    for mut delta in deltas {
+        if let Some(ref lbl) = delta.label {
+            delta.label = Some(crate::scene::sanitize_lvgl_text(
+                lbl,
+                openplaten_protocol::MAX_LABEL_LEN,
+            ));
+        }
+        if let Some(ref sub) = delta.sublabel {
+            delta.sublabel = Some(crate::scene::sanitize_lvgl_text(
+                sub,
+                openplaten_protocol::MAX_LABEL_LEN,
+            ));
+        }
         if current.len() >= MAX_PATCHES_PER_FRAME {
             batches.push(std::mem::take(&mut current));
         }

@@ -113,11 +113,113 @@ bool is_obj_or_ancestor_disabled(const lv_obj_t* obj, const lv_obj_t* stop_at) n
     return false;
 }
 
+/// Replace common typographic UTF-8 punctuation missing from `lv_font_montserrat_*`
+/// (smart apostrophes/quotes, en/em dashes, ellipses, middle dot, NBSP) with supported glyphs.
+size_t sanitize_lvgl_utf8(const char* src, char* dst, size_t cap) noexcept {
+    if (dst == nullptr || cap == 0u) return 0u;
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return 0u;
+    }
+    size_t out = 0u;
+    const auto emit_byte = [&](char c) noexcept {
+        if (out + 1u < cap) {
+            dst[out++] = c;
+        }
+    };
+    const auto emit_str = [&](const char* s) noexcept {
+        while (*s != '\0' && out + 1u < cap) {
+            dst[out++] = *s++;
+        }
+    };
+
+    const auto* p = reinterpret_cast<const uint8_t*>(src);
+    while (*p != 0u && out + 1u < cap) {
+        const uint8_t b0 = p[0];
+        if (b0 < 0x80u) {
+            emit_byte(static_cast<char>(b0));
+            ++p;
+            continue;
+        }
+        // 2-byte UTF-8 sequences
+        if ((b0 & 0xE0u) == 0xC0u && p[1] != 0u) {
+            const uint8_t b1 = p[1];
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
+                                static_cast<uint32_t>(b1 & 0x3Fu);
+            if (cp == 0x00A0u) {
+                emit_byte(' ');
+            } else if (cp == 0x00B4u || cp == 0x02BCu || cp == 0x02B9u || cp == 0x02BBu) {
+                emit_byte('\'');
+            } else if (cp == 0x00ABu || cp == 0x00BBu) {
+                emit_byte('"');
+            } else if (cp == 0x00B7u) {
+                // U+2022 bullet (supported in Montserrat): E2 80 A2
+                emit_str("\xE2\x80\xA2");
+            } else if (cp == 0x00D7u) {
+                emit_byte('x');
+            } else if (cp == 0x00F7u) {
+                emit_byte('/');
+            } else if (cp != 0x00ADu) {
+                if (out + 2u < cap) {
+                    dst[out++] = static_cast<char>(b0);
+                    dst[out++] = static_cast<char>(b1);
+                }
+            }
+            p += 2;
+            continue;
+        }
+        // 3-byte UTF-8 sequences (General Punctuation U+2000..U+206F, arrows, etc.)
+        if ((b0 & 0xF0u) == 0xE0u && p[1] != 0u && p[2] != 0u) {
+            const uint8_t b1 = p[1];
+            const uint8_t b2 = p[2];
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(b2 & 0x3Fu);
+            if (cp == 0x2018u || cp == 0x2019u || cp == 0x201Au || cp == 0x201Bu ||
+                cp == 0x2032u || cp == 0xFF07u) {
+                emit_byte('\'');
+            } else if (cp == 0x201Cu || cp == 0x201Du || cp == 0x201Eu || cp == 0x201Fu ||
+                       cp == 0x2033u || cp == 0xFF02u) {
+                emit_byte('"');
+            } else if ((cp >= 0x2010u && cp <= 0x2015u) || cp == 0x2212u) {
+                emit_byte('-');
+            } else if (cp == 0x2026u) {
+                emit_str("...");
+            } else if (cp == 0x2219u || cp == 0x30FBu) {
+                emit_str("\xE2\x80\xA2");
+            } else if ((cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu ||
+                       cp == 0x3000u) {
+                emit_byte(' ');
+            } else if ((cp >= 0x200Bu && cp <= 0x200Fu) || cp == 0xFEFFu) {
+                // Drop zero-width invisibles
+            } else if (cp == 0x2192u) {
+                emit_str("->");
+            } else if (cp == 0x2190u) {
+                emit_str("<-");
+            } else {
+                if (out + 3u < cap) {
+                    dst[out++] = static_cast<char>(b0);
+                    dst[out++] = static_cast<char>(b1);
+                    dst[out++] = static_cast<char>(b2);
+                }
+            }
+            p += 3;
+            continue;
+        }
+        emit_byte(static_cast<char>(b0));
+        ++p;
+    }
+    dst[out] = '\0';
+    return out;
+}
+
 void set_label_text_if_changed(lv_obj_t* lbl, const char* txt) noexcept {
     if (lbl == nullptr || txt == nullptr) return;
+    char clean[256]{};
+    sanitize_lvgl_utf8(txt, clean, sizeof(clean));
     const char* cur = lv_label_get_text(lbl);
-    if (cur == nullptr || std::strcmp(cur, txt) != 0) {
-        lv_label_set_text(lbl, txt);
+    if (cur == nullptr || std::strcmp(cur, clean) != 0) {
+        lv_label_set_text(lbl, clean);
     }
 }
 
@@ -755,7 +857,7 @@ void LvglSceneUi::build_standby_locked() noexcept {
     lv_obj_set_style_text_color(title, lv_color_hex(kColTextPrimary), 0);
 
     lv_obj_t* sub = lv_label_create(card);
-    lv_label_set_text_fmt(sub, "%ux%u · USB Ready",
+    lv_label_set_text_fmt(sub, "%ux%u \xE2\x80\xA2 USB Ready",
                           static_cast<unsigned>(b::kLcdHRes),
                           static_cast<unsigned>(b::kLcdVRes));
     lv_obj_set_style_text_font(sub, &lv_font_montserrat_20, 0);
