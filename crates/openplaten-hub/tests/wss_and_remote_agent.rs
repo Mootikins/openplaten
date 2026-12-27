@@ -266,7 +266,7 @@ impl MockWssDeckPeer {
                         .await
                         .expect("send ws");
                 }
-                Payload::CreditGrant(_) => {}
+                Payload::CreditGrant(_) | Payload::Ping(_) => {}
                 Payload::SceneBegin(b) => break b,
                 other => panic!("expected SceneBegin, got {other:?}"),
             }
@@ -286,6 +286,7 @@ impl MockWssDeckPeer {
                     assert_eq!(commit.rev, begin.rev);
                     break;
                 }
+                Payload::CreditGrant(_) | Payload::Ping(_) => {}
                 other => panic!("unexpected frame during scene transfer: {other:?}"),
             }
         }
