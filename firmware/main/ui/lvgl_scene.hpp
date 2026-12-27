@@ -85,6 +85,8 @@ public:
     void notify_dirty_widgets(uint64_t rev) noexcept;
     void notify_switch_tab(uint8_t tab_index) noexcept;
     void notify_toast(std::string_view message, uint32_t duration_ms) noexcept;
+    void notify_show_overlay(const OverlayShow& overlay) noexcept;
+    void notify_dismiss_overlay(std::optional<std::string_view> overlay_id = std::nullopt) noexcept;
     void notify_status(bool connected,
                        ActiveTransportCode active_transport,
                        bool usb_active,
@@ -103,6 +105,7 @@ public:
 
     // --- Core 0 Safe Queue Consumers (Non-blocking) ---
     [[nodiscard]] bool poll_input_event(UiInputItem& out) noexcept;
+    [[nodiscard]] bool poll_overlay_select(OverlaySelect& out) noexcept;
     [[nodiscard]] bool poll_render_done(SceneRenderResult& out) noexcept;
 
     /// Core 0 -> Core 1 blanked state mirror used to consume the first wake touch
@@ -187,6 +190,12 @@ private:
         uint16_t subnode_index = 0;
     };
 
+    struct OverlayRowCtx {
+        LvglSceneUi* ui = nullptr;
+        FixedString<kMaxOverlayIdLen> item_id{};
+        uint16_t index  = 0;
+    };
+
     // Core 1 LVGL callbacks (invoked strictly on Core 1 LVGL task)
     static void disp_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map);
     static void disp_invalidate_cb(lv_event_t* e);
@@ -194,6 +203,10 @@ private:
     static void drain_timer_cb(lv_timer_t* timer);
     static void clock_timer_cb(lv_timer_t* timer);
     static void toast_hide_timer_cb(lv_timer_t* timer);
+    static void overlay_timeout_timer_cb(lv_timer_t* timer);
+    static void overlay_backdrop_cb(lv_event_t* e);
+    static void overlay_close_btn_cb(lv_event_t* e);
+    static void overlay_row_cb(lv_event_t* e);
     static void dim_pill_cb(lv_event_t* e);
     static void standby_touch_cb(lv_event_t* e);
     static void tab_button_cb(lv_event_t* e);
@@ -243,6 +256,8 @@ private:
                                        bool preserve_active_tab = false) noexcept;
     void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
     void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
+    void show_overlay_locked(const OverlayShow& overlay) noexcept;
+    void dismiss_overlay_locked(const char* overlay_id = nullptr) noexcept;
     void update_status_locked(const UiNotification& notif) noexcept;
     void update_power_pill_locked(uint32_t packed_state) noexcept;
     void apply_dim_scrim_locked() noexcept;
@@ -266,13 +281,21 @@ private:
     bool suppressing_wake_touch_          = false;
     std::atomic<bool> display_blanked_{false};
 
-    QueueHandle_t notif_queue_       = nullptr;
-    QueueHandle_t input_queue_       = nullptr;
-    QueueHandle_t render_done_queue_ = nullptr;
+    QueueHandle_t notif_queue_          = nullptr;
+    QueueHandle_t input_queue_          = nullptr;
+    QueueHandle_t overlay_select_queue_ = nullptr;
+    QueueHandle_t render_done_queue_    = nullptr;
     StaticSemaphore_t notify_mutex_buf_{};
-    SemaphoreHandle_t notify_mutex_  = nullptr;
+    SemaphoreHandle_t notify_mutex_     = nullptr;
 
-    // Coalescing Core 0 -> Core 1 atomic / mutex-guarded chrome state (zero queue drops)
+    // Coalescing Core 0 -> Core 1 atomic / mutex-guarded chrome & overlay state (zero queue drops)
+    // Stored inline on PSRAM-allocated LvglSceneUi (never on FreeRTOS task stacks).
+    OverlayShow pending_overlay_{};
+    OverlayShow active_overlay_scratch_{};
+    bool pending_overlay_show_           = false;
+    bool pending_overlay_dismiss_        = false;
+    bool pending_overlay_dismiss_has_id_ = false;
+    FixedString<kMaxOverlayIdLen> pending_overlay_dismiss_id_{};
     std::atomic<uint64_t> pending_render_rev_{0};
     std::atomic<uint64_t> pending_dirty_rev_{0};
     std::atomic<int8_t> pending_hub_tab_switch_{-1};
@@ -285,9 +308,10 @@ private:
     uint8_t user_brightness_pct_     = 100u;
     uint8_t applied_eff_brightness_  = 100u;
 
-    lv_timer_t* drain_timer_ = nullptr;
-    lv_timer_t* clock_timer_ = nullptr;
-    lv_timer_t* toast_timer_ = nullptr;
+    lv_timer_t* drain_timer_   = nullptr;
+    lv_timer_t* clock_timer_   = nullptr;
+    lv_timer_t* toast_timer_   = nullptr;
+    lv_timer_t* overlay_timer_ = nullptr;
 
     // Persistent LVGL chrome & container handles (Core 1 only)
     lv_obj_t* root_scr_            = nullptr;
@@ -301,6 +325,7 @@ private:
     lv_obj_t* chrome_power_pill_   = nullptr;
     lv_obj_t* chrome_power_lbl_    = nullptr;
     lv_obj_t* dim_scrim_           = nullptr;
+    lv_obj_t* overlay_backdrop_    = nullptr;
     lv_obj_t* standby_panel_       = nullptr;
     lv_obj_t* standby_devid_label_ = nullptr;
     lv_obj_t* standby_touch_label_ = nullptr;
@@ -322,6 +347,12 @@ private:
     std::array<TabButtonCtx, kMaxTabsPerScene> tab_ctxs_{};
     std::array<lv_obj_t*, kMaxTabsPerScene> tab_btns_{};
     size_t tab_btn_count_         = 0;
+
+    // Active selectable picker modal state (Core 1 only, zero heap allocation)
+    FixedString<kMaxOverlayIdLen> overlay_id_{};
+    std::array<OverlayRowCtx, kMaxOverlayItems> overlay_rows_{};
+    bool overlay_active_                = false;
+    bool pending_local_overlay_dismiss_ = false;
 
     // Deferred unpin queue (prevents ever blocking Core 1 with portMAX_DELAY if asset_mutex_ is busy)
     std::array<uint8_t, kMaxWidgetsPerTab + kMaxCompositeNodesPerTab> deferred_unpins_{};

@@ -66,7 +66,7 @@
 namespace {
 
 constexpr const char* kTag       = "openplaten_main";
-constexpr const char* kFwVersion = "0.2.0-phase23";
+constexpr const char* kFwVersion = "0.2.0-phase24";
 
 constexpr uint32_t kDeviceCapabilities    = 0x0Fu;  // USB + RGB + Touch + Wi-Fi WSS
 constexpr uint64_t kHelloRetryIntervalMs  = 2000u;
@@ -111,6 +111,7 @@ openplaten::WireSceneDocument* g_scene_slot_b     = nullptr;
 uint8_t* g_scene_staging_buf               = nullptr;
 openplaten::SceneChunk* g_scene_chunk_rx          = nullptr;
 openplaten::WidgetPatch* g_widget_patch_rx        = nullptr;
+openplaten::OverlayShow* g_overlay_rx             = nullptr;
 uint8_t* g_psram_asset_pool                = nullptr;
 openplaten::AssetPutChunk* g_asset_chunk_rx       = nullptr;
 openplaten::ProvisionNet* g_provision_rx          = nullptr;
@@ -156,6 +157,7 @@ bool init_psram_arenas() noexcept {
     g_scene_slot_b      = alloc_psram_object<openplaten::WireSceneDocument>();
     g_scene_chunk_rx    = alloc_psram_object<openplaten::SceneChunk>();
     g_widget_patch_rx   = alloc_psram_object<openplaten::WidgetPatch>();
+    g_overlay_rx        = alloc_psram_object<openplaten::OverlayShow>();
     g_asset_chunk_rx    = alloc_psram_object<openplaten::AssetPutChunk>();
     g_provision_rx      = alloc_psram_object<openplaten::ProvisionNet>();
     g_scene_staging_buf = static_cast<uint8_t*>(
@@ -165,8 +167,9 @@ bool init_psram_arenas() noexcept {
 
     if (g_ui == nullptr || g_scene_slot_a == nullptr || g_scene_slot_b == nullptr ||
         g_scene_chunk_rx == nullptr || g_widget_patch_rx == nullptr ||
-        g_asset_chunk_rx == nullptr || g_provision_rx == nullptr ||
-        g_scene_staging_buf == nullptr || g_psram_asset_pool == nullptr) {
+        g_overlay_rx == nullptr || g_asset_chunk_rx == nullptr ||
+        g_provision_rx == nullptr || g_scene_staging_buf == nullptr ||
+        g_psram_asset_pool == nullptr) {
         ESP_LOGE(kTag, "FATAL: PSRAM arena allocation failed!");
         return false;
     }
@@ -387,6 +390,8 @@ struct ProtocolRuntimeState {
     std::optional<openplaten::ui::SceneRenderResult> pending_scene_applied{};
     // 1-slot retry buffer for discrete InputEvents (Press/Release/LongPress/SliderEnd/TabSelect)
     std::optional<openplaten::InputEvent> pending_discrete_input{};
+    // 1-slot retry buffer for OverlaySelect (never drop a picker selection at 0 credits)
+    std::optional<openplaten::OverlaySelect> pending_overlay_select{};
 
     // Improv Wi-Fi STA connection wait state (non-blocking; NVS written ONLY after STA gets IP!)
     bool improv_connecting          = false;
@@ -629,6 +634,10 @@ void drop_active_session(uint64_t now,
     g_proto.rx_bulk_since_grant    = 0;
     g_proto.pending_scene_applied.reset();
     g_proto.pending_discrete_input.reset();
+    g_proto.pending_overlay_select.reset();
+    if (g_ui != nullptr) {
+        g_ui->notify_dismiss_overlay(std::nullopt);
+    }
 
     LinkHandshake& hs = handshake_for(prev_link);
     hs.clear_pending();
@@ -1011,6 +1020,10 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                     g_proto.wifi_hs.clear_pending();
                     g_proto.pending_scene_applied.reset();
                     g_proto.pending_discrete_input.reset();
+                    g_proto.pending_overlay_select.reset();
+                    if (g_ui != nullptr) {
+                        g_ui->notify_dismiss_overlay(std::nullopt);
+                    }
                     if (xSemaphoreTake(g_scene_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                         g_scene_rx->abort_staging();
                         xSemaphoreGive(g_scene_mutex);
@@ -1229,6 +1242,47 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
             } else if (res == openplaten::SceneResult::StaleRevision) {
                 openplaten::ResyncRequired req{active_rev};
                 (void)send_active_message(openplaten::MsgType::ResyncRequired, env.header.seq, req);
+            }
+            break;
+        }
+        case openplaten::MsgType::OverlayShow: {
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
+            if (g_overlay_rx == nullptr) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::Oom),
+                                           env.header.seq, std::nullopt};
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
+                break;
+            }
+            if (openplaten::decode_payload(env.payload_cbor, *g_overlay_rx, 1u) !=
+                openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
+                                           env.header.seq, std::nullopt};
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
+                break;
+            }
+            g_power_ctrl.wake_display(now);
+            sync_hardware_backlight();
+            if (g_ui != nullptr) {
+                g_ui->notify_show_overlay(*g_overlay_rx);
+            }
+            break;
+        }
+        case openplaten::MsgType::OverlayDismiss: {
+            if (link != g_proto.active_link || g_proto.active_link == LinkKind::None) break;
+            openplaten::OverlayDismiss dismiss{};
+            if (openplaten::decode_payload(env.payload_cbor, dismiss, 1u) !=
+                openplaten::CborError::Ok) {
+                openplaten::ProtoError err{static_cast<uint32_t>(openplaten::ProtoErrorCode::BadFrame),
+                                           env.header.seq, std::nullopt};
+                (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
+                break;
+            }
+            if (g_ui != nullptr) {
+                if (dismiss.overlay_id.has_value()) {
+                    g_ui->notify_dismiss_overlay(dismiss.overlay_id->view());
+                } else {
+                    g_ui->notify_dismiss_overlay(std::nullopt);
+                }
             }
             break;
         }
@@ -1770,6 +1824,27 @@ void transport_protocol_task(void* /*arg*/) {
                         g_proto.pending_discrete_input = ev;
                         break;  // Preserve strict event ordering until retried on next tick
                     }
+                }
+            }
+        }
+
+        // 6b. Drain Core 1 LVGL picker OverlaySelect events -> send over active transport.
+        if (g_proto.pending_overlay_select.has_value() && g_proto.active_link != LinkKind::None) {
+            if (send_active_message(openplaten::MsgType::OverlaySelect, std::nullopt,
+                                    *g_proto.pending_overlay_select)) {
+                g_proto.pending_overlay_select.reset();
+            }
+        }
+
+        if (!g_proto.pending_overlay_select.has_value()) {
+            openplaten::OverlaySelect sel{};
+            while (g_ui != nullptr && g_ui->poll_overlay_select(sel)) {
+                if (g_proto.active_link == LinkKind::None) {
+                    continue;
+                }
+                if (!send_active_message(openplaten::MsgType::OverlaySelect, std::nullopt, sel)) {
+                    g_proto.pending_overlay_select = sel;
+                    break;
                 }
             }
         }

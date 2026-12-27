@@ -12,6 +12,7 @@ use openplaten_lua::{
     LuaErrorCode, LuaHostBridge, LuaHostErr, LuaRuntimeConfig, LuaRuntimeError, LuaSupervisor,
     StateStoreConfig,
 };
+use openplaten_protocol::OverlayShow;
 use tokio::sync::Notify;
 
 // ============================================================================
@@ -39,6 +40,8 @@ struct MockBridgeState {
     layers: Vec<serde_json::Value>,
     pops: Vec<String>,
     overlays: Vec<serde_json::Value>,
+    modal_shows: Vec<OverlayShow>,
+    modal_dismisses: Vec<Option<String>>,
     http_calls: Vec<HttpRequestOpts>,
     /// Per-target simulated delay.
     target_delays: HashMap<String, Duration>,
@@ -231,6 +234,24 @@ impl LuaHostBridge for MockLuaHostBridge {
     ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
         Box::pin(async move {
             self.inner.lock().expect("lock").overlays.push(overlay_json);
+            Ok(())
+        })
+    }
+
+    fn show_overlay(&self, overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner.lock().expect("lock").modal_shows.push(overlay);
+            Ok(())
+        })
+    }
+
+    fn dismiss_overlay(&self, overlay_id: Option<String>) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .modal_dismisses
+                .push(overlay_id);
             Ok(())
         })
     }
@@ -3198,4 +3219,219 @@ async fn modular_require_components_lib_path_escape_and_handler_attribution() {
     assert_eq!(e_out.value, Some(serde_json::json!({ "ok": true })));
 
     sup.shutdown().await;
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
+    let bridge = MockLuaHostBridge::new();
+    let cfg = LuaRuntimeConfig {
+        max_handlers_per_script: 2,
+        ..LuaRuntimeConfig::default()
+    };
+    let sup = LuaSupervisor::spawn(cfg, bridge.clone()).expect("spawn supervisor");
+
+    let script = r#"
+        deck:on("btn_open", function(ctx, event)
+            local meta = ctx:meta()
+            local ok1, err1 = ctx:ui():modal({
+                id = "picker_a",
+                title = "Pick Agent",
+                subtitle = "2 waiting",
+                timeout_ms = 15000,
+                items = {
+                    { id = "block:1", label = "codex (main)", sublabel = "Needs approval", badge = "WAIT", accent = 0xF59E0B, disabled = false },
+                    { id = "block:2", label = "agy (lab)", badge = "NEW", accent_rgb = 0x10B981 },
+                }
+            })
+            if not ok1 then return nil, err1 end
+            local ok2, err2 = ctx:ui():dismiss_modal("picker_a")
+            if not ok2 then return nil, err2 end
+            local ok3, err3 = ctx:ui():dismiss_modal()
+            if not ok3 then return nil, err3 end
+            return { event_kind = meta.event_kind, arg_kind = event and event.kind or nil }
+        end)
+
+        deck:on("btn_bad", function(ctx)
+            local ui = ctx:ui()
+            local cases = {}
+            local function check(name, opts)
+                local ok, err = ui:modal(opts)
+                cases[name] = (ok == nil and err ~= nil and err.code == "script_error")
+            end
+            check("empty_items", { id = "x", title = "T", items = {} })
+            local thirteen = {}
+            for i = 1, 13 do
+                thirteen[i] = { id = "i" .. i, label = "L" .. i }
+            end
+            check("too_many_items", { id = "x", title = "T", items = thirteen })
+            check("bad_id_len", { id = string.rep("a", 65), title = "T", items = { { id = "a", label = "L" } } })
+            check("bad_id_ctrl", { id = "bad\nid", title = "T", items = { { id = "a", label = "L" } } })
+            check("bad_title_len", { id = "x", title = string.rep("t", 65), items = { { id = "a", label = "L" } } })
+            check("bad_sub_len", { id = "x", title = "T", subtitle = string.rep("s", 97), items = { { id = "a", label = "L" } } })
+            check("bad_badge_len", { id = "x", title = "T", items = { { id = "a", label = "L", badge = string.rep("b", 17) } } })
+            check("bad_accent", { id = "x", title = "T", items = { { id = "a", label = "L", accent = 0x1000000 } } })
+            check("bad_timeout_hi", { id = "x", title = "T", timeout_ms = 60001, items = { { id = "a", label = "L" } } })
+            check("bad_timeout_neg", { id = "x", title = "T", timeout_ms = -1, items = { { id = "a", label = "L" } } })
+            check("empty_label", { id = "x", title = "T", items = { { id = "a", label = "   " } } })
+            local d_ok, d_err = ui:dismiss_modal("")
+            cases["bad_dismiss_empty"] = (d_ok == nil and d_err ~= nil and d_err.code == "script_error")
+            return cases
+        end)
+
+        deck:on_modal("picker_a", { concurrency = "drop_if_running" }, function(ctx, sel)
+            return {
+                handler = 1,
+                overlay_id = sel.overlay_id,
+                id = sel.id,
+                item_id = sel.item_id,
+                index = sel.index,
+                zero_index = sel.zero_index,
+                deck = ctx:meta().deck_id,
+            }
+        end)
+
+        deck:on_modal("picker_a", function(ctx, sel)
+            return { handler = 2, id = sel.id, index = sel.index }
+        end)
+    "#;
+
+    let report = sup
+        .load_or_reload_script("modal_test", script)
+        .await
+        .expect("load modal_test");
+    assert_eq!(report.modal_handlers, vec!["picker_a".to_owned()]);
+
+    // Enforces max_handlers cap on modal handlers
+    let too_many_modal = r#"
+        deck:on_modal("m1", function() end)
+        deck:on_modal("m2", function() end)
+        deck:on_modal("m3", function() end)
+    "#;
+    assert!(
+        sup.load_or_reload_script("modal_cap", too_many_modal)
+            .await
+            .is_err()
+    );
+
+    // Invoke btn_open with event_kind = "long_press"
+    let mut meta = InteractionMeta::new("deck-9", "local", 7);
+    meta.event_kind = Some("long_press".to_owned());
+    let open_out = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_open",
+            meta,
+            serde_json::json!({ "kind": "long_press" }),
+        )
+        .await
+        .expect("invoke btn_open");
+    assert!(open_out.is_ok(), "unexpected error: {:?}", open_out.error);
+    assert_eq!(
+        open_out.value,
+        Some(serde_json::json!({ "event_kind": "long_press", "arg_kind": "long_press" }))
+    );
+
+    {
+        let st = bridge.inner.lock().expect("lock");
+        assert_eq!(st.modal_shows.len(), 1);
+        let ov = &st.modal_shows[0];
+        assert_eq!(ov.overlay_id, "picker_a");
+        assert_eq!(ov.title, "Pick Agent");
+        assert_eq!(ov.subtitle.as_deref(), Some("2 waiting"));
+        assert_eq!(ov.timeout_ms, Some(15_000));
+        assert_eq!(ov.items.len(), 2);
+        assert_eq!(ov.items[0].id, "block:1");
+        assert_eq!(ov.items[0].accent_rgb, Some(0xF5_9E0B));
+        assert_eq!(ov.items[0].disabled, Some(false));
+        assert_eq!(ov.items[1].accent_rgb, Some(0x10_B981));
+        assert_eq!(st.modal_dismisses, vec![Some("picker_a".to_owned()), None]);
+    }
+
+    // Bounds validation
+    let bad_out = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_bad",
+            InteractionMeta::new("deck-9", "local", 7),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_bad");
+    assert!(bad_out.is_ok(), "unexpected error: {:?}", bad_out.error);
+    let obj = bad_out
+        .value
+        .expect("cases table")
+        .as_object()
+        .cloned()
+        .expect("object");
+    for (name, passed) in obj {
+        assert_eq!(passed, serde_json::Value::Bool(true), "case {name} failed");
+    }
+
+    // Dispatch selection -> both modal handlers fire with 1-based `index` and 0-based `zero_index`
+    let sel_outcomes = sup
+        .dispatch_overlay_select("deck-9", "picker_a", "block:2", 1)
+        .await
+        .expect("dispatch_overlay_select");
+    assert_eq!(sel_outcomes.len(), 2);
+    assert_eq!(
+        sel_outcomes[0].value,
+        Some(serde_json::json!({
+            "handler": 1,
+            "overlay_id": "picker_a",
+            "id": "block:2",
+            "item_id": "block:2",
+            "index": 2,
+            "zero_index": 1,
+            "deck": "deck-9"
+        }))
+    );
+    assert_eq!(
+        sel_outcomes[1].value,
+        Some(serde_json::json!({ "handler": 2, "id": "block:2", "index": 2 }))
+    );
+
+    // Staging-only check: calling deck:on_modal inside handler fails cleanly
+    let runtime_reg_script = r#"
+        deck:on("btn_late", function()
+            deck:on_modal("late", function() end)
+        end)
+    "#;
+    sup.load_or_reload_script("late_modal", runtime_reg_script)
+        .await
+        .expect("load late_modal");
+    let late_out = sup
+        .invoke_widget_event(
+            "late_modal",
+            "btn_late",
+            InteractionMeta::new("deck-9", "local", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke btn_late");
+    assert!(!late_out.is_ok());
+
+    sup.shutdown().await;
+}
+
+#[test]
+fn bundled_scripts_pass_lua_syntax_check() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scripts_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("scripts");
+    for rel in [
+        "init.lua",
+        "components/pomodoro.lua",
+        "components/quick_mixer.lua",
+        "components/rex_agents.lua",
+    ] {
+        let path = scripts_root.join(rel);
+        let src = std::fs::read_to_string(&path).expect("read script");
+        openplaten_lua::check_lua_syntax(rel, &src)
+            .unwrap_or_else(|(line, msg)| panic!("syntax error in {rel} (line {line:?}): {msg}"));
+    }
 }

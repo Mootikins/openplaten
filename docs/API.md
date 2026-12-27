@@ -26,6 +26,8 @@ curl -H "Authorization: Bearer $PLATEN_HUB_API_TOKEN" http://127.0.0.1:4170/api/
 | `GET` | `/api/v1/hub/pairing` | Public `wss://` port, ECDSA P-256 leaf SHA-256 fingerprint, PEM cert, and suggested LAN URLs (never leaks secrets) |
 | `GET` | `/api/v1/live-state` | Live snapshot of clock, active target, CPU/RAM, volume/mute, SMTC Now Playing, cached `lua:*` bindings, and active Lua widget handlers (`lua_handlers`) |
 | `POST` | `/api/v1/toast` | Broadcast a transient toast banner (`{ "message": "Hello", "duration_ms": 2500 }`, clamped `250..=10000`) |
+| `POST` | `/api/v1/overlay` | Show a selectable picker modal overlay (`OverlayShow`) on all connected decks or one optional `device_id`. JSON body: `{ "overlay_id": "rex_agents_picker", "title": "Rex Agents", "subtitle": "1 wait, 1 run", "timeout_ms": 20000, "device_id": "<optional>", "items": [{ "id": "block:abc", "label": "codex (main)", "sublabel": "Waiting for input", "badge": "WAIT", "accent_rgb": 16096779, "disabled": false }] }` (`1..=12` items, `timeout_ms` clamped to `<= 60000`). Returns `{ "sent": count }` (or `400` on invalid payload / `404` if targeted `device_id` is offline) |
+| `DELETE` | `/api/v1/overlay` | Dismiss active picker modal overlay (`OverlayDismiss`) on all connected decks. Accepts optional `?overlay_id=...` query parameter or optional JSON body `{ "overlay_id": "..." }` (still requires `Content-Type: application/json`). Returns `{ "sent": count }` |
 
 ### Devices & Flashing / Provisioning
 

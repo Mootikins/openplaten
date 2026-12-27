@@ -33,8 +33,11 @@ local function load_timer_state(state)
     return mode, math.floor(remaining)
 end
 
--- Toggle start -> pause -> resume -> restart on widget press.
-deck:on(WIDGET_ID, { concurrency = "drop_if_running" }, function(ctx)
+-- Toggle start -> pause -> resume -> restart on widget press (ignore long_press so holding never double-toggles).
+deck:on(WIDGET_ID, { concurrency = "drop_if_running" }, function(ctx, event)
+    if type(event) == "table" and event.kind == "long_press" then
+        return
+    end
     local state = ctx:state()
     local ui = ctx:ui()
     local mode, remaining = load_timer_state(state)

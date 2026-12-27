@@ -356,6 +356,68 @@ CborError decode_widget_delta_reader(CborReader& r, WidgetDelta& out, uint8_t de
     return CborError::Ok;
 }
 
+CborError decode_overlay_item_reader(CborReader& r, OverlayItem& out, uint8_t depth) noexcept {
+    if (depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    out.reset();
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return e;
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return e;
+
+        switch (schema_key(is_neg, arg)) {
+            case 0:
+                if (auto e = read_fixed_string(r, out.id, 1); e != CborError::Ok) return e;
+                break;
+            case 1:
+                if (auto e = read_fixed_string(r, out.label, 1); e != CborError::Ok) return e;
+                break;
+            case 2: {
+                out.sublabel.emplace();
+                if (auto e = read_fixed_string(r, *out.sublabel, 0); e != CborError::Ok) {
+                    out.sublabel.reset();
+                    return e;
+                }
+                break;
+            }
+            case 3: {
+                out.badge.emplace();
+                if (auto e = read_fixed_string(r, *out.badge, 1); e != CborError::Ok) {
+                    out.badge.reset();
+                    return e;
+                }
+                break;
+            }
+            case 4: {
+                uint32_t v = 0;
+                if (auto e = read_bounded_uint<uint32_t>(r, v, kMaxRgb24); e != CborError::Ok) {
+                    return e;
+                }
+                out.accent_rgb = v;
+                break;
+            }
+            case 5: {
+                if (auto e = r.read_bool(out.disabled); e != CborError::Ok) return e;
+                break;
+            }
+            default:
+                if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
+                break;
+        }
+    }
+
+    if ((seen.low_mask & 0x03u) != 0x03u) {
+        return CborError::MissingRequiredField;
+    }
+    return CborError::Ok;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1270,6 +1332,92 @@ CborError encode_payload(CborWriter& w, const WidgetPatch& v) noexcept {
         if (auto e = w.write_text(v.active_tab_id->view()); e != CborError::Ok) return e;
     }
     return CborError::Ok;
+}
+
+CborError encode_payload(CborWriter& w, const OverlayItem& v) noexcept {
+    if (v.id.empty() || v.label.empty()) return CborError::InvalidLength;
+    if (v.badge.has_value() && v.badge->empty()) return CborError::InvalidLength;
+    if (v.accent_rgb.has_value() && *v.accent_rgb > kMaxRgb24) return CborError::OutOfRange;
+    const size_t n = 2u +
+                     (v.sublabel.has_value() ? 1u : 0u) +
+                     (v.badge.has_value() ? 1u : 0u) +
+                     (v.accent_rgb.has_value() ? 1u : 0u) +
+                     (v.disabled ? 1u : 0u);
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.id.view()); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(1); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.label.view()); e != CborError::Ok) return e;
+    if (v.sublabel.has_value()) {
+        if (auto e = w.write_uint(2); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.sublabel->view()); e != CborError::Ok) return e;
+    }
+    if (v.badge.has_value()) {
+        if (auto e = w.write_uint(3); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.badge->view()); e != CborError::Ok) return e;
+    }
+    if (v.accent_rgb.has_value()) {
+        if (auto e = w.write_uint(4); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(*v.accent_rgb); e != CborError::Ok) return e;
+    }
+    if (v.disabled) {
+        if (auto e = w.write_uint(5); e != CborError::Ok) return e;
+        if (auto e = w.write_bool(v.disabled); e != CborError::Ok) return e;
+    }
+    return CborError::Ok;
+}
+
+CborError encode_payload(CborWriter& w, const OverlayShow& v) noexcept {
+    if (v.overlay_id.empty() || v.title.empty()) return CborError::InvalidLength;
+    if (v.item_count == 0u || v.item_count > kMaxOverlayItems) return CborError::InvalidLength;
+    if (v.timeout_ms.has_value() && *v.timeout_ms > kMaxOverlayTimeoutMs) {
+        return CborError::OutOfRange;
+    }
+    const size_t n = 3u +
+                     (v.subtitle.has_value() ? 1u : 0u) +
+                     (v.timeout_ms.has_value() ? 1u : 0u);
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.overlay_id.view()); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(1); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.title.view()); e != CborError::Ok) return e;
+    if (v.subtitle.has_value()) {
+        if (auto e = w.write_uint(2); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.subtitle->view()); e != CborError::Ok) return e;
+    }
+    if (auto e = w.write_uint(3); e != CborError::Ok) return e;
+    if (auto e = w.write_array_header(v.item_count); e != CborError::Ok) return e;
+    for (size_t i = 0; i < v.item_count; ++i) {
+        if (auto e = encode_payload(w, v.items[i]); e != CborError::Ok) return e;
+    }
+    if (v.timeout_ms.has_value()) {
+        if (auto e = w.write_uint(4); e != CborError::Ok) return e;
+        if (auto e = w.write_uint(*v.timeout_ms); e != CborError::Ok) return e;
+    }
+    return CborError::Ok;
+}
+
+CborError encode_payload(CborWriter& w, const OverlayDismiss& v) noexcept {
+    if (v.overlay_id.has_value() && v.overlay_id->empty()) return CborError::InvalidLength;
+    const size_t n = v.overlay_id.has_value() ? 1u : 0u;
+    if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
+    if (v.overlay_id.has_value()) {
+        if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+        if (auto e = w.write_text(v.overlay_id->view()); e != CborError::Ok) return e;
+    }
+    return CborError::Ok;
+}
+
+CborError encode_payload(CborWriter& w, const OverlaySelect& v) noexcept {
+    if (v.overlay_id.empty() || v.item_id.empty()) return CborError::InvalidLength;
+    if (v.index >= kMaxOverlayItems) return CborError::OutOfRange;
+    if (auto e = w.write_map_header(3); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(0); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.overlay_id.view()); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(1); e != CborError::Ok) return e;
+    if (auto e = w.write_text(v.item_id.view()); e != CborError::Ok) return e;
+    if (auto e = w.write_uint(2); e != CborError::Ok) return e;
+    return w.write_uint(v.index);
 }
 
 CborError encode_payload(CborWriter& w, const Toast& v) noexcept {
@@ -2227,6 +2375,167 @@ CborError decode_payload(std::span<const uint8_t> cbor, WidgetPatch& out, uint8_
                 }
                 break;
             }
+            default:
+                if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
+                break;
+        }
+    }
+
+    if (!r.eof()) return CborError::TrailingBytes;
+    return ((seen.low_mask & 0x07u) == 0x07u) ? CborError::Ok : CborError::MissingRequiredField;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayItem& out, uint8_t initial_depth) noexcept {
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+    if (auto e = decode_overlay_item_reader(r, out, initial_depth); e != CborError::Ok) return e;
+    return r.eof() ? CborError::Ok : CborError::TrailingBytes;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayShow& out, uint8_t initial_depth) noexcept {
+    out.reset();
+    if (initial_depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    auto fail = [&](CborError e) noexcept -> CborError {
+        out.reset();
+        return e;
+    };
+
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return fail(e);
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return fail(e);
+        switch (schema_key(is_neg, arg)) {
+            case 0:
+                if (auto e = read_fixed_string(r, out.overlay_id, 1); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            case 1:
+                if (auto e = read_fixed_string(r, out.title, 1); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            case 2: {
+                out.subtitle.emplace();
+                if (auto e = read_fixed_string(r, *out.subtitle, 0); e != CborError::Ok) {
+                    return fail(e);
+                }
+                break;
+            }
+            case 3: {
+                if (next_depth >= kMaxNestingDepth) return fail(CborError::MaxDepthExceeded);
+                size_t arr_len = 0;
+                if (auto e = r.read_array_header(arr_len); e != CborError::Ok) return fail(e);
+                if (arr_len == 0u || arr_len > kMaxOverlayItems) {
+                    return fail(CborError::InvalidLength);
+                }
+                const uint8_t elem_depth = static_cast<uint8_t>(next_depth + 1u);
+                for (size_t j = 0; j < arr_len; ++j) {
+                    // Decode directly into target slot (zero OverlayItem stack temporary!)
+                    if (auto e = decode_overlay_item_reader(r, out.items[j], elem_depth);
+                        e != CborError::Ok) {
+                        return fail(e);
+                    }
+                    ++out.item_count;
+                }
+                break;
+            }
+            case 4: {
+                uint32_t t = 0;
+                if (auto e = read_bounded_uint<uint32_t>(r, t, kMaxOverlayTimeoutMs);
+                    e != CborError::Ok) {
+                    return fail(e);
+                }
+                out.timeout_ms = t;
+                break;
+            }
+            default:
+                if (auto e = r.skip_value(next_depth); e != CborError::Ok) return fail(e);
+                break;
+        }
+    }
+
+    if (!r.eof()) return fail(CborError::TrailingBytes);
+    constexpr uint64_t kReq = (1ull << 0) | (1ull << 1) | (1ull << 3);
+    if ((seen.low_mask & kReq) != kReq) return fail(CborError::MissingRequiredField);
+    if (out.item_count == 0u || out.item_count > kMaxOverlayItems) {
+        return fail(CborError::InvalidLength);
+    }
+    return CborError::Ok;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayDismiss& out, uint8_t initial_depth) noexcept {
+    if (initial_depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    out = OverlayDismiss{};
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return e;
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return e;
+        if (schema_key(is_neg, arg) == 0) {
+            out.overlay_id.emplace();
+            if (auto e = read_fixed_string(r, *out.overlay_id, 1); e != CborError::Ok) {
+                out.overlay_id.reset();
+                return e;
+            }
+        } else {
+            if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
+        }
+    }
+
+    return r.eof() ? CborError::Ok : CborError::TrailingBytes;
+}
+
+CborError decode_payload(std::span<const uint8_t> cbor, OverlaySelect& out, uint8_t initial_depth) noexcept {
+    if (initial_depth >= kMaxNestingDepth) return CborError::MaxDepthExceeded;
+    CborReader r(cbor);
+    if (!r.ok()) return r.error();
+
+    size_t count = 0;
+    if (auto e = r.read_map_header(count); e != CborError::Ok) return e;
+
+    out = OverlaySelect{};
+    MapKeyTracker seen{};
+    const uint8_t next_depth = static_cast<uint8_t>(initial_depth + 1u);
+
+    for (size_t i = 0; i < count; ++i) {
+        bool is_neg  = false;
+        uint64_t arg = 0;
+        if (auto e = r.read_map_key_int(is_neg, arg); e != CborError::Ok) return e;
+        if (auto e = seen.mark(is_neg, arg); e != CborError::Ok) return e;
+        switch (schema_key(is_neg, arg)) {
+            case 0:
+                if (auto e = read_fixed_string(r, out.overlay_id, 1); e != CborError::Ok) return e;
+                break;
+            case 1:
+                if (auto e = read_fixed_string(r, out.item_id, 1); e != CborError::Ok) return e;
+                break;
+            case 2:
+                if (auto e = read_bounded_uint<uint16_t>(
+                        r, out.index, static_cast<uint64_t>(kMaxOverlayItems - 1u));
+                    e != CborError::Ok) {
+                    return e;
+                }
+                break;
             default:
                 if (auto e = r.skip_value(next_depth); e != CborError::Ok) return e;
                 break;

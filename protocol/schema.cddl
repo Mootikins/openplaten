@@ -52,6 +52,7 @@ msg_type = uint .default 0
 ; 40 = OverlayShow
 ; 41 = OverlayDismiss
 ; 42 = Toast
+; 43 = OverlaySelect        ; Device -> Hub: user tapped an item in an OverlayShow picker modal
 ; 48 = AssetPutStart
 ; 49 = AssetPutChunk
 ; 50 = AssetPutCommit
@@ -241,6 +242,33 @@ widget_patch = {
   1: uint,                  ; patch_seq
   2: [* widget_delta],      ; deltas (max 32)
   ? 3: tstr .size (1..64),  ; active_tab_id
+}
+
+overlay_item = {
+  0: tstr .size (1..64),    ; id (opaque caller identifier echoed in OverlaySelect)
+  1: tstr .size (1..64),    ; label (primary display text)
+  ? 2: tstr .size (0..96),  ; sublabel (optional secondary detail text)
+  ? 3: tstr .size (1..16),  ; badge (optional compact status pill, e.g. "WAIT", "NEW", "ERR", "RUN")
+  ? 4: uint,                ; accent_rgb (0x00RRGGBB; optional badge/accent stripe color)
+  ? 5: bool,                ; disabled (optional non-clickable info row)
+}
+
+overlay_show = {
+  0: tstr .size (1..64),    ; overlay_id (replaces any currently visible overlay)
+  1: tstr .size (1..64),    ; title (modal header title)
+  ? 2: tstr .size (0..96),  ; subtitle (optional header subtitle)
+  3: [* overlay_item],      ; items (1..12 selectable rows)
+  ? 4: uint,                ; timeout_ms (0 = stay until dismissed, else <= 60000; default 15000)
+}
+
+overlay_dismiss = {
+  ? 0: tstr .size (1..64),  ; overlay_id (omit to dismiss any active overlay)
+}
+
+overlay_select = {
+  0: tstr .size (1..64),    ; overlay_id
+  1: tstr .size (1..64),    ; item_id
+  2: uint,                  ; index (0-based item index in overlay_show.items)
 }
 
 toast = {

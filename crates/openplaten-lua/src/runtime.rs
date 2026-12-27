@@ -16,7 +16,11 @@ use mlua::{
     ChunkMode, Function, Lua, MultiValue, RegistryKey, Table, Thread, UserData, UserDataFields,
     UserDataMethods, Value,
 };
-use openplaten_protocol::{MAX_MESSAGE_LEN, MAX_WIDGET_ID_LEN};
+use openplaten_protocol::{
+    MAX_MESSAGE_LEN, MAX_OVERLAY_BADGE_LEN, MAX_OVERLAY_ID_LEN, MAX_OVERLAY_ITEMS,
+    MAX_OVERLAY_SUBTITLE_LEN, MAX_OVERLAY_TIMEOUT_MS, MAX_OVERLAY_TITLE_LEN, MAX_WIDGET_ID_LEN,
+    OverlayItem, OverlayShow,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
@@ -190,6 +194,9 @@ pub struct LoadReport {
     pub generation: u64,
     /// Sorted list of registered handler names.
     pub handlers: Vec<String>,
+    /// Sorted list of registered `deck:on_modal(...)` overlay IDs.
+    #[serde(default)]
+    pub modal_handlers: Vec<String>,
     /// Number of active `deck:every(...)` timers started for this generation.
     pub timer_count: usize,
     /// Canonicalized `scripts/components` and `scripts/lib` paths `require()`d during initialization.
@@ -371,6 +378,56 @@ impl LuaSupervisor {
             .map_err(|_| LuaRuntimeError::SupervisorStopped)?
     }
 
+    /// Dispatches a device [`openplaten_protocol::OverlaySelect`] callback to all registered
+    /// `deck:on_modal(overlay_id, ...)` handlers across loaded scripts.
+    ///
+    /// Passes `selection_table = { overlay_id, id = item_id, item_id, index = index + 1, zero_index = index }`.
+    pub async fn dispatch_overlay_select(
+        &self,
+        device_id: impl Into<String>,
+        overlay_id: impl Into<String>,
+        item_id: impl Into<String>,
+        index: u16,
+    ) -> Result<Vec<InvocationOutcome>, LuaRuntimeError> {
+        let meta = InteractionMeta::new(device_id, "active", 0);
+        self.dispatch_overlay_select_with_meta(meta, overlay_id, item_id, index)
+            .await
+    }
+
+    /// Same as [`Self::dispatch_overlay_select`], carrying caller-resolved [`InteractionMeta`].
+    pub async fn dispatch_overlay_select_with_meta(
+        &self,
+        ctx_meta: InteractionMeta,
+        overlay_id: impl Into<String>,
+        item_id: impl Into<String>,
+        index: u16,
+    ) -> Result<Vec<InvocationOutcome>, LuaRuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(LuaCommand::DispatchOverlaySelect {
+            ctx_meta,
+            overlay_id: overlay_id.into(),
+            item_id: item_id.into(),
+            index,
+            reply: reply_tx,
+        })?;
+        let receivers = reply_rx
+            .await
+            .map_err(|_| LuaRuntimeError::SupervisorStopped)?;
+        let mut outcomes = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            match rx.await {
+                Ok(Ok(outcome)) => outcomes.push(outcome),
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "modal handler invocation failed");
+                }
+                Err(_) => {
+                    return Err(LuaRuntimeError::SupervisorStopped);
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
     /// Gracefully shuts down the supervisor thread, cancelling all active script generations.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.cmd_tx.take() {
@@ -430,6 +487,13 @@ enum LuaCommand {
         ctx_meta: InteractionMeta,
         args: serde_json::Value,
         reply: oneshot::Sender<Result<InvocationOutcome, LuaRuntimeError>>,
+    },
+    DispatchOverlaySelect {
+        ctx_meta: InteractionMeta,
+        overlay_id: String,
+        item_id: String,
+        index: u16,
+        reply: oneshot::Sender<Vec<oneshot::Receiver<Result<InvocationOutcome, LuaRuntimeError>>>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -537,6 +601,7 @@ struct ScriptInstance {
     guard: VmExecutionGuard,
     patch_limiter: Rc<RefCell<PatchRateLimiter>>,
     handlers: HashMap<String, Rc<RefCell<HandlerSlot>>>,
+    modal_handlers: HashMap<String, Vec<Rc<RefCell<HandlerSlot>>>>,
     timers: Vec<RegisteredTimerSpec>,
     dependencies: Vec<PathBuf>,
 }
@@ -544,7 +609,11 @@ struct ScriptInstance {
 impl ScriptInstance {
     fn cancel_and_drain(&self) {
         self.cancel_token.cancel();
-        for slot_rc in self.handlers.values() {
+        for slot_rc in self
+            .handlers
+            .values()
+            .chain(self.modal_handlers.values().flatten())
+        {
             let mut slot = slot_rc.borrow_mut();
             if let Some(pending) = slot.pending.take() {
                 let _ = pending.reply.send(Err(LuaRuntimeError::Cancelled {
@@ -623,6 +692,17 @@ async fn supervisor_loop(
             } => {
                 handle_invoke_event(&state, &script_id, &handler_name, ctx_meta, args, reply);
             }
+            LuaCommand::DispatchOverlaySelect {
+                ctx_meta,
+                overlay_id,
+                item_id,
+                index,
+                reply,
+            } => {
+                let receivers =
+                    handle_dispatch_overlay_select(&state, &ctx_meta, &overlay_id, &item_id, index);
+                let _ = reply.send(receivers);
+            }
             LuaCommand::Shutdown { reply } => {
                 for (_, inst) in state.scripts.drain() {
                     inst.cancel_and_drain();
@@ -644,6 +724,7 @@ async fn supervisor_loop(
 #[derive(Default)]
 struct StagingRegistry {
     handlers: Vec<(String, ConcurrencyPolicy, RegistryKey, String)>,
+    modal_handlers: Vec<(String, ConcurrencyPolicy, RegistryKey, String)>,
     timers: Vec<(String, u64, ConcurrencyPolicy, RegistryKey, String)>,
     widget_templates: Vec<(LuaWidgetTemplateDef, String, Option<String>)>,
 }
@@ -826,6 +907,21 @@ fn handle_load_or_reload(
         );
     }
 
+    let mut modal_handlers_map: HashMap<String, Vec<Rc<RefCell<HandlerSlot>>>> = HashMap::new();
+    for (overlay_id, policy, key, _source_path) in reg_borrow.modal_handlers.drain(..) {
+        modal_handlers_map
+            .entry(overlay_id.clone())
+            .or_default()
+            .push(Rc::new(RefCell::new(HandlerSlot {
+                script_id: script_id.to_owned(),
+                handler_name: format!("modal:{overlay_id}"),
+                func_key: Rc::new(key),
+                policy,
+                running: 0,
+                pending: None,
+            })));
+    }
+
     collect_returned_handlers(
         &vm.lua,
         script_id,
@@ -885,6 +981,8 @@ fn handle_load_or_reload(
     let dependencies = vm.dependencies.borrow().clone();
     let mut handler_names: Vec<String> = handlers_map.keys().cloned().collect();
     handler_names.sort();
+    let mut modal_handler_names: Vec<String> = modal_handlers_map.keys().cloned().collect();
+    modal_handler_names.sort();
     let timer_count = timers.len();
 
     // 5. Transactional Commit: flip staging = false, publish new generation, cancel old generation!
@@ -906,6 +1004,7 @@ fn handle_load_or_reload(
         guard,
         patch_limiter,
         handlers: handlers_map,
+        modal_handlers: modal_handlers_map,
         timers,
         dependencies: dependencies.clone(),
     };
@@ -925,6 +1024,7 @@ fn handle_load_or_reload(
         script_id = %script_id,
         generation = next_gen,
         handlers = handler_names.len(),
+        modal_handlers = modal_handler_names.len(),
         timers = timer_count,
         widget_templates = widget_templates.len(),
         "committed script generation"
@@ -934,6 +1034,7 @@ fn handle_load_or_reload(
         script_id: script_id.to_owned(),
         generation: next_gen,
         handlers: handler_names,
+        modal_handlers: modal_handler_names,
         timer_count,
         dependencies,
         widget_templates,
@@ -1112,6 +1213,59 @@ fn handle_invoke_event(
             reply,
         },
     );
+}
+
+fn handle_dispatch_overlay_select(
+    state: &SupervisorState,
+    ctx_meta: &InteractionMeta,
+    overlay_id: &str,
+    item_id: &str,
+    index: u16,
+) -> Vec<oneshot::Receiver<Result<InvocationOutcome, LuaRuntimeError>>> {
+    let args = serde_json::json!({
+        "overlay_id": overlay_id,
+        "id": item_id,
+        "item_id": item_id,
+        "index": u32::from(index) + 1,
+        "zero_index": index,
+    });
+    let mut script_ids: Vec<&String> = state.scripts.keys().collect();
+    script_ids.sort();
+    let mut receivers = Vec::new();
+    for sid in script_ids {
+        let Some(inst) = state.scripts.get(sid) else {
+            continue;
+        };
+        let Some(slots) = inst.modal_handlers.get(overlay_id) else {
+            continue;
+        };
+        let env = ExecutionEnv {
+            lua: Rc::clone(&inst.lua),
+            active_budget: inst.active_budget.clone(),
+            cancel_token: inst.cancel_token.clone(),
+            guard: inst.guard.clone(),
+            patch_limiter: Rc::clone(&inst.patch_limiter),
+            sandbox_config: state.config.sandbox.clone(),
+            http_policy: state.config.http_policy.clone(),
+            async_timeout: state.config.async_timeout,
+            bridge: Arc::clone(&state.bridge),
+            state_store: Arc::clone(&state.state_store),
+        };
+        for slot_rc in slots {
+            let (tx, rx) = oneshot::channel();
+            dispatch_into_slot(
+                Rc::clone(slot_rc),
+                env.clone(),
+                PendingInvocation {
+                    ctx_meta: ctx_meta.clone(),
+                    args: args.clone(),
+                    reply: tx,
+                },
+            );
+            receivers.push(rx);
+        }
+    }
+    receivers
 }
 
 fn dispatch_into_slot(
@@ -1556,6 +1710,50 @@ impl UserData for DeckHandle {
                 let key = lua.create_registry_value(func)?;
                 let (source_path, _) = this.current_source_frame();
                 reg.handlers.push((event_name, policy, key, source_path));
+                Ok(())
+            },
+        );
+
+        // `deck:on_modal(overlay_id, [opts,] handler_fn)`
+        methods.add_method(
+            "on_modal",
+            |lua, this, (overlay_id, second, third): (String, Value, Option<Function>)| {
+                if !this.guard.staging.get() {
+                    return Err(mlua::Error::RuntimeError(
+                        "deck:on_modal() can only be called during script initialization"
+                            .to_owned(),
+                    ));
+                }
+                if let Err(msg) = validate_overlay_id_str(&overlay_id, "deck:on_modal() overlay_id")
+                {
+                    return Err(mlua::Error::RuntimeError(msg));
+                }
+
+                let (opts_tbl, func) = match (second, third) {
+                    (Value::Function(f), None) => (None, f),
+                    (Value::Table(t), Some(f)) => (Some(t), f),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "deck:on_modal() expects (overlay_id, fn) or (overlay_id, opts, fn)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+
+                let policy = parse_concurrency_opt(opts_tbl.as_ref(), ConcurrencyPolicy::default())
+                    .map_err(mlua::Error::RuntimeError)?;
+
+                let mut reg = this.registry.borrow_mut();
+                if reg.modal_handlers.len() >= this.max_handlers {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "maximum modal handler limit ({}) exceeded",
+                        this.max_handlers
+                    )));
+                }
+                let key = lua.create_registry_value(func)?;
+                let (source_path, _) = this.current_source_frame();
+                reg.modal_handlers
+                    .push((overlay_id, policy, key, source_path));
                 Ok(())
             },
         );
@@ -2046,6 +2244,9 @@ impl UserData for ScriptContext {
             tbl.set("target_session", this.meta.target_session)?;
             if let Some(ref wid) = this.meta.widget_id {
                 tbl.set("widget_id", wid.as_str())?;
+            }
+            if let Some(ref kind) = this.meta.event_kind {
+                tbl.set("event_kind", kind.as_str())?;
             }
             Ok(tbl)
         });
@@ -2630,7 +2831,286 @@ impl UserData for UiHandle {
                 }
             }
         });
+
+        methods.add_async_method("modal", |lua, this, opts_tbl: Table| {
+            let guard = this.guard.clone();
+            let bridge = Arc::clone(&this.bridge);
+            let limiter = Rc::clone(&this.patch_limiter);
+            let parsed = parse_modal_opts(&opts_tbl);
+            async move {
+                if let Err(err) = guard.check_side_effect_allowed("ctx:ui():modal") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                let overlay = match parsed {
+                    Ok(ov) => ov,
+                    Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
+                };
+                if let Err(err) = limiter.borrow_mut().check_and_record() {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                let res = bridge.show_overlay(overlay).await;
+                if let Err(err) = guard.check_side_effect_allowed("ctx:ui():modal") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                match res {
+                    Ok(()) => Ok((Value::Boolean(true), Value::Nil)),
+                    Err(err) => lua_err_pair(&lua, err.into_error_obj()),
+                }
+            }
+        });
+
+        methods.add_async_method(
+            "dismiss_modal",
+            |lua, this, overlay_id_opt: Option<mlua::String>| {
+                let guard = this.guard.clone();
+                let bridge = Arc::clone(&this.bridge);
+                let limiter = Rc::clone(&this.patch_limiter);
+                let parsed = match overlay_id_opt {
+                    None => Ok(None),
+                    Some(s) => bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, "ui:dismiss_modal id")
+                        .map_err(|e| LuaHostErr::script_error(e.message))
+                        .and_then(|id| {
+                            validate_overlay_id_str(&id, "ui:dismiss_modal overlay_id")
+                                .map_err(LuaHostErr::script_error)
+                                .map(|()| Some(id))
+                        }),
+                };
+                async move {
+                    if let Err(err) = guard.check_side_effect_allowed("ctx:ui():dismiss_modal") {
+                        return lua_err_pair(&lua, err.into_error_obj());
+                    }
+                    let overlay_id = match parsed {
+                        Ok(id) => id,
+                        Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
+                    };
+                    if let Err(err) = limiter.borrow_mut().check_and_record() {
+                        return lua_err_pair(&lua, err.into_error_obj());
+                    }
+                    let res = bridge.dismiss_overlay(overlay_id).await;
+                    if let Err(err) = guard.check_side_effect_allowed("ctx:ui():dismiss_modal") {
+                        return lua_err_pair(&lua, err.into_error_obj());
+                    }
+                    match res {
+                        Ok(()) => Ok((Value::Boolean(true), Value::Nil)),
+                        Err(err) => lua_err_pair(&lua, err.into_error_obj()),
+                    }
+                }
+            },
+        );
     }
+}
+
+fn validate_overlay_id_str(id: &str, label: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_OVERLAY_ID_LEN {
+        return Err(format!(
+            "{label} length must be in 1..={MAX_OVERLAY_ID_LEN}"
+        ));
+    }
+    if id.chars().any(char::is_control) {
+        return Err(format!("{label} cannot contain control characters"));
+    }
+    Ok(())
+}
+
+fn parse_modal_opt_text(
+    tbl: &Table,
+    key: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<String>, LuaHostErr> {
+    let val = tbl.raw_get::<Value>(key).unwrap_or(Value::Nil);
+    match val {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let text = bounded_lua_string(&s, max_bytes, label)
+                .map_err(|e| LuaHostErr::script_error(e.message))?;
+            if text.contains('\0') {
+                return Err(LuaHostErr::script_error(format!(
+                    "{label} cannot contain embedded NUL bytes"
+                )));
+            }
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        }
+        _ => Err(LuaHostErr::script_error(format!(
+            "{label} must be a string"
+        ))),
+    }
+}
+
+fn parse_modal_opts(tbl: &Table) -> Result<OverlayShow, LuaHostErr> {
+    let overlay_id = match tbl.raw_get::<Value>("id").unwrap_or(Value::Nil) {
+        Value::String(s) => bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, "ui:modal id")
+            .map_err(|e| LuaHostErr::script_error(e.message))?,
+        Value::Nil => match tbl.raw_get::<Value>("overlay_id").unwrap_or(Value::Nil) {
+            Value::String(s) => bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, "ui:modal overlay_id")
+                .map_err(|e| LuaHostErr::script_error(e.message))?,
+            _ => {
+                return Err(LuaHostErr::script_error(
+                    "ui:modal requires a non-empty `id` string",
+                ));
+            }
+        },
+        _ => {
+            return Err(LuaHostErr::script_error("ui:modal `id` must be a string"));
+        }
+    };
+    validate_overlay_id_str(&overlay_id, "ui:modal id").map_err(LuaHostErr::script_error)?;
+
+    let title = parse_modal_opt_text(tbl, "title", MAX_OVERLAY_TITLE_LEN, "ui:modal title")?
+        .ok_or_else(|| LuaHostErr::script_error("ui:modal requires a non-empty `title` string"))?;
+
+    let subtitle = parse_modal_opt_text(
+        tbl,
+        "subtitle",
+        MAX_OVERLAY_SUBTITLE_LEN,
+        "ui:modal subtitle",
+    )?;
+
+    let timeout_ms = match tbl.raw_get::<Value>("timeout_ms").unwrap_or(Value::Nil) {
+        Value::Nil => None,
+        Value::Integer(n) => {
+            let Ok(ms) = u32::try_from(n) else {
+                return Err(LuaHostErr::script_error(format!(
+                    "ui:modal timeout_ms must be in 0..={MAX_OVERLAY_TIMEOUT_MS}"
+                )));
+            };
+            if ms > MAX_OVERLAY_TIMEOUT_MS {
+                return Err(LuaHostErr::script_error(format!(
+                    "ui:modal timeout_ms ({ms}) exceeds limit ({MAX_OVERLAY_TIMEOUT_MS})"
+                )));
+            }
+            Some(ms)
+        }
+        _ => {
+            return Err(LuaHostErr::script_error(
+                "ui:modal timeout_ms must be an integer",
+            ));
+        }
+    };
+
+    let Value::Table(items_tbl) = tbl.raw_get::<Value>("items").unwrap_or(Value::Nil) else {
+        return Err(LuaHostErr::script_error(
+            "ui:modal requires an `items` array table",
+        ));
+    };
+    let count = items_tbl.raw_len();
+    if count == 0 || count > MAX_OVERLAY_ITEMS {
+        return Err(LuaHostErr::script_error(format!(
+            "ui:modal items count ({count}) must be in 1..={MAX_OVERLAY_ITEMS}"
+        )));
+    }
+
+    let mut items = Vec::with_capacity(count);
+    for idx in 1..=count {
+        let item_val = items_tbl.raw_get::<Value>(idx).unwrap_or(Value::Nil);
+        let Value::Table(item_tbl) = item_val else {
+            return Err(LuaHostErr::script_error(format!(
+                "ui:modal items[{idx}] must be a table"
+            )));
+        };
+        items.push(parse_modal_item(&item_tbl, idx)?);
+    }
+
+    Ok(OverlayShow {
+        overlay_id,
+        title,
+        subtitle,
+        items,
+        timeout_ms,
+    })
+}
+
+fn parse_modal_item(item_tbl: &Table, idx: usize) -> Result<OverlayItem, LuaHostErr> {
+    let item_id = match item_tbl.raw_get::<Value>("id").unwrap_or(Value::Nil) {
+        Value::String(s) => {
+            bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, &format!("ui:modal items[{idx}].id"))
+                .map_err(|e| LuaHostErr::script_error(e.message))?
+        }
+        _ => {
+            return Err(LuaHostErr::script_error(format!(
+                "ui:modal items[{idx}] requires a non-empty `id` string"
+            )));
+        }
+    };
+    validate_overlay_id_str(&item_id, &format!("ui:modal items[{idx}].id"))
+        .map_err(LuaHostErr::script_error)?;
+
+    let label = parse_modal_opt_text(
+        item_tbl,
+        "label",
+        MAX_OVERLAY_TITLE_LEN,
+        &format!("ui:modal items[{idx}].label"),
+    )?
+    .ok_or_else(|| {
+        LuaHostErr::script_error(format!(
+            "ui:modal items[{idx}] requires a non-empty `label` string"
+        ))
+    })?;
+
+    let sublabel = parse_modal_opt_text(
+        item_tbl,
+        "sublabel",
+        MAX_OVERLAY_SUBTITLE_LEN,
+        &format!("ui:modal items[{idx}].sublabel"),
+    )?;
+    let badge = parse_modal_opt_text(
+        item_tbl,
+        "badge",
+        MAX_OVERLAY_BADGE_LEN,
+        &format!("ui:modal items[{idx}].badge"),
+    )?;
+
+    let accent_val = match item_tbl
+        .raw_get::<Value>("accent_rgb")
+        .unwrap_or(Value::Nil)
+    {
+        Value::Nil => item_tbl.raw_get::<Value>("accent").unwrap_or(Value::Nil),
+        v => v,
+    };
+    let accent_rgb = match accent_val {
+        Value::Nil => None,
+        Value::Integer(n) => {
+            let Ok(rgb) = u32::try_from(n) else {
+                return Err(LuaHostErr::script_error(format!(
+                    "ui:modal items[{idx}].accent must be in 0..=0x00FFFFFF"
+                )));
+            };
+            if rgb > 0x00FF_FFFF {
+                return Err(LuaHostErr::script_error(format!(
+                    "ui:modal items[{idx}].accent exceeds 0x00FFFFFF"
+                )));
+            }
+            Some(rgb)
+        }
+        _ => {
+            return Err(LuaHostErr::script_error(format!(
+                "ui:modal items[{idx}].accent must be an RGB integer"
+            )));
+        }
+    };
+
+    let disabled = match item_tbl.raw_get::<Value>("disabled").unwrap_or(Value::Nil) {
+        Value::Nil => None,
+        Value::Boolean(b) => Some(b),
+        _ => {
+            return Err(LuaHostErr::script_error(format!(
+                "ui:modal items[{idx}].disabled must be a boolean"
+            )));
+        }
+    };
+
+    Ok(OverlayItem {
+        id: item_id,
+        label,
+        sublabel,
+        badge,
+        accent_rgb,
+        disabled,
+    })
 }
 
 fn validate_ui_object_payload(

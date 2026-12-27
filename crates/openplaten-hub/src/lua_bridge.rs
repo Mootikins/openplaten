@@ -31,7 +31,7 @@ use openplaten_lua::{
     HostActionCmd, HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport, LuaHostBridge,
     LuaHostErr, LuaSupervisor, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
 };
-use openplaten_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, WidgetDelta};
+use openplaten_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, OverlayShow, WidgetDelta};
 
 use crate::assets::parse_hash16_hex;
 use crate::scene::{CompositeNodeKind, DataBinding, MAX_RGB_COLOR};
@@ -48,6 +48,18 @@ impl HubLuaBridge {
     #[must_use]
     pub const fn new(state: Arc<HubState>) -> Self {
         Self { state }
+    }
+
+    /// Dispatch a device `OverlaySelect` event to Lua `deck:on_modal(...)` handlers via [`HubState`].
+    pub fn dispatch_overlay_select(
+        &self,
+        device_id: &str,
+        overlay_id: String,
+        item_id: String,
+        index: u16,
+    ) {
+        self.state
+            .dispatch_lua_overlay_select(device_id, overlay_id, item_id, index);
     }
 
     fn resolve_widget_icon_defaults(
@@ -288,6 +300,22 @@ impl LuaHostBridge for HubLuaBridge {
             Err(LuaHostErr::unsupported(
                 "ui.push_overlay is not yet supported in Phase 1B wire transport",
             ))
+        })
+    }
+
+    fn show_overlay(&self, overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.state
+                .broadcast_overlay_show(overlay)
+                .map(|_| ())
+                .map_err(LuaHostErr::script_error)
+        })
+    }
+
+    fn dismiss_overlay(&self, overlay_id: Option<String>) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            let _ = self.state.broadcast_overlay_dismiss(overlay_id);
+            Ok(())
         })
     }
 

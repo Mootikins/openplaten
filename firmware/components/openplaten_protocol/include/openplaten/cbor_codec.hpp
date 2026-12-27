@@ -20,10 +20,16 @@ inline constexpr size_t   kMaxSceneChunk       = 2048u;
 inline constexpr size_t   kMaxPatchesPerFrame  = 32u;
 inline constexpr size_t   kMaxWidgetIdLen      = 64u;
 inline constexpr size_t   kMaxLabelLen         = 128u;
-inline constexpr size_t   kMaxDeviceIdLen      = 64u;
-inline constexpr size_t   kMaxFwVersionLen     = 32u;
-inline constexpr size_t   kMaxPosixTzLen       = 64u;
-inline constexpr uint32_t kBootloaderMagic     = 0xB00710ADu;
+inline constexpr size_t   kMaxDeviceIdLen        = 64u;
+inline constexpr size_t   kMaxFwVersionLen       = 32u;
+inline constexpr size_t   kMaxPosixTzLen         = 64u;
+inline constexpr size_t   kMaxOverlayIdLen       = 64u;
+inline constexpr size_t   kMaxOverlayTitleLen    = 64u;
+inline constexpr size_t   kMaxOverlaySubtitleLen = 96u;
+inline constexpr size_t   kMaxOverlayBadgeLen    = 16u;
+inline constexpr size_t   kMaxOverlayItems       = 12u;
+inline constexpr uint32_t kMaxOverlayTimeoutMs   = 60000u;
+inline constexpr uint32_t kBootloaderMagic       = 0xB00710ADu;
 
 /// Zero-allocation fixed-capacity UTF-8 string.
 template <size_t Capacity>
@@ -179,6 +185,7 @@ enum class MsgType : uint32_t {
     OverlayShow     = 40,
     OverlayDismiss  = 41,
     Toast           = 42,
+    OverlaySelect   = 43,
     // Assets (48..63)
     AssetPutStart   = 48,
     AssetPutChunk   = 49,
@@ -443,6 +450,60 @@ struct WidgetPatch {
     }
 };
 
+/// Single selectable row inside an OverlayShow picker modal.
+struct OverlayItem {
+    FixedString<kMaxOverlayIdLen> id{};
+    FixedString<kMaxOverlayTitleLen> label{};
+    std::optional<FixedString<kMaxOverlaySubtitleLen>> sublabel;
+    std::optional<FixedString<kMaxOverlayBadgeLen>> badge;
+    std::optional<uint32_t> accent_rgb;
+    bool disabled = false;
+
+    void reset() noexcept {
+        id.len    = 0;
+        label.len = 0;
+        sublabel.reset();
+        badge.reset();
+        accent_rgb.reset();
+        disabled = false;
+    }
+};
+
+/// Show a transient selectable picker modal overlay on the device (`msg_type = 40`).
+/// WARNING: sizeof(OverlayShow) is ~3.5 KiB due to 12 inline OverlayItem entries.
+/// NEVER stack-allocate OverlayShow on FreeRTOS tasks! Store in static/BSS or PSRAM.
+struct OverlayShow {
+    FixedString<kMaxOverlayIdLen> overlay_id{};
+    FixedString<kMaxOverlayTitleLen> title{};
+    std::optional<FixedString<kMaxOverlaySubtitleLen>> subtitle;
+    std::array<OverlayItem, kMaxOverlayItems> items{};
+    size_t item_count = 0;
+    std::optional<uint32_t> timeout_ms;
+
+    void reset() noexcept {
+        overlay_id.len = 0;
+        title.len      = 0;
+        subtitle.reset();
+        for (size_t i = 0; i < items.size(); ++i) {
+            items[i].reset();
+        }
+        item_count = 0;
+        timeout_ms.reset();
+    }
+};
+
+/// Dismiss the active overlay modal on the device (`msg_type = 41`).
+struct OverlayDismiss {
+    std::optional<FixedString<kMaxOverlayIdLen>> overlay_id;
+};
+
+/// Device-to-Hub selection callback emitted when a user taps a row in OverlayShow (`msg_type = 43`).
+struct OverlaySelect {
+    FixedString<kMaxOverlayIdLen> overlay_id{};
+    FixedString<kMaxOverlayIdLen> item_id{};
+    uint16_t index = 0;
+};
+
 struct Toast {
     FixedString<kMaxLabelLen> message{};
     uint32_t duration_ms = 0;
@@ -627,6 +688,10 @@ CborError encode_payload(CborWriter& w, const SceneApplied& v) noexcept;
 CborError encode_payload(CborWriter& w, const ResyncRequired& v) noexcept;
 CborError encode_payload(CborWriter& w, const WidgetDelta& v) noexcept;
 CborError encode_payload(CborWriter& w, const WidgetPatch& v) noexcept;
+CborError encode_payload(CborWriter& w, const OverlayItem& v) noexcept;
+CborError encode_payload(CborWriter& w, const OverlayShow& v) noexcept;
+CborError encode_payload(CborWriter& w, const OverlayDismiss& v) noexcept;
+CborError encode_payload(CborWriter& w, const OverlaySelect& v) noexcept;
 CborError encode_payload(CborWriter& w, const Toast& v) noexcept;
 CborError encode_payload(CborWriter& w, const AssetPutStart& v) noexcept;
 CborError encode_payload(CborWriter& w, const AssetPutChunk& v) noexcept;
@@ -657,6 +722,10 @@ CborError decode_payload(std::span<const uint8_t> cbor, SceneApplied& out, uint8
 CborError decode_payload(std::span<const uint8_t> cbor, ResyncRequired& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, WidgetDelta& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, WidgetPatch& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayItem& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayShow& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, OverlayDismiss& out, uint8_t initial_depth = 1) noexcept;
+CborError decode_payload(std::span<const uint8_t> cbor, OverlaySelect& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, Toast& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, AssetPutStart& out, uint8_t initial_depth = 1) noexcept;
 CborError decode_payload(std::span<const uint8_t> cbor, AssetPutChunk& out, uint8_t initial_depth = 1) noexcept;

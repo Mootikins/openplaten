@@ -61,6 +61,24 @@ pub const MAX_POSIX_TZ_LEN: usize = 64;
 /// Maximum UTF-8 byte length of error/toast/reason messages.
 pub const MAX_MESSAGE_LEN: usize = 128;
 
+/// Maximum UTF-8 byte length of overlay/item identifiers in [`OverlayShow`]/[`OverlaySelect`].
+pub const MAX_OVERLAY_ID_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of modal title / item primary label in [`OverlayShow`].
+pub const MAX_OVERLAY_TITLE_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of modal subtitle / item sublabel in [`OverlayShow`].
+pub const MAX_OVERLAY_SUBTITLE_LEN: usize = 96;
+
+/// Maximum UTF-8 byte length of item badge pill text in [`OverlayItem`].
+pub const MAX_OVERLAY_BADGE_LEN: usize = 16;
+
+/// Maximum selectable rows in a single [`OverlayShow`] modal (guaranteed to fit in 4,096 B CBOR).
+pub const MAX_OVERLAY_ITEMS: usize = 12;
+
+/// Maximum auto-dismiss timeout (in milliseconds) for [`OverlayShow`] (`0` = no auto-dismiss).
+pub const MAX_OVERLAY_TIMEOUT_MS: u32 = 60_000;
+
 /// Maximum UTF-8 byte length of Wi-Fi SSID in [`ProvisionNet`].
 pub const MAX_WIFI_SSID_LEN: usize = 32;
 
@@ -97,9 +115,10 @@ pub use framing::{
 pub use types::{
     ActiveTransport, AssetAck, AssetFormat, AssetPutChunk, AssetPutCommit, AssetPutStart,
     AssetTarget, AuthChallenge, AuthResponse, CreditGrant, DisplayState, EnterBootloader, Envelope,
-    Hello, HelloAck, InputEvent, InputKind, Lane, MeasurementSource, MsgType, Payload, PingPong,
-    PowerTelemetry, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck,
-    Reboot, ReleaseAll, ReleaseReason, ResyncRequired, SceneApplied, SceneBegin, SceneChunk,
-    SceneCommit, Superseded, Telemetry, Toast, WidgetDelta, WidgetPatch, decode_envelope,
-    encode_envelope, validate_cbor_strict, validate_envelope,
+    Hello, HelloAck, InputEvent, InputKind, Lane, MeasurementSource, MsgType, OverlayDismiss,
+    OverlayItem, OverlaySelect, OverlayShow, Payload, PingPong, PowerTelemetry, ProtoError,
+    ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck, Reboot, ReleaseAll,
+    ReleaseReason, ResyncRequired, SceneApplied, SceneBegin, SceneChunk, SceneCommit, Superseded,
+    Telemetry, Toast, WidgetDelta, WidgetPatch, decode_envelope, encode_envelope,
+    validate_cbor_strict, validate_envelope,
 };

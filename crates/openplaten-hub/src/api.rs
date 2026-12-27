@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -30,7 +30,8 @@ use openplaten_assets::{
     normalize_icon_name, render_lucide_svg, search_icons,
 };
 use openplaten_protocol::{
-    MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, ProvisionNet,
+    MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, OverlayItem,
+    OverlayShow, ProvisionNet,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -134,6 +135,10 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
             post(handle_sync_meta_widget_instances),
         )
         .route("/api/v1/toast", post(handle_toast))
+        .route(
+            "/api/v1/overlay",
+            post(handle_overlay_show).delete(handle_overlay_dismiss),
+        )
         .route("/api/v1/actions/test", post(handle_test_action))
         .route("/api/v1/hub/pairing", get(handle_hub_pairing))
         .route("/api/v1/system/windows", get(handle_get_windows_status))
@@ -976,6 +981,105 @@ async fn handle_toast(
         )
             .into_response()
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OverlayShowRequest {
+    pub overlay_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub items: Vec<OverlayItem>,
+    #[serde(default)]
+    pub timeout_ms: Option<u32>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OverlayDismissQuery {
+    #[serde(default)]
+    pub overlay_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OverlayDismissBody {
+    #[serde(default)]
+    pub overlay_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OverlayActionResponse {
+    pub sent: usize,
+}
+
+async fn handle_overlay_show(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<OverlayShowRequest>,
+) -> Response {
+    let raw = OverlayShow {
+        overlay_id: body.overlay_id,
+        title: body.title,
+        subtitle: body.subtitle,
+        items: body.items,
+        timeout_ms: body.timeout_ms,
+    };
+    let overlay = match HubState::sanitize_overlay_show(raw) {
+        Ok(ov) => ov,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg),
+    };
+
+    if let Some(ref device_id) = body.device_id {
+        match state.send_overlay_show_to_device(device_id, overlay) {
+            Ok(()) => (StatusCode::OK, Json(OverlayActionResponse { sent: 1 })).into_response(),
+            Err(SessionControlError::DeviceOffline(dev)) => json_error(
+                StatusCode::NOT_FOUND,
+                "device_offline",
+                format!("device `{dev}` is not currently connected"),
+            ),
+            Err(SessionControlError::InvalidOverlay(msg)) => {
+                json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg)
+            }
+            Err(err) => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_busy",
+                err.to_string(),
+            ),
+        }
+    } else {
+        match state.broadcast_overlay_show(overlay) {
+            Ok(sent) => (StatusCode::OK, Json(OverlayActionResponse { sent })).into_response(),
+            Err(msg) => json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg),
+        }
+    }
+}
+
+async fn handle_overlay_dismiss(
+    State(state): State<Arc<HubState>>,
+    Query(query): Query<OverlayDismissQuery>,
+    body: Bytes,
+) -> Response {
+    let body_overlay_id = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        match serde_json::from_slice::<OverlayDismissBody>(&body) {
+            Ok(parsed) => parsed.overlay_id,
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_overlay",
+                    format!("invalid JSON body: {err}"),
+                );
+            }
+        }
+    };
+    let candidate = query.overlay_id.or(body_overlay_id);
+    let overlay_id = match HubState::validate_overlay_dismiss_id(candidate) {
+        Ok(id) => id,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg),
+    };
+    let sent = state.broadcast_overlay_dismiss(overlay_id);
+    (StatusCode::OK, Json(OverlayActionResponse { sent })).into_response()
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -1910,5 +2014,163 @@ mod tests {
         assert!(!is_flasher_serial_path("/api/v1/devices//release-serial"));
         assert!(!is_flasher_serial_path("/api/v1/health"));
         assert!(!is_flasher_serial_path("/api/v1/targets/active"));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn overlay_control_api_post_and_delete_validate_auth_and_payload() {
+        use tower::ServiceExt;
+
+        let token = "test-overlay-api-token-0123456789abcdef";
+        let api_tok = crate::config::ApiToken::new(token).expect("tok");
+        let cfg = crate::config::HubConfig::new(api_tok);
+        let state = Arc::new(
+            HubState::new(
+                cfg,
+                Arc::new(crate::router::TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+            )
+            .expect("hub state"),
+        );
+        let app = build_router_with_port(Arc::clone(&state), Some(4170));
+
+        let payload = serde_json::json!({
+            "overlay_id": "rex_picker",
+            "title": "Rex Agents",
+            "subtitle": "1 waiting",
+            "timeout_ms": 20000,
+            "items": [
+                { "id": "block:1", "label": "codex", "badge": "WAIT", "accent_rgb": 0x00F5_9E0B_u32 }
+            ]
+        });
+
+        // Missing auth -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/overlay")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid payload (empty items) -> 400
+        let bad_payload = serde_json::json!({
+            "overlay_id": "rex_picker",
+            "title": "Rex Agents",
+            "items": []
+        });
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/overlay")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_payload.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid broadcast with 0 devices -> 200 { sent: 0 }
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/overlay")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok_resp.into_body(), 4096)
+            .await
+            .expect("body");
+        let parsed: OverlayActionResponse = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(parsed.sent, 0);
+
+        // Offline targeted device -> 404
+        let mut targeted = payload;
+        targeted["device_id"] = serde_json::json!("missing-deck");
+        let off_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/overlay")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(targeted.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(off_resp.status(), StatusCode::NOT_FOUND);
+
+        // DELETE via query string with empty JSON body -> 200 { sent: 0 }
+        let del_q = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/overlay?overlay_id=rex_picker")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(del_q.status(), StatusCode::OK);
+
+        // DELETE via JSON body -> 200 { sent: 0 }
+        let del_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/overlay")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"overlay_id":"rex_picker"}"#))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(del_b.status(), StatusCode::OK);
+
+        // DELETE invalid overlay_id -> 400
+        let del_bad = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/overlay?overlay_id=")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(del_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

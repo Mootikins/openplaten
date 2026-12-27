@@ -34,9 +34,19 @@ require("components.rex_agents")
 ## Top-Level `deck` Registration API
 
 ### `deck:on(widget_id, [opts], handler_fn)`
-Registers a press/input handler for any widget or composite sub-node matching `widget_id`.
-- `opts.concurrency`: `"drop_if_running"` (default), `"replace_pending"`, or `"queue_one"`.
+Registers a press/long-press/input handler for any widget or composite sub-node matching `widget_id`.
+- `opts.concurrency`: `"drop_if_running"`, `"replace_pending"`, `"queue_one"`, or `{ bounded = N }` (default `{ bounded = 8 }`).
 - `handler_fn(ctx, event)` runs asynchronously and may yield across `ctx:ui()`, `ctx:host()`, `ctx:exec()`, or `ctx:http()`.
+- `event` contains `{ widget_id, event_id, kind, value }` where `kind` is `"press"`, `"long_press"`, `"slider_move"`, `"slider_end"`, etc. (also exposed as `ctx:meta().event_kind`). Note: holding a button on LVGL fires `"press"` on touch-down followed by `"long_press"` after the hold threshold, so toggle handlers should guard `if event.kind == "long_press" then return end`.
+
+### `deck:on_modal(overlay_id, [opts], handler_fn)`
+Registers a selection handler for a selectable picker modal overlay (`OverlayShow` / `OverlaySelect`) matching `overlay_id`.
+- Staging-only (must be called during script initialization, just like `deck:on`), with the same `opts.concurrency` options and per-script `max_handlers` cap.
+- When the user taps a row on the deck, `handler_fn(ctx, sel)` is invoked with:
+  - `sel.overlay_id` — modal identifier string
+  - `sel.id` / `sel.item_id` — selected row identifier string
+  - `sel.index` — 1-based Lua index (`1..=12`)
+  - `sel.zero_index` — 0-based wire index (`0..=11`)
 
 ### `deck:every(interval_ms, [opts], timer_fn)`
 Registers a periodic background timer (minimum `50 ms`, defaults to `drop_if_running`).
@@ -55,6 +65,8 @@ Registers a reusable composite widget template visible in the **Platen** Library
 |---|---|
 | `ui:patch(target, fields)` | Push live delta updates to a specific `widget_id` **or** fan out to every node bound to `"lua:<key>"`. Fields: `label`, `sublabel`, `bg_rgb`, `fg_rgb`, `value`, `active`, `visible`, `enabled`, `icon` (`{ name, color_rgb, size_px }`). |
 | `ui:toast(message, duration_ms)` | Show a transient toast banner (`250..=10000 ms`). |
+| `ui:modal(opts)` | Show a selectable picker modal overlay (`OverlayShow`, `msg_type = 40`). `opts`: `{ id, title, subtitle?, timeout_ms?, items }` where `timeout_ms` is `0..=60000` (`0` = no auto-dismiss) and `items` is an array of `1..=12` tables `{ id, label, sublabel?, badge?, accent? / accent_rgb?, disabled? }`. Bounds: `id` `1..=64 B`, `title`/`label` `1..=64 B`, `subtitle`/`sublabel` `<= 96 B`, `badge` `<= 16 B`, `accent`/`accent_rgb` `0..=0x00FFFFFF`. Returns `true, nil` or `nil, err`. |
+| `ui:dismiss_modal([overlay_id])` | Dismiss the active picker modal overlay (`OverlayDismiss`, `msg_type = 41`). Omit `overlay_id` to dismiss whichever modal is currently shown. Returns `true, nil` or `nil, err`. |
 | `ui:switch_tab(tab_id)` | Switch connected decks to `tab_id`. |
 
 ### `ctx:state()` — Hot-Reload-Safe Key/Value Store

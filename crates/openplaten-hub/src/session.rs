@@ -24,8 +24,10 @@ use openplaten_protocol::{
     ActiveTransport, AssetAck, AssetPutChunk, AssetPutCommit, AssetPutStart, AuthChallenge,
     AuthResponse, CreditGrant, CreditWindow, DOMAIN_DEVICE_TRANSCRIPT, DOMAIN_HUB_TRANSCRIPT,
     Envelope, FlowConfig, FrameError, HandshakeTranscript, Hello, HelloAck, InputEvent, InputKind,
-    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN, MAX_PATCHES_PER_FRAME,
-    MAX_PROVISION_PSK_LEN, MAX_WIRE_USB_FRAME, MIN_PSK_LEN, PROTOCOL_VERSION, Payload, PingPong,
+    Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN, MAX_OVERLAY_BADGE_LEN,
+    MAX_OVERLAY_ID_LEN, MAX_OVERLAY_ITEMS, MAX_OVERLAY_SUBTITLE_LEN, MAX_OVERLAY_TIMEOUT_MS,
+    MAX_OVERLAY_TITLE_LEN, MAX_PATCHES_PER_FRAME, MAX_PROVISION_PSK_LEN, MAX_WIRE_USB_FRAME,
+    MIN_PSK_LEN, OverlayDismiss, OverlayShow, PROTOCOL_VERSION, Payload, PingPong,
     PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet, ProvisionNetAck,
     Psk, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta, WidgetPatch,
     compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
@@ -179,6 +181,10 @@ pub enum SessionControlError {
     /// Session control channel is full or closed.
     #[error("session control channel unavailable for `{0}`")]
     ChannelUnavailable(String),
+
+    /// Overlay payload failed sanitization or protocol bounds validation.
+    #[error("invalid overlay: {0}")]
+    InvalidOverlay(String),
 }
 
 /// Errors returned while validating, persisting, and publishing a live scene update.
@@ -747,6 +753,8 @@ enum SessionControl {
     ResyncScene,
     SendWidgetPatch(WidgetPatch),
     SendToast(Toast),
+    SendOverlayShow(OverlayShow),
+    SendOverlayDismiss(OverlayDismiss),
     ProvisionNet {
         req: Box<ProvisionNet>,
         reply: oneshot::Sender<Result<ProvisionNetAck, SessionControlError>>,
@@ -3125,10 +3133,8 @@ impl HubState {
         message: impl Into<String>,
         duration_ms: u32,
     ) -> Result<(), SessionControlError> {
-        let msg = crate::scene::sanitize_lvgl_text(
-            &message.into(),
-            openplaten_protocol::MAX_MESSAGE_LEN,
-        );
+        let msg =
+            crate::scene::sanitize_lvgl_text(&message.into(), openplaten_protocol::MAX_MESSAGE_LEN);
         if msg.trim().is_empty() {
             return Ok(());
         }
@@ -3146,6 +3152,230 @@ impl HubState {
         ctrl_tx
             .try_send(SessionControl::SendToast(toast))
             .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))
+    }
+
+    /// Validate an optional overlay ID for `OverlayDismiss` (non-empty, `<= 64 B`, no control chars).
+    pub fn validate_overlay_dismiss_id(
+        overlay_id: Option<String>,
+    ) -> Result<Option<String>, &'static str> {
+        match overlay_id {
+            None => Ok(None),
+            Some(id) => {
+                if id.is_empty() {
+                    return Err("overlay_id cannot be empty");
+                }
+                if id.len() > MAX_OVERLAY_ID_LEN {
+                    return Err("overlay_id exceeds maximum length of 64 bytes");
+                }
+                if id.chars().any(char::is_control) {
+                    return Err("overlay_id cannot contain control characters");
+                }
+                Ok(Some(id))
+            }
+        }
+    }
+
+    /// Sanitize and validate an [`OverlayShow`] modal against LVGL text and protocol wire limits.
+    pub fn sanitize_overlay_show(mut ov: OverlayShow) -> Result<OverlayShow, &'static str> {
+        if ov.overlay_id.is_empty() {
+            return Err("overlay_id cannot be empty");
+        }
+        if ov.overlay_id.len() > MAX_OVERLAY_ID_LEN {
+            return Err("overlay_id exceeds maximum length of 64 bytes");
+        }
+        if ov.overlay_id.chars().any(char::is_control) {
+            return Err("overlay_id cannot contain control characters");
+        }
+
+        ov.title = crate::scene::sanitize_lvgl_text(&ov.title, MAX_OVERLAY_TITLE_LEN);
+        if ov.title.trim().is_empty() {
+            return Err("overlay title cannot be empty");
+        }
+
+        ov.subtitle = ov.subtitle.and_then(|s| {
+            let cleaned = crate::scene::sanitize_lvgl_text(&s, MAX_OVERLAY_SUBTITLE_LEN);
+            if cleaned.trim().is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        });
+
+        if ov.items.is_empty() || ov.items.len() > MAX_OVERLAY_ITEMS {
+            return Err("overlay items must contain 1..=12 entries");
+        }
+
+        for item in &mut ov.items {
+            if item.id.is_empty() {
+                return Err("overlay item id cannot be empty");
+            }
+            if item.id.len() > MAX_OVERLAY_ID_LEN {
+                return Err("overlay item id exceeds maximum length of 64 bytes");
+            }
+            if item.id.chars().any(char::is_control) {
+                return Err("overlay item id cannot contain control characters");
+            }
+
+            item.label = crate::scene::sanitize_lvgl_text(&item.label, MAX_OVERLAY_TITLE_LEN);
+            if item.label.trim().is_empty() {
+                return Err("overlay item label cannot be empty");
+            }
+
+            item.sublabel = item.sublabel.take().and_then(|s| {
+                let cleaned = crate::scene::sanitize_lvgl_text(&s, MAX_OVERLAY_SUBTITLE_LEN);
+                if cleaned.trim().is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            });
+
+            item.badge = item.badge.take().and_then(|b| {
+                let cleaned = crate::scene::sanitize_lvgl_text(&b, MAX_OVERLAY_BADGE_LEN);
+                if cleaned.trim().is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            });
+
+            if let Some(rgb) = item.accent_rgb
+                && rgb > MAX_RGB_COLOR
+            {
+                return Err("overlay item accent_rgb must be <= 0x00FFFFFF");
+            }
+        }
+
+        ov.timeout_ms = ov.timeout_ms.map(|t| t.min(MAX_OVERLAY_TIMEOUT_MS));
+        Ok(ov)
+    }
+
+    /// Broadcast a sanitized [`OverlayShow`] modal to all connected authenticated deck sessions.
+    pub fn broadcast_overlay_show(&self, overlay: OverlayShow) -> Result<usize, &'static str> {
+        let sanitized = Self::sanitize_overlay_show(overlay)?;
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendOverlayShow(sanitized.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Send a sanitized [`OverlayShow`] modal to one specific connected device.
+    pub fn send_overlay_show_to_device(
+        &self,
+        device_id: &str,
+        overlay: OverlayShow,
+    ) -> Result<(), SessionControlError> {
+        let sanitized = Self::sanitize_overlay_show(overlay)
+            .map_err(|msg| SessionControlError::InvalidOverlay(msg.to_owned()))?;
+        let ctrl_tx = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.active.get(device_id).map(|h| h.ctrl_tx.clone()))
+            .ok_or_else(|| SessionControlError::DeviceOffline(device_id.to_owned()))?;
+
+        ctrl_tx
+            .try_send(SessionControl::SendOverlayShow(sanitized))
+            .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))
+    }
+
+    /// Broadcast an [`OverlayDismiss`] command to all connected authenticated deck sessions.
+    pub fn broadcast_overlay_dismiss(&self, overlay_id: Option<String>) -> usize {
+        let validated_id = match Self::validate_overlay_dismiss_id(overlay_id) {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!(error = err, "ignoring invalid overlay dismiss id");
+                return 0;
+            }
+        };
+        let dismiss = OverlayDismiss {
+            overlay_id: validated_id,
+        };
+        let senders: Vec<mpsc::Sender<SessionControl>> = self
+            .sessions
+            .lock()
+            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx
+                .try_send(SessionControl::SendOverlayDismiss(dismiss.clone()))
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Dispatch a device `OverlaySelect` event to registered Lua `deck:on_modal(...)` handlers
+    /// without blocking the caller or device receive loop.
+    pub fn dispatch_lua_overlay_select(
+        &self,
+        device_id: &str,
+        overlay_id: String,
+        item_id: String,
+        index: u16,
+    ) {
+        let Some(dispatch) = self.lua_dispatch_snapshot() else {
+            return;
+        };
+        let scene_rev = self.scene_snapshot().revision;
+        let deadline = Some(SystemTime::now() + DEFAULT_ACTION_DEADLINE);
+        let (active_target_id, target_session) = self
+            .targets
+            .resolve_action_context(device_id, scene_rev, None, deadline)
+            .map_or_else(
+                |_| (String::new(), 0),
+                |ctx| (ctx.target_id, ctx.target_session),
+            );
+        let deadline_unix_ms =
+            Some(utc_now_ms().saturating_add(
+                u64::try_from(DEFAULT_ACTION_DEADLINE.as_millis()).unwrap_or(5_000),
+            ));
+        let meta = InteractionMeta {
+            deck_id: device_id.to_owned(),
+            interaction_id: Uuid::new_v4(),
+            scene_revision: scene_rev,
+            active_target_id,
+            target_session,
+            widget_id: None,
+            event_kind: Some("overlay_select".to_owned()),
+            deadline_unix_ms,
+        };
+        let sup = Arc::clone(&dispatch.supervisor);
+        let lua_cancel = dispatch.cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = lua_cancel.cancelled() => {}
+                res = sup.dispatch_overlay_select_with_meta(
+                    meta,
+                    overlay_id.clone(),
+                    item_id.clone(),
+                    index,
+                ) => {
+                    if let Err(err) = res {
+                        tracing::debug!(
+                            overlay_id = %overlay_id,
+                            item_id = %item_id,
+                            index,
+                            error = %err,
+                            "Lua overlay_select dispatch failed"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// Allocate the next monotonic Hub session identifier (`>= 1`).
@@ -3388,10 +3618,8 @@ impl HubState {
     /// Sanitizes control characters, clamps duration to `250..=10_000 ms`, and truncates `message`
     /// safely at a UTF-8 char boundary to `MAX_MESSAGE_LEN`.
     pub fn broadcast_toast(&self, message: impl Into<String>, duration_ms: u32) -> usize {
-        let msg = crate::scene::sanitize_lvgl_text(
-            &message.into(),
-            openplaten_protocol::MAX_MESSAGE_LEN,
-        );
+        let msg =
+            crate::scene::sanitize_lvgl_text(&message.into(), openplaten_protocol::MAX_MESSAGE_LEN);
         if msg.trim().is_empty() {
             return 0;
         }
@@ -4100,6 +4328,14 @@ where
                     }
                     Some(SessionControl::SendToast(toast)) => {
                         let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Toast(toast)));
+                    }
+                    Some(SessionControl::SendOverlayShow(overlay)) => {
+                        let _ = writer_tx
+                            .try_send(WriterCommand::Enqueue(Payload::OverlayShow(overlay)));
+                    }
+                    Some(SessionControl::SendOverlayDismiss(dismiss)) => {
+                        let _ = writer_tx
+                            .try_send(WriterCommand::Enqueue(Payload::OverlayDismiss(dismiss)));
                     }
                     Some(SessionControl::ProvisionNet { req, reply }) => {
                         if transport_kind != ActiveTransport::Usb {
@@ -4813,6 +5049,31 @@ async fn handle_inbound_envelope(
             )
             .await;
         }
+        Payload::OverlaySelect(sel) => {
+            if !hub_state.is_session_current(device_id, session_id) {
+                tracing::debug!(
+                    device_id,
+                    session_id,
+                    overlay_id = %sel.overlay_id,
+                    "dropping overlay_select from displaced deck session"
+                );
+                return;
+            }
+            tracing::info!(
+                device_id,
+                session_id,
+                overlay_id = %sel.overlay_id,
+                item_id = %sel.item_id,
+                index = sel.index,
+                "received overlay selection"
+            );
+            hub_state.dispatch_lua_overlay_select(
+                device_id,
+                sel.overlay_id,
+                sel.item_id,
+                sel.index,
+            );
+        }
         Payload::Error(proto_err) => {
             tracing::warn!(
                 device_id,
@@ -4878,7 +5139,11 @@ async fn handle_input_event(
     // always release cleanly across a scene swap!
     if matches!(
         event.kind,
-        InputKind::Press | InputKind::SliderMove | InputKind::SliderEnd | InputKind::TargetSelect
+        InputKind::Press
+            | InputKind::LongPress
+            | InputKind::SliderMove
+            | InputKind::SliderEnd
+            | InputKind::TargetSelect
     ) && event.scene_revision != scene.revision
     {
         tracing::warn!(
@@ -4972,7 +5237,16 @@ async fn handle_input_event(
             }
             _ => {}
         },
-        InputKind::LongPress | InputKind::Swipe | InputKind::TabSelect => {
+        InputKind::LongPress => {
+            tracing::debug!(
+                device_id,
+                session_id,
+                widget_id = %event.widget_id,
+                "received long_press input event"
+            );
+            dispatch_lua_widget_event(hub_state, device_id, &event);
+        }
+        InputKind::Swipe | InputKind::TabSelect => {
             tracing::debug!(
                 device_id,
                 session_id,
@@ -5016,6 +5290,7 @@ fn dispatch_lua_widget_event(hub_state: &HubState, device_id: &str, event: &Inpu
         utc_now_ms()
             .saturating_add(u64::try_from(DEFAULT_ACTION_DEADLINE.as_millis()).unwrap_or(5_000)),
     );
+    let kind_name = input_kind_name(event.kind);
     let meta = InteractionMeta {
         deck_id: device_id.to_owned(),
         interaction_id: Uuid::new_v4(),
@@ -5023,12 +5298,13 @@ fn dispatch_lua_widget_event(hub_state: &HubState, device_id: &str, event: &Inpu
         active_target_id,
         target_session,
         widget_id: Some(event.widget_id.clone()),
+        event_kind: Some(kind_name.to_owned()),
         deadline_unix_ms,
     };
     let args = serde_json::json!({
         "widget_id": event.widget_id,
         "event_id": event.event_id,
-        "kind": input_kind_name(event.kind),
+        "kind": kind_name,
         "value": event.value,
     });
     for script_id in script_ids {
@@ -7117,5 +7393,280 @@ mod tests {
         }
         assert_eq!(asset_cmds, MAX_PENDING_ASSETS_PER_SESSION);
         assert_eq!(scene_cmds, 1);
+    }
+
+    fn make_test_hub_state() -> Arc<HubState> {
+        let token =
+            crate::config::ApiToken::new("test-overlay-token-0123456789abcdef").expect("tok");
+        let cfg = HubConfig::new(token);
+        Arc::new(
+            HubState::new(
+                cfg,
+                Arc::new(TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+            )
+            .expect("hub state"),
+        )
+    }
+
+    fn register_mock_session(state: &HubState, device_id: &str) -> mpsc::Receiver<SessionControl> {
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(SESSION_CTRL_CHANNEL_CAPACITY);
+        let session_id = state.allocate_session_id();
+        let _ = state.register_active_session(
+            device_id,
+            ActiveSessionHandle {
+                session_id,
+                transport: ActiveTransport::Usb,
+                port_name: None,
+                fw_version: "test".to_owned(),
+                screen_w: 800,
+                screen_h: 480,
+                applied_scene_rev: Some(1),
+                ctrl_tx,
+                cancel: CancellationToken::new(),
+            },
+        );
+        ctrl_rx
+    }
+
+    #[test]
+    fn sanitize_overlay_show_normalizes_text_clamps_timeout_and_validates_bounds() {
+        let raw = OverlayShow {
+            overlay_id: "rex_agents_picker".to_owned(),
+            title: "\u{201C}Rex\u{201D} \u{2014} Agents".to_owned(),
+            subtitle: Some("   ".to_owned()),
+            items: vec![openplaten_protocol::OverlayItem {
+                id: "block:1".to_owned(),
+                label: "Caf\u{00E9} agent".to_owned(),
+                sublabel: Some("Waiting\u{2026}".to_owned()),
+                badge: Some(String::new()),
+                accent_rgb: Some(0x00F5_9E0B),
+                disabled: Some(false),
+            }],
+            timeout_ms: Some(120_000),
+        };
+        let sanitized = HubState::sanitize_overlay_show(raw).expect("valid overlay");
+        assert_eq!(sanitized.title, "\"Rex\" - Agents");
+        assert_eq!(sanitized.subtitle, None);
+        assert_eq!(sanitized.items[0].label, "Cafe agent");
+        assert_eq!(sanitized.items[0].sublabel.as_deref(), Some("Waiting..."));
+        assert_eq!(sanitized.items[0].badge, None);
+        assert_eq!(sanitized.timeout_ms, Some(MAX_OVERLAY_TIMEOUT_MS));
+
+        // Reject empty overlay_id, control chars, 0 items, 13 items, invalid accent
+        let mut bad_id = sanitized.clone();
+        bad_id.overlay_id = String::new();
+        assert!(HubState::sanitize_overlay_show(bad_id).is_err());
+
+        let mut ctrl_id = sanitized.clone();
+        ctrl_id.overlay_id = "bad\nid".to_owned();
+        assert!(HubState::sanitize_overlay_show(ctrl_id).is_err());
+
+        let mut empty_items = sanitized.clone();
+        empty_items.items.clear();
+        assert!(HubState::sanitize_overlay_show(empty_items).is_err());
+
+        let mut too_many = sanitized.clone();
+        too_many.items = (0..13)
+            .map(|i| openplaten_protocol::OverlayItem {
+                id: format!("i{i}"),
+                label: format!("Item {i}"),
+                sublabel: None,
+                badge: None,
+                accent_rgb: None,
+                disabled: None,
+            })
+            .collect();
+        assert!(HubState::sanitize_overlay_show(too_many).is_err());
+
+        let mut bad_rgb = sanitized;
+        bad_rgb.items[0].accent_rgb = Some(0x0100_0000);
+        assert!(HubState::sanitize_overlay_show(bad_rgb).is_err());
+    }
+
+    #[tokio::test]
+    async fn overlay_broadcast_targeted_send_and_dismiss_reach_connected_sessions() {
+        let state = make_test_hub_state();
+        let mut rx_a = register_mock_session(&state, "deck-a");
+        let mut rx_b = register_mock_session(&state, "deck-b");
+
+        let ov = OverlayShow {
+            overlay_id: "pick".to_owned(),
+            title: "Choose".to_owned(),
+            subtitle: Some("2 items".to_owned()),
+            items: vec![openplaten_protocol::OverlayItem {
+                id: "one".to_owned(),
+                label: "One".to_owned(),
+                sublabel: None,
+                badge: Some("WAIT".to_owned()),
+                accent_rgb: Some(0x00F5_9E0B),
+                disabled: None,
+            }],
+            timeout_ms: Some(10_000),
+        };
+        assert_eq!(
+            state.broadcast_overlay_show(ov.clone()).expect("broadcast"),
+            2
+        );
+        assert!(matches!(
+            rx_a.try_recv().expect("deck-a"),
+            SessionControl::SendOverlayShow(_)
+        ));
+        assert!(matches!(
+            rx_b.try_recv().expect("deck-b"),
+            SessionControl::SendOverlayShow(_)
+        ));
+
+        state
+            .send_overlay_show_to_device("deck-a", ov.clone())
+            .expect("send deck-a");
+        assert!(matches!(
+            rx_a.try_recv().expect("deck-a targeted"),
+            SessionControl::SendOverlayShow(_)
+        ));
+        assert!(rx_b.try_recv().is_err());
+        assert!(matches!(
+            state.send_overlay_show_to_device("deck-missing", ov),
+            Err(SessionControlError::DeviceOffline(_))
+        ));
+
+        assert_eq!(state.broadcast_overlay_dismiss(Some("pick".to_owned())), 2);
+        assert!(matches!(
+            rx_a.try_recv().expect("dismiss a"),
+            SessionControl::SendOverlayDismiss(OverlayDismiss {
+                overlay_id: Some(ref id),
+            }) if id == "pick"
+        ));
+        assert!(matches!(
+            rx_b.try_recv().expect("dismiss b"),
+            SessionControl::SendOverlayDismiss(OverlayDismiss {
+                overlay_id: Some(ref id),
+            }) if id == "pick"
+        ));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn inbound_overlay_select_and_long_press_dispatch_to_lua() {
+        let state = make_test_hub_state();
+        let session_id = {
+            let _rx = register_mock_session(&state, "deck-lua");
+            state
+                .sessions
+                .lock()
+                .expect("lock")
+                .active
+                .get("deck-lua")
+                .expect("handle")
+                .session_id
+        };
+        let bridge = Arc::new(crate::lua_bridge::HubLuaBridge::new(Arc::clone(&state)));
+        let sup = Arc::new(
+            LuaSupervisor::spawn(openplaten_lua::LuaRuntimeConfig::default(), bridge)
+                .expect("spawn lua"),
+        );
+        let script = r#"
+            deck:on_modal("rex_picker", function(ctx, sel)
+                ctx:state():set("last_sel", sel.id .. ":" .. tostring(sel.index) .. ":" .. tostring(sel.zero_index))
+                return { ok = true }
+            end)
+            deck:on("btn_rex_focus", function(ctx, ev)
+                ctx:state():set("last_event_kind", ev.kind or ctx:meta().event_kind or "none")
+                return { ok = true }
+            end)
+        "#;
+        let report = sup
+            .load_or_reload_script("overlay_roundtrip", script)
+            .await
+            .expect("load script");
+        state.attach_lua_supervisor(Arc::clone(&sup), &[report]);
+
+        let (writer_tx, _writer_rx) = mpsc::channel(16);
+        let (ack_tx, _ack_rx) = mpsc::channel(16);
+        let known_assets = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let mut active_rev = state.scene_snapshot().revision;
+        let mut applied_rev = Some(active_rev);
+        let mut dedup = EventDeduplicator::new(16);
+        let mut active_interactions = HashMap::new();
+
+        // Dispatch Payload::OverlaySelect through the exact inbound envelope handler
+        let sel_env = Envelope::new(
+            5,
+            None,
+            Payload::OverlaySelect(openplaten_protocol::OverlaySelect {
+                overlay_id: "rex_picker".to_owned(),
+                item_id: "block:abc123".to_owned(),
+                index: 2,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-lua",
+            session_id,
+            sel_env,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+
+        // Dispatch InputKind::LongPress through the exact inbound envelope handler
+        let lp_env = Envelope::new(
+            6,
+            None,
+            Payload::InputEvent(InputEvent {
+                widget_id: "btn_rex_focus".to_owned(),
+                kind: InputKind::LongPress,
+                value: None,
+                event_id: 101,
+                scene_revision: active_rev,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-lua",
+            session_id,
+            lp_env,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+
+        let mut got_sel = None;
+        let mut got_kind = None;
+        for _ in 0..40 {
+            got_sel = sup
+                .state_store()
+                .get("overlay_roundtrip", "last_sel")
+                .map(|(_, v)| v);
+            got_kind = sup
+                .state_store()
+                .get("overlay_roundtrip", "last_event_kind")
+                .map(|(_, v)| v);
+            if got_sel.is_some() && got_kind.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(got_sel, Some(serde_json::json!("block:abc123:3:2")));
+        assert_eq!(got_kind, Some(serde_json::json!("long_press")));
+
+        if let Ok(mut guard) = state.lua_dispatch.write() {
+            *guard = None;
+        }
+        Arc::try_unwrap(sup)
+            .ok()
+            .expect("unique sup arc")
+            .shutdown()
+            .await;
     }
 }

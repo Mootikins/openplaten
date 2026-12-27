@@ -245,6 +245,32 @@ uint32_t brighten_rgb24(uint32_t rgb, int delta) noexcept {
     return (clamp8(r) << 16u) | (clamp8(g) << 8u) | clamp8(b);
 }
 
+uint32_t scale_rgb24(uint32_t rgb, uint32_t num, uint32_t den) noexcept {
+    if (den == 0u) return rgb;
+    const uint32_t r = (((rgb >> 16u) & 0xFFu) * num) / den;
+    const uint32_t g = (((rgb >> 8u) & 0xFFu) * num) / den;
+    const uint32_t b = ((rgb & 0xFFu) * num) / den;
+    return (r << 16u) | (g << 8u) | b;
+}
+
+void copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexcept {
+    if (dst_cap == 0u) return;
+    const size_t n = src.size() < (dst_cap - 1u) ? src.size() : (dst_cap - 1u);
+    if (n > 0u) {
+        std::memcpy(dst, src.data(), n);
+    }
+    dst[n] = '\0';
+}
+
+void set_sanitized_label(lv_obj_t* lbl, std::string_view sv) noexcept {
+    if (lbl == nullptr) return;
+    char raw[128]{};
+    char clean[256]{};
+    copy_cstr(raw, sizeof(raw), sv);
+    sanitize_lvgl_utf8(raw, clean, sizeof(clean));
+    lv_label_set_text(lbl, clean);
+}
+
 void apply_card_border(lv_obj_t* card, const WireWidget& w) noexcept {
     const int32_t active_w = (w.kind == WireWidgetKind::MediaCard) ? 3 : 2;
     const int32_t idle_w   = (w.border_px != kBorderDefault)
@@ -271,15 +297,6 @@ void apply_subbtn_border(lv_obj_t* btn, const WireNode& n, uint32_t bg) noexcept
     const uint32_t eff_col = n.active ? kColBorderAccent : idle_col;
     lv_obj_set_style_border_width(btn, eff_w, 0);
     lv_obj_set_style_border_color(btn, lv_color_hex(eff_col), 0);
-}
-
-void copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexcept {
-    if (dst_cap == 0u) return;
-    const size_t n = src.size() < (dst_cap - 1u) ? src.size() : (dst_cap - 1u);
-    if (n > 0u) {
-        std::memcpy(dst, src.data(), n);
-    }
-    dst[n] = '\0';
 }
 
 int32_t calc_percent(int32_t val, int32_t min_v, int32_t max_v) noexcept {
@@ -375,6 +392,7 @@ void LvglSceneUi::deinit() noexcept {
         return;
     }
     lvgl_port_lock(0);
+    dismiss_overlay_locked(nullptr);
     unpin_all_rendered_assets_locked();
     for (int attempt = 0; attempt < 5 && deferred_unpin_count_ > 0u; ++attempt) {
         flush_deferred_unpins_locked(pdMS_TO_TICKS(50));
@@ -432,12 +450,14 @@ esp_err_t LvglSceneUi::init(hal::DisplayRgb* display,
     asset_mutex_ = asset_mutex;
     (void)device_id_.assign(device_id);
 
-    notif_queue_       = xQueueCreate(16, sizeof(UiNotification));
-    input_queue_       = xQueueCreate(32, sizeof(UiInputItem));
-    render_done_queue_ = xQueueCreate(8, sizeof(SceneRenderResult));
-    notify_mutex_      = xSemaphoreCreateMutexStatic(&notify_mutex_buf_);
+    notif_queue_          = xQueueCreate(16, sizeof(UiNotification));
+    input_queue_          = xQueueCreate(32, sizeof(UiInputItem));
+    overlay_select_queue_ = xQueueCreate(8, sizeof(OverlaySelect));
+    render_done_queue_    = xQueueCreate(8, sizeof(SceneRenderResult));
+    notify_mutex_         = xSemaphoreCreateMutexStatic(&notify_mutex_buf_);
     if (notif_queue_ == nullptr || input_queue_ == nullptr ||
-        render_done_queue_ == nullptr || notify_mutex_ == nullptr) {
+        overlay_select_queue_ == nullptr || render_done_queue_ == nullptr ||
+        notify_mutex_ == nullptr) {
         ESP_LOGE(kTag, "Failed to create UI FreeRTOS queues/mutex");
         return ESP_ERR_NO_MEM;
     }
@@ -571,6 +591,44 @@ void LvglSceneUi::notify_toast(std::string_view message, uint32_t duration_ms) n
     (void)xQueueSend(notif_queue_, &n, 0);
 }
 
+void LvglSceneUi::notify_show_overlay(const OverlayShow& overlay) noexcept {
+    if (notify_mutex_ == nullptr ||
+        overlay.overlay_id.empty() ||
+        overlay.title.empty() ||
+        overlay.item_count == 0u ||
+        overlay.item_count > kMaxOverlayItems) {
+        return;
+    }
+    if (xSemaphoreTake(notify_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
+        pending_overlay_                = overlay;
+        pending_overlay_show_           = true;
+        pending_overlay_dismiss_        = false;
+        pending_overlay_dismiss_has_id_ = false;
+        pending_overlay_dismiss_id_.len = 0;
+        xSemaphoreGive(notify_mutex_);
+    }
+}
+
+void LvglSceneUi::notify_dismiss_overlay(std::optional<std::string_view> overlay_id) noexcept {
+    if (notify_mutex_ == nullptr) return;
+    if (xSemaphoreTake(notify_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (pending_overlay_show_) {
+            if (!overlay_id.has_value() || overlay_id->empty() ||
+                *overlay_id == pending_overlay_.overlay_id.view()) {
+                pending_overlay_show_ = false;
+            }
+        }
+        pending_overlay_dismiss_        = true;
+        pending_overlay_dismiss_has_id_ = overlay_id.has_value() && !overlay_id->empty();
+        if (pending_overlay_dismiss_has_id_) {
+            (void)pending_overlay_dismiss_id_.assign(*overlay_id);
+        } else {
+            pending_overlay_dismiss_id_.len = 0;
+        }
+        xSemaphoreGive(notify_mutex_);
+    }
+}
+
 void LvglSceneUi::notify_status(bool connected,
                                 ActiveTransportCode active_transport,
                                 bool usb_active,
@@ -620,6 +678,11 @@ void LvglSceneUi::notify_brightness_pct(uint8_t pct) noexcept {
 bool LvglSceneUi::poll_input_event(UiInputItem& out) noexcept {
     if (input_queue_ == nullptr) return false;
     return xQueueReceive(input_queue_, &out, 0) == pdTRUE;
+}
+
+bool LvglSceneUi::poll_overlay_select(OverlaySelect& out) noexcept {
+    if (overlay_select_queue_ == nullptr) return false;
+    return xQueueReceive(overlay_select_queue_, &out, 0) == pdTRUE;
 }
 
 bool LvglSceneUi::poll_render_done(SceneRenderResult& out) noexcept {
@@ -824,6 +887,8 @@ void LvglSceneUi::build_base_chrome_locked() noexcept {
 
 void LvglSceneUi::build_standby_locked() noexcept {
     namespace b = board::active;
+
+    dismiss_overlay_locked(nullptr);
 
     standby_panel_ = lv_obj_create(root_scr_);
     lv_obj_remove_flag(standby_panel_, LV_OBJ_FLAG_SCROLLABLE);
@@ -2328,9 +2393,10 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                 }
             }
 
-            // Emit synthetic Release / SliderEnd and unpin ALL previous assets BEFORE
-            // destroying old LVGL widget objects (prevents dangling image pointers & pin leaks).
+            // Emit synthetic Release / SliderEnd, close any active overlay, and unpin ALL
+            // previous assets BEFORE destroying old LVGL widget objects.
             emit_synthetic_releases_locked();
+            dismiss_overlay_locked(nullptr);
             unpin_all_rendered_assets_locked();
 
             // Rebuild dynamic grid for active tab
@@ -2959,6 +3025,386 @@ void LvglSceneUi::toast_hide_timer_cb(lv_timer_t* timer) {
     self->toast_timer_ = nullptr;
 }
 
+void LvglSceneUi::overlay_timeout_timer_cb(lv_timer_t* timer) {
+    auto* self = static_cast<LvglSceneUi*>(lv_timer_get_user_data(timer));
+    if (self == nullptr) return;
+    self->overlay_timer_ = nullptr;  // Auto-deleted by LVGL because repeat_count == 1
+    self->dismiss_overlay_locked(nullptr);
+}
+
+void LvglSceneUi::overlay_backdrop_cb(lv_event_t* e) {
+    auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
+    if (self == nullptr || !self->overlay_active_) return;
+    // Ignore any click not directly targeting the dimmed backdrop itself.
+    if (lv_event_get_target_obj(e) != self->overlay_backdrop_) return;
+    self->record_touch_now();
+    self->overlay_active_ = false;
+    if (self->overlay_timer_ != nullptr) {
+        lv_timer_delete(self->overlay_timer_);
+        self->overlay_timer_ = nullptr;
+    }
+    if (self->overlay_backdrop_ != nullptr) {
+        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
+    }
+    self->pending_local_overlay_dismiss_ = true;
+}
+
+void LvglSceneUi::overlay_close_btn_cb(lv_event_t* e) {
+    auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
+    if (self == nullptr || !self->overlay_active_) return;
+    self->record_touch_now();
+    self->overlay_active_ = false;
+    if (self->overlay_timer_ != nullptr) {
+        lv_timer_delete(self->overlay_timer_);
+        self->overlay_timer_ = nullptr;
+    }
+    if (self->overlay_backdrop_ != nullptr) {
+        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
+    }
+    self->pending_local_overlay_dismiss_ = true;
+}
+
+void LvglSceneUi::overlay_row_cb(lv_event_t* e) {
+    auto* row = static_cast<OverlayRowCtx*>(lv_event_get_user_data(e));
+    if (row == nullptr || row->ui == nullptr) return;
+    LvglSceneUi* self = row->ui;
+    if (!self->overlay_active_) return;
+    self->record_touch_now();
+
+    // Copy OverlaySelect onto the stack BEFORE hiding/deleting any LVGL objects or clearing state.
+    OverlaySelect sel{};
+    sel.overlay_id = self->overlay_id_;
+    sel.item_id    = row->item_id;
+    sel.index      = row->index;
+
+    self->overlay_active_ = false;
+    if (self->overlay_timer_ != nullptr) {
+        lv_timer_delete(self->overlay_timer_);
+        self->overlay_timer_ = nullptr;
+    }
+    if (self->overlay_backdrop_ != nullptr) {
+        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
+    }
+    self->pending_local_overlay_dismiss_ = true;
+
+    if (self->overlay_select_queue_ != nullptr) {
+        (void)xQueueSend(self->overlay_select_queue_, &sel, 0);
+    }
+}
+
+void LvglSceneUi::dismiss_overlay_locked(const char* overlay_id) noexcept {
+    if (overlay_id != nullptr && overlay_id[0] != '\0') {
+        if (overlay_id_.empty() || overlay_id_.view() != overlay_id) {
+            return;
+        }
+    }
+    pending_local_overlay_dismiss_ = false;
+    overlay_active_                = false;
+    if (overlay_timer_ != nullptr) {
+        lv_timer_delete(overlay_timer_);
+        overlay_timer_ = nullptr;
+    }
+    if (overlay_backdrop_ != nullptr) {
+        lv_obj_delete(overlay_backdrop_);
+        overlay_backdrop_ = nullptr;
+    }
+    overlay_id_.len = 0;
+    for (auto& slot : overlay_rows_) {
+        slot.ui          = nullptr;
+        slot.item_id.len = 0;
+        slot.index       = 0;
+    }
+}
+
+void LvglSceneUi::show_overlay_locked(const OverlayShow& overlay) noexcept {
+    namespace b = board::active;
+
+    dismiss_overlay_locked(nullptr);
+    if (disp_ == nullptr || overlay.item_count == 0u || overlay.item_count > kMaxOverlayItems) {
+        return;
+    }
+
+    record_touch_now();
+    overlay_id_     = overlay.overlay_id;
+    overlay_active_ = true;
+
+    const int32_t screen_w   = static_cast<int32_t>(b::kLcdHRes);
+    const int32_t screen_h   = static_cast<int32_t>(b::kLcdVRes);
+    const int32_t card_w     = std::min<int32_t>(screen_w - 80, 700);
+    const int32_t max_card_h = std::min<int32_t>(screen_h - 60, 500);
+    const bool has_subtitle  = overlay.subtitle.has_value() && !overlay.subtitle->empty();
+    const int32_t header_h   = has_subtitle ? 52 : 44;
+    int32_t max_list_h       = max_card_h - (2 * 18 + 2 * 2 + header_h + 12 + 1 + 12);
+    if (max_list_h < 80) {
+        max_list_h = 80;
+    }
+
+    // Full-screen dimmed backdrop on top layer; tap outside card to dismiss.
+    lv_obj_t* top_layer = lv_display_get_layer_top(disp_);
+    overlay_backdrop_   = lv_obj_create(top_layer);
+    lv_obj_remove_flag(overlay_backdrop_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(overlay_backdrop_, 0, 0);
+    lv_obj_set_size(overlay_backdrop_, screen_w, screen_h);
+    lv_obj_set_style_bg_color(overlay_backdrop_, lv_color_hex(0x020617u), 0);
+    lv_obj_set_style_bg_opa(overlay_backdrop_, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(overlay_backdrop_, 0, 0);
+    lv_obj_set_style_radius(overlay_backdrop_, 0, 0);
+    lv_obj_set_style_pad_all(overlay_backdrop_, 0, 0);
+    lv_obj_add_event_cb(overlay_backdrop_, &LvglSceneUi::overlay_backdrop_cb, LV_EVENT_CLICKED, this);
+
+    // Centered modal card.
+    lv_obj_t* card = lv_obj_create(overlay_backdrop_);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_set_width(card, card_w);
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(card, max_card_h, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(kColBgChrome), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x334155u), 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    lv_obj_set_style_pad_all(card, 18, 0);
+    lv_obj_set_style_pad_row(card, 12, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_center(card);
+
+    // Header row: title + optional subtitle on left, 44x44 [ X ] close button on right.
+    lv_obj_t* header = lv_obj_create(card);
+    lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(header, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_width(header, lv_pct(100));
+    lv_obj_set_height(header, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(header, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(header, 0, 0);
+    lv_obj_set_style_pad_all(header, 0, 0);
+    lv_obj_set_style_pad_column(header, 12, 0);
+    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* header_text = lv_obj_create(header);
+    lv_obj_remove_flag(header_text, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(header_text, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_grow(header_text, 1);
+    lv_obj_set_height(header_text, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(header_text, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(header_text, 0, 0);
+    lv_obj_set_style_pad_all(header_text, 0, 0);
+    lv_obj_set_style_pad_row(header_text, 2, 0);
+    lv_obj_set_flex_flow(header_text, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(header_text, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+    lv_obj_t* title_lbl = lv_label_create(header_text);
+    set_sanitized_label(title_lbl, overlay.title.view());
+    lv_obj_set_width(title_lbl, lv_pct(100));
+    lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(title_lbl, lv_font_get_line_height(&lv_font_montserrat_24) + 4, 0);
+    lv_obj_set_style_text_font(title_lbl, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(title_lbl, lv_color_hex(kColTextPrimary), 0);
+
+    if (has_subtitle) {
+        lv_obj_t* sub_lbl = lv_label_create(header_text);
+        set_sanitized_label(sub_lbl, overlay.subtitle->view());
+        lv_obj_set_width(sub_lbl, lv_pct(100));
+        lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_max_height(sub_lbl, lv_font_get_line_height(&lv_font_montserrat_14) + 4, 0);
+        lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(sub_lbl, lv_color_hex(kColTextMuted), 0);
+    }
+
+    lv_obj_t* close_btn = lv_obj_create(header);
+    lv_obj_remove_flag(close_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(close_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(close_btn, 44, 44);
+    lv_obj_set_style_bg_color(close_btn, lv_color_hex(0x1E293Bu), 0);
+    lv_obj_set_style_bg_opa(close_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(close_btn, lv_color_hex(0x334155u), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(close_btn, 0, 0);
+    lv_obj_set_style_radius(close_btn, 10, 0);
+    lv_obj_set_style_pad_all(close_btn, 0, 0);
+    lv_obj_add_event_cb(close_btn, &LvglSceneUi::overlay_close_btn_cb, LV_EVENT_CLICKED, this);
+
+    lv_obj_t* close_lbl = lv_label_create(close_btn);
+    lv_label_set_text(close_lbl, "X");
+    lv_obj_set_style_text_font(close_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(close_lbl, lv_color_hex(0xCBD5E1u), 0);
+    lv_obj_remove_flag(close_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(close_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_center(close_lbl);
+
+    // Subtle 1px divider.
+    lv_obj_t* divider = lv_obj_create(card);
+    lv_obj_remove_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(divider, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_width(divider, lv_pct(100));
+    lv_obj_set_height(divider, 1);
+    lv_obj_set_style_bg_color(divider, lv_color_hex(kColBorderSubtle), 0);
+    lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(divider, 0, 0);
+    lv_obj_set_style_radius(divider, 0, 0);
+    lv_obj_set_style_pad_all(divider, 0, 0);
+
+    // Scrollable vertical row list.
+    lv_obj_t* list = lv_obj_create(card);
+    lv_obj_set_width(list, lv_pct(100));
+    lv_obj_set_height(list, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(list, max_list_h, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 0, 0);
+    lv_obj_set_style_pad_right(list, 4, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+    for (size_t i = 0; i < overlay.item_count; ++i) {
+        const OverlayItem& item = overlay.items[i];
+        overlay_rows_[i].ui      = this;
+        overlay_rows_[i].item_id = item.id;
+        overlay_rows_[i].index   = static_cast<uint16_t>(i);
+
+        const uint32_t accent = item.accent_rgb.value_or(kColBorderAccent);
+
+        lv_obj_t* row = lv_obj_create(list);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_style_min_height(row, 64, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x111C31u), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x1E3A5Fu), LV_STATE_PRESSED);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(kColBorderSubtle), 0);
+        lv_obj_set_style_pad_hor(row, 14, 0);
+        lv_obj_set_style_pad_ver(row, 10, 0);
+        lv_obj_set_style_pad_column(row, 12, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        if (item.disabled) {
+            lv_obj_set_style_opa(row, LV_OPA_50, 0);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        } else {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(row, &LvglSceneUi::overlay_row_cb, LV_EVENT_CLICKED, &overlay_rows_[i]);
+        }
+
+        // Left accent stripe (4x36, 2px radius).
+        lv_obj_t* bar = lv_obj_create(row);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        if (!item.disabled) {
+            lv_obj_add_flag(bar, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
+        lv_obj_set_size(bar, 4, 36);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(accent), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_pad_all(bar, 0, 0);
+
+        // Middle flex-grow text column.
+        lv_obj_t* text_col = lv_obj_create(row);
+        lv_obj_remove_flag(text_col, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(text_col, LV_OBJ_FLAG_CLICKABLE);
+        if (!item.disabled) {
+            lv_obj_add_flag(text_col, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
+        lv_obj_set_flex_grow(text_col, 1);
+        lv_obj_set_height(text_col, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_opa(text_col, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(text_col, 0, 0);
+        lv_obj_set_style_pad_all(text_col, 0, 0);
+        lv_obj_set_style_pad_row(text_col, 2, 0);
+        lv_obj_set_flex_flow(text_col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(text_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+        lv_obj_t* lbl = lv_label_create(text_col);
+        set_sanitized_label(lbl, item.label.view());
+        lv_obj_set_width(lbl, lv_pct(100));
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_max_height(lbl, lv_font_get_line_height(&lv_font_montserrat_20) + 4, 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(kColTextPrimary), 0);
+        lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
+        if (!item.disabled) {
+            lv_obj_add_flag(lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
+
+        if (item.sublabel.has_value() && !item.sublabel->empty()) {
+            lv_obj_t* sub_lbl = lv_label_create(text_col);
+            set_sanitized_label(sub_lbl, item.sublabel->view());
+            lv_obj_set_width(sub_lbl, lv_pct(100));
+            lv_label_set_long_mode(sub_lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_max_height(sub_lbl, lv_font_get_line_height(&lv_font_montserrat_14) + 4, 0);
+            lv_obj_set_style_text_font(sub_lbl, &lv_font_montserrat_14, 0);
+            lv_obj_set_style_text_color(sub_lbl, lv_color_hex(kColTextMuted), 0);
+            lv_obj_remove_flag(sub_lbl, LV_OBJ_FLAG_CLICKABLE);
+            if (!item.disabled) {
+                lv_obj_add_flag(sub_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+            }
+        }
+
+        // Optional compact right badge pill.
+        if (item.badge.has_value() && !item.badge->empty()) {
+            const uint32_t badge_bg =
+                item.accent_rgb.has_value() ? scale_rgb24(accent, 1u, 4u) : 0x1E293Bu;
+            const uint32_t badge_fg =
+                item.accent_rgb.has_value() ? accent : kColTextPrimary;
+
+            lv_obj_t* pill = lv_obj_create(row);
+            lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+            if (!item.disabled) {
+                lv_obj_add_flag(pill, LV_OBJ_FLAG_EVENT_BUBBLE);
+            }
+            lv_obj_set_size(pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+            lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(pill, lv_color_hex(badge_bg), 0);
+            lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(pill, 1, 0);
+            lv_obj_set_style_border_color(pill, lv_color_hex(accent), 0);
+            lv_obj_set_style_pad_hor(pill, 10, 0);
+            lv_obj_set_style_pad_ver(pill, 4, 0);
+
+            lv_obj_t* badge_lbl = lv_label_create(pill);
+            set_sanitized_label(badge_lbl, item.badge->view());
+            lv_obj_set_style_text_font(badge_lbl, &lv_font_montserrat_14, 0);
+            lv_obj_set_style_text_color(badge_lbl, lv_color_hex(badge_fg), 0);
+            lv_obj_remove_flag(badge_lbl, LV_OBJ_FLAG_CLICKABLE);
+            if (!item.disabled) {
+                lv_obj_add_flag(badge_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+            }
+            lv_obj_center(badge_lbl);
+        }
+    }
+
+    // Keep software brightness dimming scrim uniformly over the modal.
+    if (dim_scrim_ != nullptr) {
+        lv_obj_move_foreground(dim_scrim_);
+    }
+
+    // Auto-dismiss timer: absent -> 15000ms, 0 -> stay open, else clamp <= kMaxOverlayTimeoutMs.
+    const uint32_t raw_timeout = overlay.timeout_ms.value_or(15000u);
+    if (raw_timeout > 0u) {
+        const uint32_t ms = (raw_timeout > kMaxOverlayTimeoutMs) ? kMaxOverlayTimeoutMs : raw_timeout;
+        overlay_timer_    = lv_timer_create(&LvglSceneUi::overlay_timeout_timer_cb, ms, this);
+        if (overlay_timer_ != nullptr) {
+            lv_timer_set_repeat_count(overlay_timer_, 1);
+        }
+    }
+}
+
 void LvglSceneUi::update_status_locked(const UiNotification& notif) noexcept {
     if (notif.text[0] != '\0') {
         (void)device_id_.assign(notif.text);
@@ -3247,6 +3693,48 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
         }
     } else if (dirty_rev > 0u) {
         apply_dirty_widgets_locked(dirty_rev);
+    }
+
+    // 4. Process deferred local/Hub overlay modal transitions AFTER scene/tab rebuilds so
+    //    a SceneCommit + OverlayShow arriving in the same 16 ms tick keeps the modal visible.
+    const bool do_local_dismiss = pending_local_overlay_dismiss_;
+    pending_local_overlay_dismiss_ = false;
+
+    bool do_hub_show        = false;
+    bool do_hub_dismiss     = false;
+    bool hub_dismiss_has_id = false;
+    FixedString<kMaxOverlayIdLen> hub_dismiss_id{};
+    if (notify_mutex_ != nullptr && xSemaphoreTake(notify_mutex_, pdMS_TO_TICKS(2)) == pdTRUE) {
+        if (pending_overlay_dismiss_) {
+            do_hub_dismiss                  = true;
+            hub_dismiss_has_id              = pending_overlay_dismiss_has_id_;
+            hub_dismiss_id                  = pending_overlay_dismiss_id_;
+            pending_overlay_dismiss_        = false;
+            pending_overlay_dismiss_has_id_ = false;
+            pending_overlay_dismiss_id_.len = 0;
+        }
+        if (pending_overlay_show_) {
+            active_overlay_scratch_ = pending_overlay_;
+            pending_overlay_show_   = false;
+            do_hub_show             = true;
+        }
+        xSemaphoreGive(notify_mutex_);
+    }
+
+    if (do_local_dismiss) {
+        dismiss_overlay_locked(nullptr);
+    }
+    if (do_hub_dismiss) {
+        char id_cstr[kMaxOverlayIdLen + 1]{};
+        const char* id_ptr = nullptr;
+        if (hub_dismiss_has_id) {
+            copy_cstr(id_cstr, sizeof(id_cstr), hub_dismiss_id.view());
+            id_ptr = id_cstr;
+        }
+        dismiss_overlay_locked(id_ptr);
+    }
+    if (do_hub_show) {
+        show_overlay_locked(active_overlay_scratch_);
     }
 }
 

@@ -14,9 +14,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{
     ENTER_BOOTLOADER_MAGIC, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN,
     MAX_FW_VERSION_LEN, MAX_HUB_CERT_PEM_LEN, MAX_HUB_WSS_URL_LEN, MAX_LABEL_LEN, MAX_MESSAGE_LEN,
-    MAX_NESTING_DEPTH, MAX_PATCHES_PER_FRAME, MAX_POSIX_TZ_LEN, MAX_PROVISION_PSK_LEN,
-    MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, MAX_WIFI_IP_LEN, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN,
-    MIN_PSK_LEN,
+    MAX_NESTING_DEPTH, MAX_OVERLAY_BADGE_LEN, MAX_OVERLAY_ID_LEN, MAX_OVERLAY_ITEMS,
+    MAX_OVERLAY_SUBTITLE_LEN, MAX_OVERLAY_TIMEOUT_MS, MAX_OVERLAY_TITLE_LEN, MAX_PATCHES_PER_FRAME,
+    MAX_POSIX_TZ_LEN, MAX_PROVISION_PSK_LEN, MAX_SCENE_CHUNK, MAX_WIDGET_ID_LEN, MAX_WIFI_IP_LEN,
+    MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MIN_PSK_LEN,
 };
 
 /// Errors produced while validating, encoding, or decoding CBOR protocol envelopes.
@@ -104,6 +105,7 @@ pub enum MsgType {
     OverlayShow,
     OverlayDismiss,
     Toast,
+    OverlaySelect,
     AssetPutStart,
     AssetPutChunk,
     AssetPutCommit,
@@ -148,6 +150,7 @@ impl MsgType {
             Self::OverlayShow => 40,
             Self::OverlayDismiss => 41,
             Self::Toast => 42,
+            Self::OverlaySelect => 43,
             Self::AssetPutStart => 48,
             Self::AssetPutChunk => 49,
             Self::AssetPutCommit => 50,
@@ -191,6 +194,7 @@ impl MsgType {
             40 => Self::OverlayShow,
             41 => Self::OverlayDismiss,
             42 => Self::Toast,
+            43 => Self::OverlaySelect,
             48 => Self::AssetPutStart,
             49 => Self::AssetPutChunk,
             50 => Self::AssetPutCommit,
@@ -756,6 +760,67 @@ pub struct WidgetPatch {
     pub active_tab_id: Option<String>,
 }
 
+/// Single selectable row inside an [`OverlayShow`] modal.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[cbor(map)]
+pub struct OverlayItem {
+    #[n(0)]
+    pub id: String,
+    #[n(1)]
+    pub label: String,
+    #[n(2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    #[n(3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[n(4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_rgb: Option<u32>,
+    #[n(5)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+}
+
+/// Show a transient selectable picker modal overlay on the device (`msg_type = 40`).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[cbor(map)]
+pub struct OverlayShow {
+    #[n(0)]
+    pub overlay_id: String,
+    #[n(1)]
+    pub title: String,
+    #[n(2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[n(3)]
+    pub items: Vec<OverlayItem>,
+    #[n(4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+/// Dismiss the active overlay modal on the device (`msg_type = 41`).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[cbor(map)]
+pub struct OverlayDismiss {
+    #[n(0)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_id: Option<String>,
+}
+
+/// Device-to-Hub selection callback emitted when a user taps a row in [`OverlayShow`] (`msg_type = 43`).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[cbor(map)]
+pub struct OverlaySelect {
+    #[n(0)]
+    pub overlay_id: String,
+    #[n(1)]
+    pub item_id: String,
+    #[n(2)]
+    pub index: u16,
+}
+
 /// Transient toast banner notification (`msg_type = 42`).
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
 #[cbor(map)]
@@ -925,7 +990,10 @@ pub enum Payload {
     SceneApplied(SceneApplied),
     ResyncRequired(ResyncRequired),
     WidgetPatch(WidgetPatch),
+    OverlayShow(OverlayShow),
+    OverlayDismiss(OverlayDismiss),
     Toast(Toast),
+    OverlaySelect(OverlaySelect),
     AssetPutStart(AssetPutStart),
     AssetPutChunk(AssetPutChunk),
     AssetPutCommit(AssetPutCommit),
@@ -964,7 +1032,10 @@ impl Payload {
             Self::SceneApplied(_) => MsgType::SceneApplied,
             Self::ResyncRequired(_) => MsgType::ResyncRequired,
             Self::WidgetPatch(_) => MsgType::WidgetPatch,
+            Self::OverlayShow(_) => MsgType::OverlayShow,
+            Self::OverlayDismiss(_) => MsgType::OverlayDismiss,
             Self::Toast(_) => MsgType::Toast,
+            Self::OverlaySelect(_) => MsgType::OverlaySelect,
             Self::AssetPutStart(_) => MsgType::AssetPutStart,
             Self::AssetPutChunk(_) => MsgType::AssetPutChunk,
             Self::AssetPutCommit(_) => MsgType::AssetPutCommit,
@@ -1052,7 +1123,10 @@ impl<C> Encode<C> for Envelope {
             Payload::SceneApplied(v) => v.encode(e, ctx)?,
             Payload::ResyncRequired(v) => v.encode(e, ctx)?,
             Payload::WidgetPatch(v) => v.encode(e, ctx)?,
+            Payload::OverlayShow(v) => v.encode(e, ctx)?,
+            Payload::OverlayDismiss(v) => v.encode(e, ctx)?,
             Payload::Toast(v) => v.encode(e, ctx)?,
+            Payload::OverlaySelect(v) => v.encode(e, ctx)?,
             Payload::AssetPutStart(v) => v.encode(e, ctx)?,
             Payload::AssetPutChunk(v) => v.encode(e, ctx)?,
             Payload::AssetPutCommit(v) => v.encode(e, ctx)?,
@@ -1093,7 +1167,10 @@ fn decode_payload<C>(msg_type_u32: u32, raw: &[u8], ctx: &mut C) -> Result<Paylo
         MsgType::SceneApplied => Payload::SceneApplied(SceneApplied::decode(&mut pd, ctx)?),
         MsgType::ResyncRequired => Payload::ResyncRequired(ResyncRequired::decode(&mut pd, ctx)?),
         MsgType::WidgetPatch => Payload::WidgetPatch(WidgetPatch::decode(&mut pd, ctx)?),
+        MsgType::OverlayShow => Payload::OverlayShow(OverlayShow::decode(&mut pd, ctx)?),
+        MsgType::OverlayDismiss => Payload::OverlayDismiss(OverlayDismiss::decode(&mut pd, ctx)?),
         MsgType::Toast => Payload::Toast(Toast::decode(&mut pd, ctx)?),
+        MsgType::OverlaySelect => Payload::OverlaySelect(OverlaySelect::decode(&mut pd, ctx)?),
         MsgType::AssetPutStart => Payload::AssetPutStart(AssetPutStart::decode(&mut pd, ctx)?),
         MsgType::AssetPutChunk => Payload::AssetPutChunk(AssetPutChunk::decode(&mut pd, ctx)?),
         MsgType::AssetPutCommit => Payload::AssetPutCommit(AssetPutCommit::decode(&mut pd, ctx)?),
@@ -1108,8 +1185,6 @@ fn decode_payload<C>(msg_type_u32: u32, raw: &[u8], ctx: &mut C) -> Result<Paylo
         }
         MsgType::LayerPush
         | MsgType::LayerPop
-        | MsgType::OverlayShow
-        | MsgType::OverlayDismiss
         | MsgType::SetConfig
         | MsgType::OtaBegin
         | MsgType::OtaChunk
@@ -1629,6 +1704,82 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), ProtocolError> {
                         reason: "must be <= 0x00FFFFFF",
                     });
                 }
+            }
+        }
+        Payload::OverlayShow(ov) => {
+            validate_str_len(
+                &ov.overlay_id,
+                1,
+                MAX_OVERLAY_ID_LEN,
+                "overlay_show.overlay_id",
+            )?;
+            validate_str_len(&ov.title, 1, MAX_OVERLAY_TITLE_LEN, "overlay_show.title")?;
+            validate_opt_str_len(
+                ov.subtitle.as_ref(),
+                0,
+                MAX_OVERLAY_SUBTITLE_LEN,
+                "overlay_show.subtitle",
+            )?;
+            if ov.items.is_empty() || ov.items.len() > MAX_OVERLAY_ITEMS {
+                return Err(ProtocolError::Validation {
+                    field: "overlay_show.items",
+                    reason: "must contain 1..=12 items",
+                });
+            }
+            if let Some(t) = ov.timeout_ms
+                && t > MAX_OVERLAY_TIMEOUT_MS
+            {
+                return Err(ProtocolError::Validation {
+                    field: "overlay_show.timeout_ms",
+                    reason: "must be <= 60000 ms",
+                });
+            }
+            for item in &ov.items {
+                validate_str_len(&item.id, 1, MAX_OVERLAY_ID_LEN, "overlay_item.id")?;
+                validate_str_len(&item.label, 1, MAX_OVERLAY_TITLE_LEN, "overlay_item.label")?;
+                validate_opt_str_len(
+                    item.sublabel.as_ref(),
+                    0,
+                    MAX_OVERLAY_SUBTITLE_LEN,
+                    "overlay_item.sublabel",
+                )?;
+                validate_opt_str_len(
+                    item.badge.as_ref(),
+                    1,
+                    MAX_OVERLAY_BADGE_LEN,
+                    "overlay_item.badge",
+                )?;
+                if let Some(rgb) = item.accent_rgb
+                    && rgb > 0x00FF_FFFF
+                {
+                    return Err(ProtocolError::Validation {
+                        field: "overlay_item.accent_rgb",
+                        reason: "must be <= 0x00FFFFFF",
+                    });
+                }
+            }
+        }
+        Payload::OverlayDismiss(od) => {
+            validate_opt_str_len(
+                od.overlay_id.as_ref(),
+                1,
+                MAX_OVERLAY_ID_LEN,
+                "overlay_dismiss.overlay_id",
+            )?;
+        }
+        Payload::OverlaySelect(os) => {
+            validate_str_len(
+                &os.overlay_id,
+                1,
+                MAX_OVERLAY_ID_LEN,
+                "overlay_select.overlay_id",
+            )?;
+            validate_str_len(&os.item_id, 1, MAX_OVERLAY_ID_LEN, "overlay_select.item_id")?;
+            if usize::from(os.index) >= MAX_OVERLAY_ITEMS {
+                return Err(ProtocolError::Validation {
+                    field: "overlay_select.index",
+                    reason: "must be < MAX_OVERLAY_ITEMS (12)",
+                });
             }
         }
         Payload::Toast(toast) => {
@@ -2735,6 +2886,109 @@ mod tests {
             )),
             Err(ProtocolError::Validation {
                 field: "provision_net_ack.wifi_ip",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn round_trip_and_validate_overlay_messages() {
+        let show = OverlayShow {
+            overlay_id: "rex_picker".to_owned(),
+            title: "Rex Agents".to_owned(),
+            subtitle: Some("Tap an agent to jump".to_owned()),
+            items: vec![
+                OverlayItem {
+                    id: "block:01a2".to_owned(),
+                    label: "codex".to_owned(),
+                    sublabel: Some("Approve deploy?".to_owned()),
+                    badge: Some("WAIT".to_owned()),
+                    accent_rgb: Some(0x00F5_9E0B),
+                    disabled: None,
+                },
+                OverlayItem {
+                    id: "block:01a3".to_owned(),
+                    label: "antigravity".to_owned(),
+                    sublabel: Some("Finished build".to_owned()),
+                    badge: Some("NEW".to_owned()),
+                    accent_rgb: Some(0x0010_B981),
+                    disabled: Some(false),
+                },
+            ],
+            timeout_ms: Some(15_000),
+        };
+        let dismiss = OverlayDismiss {
+            overlay_id: Some("rex_picker".to_owned()),
+        };
+        let select = OverlaySelect {
+            overlay_id: "rex_picker".to_owned(),
+            item_id: "block:01a2".to_owned(),
+            index: 0,
+        };
+
+        for payload in [
+            Payload::OverlayShow(show.clone()),
+            Payload::OverlayDismiss(dismiss),
+            Payload::OverlaySelect(select),
+        ] {
+            let env = Envelope::new(9, Some(8), payload);
+            let encoded = encode_envelope(&env).expect("encode overlay");
+            let decoded = decode_envelope(&encoded).expect("decode overlay");
+            assert_eq!(decoded, env);
+        }
+
+        // Worst-case 12 maximal items still fits inside MAX_CBOR_PAYLOAD (4096 B)
+        let max_show = OverlayShow {
+            overlay_id: "o".repeat(MAX_OVERLAY_ID_LEN),
+            title: "T".repeat(MAX_OVERLAY_TITLE_LEN),
+            subtitle: Some("S".repeat(MAX_OVERLAY_SUBTITLE_LEN)),
+            items: (0..MAX_OVERLAY_ITEMS)
+                .map(|i| OverlayItem {
+                    id: format!("{i:02}{}", "i".repeat(MAX_OVERLAY_ID_LEN - 2)),
+                    label: "L".repeat(MAX_OVERLAY_TITLE_LEN),
+                    sublabel: Some("D".repeat(MAX_OVERLAY_SUBTITLE_LEN)),
+                    badge: Some("B".repeat(MAX_OVERLAY_BADGE_LEN)),
+                    accent_rgb: Some(0x00FF_FFFF),
+                    disabled: Some(false),
+                })
+                .collect(),
+            timeout_ms: Some(MAX_OVERLAY_TIMEOUT_MS),
+        };
+        let max_encoded = encode_envelope(&Envelope::new(10, None, Payload::OverlayShow(max_show)))
+            .expect("maximal 12-item overlay fits in 4096B CBOR frame");
+        assert!(max_encoded.len() <= MAX_CBOR_PAYLOAD);
+
+        // Bounds failures
+        let mut empty_items = show.clone();
+        empty_items.items.clear();
+        assert!(matches!(
+            validate_envelope(&Envelope::new(1, None, Payload::OverlayShow(empty_items))),
+            Err(ProtocolError::Validation {
+                field: "overlay_show.items",
+                ..
+            })
+        ));
+        let mut bad_timeout = show;
+        bad_timeout.timeout_ms = Some(MAX_OVERLAY_TIMEOUT_MS + 1);
+        assert!(matches!(
+            validate_envelope(&Envelope::new(1, None, Payload::OverlayShow(bad_timeout))),
+            Err(ProtocolError::Validation {
+                field: "overlay_show.timeout_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_envelope(&Envelope::new(
+                1,
+                None,
+                Payload::OverlaySelect(OverlaySelect {
+                    overlay_id: "rex".to_owned(),
+                    item_id: "a".to_owned(),
+                    index: 12,
+                })
+            )),
+            Err(ProtocolError::Validation {
+                field: "overlay_select.index",
                 ..
             })
         ));

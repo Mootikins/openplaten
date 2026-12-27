@@ -15,12 +15,16 @@
 --       `lua:rex.waiting_label`   (string: e.g. "1 waiting: codex" / "1 new done: agy" / "2 working" / "All clear")
 --       `lua:rex.summary`         (string: e.g. "0 wait, 2 run, 1 new")
 --       `lua:rex.waiting_count`   (int + string count of attention-needing panes)
---   - Handles taps on `btn_rex_focus` and `btn_imp_rex_focus`:
---       1. Focuses the target pane inside its session (`rex focus -s <sid> <bid>`).
---       2. Instructs connected Rex desktop app client(s) (`info.kind == "app"`) to switch
---          directly to that session and tab (`rex -C <cid> do session.select ...`).
---       3. If the target was `done_unread`, marks it read both in Lua state and in Rex
---          (`client.tab.unread unread=false`) and immediately refreshes the deck labels.
+--   - Handles taps and long-presses on `btn_rex_focus` and `btn_imp_rex_focus`:
+--       * Short press with 1 attention pane (or 0 attention and 1 working pane): jumps straight
+--         to that pane (zero friction).
+--       * Long press, or multiple attention/active panes, or only recent completed panes: opens
+--         the `rex_agents_picker` modal (`ui:modal`) prioritized
+--         `blocked -> error -> done_unread -> working -> up to 4 recent done_read` (max 12).
+--       * Selecting an item invokes `deck:on_modal("rex_agents_picker", ...)`, which focuses the
+--         pane (`rex focus -s <sid> <bid>`), switches connected Rex desktop app client(s)
+--         (`rex -C <cid> do session.select ...`), marks `done_unread` read (`client.tab.unread`),
+--         refreshes `lua:rex.*` bindings, and shows a confirmation toast.
 --
 -- Enable in `hub-config.json` (`"lua_allowed_exec": ["rex"]`) or CLI:
 --   platen hub --scripts-dir scripts --lua-allow-exec rex
@@ -29,9 +33,21 @@ local POLL_INTERVAL_MS = 3000
 local CLI_TIMEOUT_MS = 1500
 local MAX_SESSIONS = 12
 local MAX_BLOCKS_PER_SESSION = 32
+local MAX_PICKER_ITEMS = 12
+local MAX_READ_DONE_ITEMS = 4
+local PICKER_MODAL_ID = "rex_agents_picker"
+local PICKER_TIMEOUT_MS = 20000
 local TERMINAL_CREATOR = "com.superlogical.terminal"
 
 local FOCUS_WIDGET_IDS = { "btn_rex_focus", "btn_imp_rex_focus" }
+
+local BADGE_STYLES = {
+    blocked = { badge = "WAIT", accent = 0xF59E0B, fallback = "Waiting for input" },
+    error = { badge = "ERR", accent = 0xEF4444, fallback = "Agent error" },
+    done_unread = { badge = "NEW", accent = 0x10B981, fallback = "Finished (unread)" },
+    working = { badge = "RUN", accent = 0x38BDF8, fallback = "Working..." },
+    done_read = { badge = "DONE", accent = 0x64748B, fallback = "Completed" },
+}
 
 local function sanitize_ascii(raw, max_len)
     if type(raw) ~= "string" then
@@ -117,12 +133,20 @@ local function summarize_apps(panes)
     return table.concat(apps, ", ")
 end
 
-local function build_snapshot(blocked_panes, error_panes, unread_done_panes, working_panes, read_done_count)
+local function build_snapshot(
+    blocked_panes,
+    error_panes,
+    unread_done_panes,
+    working_panes,
+    read_done_panes,
+    read_done_count
+)
     local blocked_count = #blocked_panes
     local error_count = #error_panes
     local unread_done_count = #unread_done_panes
     local working_count = #working_panes
     local attention_count = blocked_count + error_count + unread_done_count
+    local read_list = type(read_done_panes) == "table" and read_done_panes or {}
 
     local waiting_label
     if blocked_count > 0 then
@@ -176,7 +200,7 @@ local function build_snapshot(blocked_panes, error_panes, unread_done_panes, wor
         blocked_count = blocked_count,
         error_count = error_count,
         unread_done_count = unread_done_count,
-        read_done_count = read_done_count or 0,
+        read_done_count = read_done_count or #read_list,
         working_count = working_count,
         attention_count = attention_count,
         waiting_label = waiting_label,
@@ -185,8 +209,86 @@ local function build_snapshot(blocked_panes, error_panes, unread_done_panes, wor
         error_panes = error_panes,
         unread_done_panes = unread_done_panes,
         working_panes = working_panes,
+        read_done_panes = read_list,
         attention_panes = attention,
         actionable_panes = actionable,
+    }
+end
+
+local function build_picker_panes(
+    blocked_panes,
+    error_panes,
+    unread_done_panes,
+    working_panes,
+    read_done_panes
+)
+    local ordered = {}
+    local seen_blocks = {}
+
+    local function append_list(list, limit)
+        if type(list) ~= "table" then
+            return
+        end
+        local added = 0
+        for i = 1, #list do
+            local p = list[i]
+            if type(p) == "table"
+                and is_valid_id(p.block_id, "block:")
+                and is_valid_id(p.session_id, "session:")
+                and not seen_blocks[p.block_id]
+            then
+                seen_blocks[p.block_id] = true
+                ordered[#ordered + 1] = p
+                added = added + 1
+                if #ordered >= MAX_PICKER_ITEMS or (limit ~= nil and added >= limit) then
+                    return
+                end
+            end
+        end
+    end
+
+    append_list(blocked_panes)
+    if #ordered < MAX_PICKER_ITEMS then append_list(error_panes) end
+    if #ordered < MAX_PICKER_ITEMS then append_list(unread_done_panes) end
+    if #ordered < MAX_PICKER_ITEMS then append_list(working_panes) end
+    if #ordered < MAX_PICKER_ITEMS then append_list(read_done_panes, MAX_READ_DONE_ITEMS) end
+
+    return ordered
+end
+
+local function pane_to_modal_item(pane)
+    local style = BADGE_STYLES[pane.state] or BADGE_STYLES.done_read
+    local app = sanitize_ascii(pane.app or "agent", 28)
+    if app == "" then
+        app = "agent"
+    end
+    local sess_label = sanitize_ascii(pane.session_label or "", 30)
+    local label = app
+    if sess_label ~= "" then
+        label = sanitize_ascii(string.format("%s (%s)", app, sess_label), 64)
+    end
+
+    local sub_raw = nil
+    if type(pane.msg) == "string" and pane.msg ~= "" then
+        sub_raw = pane.msg
+    elseif type(pane.title) == "string" and pane.title ~= "" then
+        sub_raw = pane.title
+    elseif type(pane.kind) == "string" and pane.kind ~= "" then
+        sub_raw = pane.kind
+    else
+        sub_raw = style.fallback
+    end
+    local sublabel = sanitize_ascii(sub_raw, 96)
+    if sublabel == "" then
+        sublabel = style.fallback
+    end
+
+    return {
+        id = pane.block_id,
+        label = label,
+        sublabel = sublabel,
+        badge = style.badge,
+        accent = style.accent,
     }
 end
 
@@ -263,12 +365,14 @@ local function poll_rex_panes(ctx, state)
     local error_panes = {}
     local unread_done_panes = {}
     local working_panes = {}
-    local read_done_count = 0
+    local all_read_done_panes = {}
 
     local s_limit = math.min(#sessions, MAX_SESSIONS)
     for si = 1, s_limit do
         local sess = sessions[si]
         local sid = type(sess) == "table" and sess.session_id or nil
+        local sess_label = (type(sess) == "table" and type(sess.label) == "string")
+            and sanitize_ascii(sess.label, 32) or ""
         if is_valid_id(sid, "session:") then
             local view_data = exec_rex_json(ctx, { "window", "ls", "-s", sid, "--json" })
             local term_blocks, active_win, active_focused_block =
@@ -299,12 +403,15 @@ local function poll_rex_panes(ctx, state)
                             app = "agent"
                         end
                         local kind = sanitize_ascii(rec.kind or "", 24)
+                        local title = sanitize_ascii(rec.title or "", 96)
+                        local msg = sanitize_ascii(rec.msg or "", 96)
                         local updated_at = type(rec.updated_at) == "string" and rec.updated_at or ""
                         local rec_key = make_record_key(bid, rec.id)
                         active_keys[rec_key] = true
 
                         local pane = {
                             session_id = sid,
+                            session_label = sess_label ~= "" and sess_label or nil,
                             window_id = wid,
                             block_id = bid,
                             record_key = rec_key,
@@ -312,6 +419,8 @@ local function poll_rex_panes(ctx, state)
                             state = rec_state,
                             app = app,
                             kind = kind ~= "" and kind or nil,
+                            title = title ~= "" and title or nil,
+                            msg = msg ~= "" and msg or nil,
                         }
 
                         if rec_state == "blocked" then
@@ -328,7 +437,8 @@ local function poll_rex_panes(ctx, state)
                                 -- Seed pre-existing `done` records as already read at startup
                                 seen_done_ts[rec_key] = updated_at
                                 unread_done[rec_key] = nil
-                                read_done_count = read_done_count + 1
+                                pane.state = "done_read"
+                                all_read_done_panes[#all_read_done_panes + 1] = pane
                             else
                                 if seen_done_ts[rec_key] ~= updated_at then
                                     unread_done[rec_key] = updated_at
@@ -345,7 +455,8 @@ local function poll_rex_panes(ctx, state)
                                     pane.state = "done_unread"
                                     unread_done_panes[#unread_done_panes + 1] = pane
                                 else
-                                    read_done_count = read_done_count + 1
+                                    pane.state = "done_read"
+                                    all_read_done_panes[#all_read_done_panes + 1] = pane
                                 end
                             end
                         else
@@ -355,6 +466,18 @@ local function poll_rex_panes(ctx, state)
                 end
             end
         end
+    end
+
+    -- Keep up to MAX_READ_DONE_ITEMS most recent read `done` panes for the picker modal.
+    table.sort(all_read_done_panes, function(a, b)
+        local ta = type(a.updated_at) == "string" and a.updated_at or ""
+        local tb = type(b.updated_at) == "string" and b.updated_at or ""
+        return ta > tb
+    end)
+    local recent_read_done = {}
+    local r_limit = math.min(#all_read_done_panes, MAX_READ_DONE_ITEMS)
+    for i = 1, r_limit do
+        recent_read_done[#recent_read_done + 1] = all_read_done_panes[i]
     end
 
     -- Prune stale unread entries for closed blocks / cleared records
@@ -374,7 +497,8 @@ local function poll_rex_panes(ctx, state)
         error_panes,
         unread_done_panes,
         working_panes,
-        read_done_count
+        recent_read_done,
+        #all_read_done_panes
     ), nil
 end
 
@@ -426,6 +550,7 @@ deck:every(POLL_INTERVAL_MS, { name = "rex_agents_poll" }, function(ctx)
     state:set("error_panes", snapshot.error_panes)
     state:set("unread_done_panes", snapshot.unread_done_panes)
     state:set("working_panes", snapshot.working_panes)
+    state:set("read_done_panes", snapshot.read_done_panes)
     state:set("attention_panes", snapshot.attention_panes)
     state:set("actionable_panes", snapshot.actionable_panes)
     state:set("last_label", snapshot.waiting_label)
@@ -433,28 +558,7 @@ deck:every(POLL_INTERVAL_MS, { name = "rex_agents_poll" }, function(ctx)
     publish_rex_bindings(ui, snapshot)
 end)
 
--- Focus next attention-needing (or working) Rex agent pane on button tap
-local function handle_focus_tap(ctx)
-    local state = ctx:state()
-    local ui = ctx:ui()
-
-    local attention = state:get("attention_panes")
-    local actionable = state:get("actionable_panes")
-    local candidates = (type(attention) == "table" and #attention > 0) and attention or actionable
-
-    if type(candidates) ~= "table" or #candidates == 0 then
-        ui:toast("All Rex agents idle", 2000)
-        return { focused = false }
-    end
-
-    local cursor = state:get("focus_cursor")
-    if type(cursor) ~= "number" then
-        cursor = 0
-    end
-    local idx = (math.floor(cursor) % #candidates) + 1
-    state:set("focus_cursor", cursor + 1)
-
-    local pane = candidates[idx]
+local function focus_pane(ctx, state, ui, pane)
     if type(pane) ~= "table"
         or not is_valid_id(pane.block_id, "block:")
         or not is_valid_id(pane.session_id, "session:")
@@ -516,14 +620,41 @@ local function handle_focus_tap(ctx)
                 remaining_unread[#remaining_unread + 1] = prev_unread[i]
             end
         end
+
+        local read_done_panes = load_table(state, "read_done_panes")
+        local updated_read = {}
+        local read_copy = {
+            session_id = pane.session_id,
+            session_label = pane.session_label,
+            window_id = pane.window_id,
+            block_id = pane.block_id,
+            record_key = pane.record_key,
+            updated_at = pane.updated_at,
+            state = "done_read",
+            app = pane.app,
+            kind = pane.kind,
+            title = pane.title,
+            msg = pane.msg,
+        }
+        updated_read[1] = read_copy
+        for i = 1, #read_done_panes do
+            if read_done_panes[i].record_key ~= pane.record_key
+                and #updated_read < MAX_READ_DONE_ITEMS
+            then
+                updated_read[#updated_read + 1] = read_done_panes[i]
+            end
+        end
+
         local snap = build_snapshot(
             load_table(state, "blocked_panes"),
             load_table(state, "error_panes"),
             remaining_unread,
             load_table(state, "working_panes"),
-            0
+            updated_read,
+            #updated_read
         )
         state:set("unread_done_panes", snap.unread_done_panes)
+        state:set("read_done_panes", snap.read_done_panes)
         state:set("attention_panes", snap.attention_panes)
         state:set("actionable_panes", snap.actionable_panes)
         state:set("last_label", snap.waiting_label)
@@ -544,6 +675,104 @@ local function handle_focus_tap(ctx)
         app = pane.app,
     }
 end
+
+local function find_pane_by_block_id(state, block_id)
+    local lists = {
+        load_table(state, "picker_panes"),
+        load_table(state, "blocked_panes"),
+        load_table(state, "error_panes"),
+        load_table(state, "unread_done_panes"),
+        load_table(state, "working_panes"),
+        load_table(state, "read_done_panes"),
+    }
+    for li = 1, #lists do
+        local list = lists[li]
+        for i = 1, #list do
+            if type(list[i]) == "table" and list[i].block_id == block_id then
+                return list[i]
+            end
+        end
+    end
+    return nil
+end
+
+-- Focus single urgent pane directly on short press, or pop picker modal on long press / multiple panes
+local function handle_focus_tap(ctx, event)
+    local state = ctx:state()
+    local ui = ctx:ui()
+
+    local blocked = load_table(state, "blocked_panes")
+    local errored = load_table(state, "error_panes")
+    local unread = load_table(state, "unread_done_panes")
+    local working = load_table(state, "working_panes")
+    local read_done = load_table(state, "read_done_panes")
+
+    local snap = build_snapshot(blocked, errored, unread, working, read_done, #read_done)
+    local attention = snap.attention_panes
+    local picker_panes = build_picker_panes(blocked, errored, unread, working, read_done)
+
+    if #picker_panes == 0 then
+        ui:toast("All Rex agents idle", 2000)
+        return { focused = false }
+    end
+
+    local meta = ctx:meta()
+    local event_kind = (type(event) == "table" and event.kind)
+        or (type(meta) == "table" and meta.event_kind)
+        or "press"
+    local is_long_press = (event_kind == "long_press")
+
+    if not is_long_press then
+        if #attention == 1 then
+            return focus_pane(ctx, state, ui, attention[1])
+        elseif #attention == 0 and #working == 1 then
+            return focus_pane(ctx, state, ui, working[1])
+        end
+    end
+
+    state:set("picker_panes", picker_panes)
+
+    local items = {}
+    for i = 1, #picker_panes do
+        items[#items + 1] = pane_to_modal_item(picker_panes[i])
+    end
+
+    local subtitle = (#attention > 0 or #working > 0)
+        and snap.summary
+        or string.format("%d recent completed", #items)
+
+    local ok, err = ui:modal({
+        id = PICKER_MODAL_ID,
+        title = "Rex Agents",
+        subtitle = sanitize_ascii(subtitle, 96),
+        timeout_ms = PICKER_TIMEOUT_MS,
+        items = items,
+    })
+    if not ok then
+        ui:toast("Rex picker failed", 2000)
+        return { modal_opened = false, error = err and err.message or "unknown" }
+    end
+    return { modal_opened = true, count = #items }
+end
+
+deck:on_modal(PICKER_MODAL_ID, { concurrency = "drop_if_running" }, function(ctx, sel)
+    local state = ctx:state()
+    local ui = ctx:ui()
+
+    local block_id = type(sel) == "table" and (sel.id or sel.item_id) or nil
+    if not is_valid_id(block_id, "block:") then
+        ui:toast("Invalid Rex selection", 2000)
+        return { focused = false }
+    end
+
+    local pane = find_pane_by_block_id(state, block_id)
+    if not pane then
+        ui:toast("Rex pane no longer available", 2000)
+        return { focused = false }
+    end
+
+    return focus_pane(ctx, state, ui, pane)
+end)
 
 for i = 1, #FOCUS_WIDGET_IDS do
     deck:on(FOCUS_WIDGET_IDS[i], { concurrency = "drop_if_running" }, handle_focus_tap)

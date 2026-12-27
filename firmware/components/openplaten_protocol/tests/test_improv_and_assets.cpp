@@ -2179,6 +2179,217 @@ void test_composite_widgets() noexcept {
                 sizeof(openplaten::WireNode), sizeof(openplaten::WireTab), sizeof(openplaten::WireSceneDocument));
 }
 
+// ============================================================================
+// 6. Overlay Picker Modal Codec Tests (OverlayShow / OverlayDismiss / OverlaySelect)
+// ============================================================================
+void test_overlay_messages() noexcept {
+    static openplaten::OverlayShow show{};
+    static openplaten::OverlayShow decoded_show{};
+    static std::array<uint8_t, openplaten::kMaxCborPayload> buf{};
+
+    show.reset();
+    CHECK(show.overlay_id.assign("rex_picker"));
+    CHECK(show.title.assign("Rex Agents"));
+    show.subtitle.emplace();
+    CHECK(show.subtitle->assign("Tap an agent to jump"));
+    show.timeout_ms = 15000u;
+
+    show.items[0].reset();
+    CHECK(show.items[0].id.assign("block:01a2"));
+    CHECK(show.items[0].label.assign("codex"));
+    show.items[0].sublabel.emplace();
+    CHECK(show.items[0].sublabel->assign("Approve deploy?"));
+    show.items[0].badge.emplace();
+    CHECK(show.items[0].badge->assign("WAIT"));
+    show.items[0].accent_rgb = 0x00F59E0Bu;
+    show.items[0].disabled   = false;
+
+    show.items[1].reset();
+    CHECK(show.items[1].id.assign("block:01a3"));
+    CHECK(show.items[1].label.assign("antigravity"));
+    show.items[1].sublabel.emplace();
+    CHECK(show.items[1].sublabel->assign(""));  // Empty sublabel permitted (0..96)
+    show.items[1].disabled = true;
+    show.item_count        = 2u;
+
+    // Round-trip OverlayShow envelope
+    size_t len = 0u;
+    CHECK(openplaten::encode_envelope(
+              {9u, 8u, static_cast<uint32_t>(openplaten::MsgType::OverlayShow)},
+              show, buf, len) == openplaten::CborError::Ok);
+    openplaten::EnvelopeView env{};
+    CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+    CHECK(env.header.typed() == openplaten::MsgType::OverlayShow);
+    CHECK(openplaten::decode_payload(env.payload_cbor, decoded_show, 1u) == openplaten::CborError::Ok);
+    CHECK(decoded_show.overlay_id == show.overlay_id);
+    CHECK(decoded_show.title == show.title);
+    CHECK(decoded_show.subtitle == show.subtitle);
+    CHECK(decoded_show.item_count == 2u);
+    CHECK(decoded_show.timeout_ms == 15000u);
+    CHECK(decoded_show.items[0].id.view() == "block:01a2");
+    CHECK(decoded_show.items[0].badge.has_value() && decoded_show.items[0].badge->view() == "WAIT");
+    CHECK(decoded_show.items[0].accent_rgb == 0x00F59E0Bu);
+    CHECK(!decoded_show.items[0].disabled);
+    CHECK(decoded_show.items[1].sublabel.has_value() && decoded_show.items[1].sublabel->empty());
+    CHECK(decoded_show.items[1].disabled);
+
+    // Worst-case 12 maximal items fit inside kMaxCborPayload (4096 B)
+    show.reset();
+    std::string_view max64 = "0123456789012345678901234567890123456789012345678901234567890123";
+    std::string_view max96 =
+        "0123456789012345678901234567890123456789012345678901234567890123"
+        "01234567890123456789012345678901";
+    std::string_view max16 = "0123456789ABCDEF";
+    CHECK(show.overlay_id.assign(max64));
+    CHECK(show.title.assign(max64));
+    show.subtitle.emplace();
+    CHECK(show.subtitle->assign(max96));
+    show.timeout_ms = openplaten::kMaxOverlayTimeoutMs;
+    for (size_t i = 0; i < openplaten::kMaxOverlayItems; ++i) {
+        show.items[i].reset();
+        CHECK(show.items[i].id.assign(max64));
+        CHECK(show.items[i].label.assign(max64));
+        show.items[i].sublabel.emplace();
+        CHECK(show.items[i].sublabel->assign(max96));
+        show.items[i].badge.emplace();
+        CHECK(show.items[i].badge->assign(max16));
+        show.items[i].accent_rgb = 0x00FFFFFFu;
+        show.items[i].disabled   = (i % 2u) == 1u;
+    }
+    show.item_count = openplaten::kMaxOverlayItems;
+    CHECK(openplaten::encode_envelope(
+              {10u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::OverlayShow)},
+              show, buf, len) == openplaten::CborError::Ok);
+    CHECK(len <= openplaten::kMaxCborPayload);
+    CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+    CHECK(openplaten::decode_payload(env.payload_cbor, decoded_show, 1u) == openplaten::CborError::Ok);
+    CHECK(decoded_show.item_count == openplaten::kMaxOverlayItems);
+    CHECK(decoded_show.timeout_ms == openplaten::kMaxOverlayTimeoutMs);
+
+    // OverlayDismiss with ID and empty map {}
+    {
+        openplaten::OverlayDismiss d_id{};
+        d_id.overlay_id.emplace();
+        CHECK(d_id.overlay_id->assign("rex_picker"));
+        CHECK(openplaten::encode_envelope(
+                  {11u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::OverlayDismiss)},
+                  d_id, buf, len) == openplaten::CborError::Ok);
+        CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+        openplaten::OverlayDismiss d_dec{};
+        CHECK(openplaten::decode_payload(env.payload_cbor, d_dec, 1u) == openplaten::CborError::Ok);
+        CHECK(d_dec.overlay_id.has_value() && d_dec.overlay_id->view() == "rex_picker");
+
+        openplaten::OverlayDismiss d_any{};
+        CHECK(openplaten::encode_envelope(
+                  {12u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::OverlayDismiss)},
+                  d_any, buf, len) == openplaten::CborError::Ok);
+        CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+        CHECK(openplaten::decode_payload(env.payload_cbor, d_dec, 1u) == openplaten::CborError::Ok);
+        CHECK(!d_dec.overlay_id.has_value());
+    }
+
+    // OverlaySelect encode/decode round-trip and index bound
+    {
+        openplaten::OverlaySelect sel{};
+        CHECK(sel.overlay_id.assign("rex_picker"));
+        CHECK(sel.item_id.assign("block:01a2"));
+        sel.index = 11u;
+        CHECK(openplaten::encode_envelope(
+                  {13u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::OverlaySelect)},
+                  sel, buf, len) == openplaten::CborError::Ok);
+        CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+        CHECK(env.header.typed() == openplaten::MsgType::OverlaySelect);
+        openplaten::OverlaySelect sel_dec{};
+        CHECK(openplaten::decode_payload(env.payload_cbor, sel_dec, 1u) == openplaten::CborError::Ok);
+        CHECK(sel_dec.overlay_id.view() == "rex_picker");
+        CHECK(sel_dec.item_id.view() == "block:01a2");
+        CHECK(sel_dec.index == 11u);
+
+        sel.index = 12u;
+        CHECK(openplaten::encode_envelope(
+                  {14u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::OverlaySelect)},
+                  sel, buf, len) == openplaten::CborError::OutOfRange);
+    }
+
+    // Strict rejections: 0 items, 13 items, timeout > 60000, accent_rgb > 0x00FFFFFF,
+    // duplicate key, and forward-compat ignore unknown integer key.
+    {
+        openplaten::CborWriter w_empty(buf);
+        (void)w_empty.write_map_header(3);
+        (void)w_empty.write_uint(0); (void)w_empty.write_text("ov");
+        (void)w_empty.write_uint(1); (void)w_empty.write_text("T");
+        (void)w_empty.write_uint(3); (void)w_empty.write_array_header(0);
+        CHECK(openplaten::decode_payload(w_empty.written(), decoded_show, 1u) ==
+              openplaten::CborError::InvalidLength);
+
+        openplaten::CborWriter w_timeout(buf);
+        (void)w_timeout.write_map_header(4);
+        (void)w_timeout.write_uint(0); (void)w_timeout.write_text("ov");
+        (void)w_timeout.write_uint(1); (void)w_timeout.write_text("T");
+        (void)w_timeout.write_uint(3); (void)w_timeout.write_array_header(1);
+        (void)w_timeout.write_map_header(2);
+        (void)w_timeout.write_uint(0); (void)w_timeout.write_text("i0");
+        (void)w_timeout.write_uint(1); (void)w_timeout.write_text("L0");
+        (void)w_timeout.write_uint(4); (void)w_timeout.write_uint(60001u);
+        CHECK(openplaten::decode_payload(w_timeout.written(), decoded_show, 1u) ==
+              openplaten::CborError::OutOfRange);
+
+        openplaten::CborWriter w_rgb(buf);
+        (void)w_rgb.write_map_header(3);
+        (void)w_rgb.write_uint(0); (void)w_rgb.write_text("ov");
+        (void)w_rgb.write_uint(1); (void)w_rgb.write_text("T");
+        (void)w_rgb.write_uint(3); (void)w_rgb.write_array_header(1);
+        (void)w_rgb.write_map_header(3);
+        (void)w_rgb.write_uint(0); (void)w_rgb.write_text("i0");
+        (void)w_rgb.write_uint(1); (void)w_rgb.write_text("L0");
+        (void)w_rgb.write_uint(4); (void)w_rgb.write_uint(0x01000000u);
+        CHECK(openplaten::decode_payload(w_rgb.written(), decoded_show, 1u) ==
+              openplaten::CborError::OutOfRange);
+
+        openplaten::CborWriter w_dup(buf);
+        (void)w_dup.write_map_header(4);
+        (void)w_dup.write_uint(0); (void)w_dup.write_text("ov");
+        (void)w_dup.write_uint(0); (void)w_dup.write_text("ov2");
+        (void)w_dup.write_uint(1); (void)w_dup.write_text("T");
+        (void)w_dup.write_uint(3); (void)w_dup.write_array_header(1);
+        (void)w_dup.write_map_header(2);
+        (void)w_dup.write_uint(0); (void)w_dup.write_text("i0");
+        (void)w_dup.write_uint(1); (void)w_dup.write_text("L0");
+        CHECK(openplaten::decode_payload(w_dup.written(), decoded_show, 1u) ==
+              openplaten::CborError::DuplicateKey);
+
+        openplaten::CborWriter w_unk(buf);
+        (void)w_unk.write_map_header(4);
+        (void)w_unk.write_uint(0); (void)w_unk.write_text("ov");
+        (void)w_unk.write_uint(1); (void)w_unk.write_text("T");
+        (void)w_unk.write_uint(3); (void)w_unk.write_array_header(1);
+        (void)w_unk.write_map_header(3);
+        (void)w_unk.write_uint(0); (void)w_unk.write_text("i0");
+        (void)w_unk.write_uint(1); (void)w_unk.write_text("L0");
+        (void)w_unk.write_uint(99); (void)w_unk.write_bool(true);
+        (void)w_unk.write_uint(77); (void)w_unk.write_text("future");
+        CHECK(openplaten::decode_payload(w_unk.written(), decoded_show, 1u) ==
+              openplaten::CborError::Ok);
+        CHECK(decoded_show.item_count == 1u && decoded_show.items[0].id.view() == "i0");
+
+        openplaten::CborWriter w_zero_t(buf);
+        (void)w_zero_t.write_map_header(4);
+        (void)w_zero_t.write_uint(0); (void)w_zero_t.write_text("ov");
+        (void)w_zero_t.write_uint(1); (void)w_zero_t.write_text("T");
+        (void)w_zero_t.write_uint(3); (void)w_zero_t.write_array_header(1);
+        (void)w_zero_t.write_map_header(2);
+        (void)w_zero_t.write_uint(0); (void)w_zero_t.write_text("i0");
+        (void)w_zero_t.write_uint(1); (void)w_zero_t.write_text("L0");
+        (void)w_zero_t.write_uint(4); (void)w_zero_t.write_uint(0u);
+        CHECK(openplaten::decode_payload(w_zero_t.written(), decoded_show, 1u) ==
+              openplaten::CborError::Ok);
+        CHECK(decoded_show.timeout_ms.has_value() && *decoded_show.timeout_ms == 0u);
+    }
+
+    std::printf("[INFO] sizeof(OverlayItem)=%zu B, sizeof(OverlayShow)=%zu B, sizeof(OverlaySelect)=%zu B\n",
+                sizeof(openplaten::OverlayItem), sizeof(openplaten::OverlayShow), sizeof(openplaten::OverlaySelect));
+}
+
 }  // namespace
 
 int main() {
@@ -2187,9 +2398,10 @@ int main() {
     test_ws_binary_reassembler();
     test_active_tab_and_switch_tab();
     test_composite_widgets();
+    test_overlay_messages();
 
     if (g_failures == 0) {
-        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler + Tab Switch + Composite checks passed!\n",
+        std::printf("[PASS] All %d Improv + Asset Pin/Unpin + WS Reassembler + Tab Switch + Composite + Overlay checks passed!\n",
                     g_checks);
         return 0;
     }

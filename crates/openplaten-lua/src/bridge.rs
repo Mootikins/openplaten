@@ -10,6 +10,7 @@ use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openplaten_agent::ActionContext;
+use openplaten_protocol::OverlayShow;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -75,6 +76,9 @@ pub struct InteractionMeta {
     pub target_session: u64,
     /// Originating widget ID, if triggered by a widget interaction.
     pub widget_id: Option<String>,
+    /// Originating input event kind (e.g. `"press"`, `"long_press"`, `"slider_move"`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<String>,
     /// Optional wall-clock execution deadline as Unix epoch milliseconds.
     pub deadline_unix_ms: Option<u64>,
 }
@@ -94,6 +98,7 @@ impl InteractionMeta {
             active_target_id: active_target_id.into(),
             target_session: 0,
             widget_id: None,
+            event_kind: None,
             deadline_unix_ms: None,
         }
     }
@@ -605,6 +610,27 @@ pub trait LuaHostBridge: Send + Sync + 'static {
         &self,
         overlay_json: serde_json::Value,
     ) -> BoxFuture<'_, Result<(), LuaHostErr>>;
+
+    /// Displays a selectable picker modal overlay (`OverlayShow`, `msg_type = 40`) on the deck.
+    fn show_overlay(&self, _overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async {
+            Err(LuaHostErr::unsupported(
+                "ui:modal() is not supported by this host bridge",
+            ))
+        })
+    }
+
+    /// Dismisses an active picker modal overlay (`OverlayDismiss`, `msg_type = 41`) on the deck.
+    fn dismiss_overlay(
+        &self,
+        _overlay_id: Option<String>,
+    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async {
+            Err(LuaHostErr::unsupported(
+                "ui:dismiss_modal() is not supported by this host bridge",
+            ))
+        })
+    }
 
     /// Performs a validated outbound HTTP request.
     fn http_request(
