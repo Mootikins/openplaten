@@ -129,6 +129,7 @@ jobs:
           BOARD_NAME: ${{ matrix.board }}
           BUILD_DIR: ${{ matrix.build_dir }}
           LCD5_1024X600: ${{ matrix.lcd5_1024x600 }}
+          IDF_COMPONENT_CHECK_NEW_VERSION: "0"
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
