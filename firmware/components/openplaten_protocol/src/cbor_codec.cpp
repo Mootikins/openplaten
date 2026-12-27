@@ -1174,7 +1174,7 @@ CborError encode_payload(CborWriter& w, const ProtoError& v) noexcept {
 
 CborError encode_payload(CborWriter& w, const InputEvent& v) noexcept {
     if (v.widget_id.empty()) return CborError::InvalidLength;
-    if (static_cast<uint8_t>(v.kind) > 7u) return CborError::OutOfRange;
+    if (static_cast<uint8_t>(v.kind) > 8u) return CborError::OutOfRange;
     const size_t n = 4u + (v.value.has_value() ? 1u : 0u);
     if (auto e = w.write_map_header(n); e != CborError::Ok) return e;
     if (auto e = w.write_uint(0); e != CborError::Ok) return e;
@@ -2092,7 +2092,7 @@ CborError decode_payload(std::span<const uint8_t> cbor, InputEvent& out, uint8_t
                 break;
             case 3: {
                 uint8_t k = 0;
-                if (auto e = read_bounded_uint<uint8_t>(r, k, 7u); e != CborError::Ok) return e;
+                if (auto e = read_bounded_uint<uint8_t>(r, k, 8u); e != CborError::Ok) return e;
                 out.kind = static_cast<InputKind>(k);
                 break;
             }

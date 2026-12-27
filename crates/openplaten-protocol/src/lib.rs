@@ -79,6 +79,10 @@ pub const MAX_OVERLAY_ITEMS: usize = 12;
 /// Maximum auto-dismiss timeout (in milliseconds) for [`OverlayShow`] (`0` = no auto-dismiss).
 pub const MAX_OVERLAY_TIMEOUT_MS: u32 = 60_000;
 
+/// Device capability bitmask flag indicating support for [`OverlayShow`]/[`OverlayDismiss`]/[`OverlaySelect`]
+/// and [`InputKind::ShortClick`] (`Hello.capabilities` / `HelloAck.negotiated_caps`).
+pub const CAP_OVERLAY_MODAL: u32 = 1 << 4;
+
 /// Maximum UTF-8 byte length of Wi-Fi SSID in [`ProvisionNet`].
 pub const MAX_WIFI_SSID_LEN: usize = 32;
 

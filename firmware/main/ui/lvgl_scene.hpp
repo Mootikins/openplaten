@@ -204,6 +204,7 @@ private:
     static void clock_timer_cb(lv_timer_t* timer);
     static void toast_hide_timer_cb(lv_timer_t* timer);
     static void overlay_timeout_timer_cb(lv_timer_t* timer);
+    static void overlay_activity_cb(lv_event_t* e);
     static void overlay_backdrop_cb(lv_event_t* e);
     static void overlay_close_btn_cb(lv_event_t* e);
     static void overlay_row_cb(lv_event_t* e);
@@ -256,6 +257,7 @@ private:
                                        bool preserve_active_tab = false) noexcept;
     void apply_dirty_widgets_locked(uint64_t expected_rev) noexcept;
     void show_toast_locked(const char* text, uint32_t duration_ms) noexcept;
+    void begin_local_dismiss_locked() noexcept;
     void show_overlay_locked(const OverlayShow& overlay) noexcept;
     void dismiss_overlay_locked(const char* overlay_id = nullptr) noexcept;
     void update_status_locked(const UiNotification& notif) noexcept;

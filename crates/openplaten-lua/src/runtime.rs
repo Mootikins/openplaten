@@ -88,6 +88,25 @@ pub const MAX_HOTKEY_TOTAL_BYTES: usize = 256;
 /// Maximum URL string byte length inspected before copying from Lua.
 const MAX_HTTP_URL_BYTES: usize = 4096;
 
+/// Event subscription bitmask flags for `deck:on(widget_id, { events = { ... } }, fn)`.
+const EVENT_MASK_PRESS: u8 = 1 << 0;
+const EVENT_MASK_SHORT_CLICK: u8 = 1 << 1;
+const EVENT_MASK_LONG_PRESS: u8 = 1 << 2;
+const EVENT_MASK_SLIDER: u8 = 1 << 3;
+/// Backward-compatible default: press + slider only (ignores `short_click` & `long_press`).
+const DEFAULT_EVENT_MASK: u8 = EVENT_MASK_PRESS | EVENT_MASK_SLIDER;
+
+fn event_kind_matches_mask(event_kind: Option<&str>, mask: u8) -> bool {
+    match event_kind {
+        // Legacy callers/tests omitting `kind` are treated as `"press"`.
+        None | Some("press") => (mask & EVENT_MASK_PRESS) != 0,
+        Some("short_click") => (mask & EVENT_MASK_SHORT_CLICK) != 0,
+        Some("long_press") => (mask & EVENT_MASK_LONG_PRESS) != 0,
+        Some("slider" | "slider_move" | "slider_end") => (mask & EVENT_MASK_SLIDER) != 0,
+        Some(_) => false,
+    }
+}
+
 /// Configuration for [`LuaSupervisor`].
 #[derive(Debug, Clone)]
 pub struct LuaRuntimeConfig {
@@ -581,6 +600,7 @@ struct HandlerSlot {
     handler_name: String,
     func_key: Rc<RegistryKey>,
     policy: ConcurrencyPolicy,
+    event_mask: u8,
     running: usize,
     pending: Option<PendingInvocation>,
 }
@@ -723,7 +743,7 @@ async fn supervisor_loop(
 
 #[derive(Default)]
 struct StagingRegistry {
-    handlers: Vec<(String, ConcurrencyPolicy, RegistryKey, String)>,
+    handlers: Vec<(String, ConcurrencyPolicy, u8, RegistryKey, String)>,
     modal_handlers: Vec<(String, ConcurrencyPolicy, RegistryKey, String)>,
     timers: Vec<(String, u64, ConcurrencyPolicy, RegistryKey, String)>,
     widget_templates: Vec<(LuaWidgetTemplateDef, String, Option<String>)>,
@@ -892,7 +912,7 @@ fn handle_load_or_reload(
     let mut handler_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut reg_borrow = registry.borrow_mut();
 
-    for (name, policy, key, source_path) in reg_borrow.handlers.drain(..) {
+    for (name, policy, event_mask, key, source_path) in reg_borrow.handlers.drain(..) {
         handler_sources.insert(name.clone(), source_path);
         handlers_map.insert(
             name.clone(),
@@ -901,6 +921,7 @@ fn handle_load_or_reload(
                 handler_name: name,
                 func_key: Rc::new(key),
                 policy,
+                event_mask,
                 running: 0,
                 pending: None,
             })),
@@ -917,6 +938,7 @@ fn handle_load_or_reload(
                 handler_name: format!("modal:{overlay_id}"),
                 func_key: Rc::new(key),
                 policy,
+                event_mask: u8::MAX,
                 running: 0,
                 pending: None,
             })));
@@ -1136,6 +1158,7 @@ fn collect_returned_handlers(
                         handler_name: name,
                         func_key: Rc::new(key),
                         policy,
+                        event_mask: DEFAULT_EVENT_MASK,
                         running: 0,
                         pending: None,
                     })),
@@ -1190,6 +1213,16 @@ fn handle_invoke_event(
         }));
         return;
     };
+
+    // Filter handler invocation by its subscribed `events` bitmask (default: press + slider).
+    let kind_opt = ctx_meta
+        .event_kind
+        .as_deref()
+        .or_else(|| args.get("kind").and_then(serde_json::Value::as_str));
+    if !event_kind_matches_mask(kind_opt, slot_rc.borrow().event_mask) {
+        let _ = reply.send(Ok(InvocationOutcome::ok(None)));
+        return;
+    }
 
     let env = ExecutionEnv {
         lua: Rc::clone(&inst.lua),
@@ -1418,6 +1451,7 @@ fn spawn_script_timers(
             handler_name: timer.name.clone(),
             func_key: Rc::clone(&timer.func_key),
             policy: timer.policy,
+            event_mask: u8::MAX,
             running: 0,
             pending: None,
         }));
@@ -1699,6 +1733,8 @@ impl UserData for DeckHandle {
 
                 let policy = parse_concurrency_opt(opts_tbl.as_ref(), ConcurrencyPolicy::default())
                     .map_err(mlua::Error::RuntimeError)?;
+                let event_mask =
+                    parse_events_opt(opts_tbl.as_ref()).map_err(mlua::Error::RuntimeError)?;
 
                 let mut reg = this.registry.borrow_mut();
                 if reg.handlers.len() >= this.max_handlers {
@@ -1709,7 +1745,8 @@ impl UserData for DeckHandle {
                 }
                 let key = lua.create_registry_value(func)?;
                 let (source_path, _) = this.current_source_frame();
-                reg.handlers.push((event_name, policy, key, source_path));
+                reg.handlers
+                    .push((event_name, policy, event_mask, key, source_path));
                 Ok(())
             },
         );
@@ -2208,7 +2245,12 @@ impl UserData for ScriptContext {
                     "ctx:ui() is disabled during script initialization".to_owned(),
                 ));
             }
+            let deck_id = match this.meta.deck_id.as_str() {
+                "" | "timer" | "staging" => None,
+                other => Some(other.to_owned()),
+            };
             Ok(UiHandle {
+                deck_id,
                 guard: this.guard.clone(),
                 bridge: Arc::clone(&this.bridge),
                 patch_limiter: Rc::clone(&this.patch_limiter),
@@ -2585,6 +2627,7 @@ impl UserData for HostHandle {
 }
 
 struct UiHandle {
+    deck_id: Option<String>,
     guard: VmExecutionGuard,
     bridge: Arc<dyn LuaHostBridge>,
     patch_limiter: Rc<RefCell<PatchRateLimiter>>,
@@ -2833,6 +2876,7 @@ impl UserData for UiHandle {
         });
 
         methods.add_async_method("modal", |lua, this, opts_tbl: Table| {
+            let deck_id = this.deck_id.clone();
             let guard = this.guard.clone();
             let bridge = Arc::clone(&this.bridge);
             let limiter = Rc::clone(&this.patch_limiter);
@@ -2841,14 +2885,16 @@ impl UserData for UiHandle {
                 if let Err(err) = guard.check_side_effect_allowed("ctx:ui():modal") {
                     return lua_err_pair(&lua, err.into_error_obj());
                 }
-                let overlay = match parsed {
-                    Ok(ov) => ov,
+                let (overlay, broadcast) = match parsed {
+                    Ok(v) => v,
                     Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
                 };
                 if let Err(err) = limiter.borrow_mut().check_and_record() {
                     return lua_err_pair(&lua, err.into_error_obj());
                 }
-                let res = bridge.show_overlay(overlay).await;
+                let res = bridge
+                    .show_overlay(deck_id.as_deref(), broadcast, overlay)
+                    .await;
                 if let Err(err) = guard.check_side_effect_allowed("ctx:ui():modal") {
                     return lua_err_pair(&lua, err.into_error_obj());
                 }
@@ -2861,11 +2907,12 @@ impl UserData for UiHandle {
 
         methods.add_async_method(
             "dismiss_modal",
-            |lua, this, overlay_id_opt: Option<mlua::String>| {
+            |lua, this, (overlay_id_opt, opts_opt): (Option<mlua::String>, Option<Table>)| {
+                let deck_id = this.deck_id.clone();
                 let guard = this.guard.clone();
                 let bridge = Arc::clone(&this.bridge);
                 let limiter = Rc::clone(&this.patch_limiter);
-                let parsed = match overlay_id_opt {
+                let parsed_id = match overlay_id_opt {
                     None => Ok(None),
                     Some(s) => bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, "ui:dismiss_modal id")
                         .map_err(|e| LuaHostErr::script_error(e.message))
@@ -2875,18 +2922,26 @@ impl UserData for UiHandle {
                                 .map(|()| Some(id))
                         }),
                 };
+                let parsed_broadcast =
+                    parse_opt_bool_field(opts_opt.as_ref(), "broadcast", "ui:dismiss_modal");
                 async move {
                     if let Err(err) = guard.check_side_effect_allowed("ctx:ui():dismiss_modal") {
                         return lua_err_pair(&lua, err.into_error_obj());
                     }
-                    let overlay_id = match parsed {
+                    let overlay_id = match parsed_id {
                         Ok(id) => id,
+                        Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
+                    };
+                    let broadcast = match parsed_broadcast {
+                        Ok(b) => b,
                         Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
                     };
                     if let Err(err) = limiter.borrow_mut().check_and_record() {
                         return lua_err_pair(&lua, err.into_error_obj());
                     }
-                    let res = bridge.dismiss_overlay(overlay_id).await;
+                    let res = bridge
+                        .dismiss_overlay(deck_id.as_deref(), broadcast, overlay_id)
+                        .await;
                     if let Err(err) = guard.check_side_effect_allowed("ctx:ui():dismiss_modal") {
                         return lua_err_pair(&lua, err.into_error_obj());
                     }
@@ -2941,7 +2996,63 @@ fn parse_modal_opt_text(
     }
 }
 
-fn parse_modal_opts(tbl: &Table) -> Result<OverlayShow, LuaHostErr> {
+fn parse_opt_bool_field(tbl: Option<&Table>, key: &str, label: &str) -> Result<bool, LuaHostErr> {
+    let Some(t) = tbl else {
+        return Ok(false);
+    };
+    match t.raw_get::<Value>(key).unwrap_or(Value::Nil) {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(b),
+        _ => Err(LuaHostErr::script_error(format!(
+            "{label} `{key}` must be a boolean"
+        ))),
+    }
+}
+
+fn parse_events_opt(opts: Option<&Table>) -> Result<u8, String> {
+    let Some(tbl) = opts else {
+        return Ok(DEFAULT_EVENT_MASK);
+    };
+    let val = tbl.raw_get::<Value>("events").unwrap_or(Value::Nil);
+    match val {
+        Value::Nil => Ok(DEFAULT_EVENT_MASK),
+        Value::Table(arr) => {
+            let len = arr.raw_len();
+            if len == 0 {
+                return Err("deck:on() `events` array cannot be empty".to_owned());
+            }
+            if len > 8 {
+                return Err("deck:on() `events` array accepts at most 8 entries".to_owned());
+            }
+            let mut mask = 0u8;
+            for idx in 1..=len {
+                let entry = arr.raw_get::<Value>(idx).unwrap_or(Value::Nil);
+                let Value::String(s) = entry else {
+                    return Err(format!("deck:on() events[{idx}] must be a string"));
+                };
+                let name = s
+                    .to_str()
+                    .map_err(|e| format!("invalid event name in deck:on(): {e}"))?;
+                match name.as_ref() {
+                    "press" => mask |= EVENT_MASK_PRESS,
+                    "short_click" => mask |= EVENT_MASK_SHORT_CLICK,
+                    "long_press" => mask |= EVENT_MASK_LONG_PRESS,
+                    "slider" | "slider_move" | "slider_end" => mask |= EVENT_MASK_SLIDER,
+                    other => {
+                        return Err(format!(
+                            "unknown event kind `{other}` in deck:on() `events` (expected press, short_click, long_press, or slider)"
+                        ));
+                    }
+                }
+            }
+            Ok(mask)
+        }
+        _ => Err("deck:on() `events` option must be an array of strings".to_owned()),
+    }
+}
+
+fn parse_modal_opts(tbl: &Table) -> Result<(OverlayShow, bool), LuaHostErr> {
+    let broadcast = parse_opt_bool_field(Some(tbl), "broadcast", "ui:modal")?;
     let overlay_id = match tbl.raw_get::<Value>("id").unwrap_or(Value::Nil) {
         Value::String(s) => bounded_lua_string(&s, MAX_OVERLAY_ID_LEN, "ui:modal id")
             .map_err(|e| LuaHostErr::script_error(e.message))?,
@@ -3015,13 +3126,16 @@ fn parse_modal_opts(tbl: &Table) -> Result<OverlayShow, LuaHostErr> {
         items.push(parse_modal_item(&item_tbl, idx)?);
     }
 
-    Ok(OverlayShow {
-        overlay_id,
-        title,
-        subtitle,
-        items,
-        timeout_ms,
-    })
+    Ok((
+        OverlayShow {
+            overlay_id,
+            title,
+            subtitle,
+            items,
+            timeout_ms,
+        },
+        broadcast,
+    ))
 }
 
 fn parse_modal_item(item_tbl: &Table, idx: usize) -> Result<OverlayItem, LuaHostErr> {

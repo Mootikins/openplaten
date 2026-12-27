@@ -68,7 +68,7 @@ namespace {
 constexpr const char* kTag       = "openplaten_main";
 constexpr const char* kFwVersion = "0.2.0-phase24";
 
-constexpr uint32_t kDeviceCapabilities    = 0x0Fu;  // USB + RGB + Touch + Wi-Fi WSS
+constexpr uint32_t kDeviceCapabilities    = 0x1Fu;  // USB + RGB + Touch + Wi-Fi WSS + Overlay Modal & ShortClick
 constexpr uint64_t kHelloRetryIntervalMs  = 2000u;
 constexpr uint64_t kUsbPriorityGraceMs    = 4000u;  // Wait 4s on boot/plug for USB Hub before dialing WSS
 constexpr uint64_t kLivenessSuspectMs     = 10'000u;

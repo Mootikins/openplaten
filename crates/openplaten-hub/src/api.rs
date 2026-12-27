@@ -1000,17 +1000,49 @@ pub struct OverlayShowRequest {
 pub struct OverlayDismissQuery {
     #[serde(default)]
     pub overlay_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct OverlayDismissBody {
     #[serde(default)]
     pub overlay_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OverlayActionResponse {
     pub sent: usize,
+}
+
+fn overlay_session_err_response(err: SessionControlError) -> Response {
+    match err {
+        SessionControlError::DeviceOffline(dev) => json_error(
+            StatusCode::NOT_FOUND,
+            "device_offline",
+            format!("device `{dev}` is not currently connected"),
+        ),
+        SessionControlError::InvalidOverlay(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg)
+        }
+        SessionControlError::Unsupported(dev) => json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "overlay_unsupported",
+            format!("device `{dev}` does not support overlay modals"),
+        ),
+        SessionControlError::RateLimited(dev) => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("overlay rate limit exceeded for `{dev}`"),
+        ),
+        other => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session_busy",
+            other.to_string(),
+        ),
+    }
 }
 
 async fn handle_overlay_show(
@@ -1032,19 +1064,7 @@ async fn handle_overlay_show(
     if let Some(ref device_id) = body.device_id {
         match state.send_overlay_show_to_device(device_id, overlay) {
             Ok(()) => (StatusCode::OK, Json(OverlayActionResponse { sent: 1 })).into_response(),
-            Err(SessionControlError::DeviceOffline(dev)) => json_error(
-                StatusCode::NOT_FOUND,
-                "device_offline",
-                format!("device `{dev}` is not currently connected"),
-            ),
-            Err(SessionControlError::InvalidOverlay(msg)) => {
-                json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg)
-            }
-            Err(err) => json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "session_busy",
-                err.to_string(),
-            ),
+            Err(err) => overlay_session_err_response(err),
         }
     } else {
         match state.broadcast_overlay_show(overlay) {
@@ -1059,11 +1079,11 @@ async fn handle_overlay_dismiss(
     Query(query): Query<OverlayDismissQuery>,
     body: Bytes,
 ) -> Response {
-    let body_overlay_id = if body.iter().all(u8::is_ascii_whitespace) {
-        None
+    let body_parsed = if body.iter().all(u8::is_ascii_whitespace) {
+        OverlayDismissBody::default()
     } else {
         match serde_json::from_slice::<OverlayDismissBody>(&body) {
-            Ok(parsed) => parsed.overlay_id,
+            Ok(parsed) => parsed,
             Err(err) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -1073,13 +1093,22 @@ async fn handle_overlay_dismiss(
             }
         }
     };
-    let candidate = query.overlay_id.or(body_overlay_id);
+    let candidate = query.overlay_id.or(body_parsed.overlay_id);
+    let device_id = query.device_id.or(body_parsed.device_id);
     let overlay_id = match HubState::validate_overlay_dismiss_id(candidate) {
         Ok(id) => id,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_overlay", msg),
     };
-    let sent = state.broadcast_overlay_dismiss(overlay_id);
-    (StatusCode::OK, Json(OverlayActionResponse { sent })).into_response()
+
+    if let Some(ref dev_id) = device_id {
+        match state.send_overlay_dismiss_to_device(dev_id, overlay_id) {
+            Ok(()) => (StatusCode::OK, Json(OverlayActionResponse { sent: 1 })).into_response(),
+            Err(err) => overlay_session_err_response(err),
+        }
+    } else {
+        let sent = state.broadcast_overlay_dismiss(overlay_id);
+        (StatusCode::OK, Json(OverlayActionResponse { sent })).into_response()
+    }
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -2159,6 +2188,7 @@ mod tests {
 
         // DELETE invalid overlay_id -> 400
         let del_bad = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
@@ -2172,5 +2202,21 @@ mod tests {
             .await
             .expect("resp");
         assert_eq!(del_bad.status(), StatusCode::BAD_REQUEST);
+
+        // DELETE targeting offline device_id -> 404
+        let del_off = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/overlay?overlay_id=rex_picker&device_id=missing-deck")
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(del_off.status(), StatusCode::NOT_FOUND);
     }
 }

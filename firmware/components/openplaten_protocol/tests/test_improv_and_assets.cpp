@@ -2322,6 +2322,19 @@ void test_overlay_messages() noexcept {
         CHECK(openplaten::decode_payload(w_empty.written(), decoded_show, 1u) ==
               openplaten::CborError::InvalidLength);
 
+        openplaten::CborWriter w_thirteen(buf);
+        (void)w_thirteen.write_map_header(3);
+        (void)w_thirteen.write_uint(0); (void)w_thirteen.write_text("ov");
+        (void)w_thirteen.write_uint(1); (void)w_thirteen.write_text("T");
+        (void)w_thirteen.write_uint(3); (void)w_thirteen.write_array_header(13);
+        for (size_t i = 0; i < 13u; ++i) {
+            (void)w_thirteen.write_map_header(2);
+            (void)w_thirteen.write_uint(0); (void)w_thirteen.write_text("i");
+            (void)w_thirteen.write_uint(1); (void)w_thirteen.write_text("L");
+        }
+        CHECK(openplaten::decode_payload(w_thirteen.written(), decoded_show, 1u) ==
+              openplaten::CborError::InvalidLength);
+
         openplaten::CborWriter w_timeout(buf);
         (void)w_timeout.write_map_header(4);
         (void)w_timeout.write_uint(0); (void)w_timeout.write_text("ov");
@@ -2384,6 +2397,89 @@ void test_overlay_messages() noexcept {
         CHECK(openplaten::decode_payload(w_zero_t.written(), decoded_show, 1u) ==
               openplaten::CborError::Ok);
         CHECK(decoded_show.timeout_ms.has_value() && *decoded_show.timeout_ms == 0u);
+    }
+
+    // InputKind::ShortClick (8) round-trip and invalid kind (9) rejection
+    {
+        openplaten::InputEvent ev{};
+        ev.event_id       = 42u;
+        ev.scene_revision = 7u;
+        CHECK(ev.widget_id.assign("btn_rex"));
+        ev.kind = openplaten::InputKind::ShortClick;
+        CHECK(static_cast<uint8_t>(ev.kind) == 8u);
+        CHECK(openplaten::encode_envelope(
+                  {15u, std::nullopt, static_cast<uint32_t>(openplaten::MsgType::InputEvent)},
+                  ev, buf, len) == openplaten::CborError::Ok);
+        CHECK(openplaten::decode_envelope({buf.data(), len}, env) == openplaten::CborError::Ok);
+        openplaten::InputEvent ev_dec{};
+        CHECK(openplaten::decode_payload(env.payload_cbor, ev_dec, 1u) == openplaten::CborError::Ok);
+        CHECK(ev_dec.event_id == 42u);
+        CHECK(ev_dec.scene_revision == 7u);
+        CHECK(ev_dec.widget_id.view() == "btn_rex");
+        CHECK(ev_dec.kind == openplaten::InputKind::ShortClick);
+
+        openplaten::CborWriter w_bad_kind(buf);
+        (void)w_bad_kind.write_map_header(4);
+        (void)w_bad_kind.write_uint(0); (void)w_bad_kind.write_uint(1u);
+        (void)w_bad_kind.write_uint(1); (void)w_bad_kind.write_uint(1u);
+        (void)w_bad_kind.write_uint(2); (void)w_bad_kind.write_text("b");
+        (void)w_bad_kind.write_uint(3); (void)w_bad_kind.write_uint(9u);
+        CHECK(openplaten::decode_payload(w_bad_kind.written(), ev_dec, 1u) ==
+              openplaten::CborError::OutOfRange);
+    }
+
+    // Cross-language canonical CBOR golden vectors matching Rust minicbor encoding
+    {
+        // OverlayShow { 0: "rex_picker", 1: "Rex Agents", 2: "Tap",
+        //   3: [{ 0: "block:01a2", 1: "codex", 2: "Run?", 3: "WAIT", 4: 0x00F59E0B, 5: false }],
+        //   4: 15000 }
+        static constexpr uint8_t kRustOverlayShowGolden[] = {
+            0xA5u,
+            0x00u, 0x6Au, 0x72u, 0x65u, 0x78u, 0x5Fu, 0x70u, 0x69u, 0x63u, 0x6Bu, 0x65u, 0x72u,
+            0x01u, 0x6Au, 0x52u, 0x65u, 0x78u, 0x20u, 0x41u, 0x67u, 0x65u, 0x6Eu, 0x74u, 0x73u,
+            0x02u, 0x63u, 0x54u, 0x61u, 0x70u,
+            0x03u, 0x81u,
+            0xA6u,
+            0x00u, 0x6Au, 0x62u, 0x6Cu, 0x6Fu, 0x63u, 0x6Bu, 0x3Au, 0x30u, 0x31u, 0x61u, 0x32u,
+            0x01u, 0x65u, 0x63u, 0x6Fu, 0x64u, 0x65u, 0x78u,
+            0x02u, 0x64u, 0x52u, 0x75u, 0x6Eu, 0x3Fu,
+            0x03u, 0x64u, 0x57u, 0x41u, 0x49u, 0x54u,
+            0x04u, 0x1Au, 0x00u, 0xF5u, 0x9Eu, 0x0Bu,
+            0x05u, 0xF4u,
+            0x04u, 0x19u, 0x3Au, 0x98u,
+        };
+        CHECK(openplaten::decode_payload(kRustOverlayShowGolden, decoded_show, 1u) ==
+              openplaten::CborError::Ok);
+        CHECK(decoded_show.overlay_id.view() == "rex_picker");
+        CHECK(decoded_show.title.view() == "Rex Agents");
+        CHECK(decoded_show.subtitle.has_value() && decoded_show.subtitle->view() == "Tap");
+        CHECK(decoded_show.item_count == 1u);
+        CHECK(decoded_show.items[0].id.view() == "block:01a2");
+        CHECK(decoded_show.items[0].label.view() == "codex");
+        CHECK(decoded_show.items[0].sublabel.has_value() &&
+              decoded_show.items[0].sublabel->view() == "Run?");
+        CHECK(decoded_show.items[0].badge.has_value() &&
+              decoded_show.items[0].badge->view() == "WAIT");
+        CHECK(decoded_show.items[0].accent_rgb == 0x00F59E0Bu);
+        CHECK(!decoded_show.items[0].disabled);
+        CHECK(decoded_show.timeout_ms == 15000u);
+
+        // OverlaySelect { 0: "rex_picker", 1: "block:01a2", 2: 0 } byte-for-byte vs Rust minicbor
+        static constexpr uint8_t kRustOverlaySelectGolden[] = {
+            0xA3u,
+            0x00u, 0x6Au, 0x72u, 0x65u, 0x78u, 0x5Fu, 0x70u, 0x69u, 0x63u, 0x6Bu, 0x65u, 0x72u,
+            0x01u, 0x6Au, 0x62u, 0x6Cu, 0x6Fu, 0x63u, 0x6Bu, 0x3Au, 0x30u, 0x31u, 0x61u, 0x32u,
+            0x02u, 0x00u,
+        };
+        openplaten::OverlaySelect sel_golden{};
+        CHECK(sel_golden.overlay_id.assign("rex_picker"));
+        CHECK(sel_golden.item_id.assign("block:01a2"));
+        sel_golden.index = 0u;
+        openplaten::CborWriter w_sel(buf);
+        CHECK(openplaten::encode_payload(w_sel, sel_golden) == openplaten::CborError::Ok);
+        CHECK(w_sel.size() == sizeof(kRustOverlaySelectGolden));
+        CHECK(std::memcmp(w_sel.written().data(), kRustOverlaySelectGolden,
+                          sizeof(kRustOverlaySelectGolden)) == 0);
     }
 
     std::printf("[INFO] sizeof(OverlayItem)=%zu B, sizeof(OverlayShow)=%zu B, sizeof(OverlaySelect)=%zu B\n",

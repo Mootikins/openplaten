@@ -61,14 +61,14 @@ local function sanitize_ascii(raw, max_len)
 end
 
 local function is_valid_id(val, prefix)
-    if type(val) ~= "string" then
+    if type(val) ~= "string" or #val > 64 then
         return false
     end
     if val:sub(1, #prefix) ~= prefix then
         return false
     end
     local rest = val:sub(#prefix + 1)
-    return #rest >= 1 and #rest <= 64 and rest:match("^[A-Za-z0-9_%-]+$") ~= nil
+    return #rest >= 1 and rest:match("^[A-Za-z0-9_%-]+$") ~= nil
 end
 
 local function exec_rex_json(ctx, args)
@@ -468,6 +468,23 @@ local function poll_rex_panes(ctx, state)
         end
     end
 
+    -- M1: Reload `read_acks` AFTER the last `ctx:exec` yield so an in-flight poll can never
+    -- resurrect a pane that `focus_pane` marked read while polling was suspended.
+    local latest_read_acks = load_table(state, "read_acks")
+    local filtered_unread = {}
+    for i = 1, #unread_done_panes do
+        local p = unread_done_panes[i]
+        if latest_read_acks[p.record_key] == p.updated_at then
+            p.state = "done_read"
+            seen_done_ts[p.record_key] = p.updated_at
+            unread_done[p.record_key] = nil
+            all_read_done_panes[#all_read_done_panes + 1] = p
+        else
+            filtered_unread[#filtered_unread + 1] = p
+        end
+    end
+    unread_done_panes = filtered_unread
+
     -- Keep up to MAX_READ_DONE_ITEMS most recent read `done` panes for the picker modal.
     table.sort(all_read_done_panes, function(a, b)
         local ta = type(a.updated_at) == "string" and a.updated_at or ""
@@ -533,6 +550,7 @@ deck:every(POLL_INTERVAL_MS, { name = "rex_agents_poll" }, function(ctx)
 
     local snapshot, err = poll_rex_panes(ctx, state)
     if not snapshot then
+        state:set("rex_online", false)
         local status_label = (err and err.code == "permission_denied")
             and "Allow 'rex' exec"
             or "Rex offline"
@@ -546,6 +564,7 @@ deck:every(POLL_INTERVAL_MS, { name = "rex_agents_poll" }, function(ctx)
         return
     end
 
+    state:set("rex_online", true)
     state:set("blocked_panes", snapshot.blocked_panes)
     state:set("error_panes", snapshot.error_panes)
     state:set("unread_done_panes", snapshot.unread_done_panes)
@@ -604,12 +623,16 @@ local function focus_pane(ctx, state, ui, pane)
         return { focused = false }
     end
 
-    -- 3) If this pane was `done_unread`, mark it read immediately and refresh the deck UI.
+    -- 3) If this pane was `done_unread`, mark it read immediately (including `read_acks`
+    -- so any concurrent in-flight poll cannot resurrect it to `NEW`) and refresh deck UI.
     if pane.state == "done_unread" and type(pane.record_key) == "string" then
+        local read_acks = load_table(state, "read_acks")
         local seen_done_ts = load_table(state, "seen_done_ts")
         local unread_done = load_table(state, "unread_done")
+        read_acks[pane.record_key] = pane.updated_at or ""
         seen_done_ts[pane.record_key] = pane.updated_at or ""
         unread_done[pane.record_key] = nil
+        state:set("read_acks", read_acks)
         state:set("seen_done_ts", seen_done_ts)
         state:set("unread_done", unread_done)
 
@@ -676,14 +699,31 @@ local function focus_pane(ctx, state, ui, pane)
     }
 end
 
+local function count_unique_blocks(list)
+    if type(list) ~= "table" then
+        return 0
+    end
+    local seen = {}
+    local count = 0
+    for i = 1, #list do
+        local p = list[i]
+        if type(p) == "table" and is_valid_id(p.block_id, "block:") and not seen[p.block_id] then
+            seen[p.block_id] = true
+            count = count + 1
+        end
+    end
+    return count
+end
+
 local function find_pane_by_block_id(state, block_id)
+    -- M2: Always prefer live polled pane lists over the stale `picker_panes` snapshot.
     local lists = {
-        load_table(state, "picker_panes"),
         load_table(state, "blocked_panes"),
         load_table(state, "error_panes"),
         load_table(state, "unread_done_panes"),
         load_table(state, "working_panes"),
         load_table(state, "read_done_panes"),
+        load_table(state, "picker_panes"),
     }
     for li = 1, #lists do
         local list = lists[li]
@@ -696,10 +736,16 @@ local function find_pane_by_block_id(state, block_id)
     return nil
 end
 
--- Focus single urgent pane directly on short press, or pop picker modal on long press / multiple panes
+-- Focus single urgent block directly on short_click, or pop picker modal on long_press / multiple blocks
 local function handle_focus_tap(ctx, event)
     local state = ctx:state()
     local ui = ctx:ui()
+
+    -- M7: Do not open stale cached panes when Rex is known offline.
+    if state:get("rex_online") == false then
+        ui:toast("Rex offline", 2000)
+        return { focused = false, offline = true }
+    end
 
     local blocked = load_table(state, "blocked_panes")
     local errored = load_table(state, "error_panes")
@@ -719,13 +765,16 @@ local function handle_focus_tap(ctx, event)
     local meta = ctx:meta()
     local event_kind = (type(event) == "table" and event.kind)
         or (type(meta) == "table" and meta.event_kind)
-        or "press"
+        or "short_click"
     local is_long_press = (event_kind == "long_press")
 
+    -- L2: Decide direct jump vs picker by counting UNIQUE block_ids.
+    local attention_blocks = count_unique_blocks(attention)
+    local working_blocks = count_unique_blocks(working)
     if not is_long_press then
-        if #attention == 1 then
+        if attention_blocks == 1 then
             return focus_pane(ctx, state, ui, attention[1])
-        elseif #attention == 0 and #working == 1 then
+        elseif attention_blocks == 0 and working_blocks == 1 then
             return focus_pane(ctx, state, ui, working[1])
         end
     end
@@ -749,8 +798,17 @@ local function handle_focus_tap(ctx, event)
         items = items,
     })
     if not ok then
-        ui:toast("Rex picker failed", 2000)
-        return { modal_opened = false, error = err and err.message or "unknown" }
+        -- M3/M4 fallback: older firmware without CAP_OVERLAY_MODAL (or offline deck) cycles candidates.
+        local cursor = state:get("focus_cursor")
+        if type(cursor) ~= "number" then
+            cursor = 0
+        end
+        local idx = (math.floor(cursor) % #picker_panes) + 1
+        state:set("focus_cursor", cursor + 1)
+        local fallback_res = focus_pane(ctx, state, ui, picker_panes[idx])
+        fallback_res.modal_fallback = true
+        fallback_res.modal_error = err and err.message or "unknown"
+        return fallback_res
     end
     return { modal_opened = true, count = #items }
 end
@@ -775,5 +833,9 @@ deck:on_modal(PICKER_MODAL_ID, { concurrency = "drop_if_running" }, function(ctx
 end)
 
 for i = 1, #FOCUS_WIDGET_IDS do
-    deck:on(FOCUS_WIDGET_IDS[i], { concurrency = "drop_if_running" }, handle_focus_tap)
+    deck:on(
+        FOCUS_WIDGET_IDS[i],
+        { concurrency = "drop_if_running", events = { "short_click", "long_press" } },
+        handle_focus_tap
+    )
 end

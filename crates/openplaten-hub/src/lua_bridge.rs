@@ -303,17 +303,73 @@ impl LuaHostBridge for HubLuaBridge {
         })
     }
 
-    fn show_overlay(&self, overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    fn show_overlay<'a>(
+        &'a self,
+        deck_id: Option<&'a str>,
+        broadcast: bool,
+        overlay: OverlayShow,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            self.state
-                .broadcast_overlay_show(overlay)
-                .map(|_| ())
-                .map_err(LuaHostErr::script_error)
+            if !broadcast && let Some(did) = deck_id.filter(|s| !s.is_empty()) {
+                return self
+                    .state
+                    .send_overlay_show_to_device(did, overlay)
+                    .map_err(|err| match err {
+                        crate::session::SessionControlError::DeviceOffline(d) => {
+                            LuaHostErr::host_offline(format!("device `{d}` is offline"))
+                        }
+                        crate::session::SessionControlError::Unsupported(d) => {
+                            LuaHostErr::unsupported(format!(
+                                "device `{d}` does not support overlay modals"
+                            ))
+                        }
+                        crate::session::SessionControlError::RateLimited(d) => {
+                            LuaHostErr::budget_exceeded(format!(
+                                "overlay rate limit exceeded for `{d}`"
+                            ))
+                        }
+                        crate::session::SessionControlError::InvalidOverlay(m) => {
+                            LuaHostErr::script_error(m)
+                        }
+                        other => LuaHostErr::outcome_unknown(other.to_string()),
+                    });
+            }
+            match self.state.broadcast_overlay_show(overlay) {
+                Ok(0) => Err(LuaHostErr::host_offline(
+                    "no connected decks supporting overlay modals",
+                )),
+                Ok(_) => Ok(()),
+                Err(msg) => Err(LuaHostErr::script_error(msg)),
+            }
         })
     }
 
-    fn dismiss_overlay(&self, overlay_id: Option<String>) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    fn dismiss_overlay<'a>(
+        &'a self,
+        deck_id: Option<&'a str>,
+        broadcast: bool,
+        overlay_id: Option<String>,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
+            if !broadcast && let Some(did) = deck_id.filter(|s| !s.is_empty()) {
+                return self
+                    .state
+                    .send_overlay_dismiss_to_device(did, overlay_id)
+                    .map_err(|err| match err {
+                        crate::session::SessionControlError::DeviceOffline(d) => {
+                            LuaHostErr::host_offline(format!("device `{d}` is offline"))
+                        }
+                        crate::session::SessionControlError::Unsupported(d) => {
+                            LuaHostErr::unsupported(format!(
+                                "device `{d}` does not support overlay modals"
+                            ))
+                        }
+                        crate::session::SessionControlError::InvalidOverlay(m) => {
+                            LuaHostErr::script_error(m)
+                        }
+                        other => LuaHostErr::outcome_unknown(other.to_string()),
+                    });
+            }
             let _ = self.state.broadcast_overlay_dismiss(overlay_id);
             Ok(())
         })

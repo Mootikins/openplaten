@@ -612,7 +612,15 @@ pub trait LuaHostBridge: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<(), LuaHostErr>>;
 
     /// Displays a selectable picker modal overlay (`OverlayShow`, `msg_type = 40`) on the deck.
-    fn show_overlay(&self, _overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    ///
+    /// When `broadcast` is `false` and `deck_id` is `Some(id)`, targets only that deck.
+    /// Otherwise broadcasts to all connected capable decks.
+    fn show_overlay<'a>(
+        &'a self,
+        _deck_id: Option<&'a str>,
+        _broadcast: bool,
+        _overlay: OverlayShow,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async {
             Err(LuaHostErr::unsupported(
                 "ui:modal() is not supported by this host bridge",
@@ -621,10 +629,15 @@ pub trait LuaHostBridge: Send + Sync + 'static {
     }
 
     /// Dismisses an active picker modal overlay (`OverlayDismiss`, `msg_type = 41`) on the deck.
-    fn dismiss_overlay(
-        &self,
+    ///
+    /// When `broadcast` is `false` and `deck_id` is `Some(id)`, targets only that deck.
+    /// Otherwise broadcasts to all connected capable decks.
+    fn dismiss_overlay<'a>(
+        &'a self,
+        _deck_id: Option<&'a str>,
+        _broadcast: bool,
         _overlay_id: Option<String>,
-    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async {
             Err(LuaHostErr::unsupported(
                 "ui:dismiss_modal() is not supported by this host bridge",

@@ -240,6 +240,7 @@ enum class InputKind : uint8_t {
     SliderEnd    = 5,
     TabSelect    = 6,
     TargetSelect = 7,
+    ShortClick   = 8,
 };
 
 enum class ReleaseAllReason : uint8_t {

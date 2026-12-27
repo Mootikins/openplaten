@@ -34,10 +34,11 @@ require("components.rex_agents")
 ## Top-Level `deck` Registration API
 
 ### `deck:on(widget_id, [opts], handler_fn)`
-Registers a press/long-press/input handler for any widget or composite sub-node matching `widget_id`.
+Registers an input handler for any widget or composite sub-node matching `widget_id`.
 - `opts.concurrency`: `"drop_if_running"`, `"replace_pending"`, `"queue_one"`, or `{ bounded = N }` (default `{ bounded = 8 }`).
+- `opts.events`: optional array subset of `"press"`, `"short_click"`, `"long_press"`, `"slider"` (also accepts `"slider_move"` / `"slider_end"`). **Defaults to `{ "press", "slider" }`** so existing scripts never double-fire when a user holds a button. Opt in explicitly (e.g., `events = { "short_click", "long_press" }`) to distinguish quick taps from holds without receiving touch-down `"press"`.
 - `handler_fn(ctx, event)` runs asynchronously and may yield across `ctx:ui()`, `ctx:host()`, `ctx:exec()`, or `ctx:http()`.
-- `event` contains `{ widget_id, event_id, kind, value }` where `kind` is `"press"`, `"long_press"`, `"slider_move"`, `"slider_end"`, etc. (also exposed as `ctx:meta().event_kind`). Note: holding a button on LVGL fires `"press"` on touch-down followed by `"long_press"` after the hold threshold, so toggle handlers should guard `if event.kind == "long_press" then return end`.
+- `event` contains `{ widget_id, event_id, kind, value }` (also exposed as `ctx:meta().event_kind`).
 
 ### `deck:on_modal(overlay_id, [opts], handler_fn)`
 Registers a selection handler for a selectable picker modal overlay (`OverlayShow` / `OverlaySelect`) matching `overlay_id`.
@@ -65,8 +66,8 @@ Registers a reusable composite widget template visible in the **Platen** Library
 |---|---|
 | `ui:patch(target, fields)` | Push live delta updates to a specific `widget_id` **or** fan out to every node bound to `"lua:<key>"`. Fields: `label`, `sublabel`, `bg_rgb`, `fg_rgb`, `value`, `active`, `visible`, `enabled`, `icon` (`{ name, color_rgb, size_px }`). |
 | `ui:toast(message, duration_ms)` | Show a transient toast banner (`250..=10000 ms`). |
-| `ui:modal(opts)` | Show a selectable picker modal overlay (`OverlayShow`, `msg_type = 40`). `opts`: `{ id, title, subtitle?, timeout_ms?, items }` where `timeout_ms` is `0..=60000` (`0` = no auto-dismiss) and `items` is an array of `1..=12` tables `{ id, label, sublabel?, badge?, accent? / accent_rgb?, disabled? }`. Bounds: `id` `1..=64 B`, `title`/`label` `1..=64 B`, `subtitle`/`sublabel` `<= 96 B`, `badge` `<= 16 B`, `accent`/`accent_rgb` `0..=0x00FFFFFF`. Returns `true, nil` or `nil, err`. |
-| `ui:dismiss_modal([overlay_id])` | Dismiss the active picker modal overlay (`OverlayDismiss`, `msg_type = 41`). Omit `overlay_id` to dismiss whichever modal is currently shown. Returns `true, nil` or `nil, err`. |
+| `ui:modal(opts)` | Show a selectable picker modal overlay (`OverlayShow`, `msg_type = 40`). By default targets the originating deck (`ctx:meta().deck_id`); pass `broadcast = true` to send to all capable connected decks (or when called from a timer). Requires firmware `CAP_OVERLAY_MODAL` and is rate-limited to 5 modals/sec per device. `opts`: `{ id, title, subtitle?, timeout_ms?, broadcast?, items }` where `timeout_ms` is `0..=60000` (`0` = no auto-dismiss) and `items` is an array of `1..=12` tables `{ id, label, sublabel?, badge?, accent? / accent_rgb?, disabled? }`. Bounds: `id` `1..=64 B`, `title`/`label` `1..=64 B`, `subtitle`/`sublabel` `<= 96 B`, `badge` `<= 16 B`, `accent`/`accent_rgb` `0..=0x00FFFFFF`. Returns `true, nil` or `nil, err` (including when 0 capable decks received the modal). |
+| `ui:dismiss_modal([overlay_id], [opts])` | Dismiss the active picker modal overlay (`OverlayDismiss`, `msg_type = 41`). Targets the originating deck by default unless `opts.broadcast = true` or called from a timer. Omit `overlay_id` to dismiss whichever modal is currently shown. Returns `true, nil` or `nil, err`. |
 | `ui:switch_tab(tab_id)` | Switch connected decks to `tab_id`. |
 
 ### `ctx:state()` — Hot-Reload-Safe Key/Value Store

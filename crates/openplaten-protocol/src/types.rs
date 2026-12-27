@@ -271,7 +271,10 @@ impl MsgType {
                 | Self::SceneApplied
                 | Self::ResyncRequired
                 | Self::WidgetPatch
+                | Self::OverlayShow
+                | Self::OverlayDismiss
                 | Self::Toast
+                | Self::OverlaySelect
                 | Self::AssetPutStart
                 | Self::AssetPutChunk
                 | Self::AssetPutCommit
@@ -415,6 +418,8 @@ pub enum InputKind {
     TabSelect = 6,
     #[n(7)]
     TargetSelect = 7,
+    #[n(8)]
+    ShortClick = 8,
 }
 
 /// Reason code for [`ReleaseAll`].
@@ -2892,6 +2897,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn round_trip_and_validate_overlay_messages() {
         let show = OverlayShow {
             overlay_id: "rex_picker".to_owned(),
@@ -2992,5 +2998,42 @@ mod tests {
                 ..
             })
         ));
+
+        // L1: modeled overlay message types must reject Payload::Unknown smuggling
+        for mt in [
+            MsgType::OverlayShow,
+            MsgType::OverlayDismiss,
+            MsgType::OverlaySelect,
+        ] {
+            assert!(mt.is_modeled());
+            assert!(matches!(
+                validate_envelope(&Envelope::new(
+                    1,
+                    None,
+                    Payload::Unknown {
+                        msg_type: mt.as_u32(),
+                        raw_cbor: vec![0xA0],
+                    }
+                )),
+                Err(ProtocolError::Validation {
+                    field: "envelope.payload",
+                    ..
+                })
+            ));
+        }
+
+        // H1: ShortClick round-trips cleanly
+        let sc = Envelope::new(
+            11,
+            None,
+            Payload::InputEvent(InputEvent {
+                event_id: 42,
+                scene_revision: 9,
+                widget_id: "btn_rex_focus".to_owned(),
+                kind: InputKind::ShortClick,
+                value: None,
+            }),
+        );
+        assert_eq!(decode_envelope(&encode_envelope(&sc).unwrap()).unwrap(), sc);
     }
 }

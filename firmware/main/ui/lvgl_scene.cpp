@@ -1013,6 +1013,10 @@ void LvglSceneUi::widget_button_cb(lv_event_t* e) {
         if (is_disabled || !rw.active_press) return;
         self->record_touch_now();
         self->enqueue_input(rw.id.view(), InputKind::LongPress);
+    } else if (code == LV_EVENT_SHORT_CLICKED) {
+        if (is_disabled || !rw.active_press) return;
+        self->record_touch_now();
+        self->enqueue_input(rw.id.view(), InputKind::ShortClick);
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         self->record_touch_now();
         if (rw.active_press) {
@@ -1122,6 +1126,10 @@ void LvglSceneUi::subnode_button_cb(lv_event_t* e) {
         if (is_disabled || !sn.active_press) return;
         self->record_touch_now();
         self->enqueue_input(sn.id.view(), InputKind::LongPress);
+    } else if (code == LV_EVENT_SHORT_CLICKED) {
+        if (is_disabled || !sn.active_press) return;
+        self->record_touch_now();
+        self->enqueue_input(sn.id.view(), InputKind::ShortClick);
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         self->record_touch_now();
         if (sn.active_press) {
@@ -1808,6 +1816,7 @@ void LvglSceneUi::build_composite_widget_locked(const WireTab& tab,
                         auto* sctx = &subnode_ctxs_[sn_idx];
                         lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_PRESSED, sctx);
                         lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_LONG_PRESSED, sctx);
+                        lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_SHORT_CLICKED, sctx);
                         lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_RELEASED, sctx);
                         lv_obj_add_event_cb(obj, &LvglSceneUi::subnode_button_cb, LV_EVENT_PRESS_LOST, sctx);
                     }
@@ -2393,10 +2402,11 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                 }
             }
 
-            // Emit synthetic Release / SliderEnd, close any active overlay, and unpin ALL
-            // previous assets BEFORE destroying old LVGL widget objects.
+            // Emit synthetic Release / SliderEnd and unpin ALL previous assets BEFORE
+            // destroying old LVGL widget objects (prevents dangling image pointers & pin leaks).
+            // Active overlays on lv_layer_top() are intentionally preserved across background
+            // scene commits and dismissed on standby, teardown, or explicit tab switches.
             emit_synthetic_releases_locked();
-            dismiss_overlay_locked(nullptr);
             unpin_all_rendered_assets_locked();
 
             // Rebuild dynamic grid for active tab
@@ -2500,6 +2510,7 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         auto* wctx = &widget_ctxs_[rendered_widget_count_];
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESSED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_LONG_PRESSED, wctx);
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_SHORT_CLICKED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_RELEASED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESS_LOST, wctx);
                         break;
@@ -2706,6 +2717,7 @@ void LvglSceneUi::render_committed_scene_locked(uint64_t expected_rev,
                         auto* wctx = &widget_ctxs_[rendered_widget_count_];
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESSED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_LONG_PRESSED, wctx);
+                        lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_SHORT_CLICKED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_RELEASED, wctx);
                         lv_obj_add_event_cb(card, &LvglSceneUi::widget_button_cb, LV_EVENT_PRESS_LOST, wctx);
                         break;
@@ -3032,38 +3044,42 @@ void LvglSceneUi::overlay_timeout_timer_cb(lv_timer_t* timer) {
     self->dismiss_overlay_locked(nullptr);
 }
 
+void LvglSceneUi::begin_local_dismiss_locked() noexcept {
+    overlay_active_ = false;
+    if (overlay_timer_ != nullptr) {
+        lv_timer_delete(overlay_timer_);
+        overlay_timer_ = nullptr;
+    }
+    if (overlay_backdrop_ != nullptr) {
+        lv_obj_add_flag(overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
+    }
+    pending_local_overlay_dismiss_ = true;
+}
+
+void LvglSceneUi::overlay_activity_cb(lv_event_t* e) {
+    auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
+    if (self == nullptr || !self->overlay_active_) return;
+    self->record_touch_now();
+    if (self->overlay_timer_ != nullptr) {
+        lv_timer_reset(self->overlay_timer_);
+    }
+}
+
 void LvglSceneUi::overlay_backdrop_cb(lv_event_t* e) {
     auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
     if (self == nullptr || !self->overlay_active_) return;
     // Ignore any click not directly targeting the dimmed backdrop itself.
     if (lv_event_get_target_obj(e) != self->overlay_backdrop_) return;
     self->record_touch_now();
-    self->overlay_active_ = false;
-    if (self->overlay_timer_ != nullptr) {
-        lv_timer_delete(self->overlay_timer_);
-        self->overlay_timer_ = nullptr;
-    }
-    if (self->overlay_backdrop_ != nullptr) {
-        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
-    }
-    self->pending_local_overlay_dismiss_ = true;
+    self->begin_local_dismiss_locked();
 }
 
 void LvglSceneUi::overlay_close_btn_cb(lv_event_t* e) {
     auto* self = static_cast<LvglSceneUi*>(lv_event_get_user_data(e));
     if (self == nullptr || !self->overlay_active_) return;
     self->record_touch_now();
-    self->overlay_active_ = false;
-    if (self->overlay_timer_ != nullptr) {
-        lv_timer_delete(self->overlay_timer_);
-        self->overlay_timer_ = nullptr;
-    }
-    if (self->overlay_backdrop_ != nullptr) {
-        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
-    }
-    self->pending_local_overlay_dismiss_ = true;
+    self->begin_local_dismiss_locked();
 }
 
 void LvglSceneUi::overlay_row_cb(lv_event_t* e) {
@@ -3079,16 +3095,7 @@ void LvglSceneUi::overlay_row_cb(lv_event_t* e) {
     sel.item_id    = row->item_id;
     sel.index      = row->index;
 
-    self->overlay_active_ = false;
-    if (self->overlay_timer_ != nullptr) {
-        lv_timer_delete(self->overlay_timer_);
-        self->overlay_timer_ = nullptr;
-    }
-    if (self->overlay_backdrop_ != nullptr) {
-        lv_obj_add_flag(self->overlay_backdrop_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(self->overlay_backdrop_, LV_OBJ_FLAG_CLICKABLE);
-    }
-    self->pending_local_overlay_dismiss_ = true;
+    self->begin_local_dismiss_locked();
 
     if (self->overlay_select_queue_ != nullptr) {
         (void)xQueueSend(self->overlay_select_queue_, &sel, 0);
@@ -3173,6 +3180,7 @@ void LvglSceneUi::show_overlay_locked(const OverlayShow& overlay) noexcept {
     lv_obj_set_style_pad_row(card, 12, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_add_event_cb(card, &LvglSceneUi::overlay_activity_cb, LV_EVENT_PRESSED, this);
     lv_obj_center(card);
 
     // Header row: title + optional subtitle on left, 44x44 [ X ] close button on right.
@@ -3265,6 +3273,8 @@ void LvglSceneUi::show_overlay_locked(const OverlayShow& overlay) noexcept {
     lv_obj_set_style_pad_row(list, 8, 0);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_add_event_cb(list, &LvglSceneUi::overlay_activity_cb, LV_EVENT_PRESSED, this);
+    lv_obj_add_event_cb(list, &LvglSceneUi::overlay_activity_cb, LV_EVENT_SCROLL_BEGIN, this);
 
     for (size_t i = 0; i < overlay.item_count; ++i) {
         const OverlayItem& item = overlay.items[i];
@@ -3296,6 +3306,7 @@ void LvglSceneUi::show_overlay_locked(const OverlayShow& overlay) noexcept {
             lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
         } else {
             lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(row, &LvglSceneUi::overlay_activity_cb, LV_EVENT_PRESSED, this);
             lv_obj_add_event_cb(row, &LvglSceneUi::overlay_row_cb, LV_EVENT_CLICKED, &overlay_rows_[i]);
         }
 
@@ -3679,6 +3690,10 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
         }
     }
 
+    if (switched_tab) {
+        dismiss_overlay_locked(nullptr);
+    }
+
     if (render_rev > 0u) {
         render_committed_scene_locked(render_rev,
                                       /*emit_render_done=*/true,
@@ -3696,7 +3711,7 @@ void LvglSceneUi::drain_notifications_locked() noexcept {
     }
 
     // 4. Process deferred local/Hub overlay modal transitions AFTER scene/tab rebuilds so
-    //    a SceneCommit + OverlayShow arriving in the same 16 ms tick keeps the modal visible.
+    //    a SceneCommit or tab switch + OverlayShow in the same 16 ms tick keeps the modal visible.
     const bool do_local_dismiss = pending_local_overlay_dismiss_;
     pending_local_overlay_dismiss_ = false;
 

@@ -187,7 +187,7 @@ input_event = {
   0: uint,                  ; event_id (monotonic per session for deduplication)
   1: uint,                  ; scene_revision (revision on which interaction occurred)
   2: tstr .size (1..64),    ; widget_id
-  3: uint,                  ; kind: 0=press, 1=release, 2=long_press, 3=swipe, 4=slider_move, 5=slider_end, 6=tab_select, 7=target_select
+  3: uint,                  ; kind: 0=press, 1=release, 2=long_press, 3=swipe, 4=slider_move, 5=slider_end, 6=tab_select, 7=target_select, 8=short_click
   ? 4: int,                 ; value (slider 0..1000, swipe dir 0..3, etc.)
 }
 
@@ -249,7 +249,7 @@ overlay_item = {
   1: tstr .size (1..64),    ; label (primary display text)
   ? 2: tstr .size (0..96),  ; sublabel (optional secondary detail text)
   ? 3: tstr .size (1..16),  ; badge (optional compact status pill, e.g. "WAIT", "NEW", "ERR", "RUN")
-  ? 4: uint,                ; accent_rgb (0x00RRGGBB; optional badge/accent stripe color)
+  ? 4: 0..0xFFFFFF,         ; accent_rgb (0x00RRGGBB; optional badge/accent stripe color)
   ? 5: bool,                ; disabled (optional non-clickable info row)
 }
 
@@ -257,8 +257,8 @@ overlay_show = {
   0: tstr .size (1..64),    ; overlay_id (replaces any currently visible overlay)
   1: tstr .size (1..64),    ; title (modal header title)
   ? 2: tstr .size (0..96),  ; subtitle (optional header subtitle)
-  3: [* overlay_item],      ; items (1..12 selectable rows)
-  ? 4: uint,                ; timeout_ms (0 = stay until dismissed, else <= 60000; default 15000)
+  3: [1*12 overlay_item],   ; items (1..12 selectable rows)
+  ? 4: 0..60000,            ; timeout_ms (0 = stay until dismissed, else <= 60000; default 15000)
 }
 
 overlay_dismiss = {
@@ -268,7 +268,7 @@ overlay_dismiss = {
 overlay_select = {
   0: tstr .size (1..64),    ; overlay_id
   1: tstr .size (1..64),    ; item_id
-  2: uint,                  ; index (0-based item index in overlay_show.items)
+  2: 0..11,                 ; index (0-based item index in overlay_show.items)
 }
 
 toast = {

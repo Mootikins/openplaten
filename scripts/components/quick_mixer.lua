@@ -52,18 +52,15 @@ local function apply_level(ctx, pct, update_slider)
     return { level_pct = pct }
 end
 
-deck:on("qm_25", { concurrency = "drop_if_running" }, function(ctx, event)
-    if type(event) == "table" and event.kind == "long_press" then return end
+deck:on("qm_25", { concurrency = "drop_if_running" }, function(ctx)
     return apply_level(ctx, 25, true)
 end)
 
-deck:on("qm_50", { concurrency = "drop_if_running" }, function(ctx, event)
-    if type(event) == "table" and event.kind == "long_press" then return end
+deck:on("qm_50", { concurrency = "drop_if_running" }, function(ctx)
     return apply_level(ctx, 50, true)
 end)
 
-deck:on("qm_100", { concurrency = "drop_if_running" }, function(ctx, event)
-    if type(event) == "table" and event.kind == "long_press" then return end
+deck:on("qm_100", { concurrency = "drop_if_running" }, function(ctx)
     return apply_level(ctx, 100, true)
 end)
 

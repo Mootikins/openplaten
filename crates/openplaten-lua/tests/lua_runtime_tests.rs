@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use openplaten_agent::{AgentError, Capability};
 use openplaten_lua::{
-    BoxFuture, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse, InteractionMeta,
-    LuaErrorCode, LuaHostBridge, LuaHostErr, LuaRuntimeConfig, LuaRuntimeError, LuaSupervisor,
-    StateStoreConfig,
+    BoxFuture, ExecRequest, ExecResponse, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse,
+    InteractionMeta, LuaErrorCode, LuaHostBridge, LuaHostErr, LuaRuntimeConfig, LuaRuntimeError,
+    LuaSupervisor, StateStoreConfig,
 };
 use openplaten_protocol::OverlayShow;
 use tokio::sync::Notify;
@@ -40,8 +40,9 @@ struct MockBridgeState {
     layers: Vec<serde_json::Value>,
     pops: Vec<String>,
     overlays: Vec<serde_json::Value>,
-    modal_shows: Vec<OverlayShow>,
-    modal_dismisses: Vec<Option<String>>,
+    modal_shows: Vec<(Option<String>, bool, OverlayShow)>,
+    modal_dismisses: Vec<(Option<String>, bool, Option<String>)>,
+    modal_show_err: Option<LuaHostErr>,
     http_calls: Vec<HttpRequestOpts>,
     /// Per-target simulated delay.
     target_delays: HashMap<String, Duration>,
@@ -238,20 +239,35 @@ impl LuaHostBridge for MockLuaHostBridge {
         })
     }
 
-    fn show_overlay(&self, overlay: OverlayShow) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    fn show_overlay<'a>(
+        &'a self,
+        deck_id: Option<&'a str>,
+        broadcast: bool,
+        overlay: OverlayShow,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            self.inner.lock().expect("lock").modal_shows.push(overlay);
+            let mut g = self.inner.lock().expect("lock");
+            if let Some(err) = g.modal_show_err.clone() {
+                return Err(err);
+            }
+            g.modal_shows
+                .push((deck_id.map(str::to_owned), broadcast, overlay));
             Ok(())
         })
     }
 
-    fn dismiss_overlay(&self, overlay_id: Option<String>) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+    fn dismiss_overlay<'a>(
+        &'a self,
+        deck_id: Option<&'a str>,
+        broadcast: bool,
+        overlay_id: Option<String>,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            self.inner
-                .lock()
-                .expect("lock")
-                .modal_dismisses
-                .push(overlay_id);
+            self.inner.lock().expect("lock").modal_dismisses.push((
+                deck_id.map(str::to_owned),
+                broadcast,
+                overlay_id,
+            ));
             Ok(())
         })
     }
@@ -3226,13 +3242,13 @@ async fn modular_require_components_lib_path_escape_and_handler_attribution() {
 async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
     let bridge = MockLuaHostBridge::new();
     let cfg = LuaRuntimeConfig {
-        max_handlers_per_script: 2,
+        max_handlers_per_script: 3,
         ..LuaRuntimeConfig::default()
     };
     let sup = LuaSupervisor::spawn(cfg, bridge.clone()).expect("spawn supervisor");
 
     let script = r#"
-        deck:on("btn_open", function(ctx, event)
+        deck:on("btn_open", { events = { "short_click", "long_press" } }, function(ctx, event)
             local meta = ctx:meta()
             local ok1, err1 = ctx:ui():modal({
                 id = "picker_a",
@@ -3245,11 +3261,22 @@ async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
                 }
             })
             if not ok1 then return nil, err1 end
+            local ok_b, err_b = ctx:ui():modal({
+                id = "picker_b",
+                title = "Broadcast",
+                broadcast = true,
+                items = { { id = "block:9", label = "all" } }
+            })
+            if not ok_b then return nil, err_b end
             local ok2, err2 = ctx:ui():dismiss_modal("picker_a")
             if not ok2 then return nil, err2 end
-            local ok3, err3 = ctx:ui():dismiss_modal()
+            local ok3, err3 = ctx:ui():dismiss_modal(nil, { broadcast = true })
             if not ok3 then return nil, err3 end
             return { event_kind = meta.event_kind, arg_kind = event and event.kind or nil }
+        end)
+
+        deck:on("btn_default", function(ctx, ev)
+            return { fired = true, kind = ev and ev.kind or ctx:meta().event_kind or "press" }
         end)
 
         deck:on("btn_bad", function(ctx)
@@ -3307,11 +3334,60 @@ async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
         deck:on_modal("m1", function() end)
         deck:on_modal("m2", function() end)
         deck:on_modal("m3", function() end)
+        deck:on_modal("m4", function() end)
     "#;
     assert!(
         sup.load_or_reload_script("modal_cap", too_many_modal)
             .await
             .is_err()
+    );
+
+    // H1/H3: `btn_open` opts into short_click/long_press -> ignores `press`
+    let ignored_press = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_open",
+            InteractionMeta::new("deck-9", "local", 7),
+            serde_json::json!({ "kind": "press" }),
+        )
+        .await
+        .expect("invoke btn_open press");
+    assert_eq!(ignored_press.value, None);
+    assert_eq!(bridge.inner.lock().expect("lock").modal_shows.len(), 0);
+
+    // Default `deck:on` fires on press + slider, ignores short_click and long_press
+    let def_ignored_lp = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_default",
+            InteractionMeta::new("deck-9", "local", 7),
+            serde_json::json!({ "kind": "long_press" }),
+        )
+        .await
+        .expect("invoke btn_default long_press");
+    assert_eq!(def_ignored_lp.value, None);
+    let def_ignored_sc = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_default",
+            InteractionMeta::new("deck-9", "local", 7),
+            serde_json::json!({ "kind": "short_click" }),
+        )
+        .await
+        .expect("invoke btn_default short_click");
+    assert_eq!(def_ignored_sc.value, None);
+    let def_press = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_default",
+            InteractionMeta::new("deck-9", "local", 7),
+            serde_json::json!({ "kind": "press" }),
+        )
+        .await
+        .expect("invoke btn_default press");
+    assert_eq!(
+        def_press.value,
+        Some(serde_json::json!({ "fired": true, "kind": "press" }))
     );
 
     // Invoke btn_open with event_kind = "long_press"
@@ -3334,8 +3410,10 @@ async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
 
     {
         let st = bridge.inner.lock().expect("lock");
-        assert_eq!(st.modal_shows.len(), 1);
-        let ov = &st.modal_shows[0];
+        assert_eq!(st.modal_shows.len(), 2);
+        let (did, bcast, ov) = &st.modal_shows[0];
+        assert_eq!(did.as_deref(), Some("deck-9"));
+        assert!(!*bcast);
         assert_eq!(ov.overlay_id, "picker_a");
         assert_eq!(ov.title, "Pick Agent");
         assert_eq!(ov.subtitle.as_deref(), Some("2 waiting"));
@@ -3345,8 +3423,39 @@ async fn ui_modal_dismiss_and_on_modal_dispatch_work_and_validate_bounds() {
         assert_eq!(ov.items[0].accent_rgb, Some(0xF5_9E0B));
         assert_eq!(ov.items[0].disabled, Some(false));
         assert_eq!(ov.items[1].accent_rgb, Some(0x10_B981));
-        assert_eq!(st.modal_dismisses, vec![Some("picker_a".to_owned()), None]);
+        assert!(st.modal_shows[1].1);
+        assert_eq!(
+            st.modal_dismisses,
+            vec![
+                (
+                    Some("deck-9".to_owned()),
+                    false,
+                    Some("picker_a".to_owned())
+                ),
+                (Some("deck-9".to_owned()), true, None),
+            ]
+        );
     }
+
+    // Bridge error propagates as (nil, err)
+    bridge.inner.lock().expect("lock").modal_show_err =
+        Some(LuaHostErr::host_offline("no capable decks"));
+    let mut err_meta = InteractionMeta::new("deck-9", "local", 7);
+    err_meta.event_kind = Some("short_click".to_owned());
+    let err_out = sup
+        .invoke_widget_event(
+            "modal_test",
+            "btn_open",
+            err_meta,
+            serde_json::json!({ "kind": "short_click" }),
+        )
+        .await
+        .expect("invoke btn_open err");
+    assert_eq!(
+        err_out.error.as_ref().map(|e| e.code),
+        Some(LuaErrorCode::HostOffline)
+    );
+    bridge.inner.lock().expect("lock").modal_show_err = None;
 
     // Bounds validation
     let bad_out = sup
@@ -3434,4 +3543,396 @@ fn bundled_scripts_pass_lua_syntax_check() {
         openplaten_lua::check_lua_syntax(rel, &src)
             .unwrap_or_else(|(line, msg)| panic!("syntax error in {rel} (line {line:?}): {msg}"));
     }
+}
+
+#[derive(Default)]
+struct RexMockState {
+    rex_online: bool,
+    sessions_json: String,
+    window_json: String,
+    status_by_block: HashMap<String, String>,
+    exec_calls: Vec<Vec<String>>,
+    modal_shows: Vec<(Option<String>, bool, OverlayShow)>,
+    modal_show_err: Option<LuaHostErr>,
+    toasts: Vec<String>,
+    ui_patches: Vec<(String, serde_json::Value)>,
+}
+
+struct RexMockBridge {
+    inner: Mutex<RexMockState>,
+    pause_status_once: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+impl RexMockBridge {
+    fn new(sessions_json: &str, window_json: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(RexMockState {
+                rex_online: true,
+                sessions_json: sessions_json.to_owned(),
+                window_json: window_json.to_owned(),
+                ..RexMockState::default()
+            }),
+            pause_status_once: Mutex::new(None),
+        })
+    }
+}
+
+impl LuaHostBridge for RexMockBridge {
+    fn host_action<'a>(
+        &'a self,
+        _ctx_meta: &'a InteractionMeta,
+        _target_id: &'a str,
+        _cmd: HostActionCmd,
+    ) -> BoxFuture<'a, Result<serde_json::Value, LuaHostErr>> {
+        Box::pin(async { Ok(serde_json::Value::Null) })
+    }
+
+    fn ui_patch<'a>(
+        &'a self,
+        widget_id: &'a str,
+        patch_json: serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .ui_patches
+                .push((widget_id.to_owned(), patch_json));
+            Ok(())
+        })
+    }
+
+    fn ui_toast<'a>(
+        &'a self,
+        message: &'a str,
+        _duration_ms: u32,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            self.inner
+                .lock()
+                .expect("lock")
+                .toasts
+                .push(message.to_owned());
+            Ok(())
+        })
+    }
+
+    fn ui_switch_tab<'a>(&'a self, _tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ui_push_layer(
+        &self,
+        _layer_json: serde_json::Value,
+    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ui_pop_layer<'a>(&'a self, _tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ui_push_overlay(
+        &self,
+        _overlay_json: serde_json::Value,
+    ) -> BoxFuture<'_, Result<(), LuaHostErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn show_overlay<'a>(
+        &'a self,
+        deck_id: Option<&'a str>,
+        broadcast: bool,
+        overlay: OverlayShow,
+    ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
+        Box::pin(async move {
+            let mut g = self.inner.lock().expect("lock");
+            if let Some(err) = g.modal_show_err.clone() {
+                return Err(err);
+            }
+            g.modal_shows
+                .push((deck_id.map(str::to_owned), broadcast, overlay));
+            Ok(())
+        })
+    }
+
+    fn http_request(
+        &self,
+        _opts: HttpRequestOpts,
+    ) -> BoxFuture<'_, Result<HttpResponse, LuaHostErr>> {
+        Box::pin(async { Err(LuaHostErr::unsupported("no http")) })
+    }
+
+    fn exec_process(&self, req: ExecRequest) -> BoxFuture<'_, Result<ExecResponse, LuaHostErr>> {
+        Box::pin(async move {
+            let pause_pair = if req.args.iter().any(|a| a == "program_status") {
+                self.pause_status_once.lock().expect("lock").take()
+            } else {
+                None
+            };
+            let (online, stdout) = {
+                let mut g = self.inner.lock().expect("lock");
+                g.exec_calls.push(req.args.clone());
+                let out = if req.args.iter().any(|a| a == "ls")
+                    && req.args.iter().any(|a| a == "window")
+                {
+                    g.window_json.clone()
+                } else if req.args.iter().any(|a| a == "client") {
+                    r#"{"clients":[{"client_id":"client:win1","info":{"kind":"app","name":"rex-win32","platform":"windows"}}]}"#.to_owned()
+                } else if req.args.iter().any(|a| a == "ls") {
+                    g.sessions_json.clone()
+                } else if req.args.iter().any(|a| a == "program_status") {
+                    let bid = req
+                        .args
+                        .iter()
+                        .position(|a| a == "-b")
+                        .and_then(|i| req.args.get(i + 1))
+                        .cloned()
+                        .unwrap_or_default();
+                    g.status_by_block
+                        .get(&bid)
+                        .cloned()
+                        .unwrap_or_else(|| r#"{"records":[]}"#.to_owned())
+                } else {
+                    "{}".to_owned()
+                };
+                (g.rex_online, out)
+            };
+            if let Some((hit, resume)) = pause_pair {
+                hit.notify_one();
+                resume.notified().await;
+            }
+            if !online {
+                return Ok(ExecResponse {
+                    ok: false,
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "rex offline".to_owned(),
+                });
+            }
+            Ok(ExecResponse {
+                ok: true,
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn rex_agents_picker_behavioral_suite() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script_path = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("scripts/components/rex_agents.lua");
+    let raw_src = std::fs::read_to_string(&script_path).expect("read rex_agents.lua");
+    let fast_src = raw_src.replace("POLL_INTERVAL_MS = 3000", "POLL_INTERVAL_MS = 60");
+
+    let sessions_json = r#"{"sessions":[{"session_id":"session:s1","label":"silent-river"}]}"#;
+    let window_json = r#"{
+        "active_window_id":"window:w1",
+        "windows":[{
+            "window_id":"window:w1",
+            "focused_block_id":"block:b1",
+            "layers":[{"blocks":[
+                {"creator_name":"com.superlogical.terminal","block_id":"block:b1"},
+                {"creator_name":"com.superlogical.terminal","block_id":"block:b2"}
+            ]}]
+        }]
+    }"#;
+    let bridge = RexMockBridge::new(sessions_json, window_json);
+    let sup = LuaSupervisor::spawn(LuaRuntimeConfig::default(), bridge.clone()).expect("spawn");
+    sup.load_or_reload_script("rex_agents", fast_src)
+        .await
+        .expect("load rex_agents");
+
+    // 1. Wait for initial poll (seeds baseline_ready = true)
+    for _ in 0..40 {
+        if sup
+            .state_store()
+            .get("rex_agents", "baseline_ready")
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. L2 + H1: 1 unique block (block:b1) with 2 attention records jumps straight on short_click; press ignored!
+    bridge.inner.lock().expect("lock").status_by_block.insert(
+        "block:b1".to_owned(),
+        r#"{"records":[
+            {"id":"r1","state":"blocked","app":"codex","msg":"Approve tool","updated_at":"2026-12-27T06:00:00Z"},
+            {"id":"r2","state":"error","app":"codex","msg":"Stderr warn","updated_at":"2026-12-27T06:00:01Z"}
+        ]}"#
+        .to_owned(),
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let press_ignored = sup
+        .invoke_widget_event(
+            "rex_agents",
+            "btn_rex_focus",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({ "kind": "press" }),
+        )
+        .await
+        .expect("press ignored");
+    assert_eq!(press_ignored.value, None);
+
+    let sc_res = sup
+        .invoke_widget_event(
+            "rex_agents",
+            "btn_rex_focus",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({ "kind": "short_click" }),
+        )
+        .await
+        .expect("short_click single unique block");
+    assert_eq!(
+        sc_res.value.as_ref().and_then(|v| v.get("focused")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    assert_eq!(bridge.inner.lock().expect("lock").modal_shows.len(), 0);
+
+    // 3. Long press opens modal prioritized (WAIT -> ERR -> NEW -> RUN)
+    bridge.inner.lock().expect("lock").status_by_block.insert(
+        "block:b2".to_owned(),
+        r#"{"records":[
+            {"id":"r9","state":"done","app":"agy","title":"Build passed","updated_at":"2026-12-27T06:05:00Z"}
+        ]}"#
+        .to_owned(),
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let lp_res = sup
+        .invoke_widget_event(
+            "rex_agents",
+            "btn_rex_focus",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({ "kind": "long_press" }),
+        )
+        .await
+        .expect("long_press opens modal");
+    assert_eq!(
+        lp_res.value.as_ref().and_then(|v| v.get("modal_opened")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    {
+        let st = bridge.inner.lock().expect("lock");
+        let (did, bcast, ov) = st.modal_shows.last().expect("modal shown");
+        assert_eq!(did.as_deref(), Some("deck-1"));
+        assert!(!*bcast);
+        assert_eq!(ov.items.len(), 2);
+        assert_eq!(ov.items[0].id, "block:b1");
+        assert_eq!(ov.items[0].badge.as_deref(), Some("WAIT"));
+        assert_eq!(ov.items[1].id, "block:b2");
+        assert_eq!(ov.items[1].badge.as_deref(), Some("NEW"));
+    }
+
+    // 4. M1: Interleaved poll + focus_pane (`read_acks`) must NOT resurrect block:b2 to done_unread
+    let hit = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *bridge.pause_status_once.lock().expect("lock") = Some((Arc::clone(&hit), Arc::clone(&resume)));
+    hit.notified().await; // poll is now suspended inside program_status exec
+    let pick_res = sup
+        .dispatch_overlay_select("deck-1", "rex_agents_picker", "block:b2", 1)
+        .await
+        .expect("select block:b2 while poll suspended");
+    assert_eq!(
+        pick_res[0].value.as_ref().and_then(|v| v.get("focused")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    resume.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let unread_after = sup
+        .state_store()
+        .get("rex_agents", "unread_done_panes")
+        .map(|(_, v)| v)
+        .unwrap_or(serde_json::json!([]));
+    let unread_len = unread_after
+        .as_array()
+        .map(Vec::len)
+        .or_else(|| unread_after.as_object().map(serde_json::Map::len));
+    assert_eq!(
+        unread_len,
+        Some(0),
+        "read_acks must prevent in-flight poll from resurrecting block:b2 (got {unread_after})"
+    );
+
+    // 5. M2: on_modal prefers live polled list over stale picker_panes snapshot
+    let _ = sup.state_store().set(
+        "rex_agents",
+        "picker_panes",
+        serde_json::json!([{
+            "session_id": "session:s1",
+            "window_id": "window:stale",
+            "block_id": "block:b1",
+            "state": "blocked",
+            "app": "codex"
+        }]),
+    );
+    bridge.inner.lock().expect("lock").exec_calls.clear();
+    let live_pick = sup
+        .dispatch_overlay_select("deck-1", "rex_agents_picker", "block:b1", 0)
+        .await
+        .expect("select live block:b1");
+    assert_eq!(
+        live_pick[0].value.as_ref().and_then(|v| v.get("window_id")),
+        Some(&serde_json::json!("window:w1"))
+    );
+
+    // 6. M3/M4: Fallback cycles candidates when ui:modal returns unsupported (older firmware)
+    bridge.inner.lock().expect("lock").modal_show_err =
+        Some(LuaHostErr::unsupported("no CAP_OVERLAY_MODAL"));
+    let fb_res = sup
+        .invoke_widget_event(
+            "rex_agents",
+            "btn_rex_focus",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({ "kind": "long_press" }),
+        )
+        .await
+        .expect("fallback on modal error");
+    assert_eq!(
+        fb_res.value.as_ref().and_then(|v| v.get("modal_fallback")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    assert_eq!(
+        fb_res.value.as_ref().and_then(|v| v.get("focused")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    bridge.inner.lock().expect("lock").modal_show_err = None;
+
+    // 7. M7: When rex goes offline, handle_focus_tap toasts "Rex offline" instead of stale panes
+    bridge.inner.lock().expect("lock").rex_online = false;
+    bridge.inner.lock().expect("lock").toasts.clear();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let off_res = sup
+        .invoke_widget_event(
+            "rex_agents",
+            "btn_rex_focus",
+            InteractionMeta::new("deck-1", "local", 1),
+            serde_json::json!({ "kind": "short_click" }),
+        )
+        .await
+        .expect("offline tap");
+    assert_eq!(
+        off_res.value.as_ref().and_then(|v| v.get("offline")),
+        Some(&serde_json::Value::Bool(true))
+    );
+    assert!(
+        bridge
+            .inner
+            .lock()
+            .expect("lock")
+            .toasts
+            .iter()
+            .any(|t| t == "Rex offline")
+    );
+
+    sup.shutdown().await;
 }
