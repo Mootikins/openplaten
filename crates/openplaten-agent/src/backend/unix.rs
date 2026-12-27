@@ -67,7 +67,7 @@ mod platform_hooks {
 
     use super::{LinuxAudioBackend, LinuxWindowBackend};
 
-    /// Scaffolding hook: detect whether PipeWire (`wpctl`) or PulseAudio (`pactl`) is configured.
+    /// Scaffolding hook: detect whether `PipeWire` (`wpctl`) or `PulseAudio` (`pactl`) is configured.
     #[allow(dead_code)]
     pub(super) const fn detect_audio_backend() -> LinuxAudioBackend {
         // Wire `PATH` lookup for `wpctl` / `pactl` when implementing live Linux audio control.
@@ -148,11 +148,13 @@ mod platform_hooks {
         })
     }
 
+    #[allow(clippy::unnecessary_wraps)]
     pub(super) fn list_audio_apps() -> Result<Vec<AudioAppInfo>, AgentError> {
         // Scaffold: parse `pactl --format=json list sink-inputs` or `pw-dump` nodes.
         Ok(Vec::new())
     }
 
+    #[allow(clippy::unnecessary_wraps)]
     pub(super) fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, AgentError> {
         // Scaffold: parse `pactl --format=json list sinks` + `list sources`.
         Ok(Vec::new())
