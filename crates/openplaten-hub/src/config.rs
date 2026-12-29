@@ -337,6 +337,10 @@ pub struct HubConfig {
     /// Explicitly allowlisted executable names that userspace Lua scripts may invoke via
     /// zero-shell `ctx:exec(program, args)` (deny-by-default empty list).
     pub lua_allowed_exec: Vec<String>,
+    /// Explicitly allowlisted hostnames/IPs that userspace Lua HTTP requests (`ctx:http()`,
+    /// `ctx:ui():upload_image({ url = ... })`) may reach even if they resolve to private,
+    /// loopback, or link-local addresses (deny-by-default empty list).
+    pub lua_allowed_http_hosts: Vec<String>,
 }
 
 impl HubConfig {
@@ -355,6 +359,7 @@ impl HubConfig {
             deck_ping_interval: DEFAULT_DECK_PING_INTERVAL,
             deck_idle_read_timeout: DEFAULT_DECK_IDLE_READ_TIMEOUT,
             lua_allowed_exec: Vec::new(),
+            lua_allowed_http_hosts: Vec::new(),
         }
     }
 
@@ -451,6 +456,8 @@ pub struct HubFileConfig {
     pub paired_agents: Vec<PairedAgentFileEntry>,
     pub agent_policy: Option<CapabilityPolicy>,
     pub lua_allowed_exec: Vec<String>,
+    #[serde(default)]
+    pub lua_allowed_http_hosts: Vec<String>,
 }
 
 impl HubFileConfig {

@@ -363,6 +363,9 @@ fn build_hub_config(
             .allowed_flasher_origins
             .clone_from(&fcfg.allowed_flasher_origins);
         config.lua_allowed_exec.clone_from(&fcfg.lua_allowed_exec);
+        config
+            .lua_allowed_http_hosts
+            .clone_from(&fcfg.lua_allowed_http_hosts);
         config.paired_devices = fcfg.parse_paired_devices().map_err(|err| err.to_string())?;
         config.paired_agents = fcfg.parse_paired_agents().map_err(|err| err.to_string())?;
         // Immediately wipe raw api_token and hex PSK copies from the parsed file config.
@@ -498,6 +501,10 @@ async fn start_lua_if_configured(
     state.set_scripts_dir(Some(dir.clone()));
     let mut cfg = LuaRuntimeConfig::default();
     cfg.sandbox.scripts_dir = Some(dir.clone());
+    cfg.http_policy
+        .allow_private_hosts
+        .clone_from(&state.config().lua_allowed_http_hosts);
+    cfg.http_policy.max_timeout_ms = crate::lua_bridge::MAX_LUA_HTTP_TIMEOUT_MS;
     let bridge = Arc::new(HubLuaBridge::new(Arc::clone(state)));
     let supervisor = Arc::new(LuaSupervisor::spawn(cfg, bridge).map_err(|err| err.to_string())?);
     let (reports, errors) = load_scripts_from_dir_with_errors(&supervisor, dir)

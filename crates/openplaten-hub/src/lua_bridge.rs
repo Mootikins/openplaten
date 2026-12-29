@@ -10,12 +10,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 use openplaten_agent::{
     AgentCommand, HotkeyMode, KeyCode, LogicalKey, MAX_VOLUME_LEVEL, MediaCmd, Modifier,
@@ -23,19 +26,32 @@ use openplaten_agent::{
 };
 use openplaten_assets::{
     DEFAULT_ICON_SIZE_PX, DEFAULT_STROKE_WIDTH_X10, IconSpec, MAX_ICON_SIZE_PX,
-    MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, lucide_exists,
+    MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX, MIN_STROKE_WIDTH_X10, ResizeMode, lucide_exists,
     normalize_icon_name,
 };
 use openplaten_lua::{
-    BoxFuture, DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, ExecResponse,
-    HostActionCmd, HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport, LuaHostBridge,
-    LuaHostErr, LuaSupervisor, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
+    BoxFuture, DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_HTTP_DEFAULT_TIMEOUT_MS, DEFAULT_HTTP_MAX_HEADER_KEY_BYTES,
+    DEFAULT_HTTP_MAX_HEADER_VALUE_BYTES, DEFAULT_HTTP_MAX_HEADERS,
+    DEFAULT_HTTP_MAX_HEADERS_TOTAL_BYTES, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+    DEFAULT_UPLOAD_IMAGE_DIM, ExecRequest, ExecResponse, HostActionCmd, HttpPolicy,
+    HttpRequestOpts, HttpResponse, InteractionMeta, LoadReport, LuaHostBridge, LuaHostErr,
+    LuaMediaSnapshot, LuaSupervisor, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
+    MAX_UPLOAD_IMAGE_DIM, UploadImageOpts, UploadedImageInfo,
 };
-use openplaten_protocol::{MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, OverlayShow, WidgetDelta};
+use openplaten_protocol::{
+    AssetFormat, AssetTarget, MAX_LABEL_LEN, MAX_WIDGET_ID_LEN, OverlayShow, WidgetDelta,
+};
 
-use crate::assets::parse_hash16_hex;
+use crate::assets::{IngestAssetOptions, MAX_HUB_ASSET_UPLOAD_BYTES, parse_hash16_hex};
 use crate::scene::{CompositeNodeKind, DataBinding, MAX_RGB_COLOR};
 use crate::session::{DEFAULT_ACTION_DEADLINE, HubState};
+
+/// Maximum timeout accepted by Hub SSRF-safe Lua HTTP and image-fetch requests (15 seconds).
+pub const MAX_LUA_HTTP_TIMEOUT_MS: u64 = 15_000;
+
+/// All-zero clear-image sentinel matching `lib.rs::CLEAR_IMG_HASH16`.
+const CLEAR_IMG_HASH16: [u8; 16] = [0u8; 16];
 
 /// [`LuaHostBridge`] implementation wired directly into [`HubState`].
 #[derive(Debug, Clone)]
@@ -169,17 +185,44 @@ impl LuaHostBridge for HubLuaBridge {
         patch_json: serde_json::Value,
     ) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            if widget_id.starts_with("lua:") {
-                let binding =
-                    DataBinding::parse_str(widget_id).map_err(LuaHostErr::script_error)?;
+            let parsed_binding = match DataBinding::parse_str(widget_id) {
+                Ok(b) => Some(b),
+                Err(err) if widget_id.starts_with("lua:") => {
+                    return Err(LuaHostErr::script_error(err));
+                }
+                Err(_) => None,
+            };
+
+            if let Some(binding) = parsed_binding {
                 let (template_delta, icon_spec) = parse_widget_delta_fields(&patch_json)?;
-                self.state.update_lua_binding(
-                    widget_id,
-                    template_delta.label.as_deref(),
-                    template_delta.sublabel.as_deref(),
-                    template_delta.active,
-                    template_delta.value,
-                );
+                if icon_spec.is_none()
+                    && let Some(hash16) = template_delta.img_hash16
+                    && hash16 != CLEAR_IMG_HASH16
+                    && self.state.assets().get_by_hash16(&hash16).is_none()
+                {
+                    return Err(LuaHostErr::script_error(format!(
+                        "img_hash16 `{}` not found in asset store",
+                        hex::encode(hash16)
+                    )));
+                }
+                if widget_id.starts_with("lua:") {
+                    self.state.update_lua_binding(
+                        widget_id,
+                        template_delta.label.as_deref(),
+                        template_delta.sublabel.as_deref(),
+                        template_delta.active,
+                        template_delta.value,
+                    );
+                }
+                if matches!(binding, DataBinding::MediaArt)
+                    && icon_spec.is_none()
+                    && let Some(hash16) = template_delta.img_hash16
+                {
+                    let next_hex = (hash16 != CLEAR_IMG_HASH16).then(|| hex::encode(hash16));
+                    self.state.update_live_state(|st| {
+                        st.media.art_hash16_hex = next_hex;
+                    });
+                }
                 let active_profiles = self.state.active_profile_ids();
                 for profile_id in active_profiles {
                     let Some(scene) = self.state.profile_scene_snapshot(&profile_id) else {
@@ -230,6 +273,16 @@ impl LuaHostBridge for HubLuaBridge {
             }
 
             let (template_delta, icon_spec) = parse_widget_delta(widget_id, &patch_json)?;
+            if icon_spec.is_none()
+                && let Some(hash16) = template_delta.img_hash16
+                && hash16 != CLEAR_IMG_HASH16
+                && self.state.assets().get_by_hash16(&hash16).is_none()
+            {
+                return Err(LuaHostErr::script_error(format!(
+                    "img_hash16 `{}` not found in asset store",
+                    hex::encode(hash16)
+                )));
+            }
             let active_profiles = self.state.active_profile_ids();
             if active_profiles.is_empty() {
                 if let Some(spec) = icon_spec {
@@ -416,12 +469,110 @@ impl LuaHostBridge for HubLuaBridge {
 
     fn http_request(
         &self,
-        _opts: HttpRequestOpts,
+        opts: HttpRequestOpts,
     ) -> BoxFuture<'_, Result<HttpResponse, LuaHostErr>> {
-        Box::pin(async {
-            Err(LuaHostErr::unsupported(
-                "outbound HTTP requests are disabled in this Hub build",
-            ))
+        Box::pin(async move {
+            let max_bytes = opts
+                .max_response_bytes
+                .unwrap_or(DEFAULT_HTTP_MAX_RESPONSE_BYTES)
+                .clamp(1, DEFAULT_HTTP_MAX_RESPONSE_BYTES);
+            let allow_private = &self.state.config().lua_allowed_http_hosts;
+            let (status, headers, raw_body) =
+                fetch_url_ssrf_safe_bytes(opts, allow_private, max_bytes).await?;
+            let body = String::from_utf8(raw_body)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+
+    fn upload_image(
+        &self,
+        opts: UploadImageOpts,
+    ) -> BoxFuture<'_, Result<UploadedImageInfo, LuaHostErr>> {
+        Box::pin(async move {
+            let (width, height, resize_mode, format) = parse_upload_params(
+                opts.fit.as_deref(),
+                opts.format.as_deref(),
+                opts.width,
+                opts.height,
+            )?;
+            let allow_private = &self.state.config().lua_allowed_http_hosts;
+            let raw_bytes =
+                resolve_upload_image_bytes(opts.url, opts.bytes, opts.timeout_ms, allow_private)
+                    .await?;
+
+            let _permit = self
+                .state
+                .acquire_transcode_permit()
+                .await
+                .map_err(|_| LuaHostErr::outcome_unknown("transcode semaphore closed"))?;
+            let assets = Arc::clone(self.state.assets());
+            let meta = tokio::task::spawn_blocking(move || {
+                assets.ingest(
+                    &raw_bytes,
+                    &IngestAssetOptions {
+                        max_width: width,
+                        max_height: height,
+                        mime: None,
+                        format: Some(format),
+                        target: AssetTarget::Psram,
+                        resize_mode,
+                    },
+                )
+            })
+            .await
+            .map_err(|err| {
+                LuaHostErr::outcome_unknown(format!("image transcode task failed: {err}"))
+            })?
+            .map_err(|err| LuaHostErr::script_error(format!("image transcode failed: {err}")))?;
+
+            Ok(UploadedImageInfo {
+                hash16: meta.hash16_hex,
+                width: meta.width,
+                height: meta.height,
+                byte_len: meta.byte_len,
+            })
+        })
+    }
+
+    fn get_media(&self) -> BoxFuture<'_, Result<Option<LuaMediaSnapshot>, LuaHostErr>> {
+        Box::pin(async move {
+            let snap = self.state.live_state_snapshot();
+            if snap.media.title.is_empty()
+                && snap.media.artist.is_empty()
+                && snap.media.album.is_empty()
+            {
+                return Ok(None);
+            }
+            let active_profiles = self.state.active_profile_ids();
+            let mut art_target_dim = 0u16;
+            for pid in active_profiles {
+                if let Some(scene) = self.state.profile_scene_snapshot(&pid) {
+                    art_target_dim =
+                        art_target_dim.max(crate::optimal_album_art_dim_for_scene(&scene));
+                }
+            }
+            if art_target_dim == 0 {
+                let scene = self.state.scene_snapshot();
+                art_target_dim = crate::optimal_album_art_dim_for_scene(&scene);
+            }
+            Ok(Some(LuaMediaSnapshot {
+                title: snap.media.title,
+                artist: snap.media.artist,
+                album: snap.media.album,
+                is_playing: snap.media.is_playing,
+                source_id: snap.media.source_id,
+                source_app: snap.media.source_app,
+                source_label: snap.media.source_label.unwrap_or_default(),
+                art_hash16: snap.media.art_hash16_hex,
+                art_src_w: snap.media.art_src_w,
+                art_src_h: snap.media.art_src_h,
+                art_target_dim,
+            }))
         })
     }
 
@@ -1407,6 +1558,18 @@ fn parse_widget_delta_fields(
         Some(v) => parse_patch_icon(v)?,
     };
 
+    let img_hash16 = match obj.get("img_hash16") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(parse_hash16_hex(s).map_err(|err| {
+            LuaHostErr::script_error(format!("invalid `img_hash16` hex string: {err}"))
+        })?),
+        Some(_) => {
+            return Err(LuaHostErr::script_error(
+                "`img_hash16` must be a 32-char hex string",
+            ));
+        }
+    };
+
     Ok((
         WidgetDelta {
             widget_id: String::new(),
@@ -1416,11 +1579,507 @@ fn parse_widget_delta_fields(
             fg_rgb: parse_opt_rgb("fg_rgb")?,
             value: parse_opt_i32("value")?,
             sparkline_push: parse_opt_i32("sparkline_push")?,
-            img_hash16: None,
+            img_hash16,
             active: parse_opt_bool("active")?,
             visible: parse_opt_bool("visible")?,
             enabled: parse_opt_bool("enabled")?,
         },
         icon_spec,
     ))
+}
+
+fn build_lua_http_policy(allow_private_hosts: &[String], max_response_bytes: usize) -> HttpPolicy {
+    HttpPolicy {
+        allow_private_networks: false,
+        follow_redirects: false,
+        allowed_hosts: Vec::new(),
+        allow_private_hosts: allow_private_hosts.to_vec(),
+        max_response_bytes,
+        max_timeout_ms: MAX_LUA_HTTP_TIMEOUT_MS,
+        ..HttpPolicy::default()
+    }
+}
+
+fn is_host_in_allowlist(allow_private_hosts: &[String], host_canonical: &str) -> bool {
+    allow_private_hosts.iter().any(|h| {
+        let trimmed = h.trim().trim_start_matches('[').trim_end_matches(']');
+        trimmed.eq_ignore_ascii_case(host_canonical)
+    })
+}
+
+fn collect_bounded_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut total_bytes: usize = 0;
+    for (name, val) in headers {
+        if out.len() >= DEFAULT_HTTP_MAX_HEADERS {
+            break;
+        }
+        let k = name.as_str();
+        let Ok(v) = val.to_str() else {
+            continue;
+        };
+        if k.is_empty()
+            || k.len() > DEFAULT_HTTP_MAX_HEADER_KEY_BYTES
+            || v.len() > DEFAULT_HTTP_MAX_HEADER_VALUE_BYTES
+            || k.bytes().any(|b| b <= 0x20 || b == b':' || b >= 0x7F)
+            || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            continue;
+        }
+        let next_total = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+        if next_total > DEFAULT_HTTP_MAX_HEADERS_TOTAL_BYTES {
+            continue;
+        }
+        if !out.contains_key(k) {
+            total_bytes = next_total;
+            out.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_upload_params(
+    fit: Option<&str>,
+    format: Option<&str>,
+    width: Option<u16>,
+    height: Option<u16>,
+) -> Result<(u16, u16, ResizeMode, AssetFormat), LuaHostErr> {
+    let w = width
+        .unwrap_or(DEFAULT_UPLOAD_IMAGE_DIM)
+        .clamp(1, MAX_UPLOAD_IMAGE_DIM);
+    let h = height
+        .unwrap_or(DEFAULT_UPLOAD_IMAGE_DIM)
+        .clamp(1, MAX_UPLOAD_IMAGE_DIM);
+    let resize_mode = match fit.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("contain") => ResizeMode::Contain,
+        Some("cover") => ResizeMode::Cover,
+        Some("stretch") => ResizeMode::Stretch,
+        Some(other) => {
+            return Err(LuaHostErr::script_error(format!(
+                "unsupported upload_image `fit` `{other}` (expected cover, contain, or stretch)"
+            )));
+        }
+    };
+    let asset_fmt = match format.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("rgb565") => AssetFormat::Rgb565,
+        Some("rgb565a8") => AssetFormat::Rgb565a8,
+        Some(other) => {
+            return Err(LuaHostErr::script_error(format!(
+                "unsupported upload_image `format` `{other}` (expected rgb565 or rgb565a8)"
+            )));
+        }
+    };
+    Ok((w, h, resize_mode, asset_fmt))
+}
+
+async fn resolve_upload_image_bytes(
+    url: Option<String>,
+    bytes: Option<Vec<u8>>,
+    timeout_ms: Option<u64>,
+    allow_private: &[String],
+) -> Result<Vec<u8>, LuaHostErr> {
+    match (url, bytes) {
+        (Some(_), Some(_)) => Err(LuaHostErr::script_error(
+            "upload_image accepts either `url` or `bytes`, not both",
+        )),
+        (None, None) => Err(LuaHostErr::script_error(
+            "upload_image requires either `url` or `bytes`",
+        )),
+        (Some(target_url), None) => {
+            let req = HttpRequestOpts {
+                method: "GET".to_owned(),
+                url: target_url,
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms,
+                max_response_bytes: Some(MAX_HUB_ASSET_UPLOAD_BYTES),
+                follow_redirects: false,
+            };
+            let (status, _headers, body) =
+                fetch_url_ssrf_safe_bytes(req, allow_private, MAX_HUB_ASSET_UPLOAD_BYTES).await?;
+            if !(200..300).contains(&status) {
+                return Err(LuaHostErr::script_error(format!(
+                    "image fetch returned HTTP status {status}"
+                )));
+            }
+            Ok(body)
+        }
+        (None, Some(raw)) => {
+            if raw.is_empty() {
+                return Err(LuaHostErr::script_error(
+                    "upload_image `bytes` cannot be empty",
+                ));
+            }
+            if raw.len() > MAX_HUB_ASSET_UPLOAD_BYTES {
+                return Err(LuaHostErr::budget_exceeded(format!(
+                    "upload_image `bytes` ({} bytes) exceeds limit ({MAX_HUB_ASSET_UPLOAD_BYTES} bytes)",
+                    raw.len()
+                )));
+            }
+            Ok(raw)
+        }
+    }
+}
+
+async fn build_ssrf_safe_client(
+    parsed: &Url,
+    policy: &HttpPolicy,
+    allow_private_hosts: &[String],
+    deadline: tokio::time::Instant,
+    timeout_ms: u64,
+) -> Result<reqwest::Client, LuaHostErr> {
+    let Some(host) = parsed.host().map(|h| h.to_owned()) else {
+        return Err(LuaHostErr::script_error("URL is missing a host"));
+    };
+    let host_canonical = match &host {
+        Host::Ipv4(v4) => v4.to_string(),
+        Host::Ipv6(v6) => v6.to_string(),
+        Host::Domain(d) => d.to_ascii_lowercase(),
+    };
+    let host_allowed = is_host_in_allowlist(allow_private_hosts, &host_canonical);
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+
+    let mut client_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(timeout_ms))
+        .user_agent("OpenPlaten-Hub/0.1");
+
+    match host {
+        Host::Ipv4(v4) => {
+            if !host_allowed {
+                policy.validate_ip(std::net::IpAddr::V4(v4))?;
+            }
+        }
+        Host::Ipv6(v6) => {
+            if !host_allowed {
+                policy.validate_ip(std::net::IpAddr::V6(v6))?;
+            }
+        }
+        Host::Domain(domain) => {
+            let lookup =
+                tokio::time::timeout_at(deadline, tokio::net::lookup_host((domain.as_str(), port)))
+                    .await
+                    .map_err(|_| {
+                        LuaHostErr::timeout(format!("DNS lookup timed out after {timeout_ms}ms"))
+                    })?
+                    .map_err(|err| {
+                        LuaHostErr::script_error(format!(
+                            "DNS resolution failed for `{domain}`: {err}"
+                        ))
+                    })?;
+
+            let mut addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(LuaHostErr::script_error(format!(
+                    "DNS returned no addresses for `{domain}`"
+                )));
+            }
+            for addr in &addrs {
+                if !host_allowed {
+                    policy.validate_ip(addr.ip())?;
+                }
+            }
+            // Prefer IPv4 when both families pass validation, pinning strictly to validated addrs.
+            addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+            client_builder = client_builder.resolve_to_addrs(&domain, &addrs);
+        }
+    }
+
+    client_builder
+        .build()
+        .map_err(|err| LuaHostErr::outcome_unknown(format!("failed to build HTTP client: {err}")))
+}
+
+/// Perform an SSRF-safe, DNS-pinned outbound HTTP request with strict timeout, redirect-disabled,
+/// and streaming response-size enforcement.
+async fn fetch_url_ssrf_safe_bytes(
+    opts: HttpRequestOpts,
+    allow_private_hosts: &[String],
+    max_response_bytes: usize,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), LuaHostErr> {
+    let policy = build_lua_http_policy(allow_private_hosts, max_response_bytes);
+    let validated = policy.validate_request(opts)?;
+    let parsed = Url::parse(&validated.url)
+        .map_err(|err| LuaHostErr::script_error(format!("invalid URL: {err}")))?;
+    let timeout_ms = validated
+        .timeout_ms
+        .unwrap_or(DEFAULT_HTTP_DEFAULT_TIMEOUT_MS)
+        .clamp(1, MAX_LUA_HTTP_TIMEOUT_MS);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let client =
+        build_ssrf_safe_client(&parsed, &policy, allow_private_hosts, deadline, timeout_ms).await?;
+
+    let method = reqwest::Method::from_bytes(validated.method.as_bytes())
+        .map_err(|err| LuaHostErr::script_error(format!("invalid HTTP method: {err}")))?;
+    let mut req_builder = client.request(method, parsed);
+    for (k, v) in &validated.headers {
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+            LuaHostErr::script_error(format!("invalid request header name: {err}"))
+        })?;
+        let val = HeaderValue::from_str(v).map_err(|err| {
+            LuaHostErr::script_error(format!("invalid request header value: {err}"))
+        })?;
+        req_builder = req_builder.header(name, val);
+    }
+    if let Some(body) = validated.body {
+        req_builder = req_builder.body(body);
+    }
+
+    let mut resp = tokio::time::timeout_at(deadline, req_builder.send())
+        .await
+        .map_err(|_| LuaHostErr::timeout(format!("HTTP request timed out after {timeout_ms}ms")))?
+        .map_err(|err| {
+            if err.is_timeout() {
+                LuaHostErr::timeout(format!("HTTP request timed out after {timeout_ms}ms"))
+            } else {
+                LuaHostErr::script_error(format!("HTTP request failed: {err}"))
+            }
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = collect_bounded_response_headers(resp.headers());
+    if let Some(cl) = resp.content_length()
+        && cl > max_response_bytes as u64
+    {
+        return Err(LuaHostErr::budget_exceeded(format!(
+            "HTTP response Content-Length ({cl} bytes) exceeds limit ({max_response_bytes} bytes)"
+        )));
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+        .await
+        .map_err(|_| {
+            LuaHostErr::timeout(format!("HTTP response read timed out after {timeout_ms}ms"))
+        })?
+        .map_err(|err| {
+            if err.is_timeout() {
+                LuaHostErr::timeout(format!("HTTP response read timed out after {timeout_ms}ms"))
+            } else {
+                LuaHostErr::script_error(format!("HTTP response read failed: {err}"))
+            }
+        })?
+    {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_response_bytes {
+            return Err(LuaHostErr::budget_exceeded(format!(
+                "HTTP response body exceeded limit ({max_response_bytes} bytes)"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((status, headers, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ApiToken, HubConfig};
+    use crate::session::LiveMediaState;
+    use base64::Engine as _;
+    use openplaten_lua::LuaErrorCode;
+
+    fn make_bridge() -> (Arc<HubState>, HubLuaBridge) {
+        let state = Arc::new(
+            HubState::new(
+                HubConfig::new(ApiToken::generate()),
+                Arc::new(crate::router::TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+            )
+            .expect("hub state"),
+        );
+        let bridge = HubLuaBridge::new(Arc::clone(&state));
+        (state, bridge)
+    }
+
+    #[tokio::test]
+    async fn http_request_rejects_ssrf_private_and_reserved_ips() {
+        let (_state, bridge) = make_bridge();
+        let blocked_urls = [
+            "http://127.0.0.1:4170/api/v1/health",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.5/internal",
+            "http://192.168.1.10/status",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://0.0.0.0/zero",
+            "http://[::1]:4170/",
+            "http://[::ffff:127.0.0.1]:4170/",
+            "http://[fc00::1]/ula",
+            "http://localhost:4170/",
+            "file:///etc/passwd",
+        ];
+        for url in blocked_urls {
+            let err = bridge
+                .http_request(HttpRequestOpts {
+                    method: "GET".to_owned(),
+                    url: url.to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(1_000),
+                    max_response_bytes: Some(1024),
+                    follow_redirects: false,
+                })
+                .await
+                .expect_err("SSRF URL must be rejected");
+            assert_eq!(
+                err.code,
+                LuaErrorCode::PermissionDenied,
+                "expected permission_denied for {url}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_image_ingests_svg_and_png_bytes() {
+        let (state, bridge) = make_bridge();
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#38bdf8"/></svg>"##;
+        let svg_info = bridge
+            .upload_image(UploadImageOpts {
+                url: None,
+                bytes: Some(svg.to_vec()),
+                width: Some(64),
+                height: Some(64),
+                fit: Some("contain".to_owned()),
+                format: Some("rgb565a8".to_owned()),
+                timeout_ms: None,
+            })
+            .await
+            .expect("upload svg");
+        assert_eq!(svg_info.hash16.len(), 32);
+        assert_eq!(svg_info.width, 64);
+        assert_eq!(svg_info.height, 64);
+        let svg_hash = parse_hash16_hex(&svg_info.hash16).expect("valid hash16");
+        assert!(state.assets().get_by_hash16(&svg_hash).is_some());
+
+        // 1x1 transparent PNG
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+            .expect("decode png b64");
+        let png_info = bridge
+            .upload_image(UploadImageOpts {
+                url: None,
+                bytes: Some(png),
+                width: Some(96),
+                height: Some(96),
+                fit: Some("cover".to_owned()),
+                format: Some("rgb565".to_owned()),
+                timeout_ms: None,
+            })
+            .await
+            .expect("upload png");
+        assert_eq!(png_info.hash16.len(), 32);
+        assert_eq!(png_info.width, 96);
+        assert_eq!(png_info.height, 96);
+        let png_hash = parse_hash16_hex(&png_info.hash16).expect("valid hash16");
+        assert!(state.assets().get_by_hash16(&png_hash).is_some());
+
+        // Reject missing or conflicting sources
+        assert!(
+            bridge
+                .upload_image(UploadImageOpts {
+                    url: None,
+                    bytes: None,
+                    width: None,
+                    height: None,
+                    fit: None,
+                    format: None,
+                    timeout_ms: None,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            bridge
+                .upload_image(UploadImageOpts {
+                    url: Some("https://example.com/a.png".to_owned()),
+                    bytes: Some(svg.to_vec()),
+                    width: None,
+                    height: None,
+                    fit: None,
+                    format: None,
+                    timeout_ms: None,
+                })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_media_returns_none_when_idle_and_snapshot_when_active() {
+        let (state, bridge) = make_bridge();
+        assert!(bridge.get_media().await.expect("idle media").is_none());
+
+        state.update_live_state(|st| {
+            st.media = LiveMediaState {
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                album: "Hurry Up, We're Dreaming".to_owned(),
+                is_playing: true,
+                art_hash16_hex: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                art_src_w: Some(80),
+                art_src_h: Some(80),
+                source_id: Some("TIDAL.exe#1".to_owned()),
+                source_app: Some("TIDAL.exe".to_owned()),
+                source_label: Some("TIDAL".to_owned()),
+                ..LiveMediaState::default()
+            };
+        });
+
+        let snap = bridge
+            .get_media()
+            .await
+            .expect("active media")
+            .expect("some media");
+        assert_eq!(snap.title, "Midnight City");
+        assert_eq!(snap.artist, "M83");
+        assert_eq!(snap.art_src_w, Some(80));
+        assert_eq!(snap.art_src_h, Some(80));
+        assert_eq!(snap.source_label, "TIDAL");
+        assert!(snap.art_target_dim >= 96);
+    }
+
+    #[tokio::test]
+    async fn repo_scripts_dir_including_hi_res_art_loads_cleanly_in_sandbox() {
+        let (_state, bridge) = make_bridge();
+        let scripts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let mut cfg = openplaten_lua::LuaRuntimeConfig::default();
+        cfg.sandbox.scripts_dir = Some(scripts_dir.clone());
+        cfg.http_policy.max_timeout_ms = MAX_LUA_HTTP_TIMEOUT_MS;
+        let supervisor = LuaSupervisor::spawn(cfg, Arc::new(bridge)).expect("spawn lua supervisor");
+
+        let (reports, errors) = load_scripts_from_dir_with_errors(&supervisor, &scripts_dir)
+            .await
+            .expect("load repo scripts");
+        assert!(
+            errors.is_empty(),
+            "expected zero Lua script errors, got {errors:?}"
+        );
+        let init_report = reports
+            .iter()
+            .find(|r| r.script_id == "init")
+            .expect("init.lua loaded");
+        assert!(
+            init_report
+                .dependencies
+                .iter()
+                .any(|p| p.ends_with("hi_res_art.lua")),
+            "expected init.lua dependencies to include hi_res_art.lua: {:?}",
+            init_report.dependencies
+        );
+        assert!(
+            init_report
+                .timer_sources
+                .keys()
+                .any(|k| k.ends_with("hi_res_art.lua")),
+            "expected hi_res_art.lua timer registered: {:?}",
+            init_report.timer_sources
+        );
+
+        supervisor.shutdown().await;
+    }
 }

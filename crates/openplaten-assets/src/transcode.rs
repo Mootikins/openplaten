@@ -255,6 +255,19 @@ fn resize_rgba(src: &RgbaImage, target_w: u32, target_h: u32, mode: ResizeMode) 
     }
 }
 
+/// Cheaply peek raster image header dimensions `(width, height)` without decoding pixel data.
+#[must_use]
+pub fn peek_raster_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 /// Transcode a PNG, JPEG, or WebP raster image into an LVGL v9.3 binary [`EncodedAsset`].
 ///
 /// Inspects image dimensions via [`ImageReader::into_dimensions`] and configures strict

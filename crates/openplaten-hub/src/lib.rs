@@ -469,6 +469,8 @@ impl ProfileNowPlayingState {
 struct NowPlayingSyncCache {
     per_profile: HashMap<String, ProfileNowPlayingState>,
     thumb_art_hashes: HashMap<([u8; 32], u16), [u8; 16]>,
+    thumb_src_dims: HashMap<[u8; 32], (u32, u32)>,
+    last_art_identity: Option<(String, String, String, Option<[u8; 32]>)>,
     anchored: Option<(u64, u64, std::time::Instant, bool)>,
 }
 
@@ -1355,6 +1357,49 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         let thumb_sha256 = thumb_bytes
             .as_ref()
             .map(|b| -> [u8; 32] { Sha256::digest(b).into() });
+        let art_src_dims = match (thumb_bytes.as_deref(), thumb_sha256) {
+            (Some(bytes), Some(digest)) => {
+                if let Some(&dims) = cache.thumb_src_dims.get(&digest) {
+                    Some(dims)
+                } else {
+                    let peeked = openplaten_assets::peek_raster_dimensions(bytes);
+                    if let Some(dims) = peeked {
+                        if cache.thumb_src_dims.len() >= 16 {
+                            cache.thumb_src_dims.clear();
+                        }
+                        cache.thumb_src_dims.insert(digest, dims);
+                        tracing::debug!(
+                            src_w = dims.0,
+                            src_h = dims.1,
+                            title = %title,
+                            artist = %artist,
+                            "peeked SMTC album art source dimensions"
+                        );
+                    }
+                    peeked
+                }
+            }
+            _ => None,
+        };
+        let same_art_identity = cache.last_art_identity.as_ref().is_some_and(
+            |(prev_title, prev_artist, prev_album, prev_sha)| {
+                prev_title == &title
+                    && prev_artist == &artist
+                    && prev_album == &album
+                    && *prev_sha == thumb_sha256
+            },
+        );
+        let preserved_art_hash16: Option<[u8; 16]> = if same_art_identity {
+            state
+                .live_state_snapshot()
+                .media
+                .art_hash16_hex
+                .as_deref()
+                .and_then(|s| parse_hash16_hex(s).ok())
+                .filter(|h| *h != CLEAR_IMG_HASH16 && state.assets().get_by_hash16(h).is_some())
+        } else {
+            None
+        };
 
         let active_source_app = np.source_app.as_deref().or_else(|| {
             np.sessions
@@ -1411,27 +1456,36 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
                         let _ = state.broadcast_widget_patch_for_profile(profile_id, &deltas);
                     }
                 }
-                if latest_art_hex.is_none()
-                    && let Some(digest) = thumb_sha256
-                    && let Some(&h) = cache.thumb_art_hashes.get(&(digest, target_dim))
-                {
-                    latest_art_hex = Some(hex::encode(h));
+                if latest_art_hex.is_none() {
+                    if let Some(h) = preserved_art_hash16 {
+                        latest_art_hex = Some(hex::encode(h));
+                    } else if let Some(digest) = thumb_sha256
+                        && let Some(&h) = cache.thumb_art_hashes.get(&(digest, target_dim))
+                    {
+                        latest_art_hex = Some(hex::encode(h));
+                    }
                 }
                 continue;
             }
 
-            let transcoded_hash16 = match (thumb_bytes.as_ref(), thumb_sha256) {
-                (Some(bytes), Some(digest)) => {
-                    transcode_album_art_cached(state, bytes.clone(), digest, target_dim, cache)
-                        .await
+            let transcoded_hash16 = if let Some(h) = preserved_art_hash16 {
+                Some(h)
+            } else {
+                match (thumb_bytes.as_ref(), thumb_sha256) {
+                    (Some(bytes), Some(digest)) => {
+                        transcode_album_art_cached(state, bytes.clone(), digest, target_dim, cache)
+                            .await
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             if latest_art_hex.is_none() {
                 latest_art_hex = transcoded_hash16.map(hex::encode);
             }
 
-            let art_transcode_failed = thumb_sha256.is_some() && transcoded_hash16.is_none();
+            let art_transcode_failed = preserved_art_hash16.is_none()
+                && thumb_sha256.is_some()
+                && transcoded_hash16.is_none();
             let entry = cache.per_profile.entry(profile_id.clone()).or_default();
             let img_hash16 = match transcoded_hash16 {
                 Some(h) => {
@@ -1471,6 +1525,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
             entry.now_playing_key = (!art_transcode_failed).then_some(key);
         }
 
+        cache.last_art_identity =
+            Some((title.clone(), artist.clone(), album.clone(), thumb_sha256));
         state.update_live_state(|st| {
             let art_hex = latest_art_hex.or_else(|| {
                 (st.media.title == title && st.media.artist == artist)
@@ -1486,6 +1542,8 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
                 position_ms: np.position_ms,
                 duration_ms: np.duration_ms,
                 art_hash16_hex: art_hex,
+                art_src_w: art_src_dims.map(|(w, _)| w),
+                art_src_h: art_src_dims.map(|(_, h)| h),
                 source_id: np.source_id,
                 source_app: np.source_app,
                 source_label: Some(source_label),
@@ -1495,6 +1553,7 @@ async fn poll_and_push_now_playing(state: &Arc<HubState>, cache: &mut NowPlaying
         });
     } else {
         cache.anchored = None;
+        cache.last_art_identity = None;
         state.set_media_sessions(None, Vec::new());
         state.update_live_state(|st| {
             st.media = LiveMediaState::default();

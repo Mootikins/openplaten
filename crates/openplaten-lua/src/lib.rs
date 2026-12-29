@@ -33,9 +33,11 @@ pub use bridge::{
     DEFAULT_HTTP_MAX_HEADERS_TOTAL_BYTES, DEFAULT_HTTP_MAX_REQUEST_BYTES,
     DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_MAX_TIMEOUT_MS, DEFAULT_STATE_MAX_ENTRIES,
     DEFAULT_STATE_MAX_KEY_BYTES, DEFAULT_STATE_MAX_SCOPES, DEFAULT_STATE_MAX_VALUE_BYTES,
-    ExecRequest, ExecResponse, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse,
-    InteractionMeta, LuaHostBridge, MAX_EXEC_ARG_BYTES, MAX_EXEC_ARGS, MAX_EXEC_MAX_OUTPUT_BYTES,
-    MAX_EXEC_PROGRAM_BYTES, MAX_EXEC_TIMEOUT_MS, StateStore, StateStoreConfig,
+    DEFAULT_UPLOAD_IMAGE_DIM, ExecRequest, ExecResponse, HostActionCmd, HttpPolicy,
+    HttpRequestOpts, HttpResponse, InteractionMeta, LuaHostBridge, LuaMediaSnapshot,
+    MAX_EXEC_ARG_BYTES, MAX_EXEC_ARGS, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_PROGRAM_BYTES,
+    MAX_EXEC_TIMEOUT_MS, MAX_UPLOAD_IMAGE_BYTES, MAX_UPLOAD_IMAGE_DIM, StateStore,
+    StateStoreConfig, UploadImageOpts, UploadedImageInfo,
 };
 pub use error::{LuaErrorCode, LuaErrorObj, LuaHostErr, LuaRuntimeError, extract_lua_line};
 pub use openplaten_assets::IconSpec;

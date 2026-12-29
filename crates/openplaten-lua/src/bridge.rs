@@ -58,6 +58,13 @@ pub const MAX_EXEC_ARG_BYTES: usize = 4096;
 /// Maximum byte length of the `program` name passed to `ctx:exec(...)`.
 pub const MAX_EXEC_PROGRAM_BYTES: usize = 256;
 
+/// Maximum raw image/SVG bytes accepted by `ctx:ui():upload_image(opts)` (4 MiB).
+pub const MAX_UPLOAD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Default width/height for `ctx:ui():upload_image(opts)` when omitted (96 px).
+pub const DEFAULT_UPLOAD_IMAGE_DIM: u16 = 96;
+/// Maximum width/height accepted by `ctx:ui():upload_image(opts)` (600 px).
+pub const MAX_UPLOAD_IMAGE_DIM: u16 = 600;
+
 /// Boxed `Send` future returned by [`LuaHostBridge`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -234,6 +241,66 @@ pub struct ExecResponse {
     pub stderr: String,
 }
 
+/// Options passed to `ctx:ui():upload_image(opts)` to fetch or ingest and transcode an image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadImageOpts {
+    /// Remote image URL (`http://` or `https://`), mutually exclusive with `bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Raw PNG/JPEG/WebP/SVG bytes from Lua, mutually exclusive with `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Vec<u8>>,
+    /// Target width in pixels (default `96`, clamped `1..=600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    /// Target height in pixels (default `96`, clamped `1..=600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+    /// Resize/fit mode (`"cover" | "contain" | "stretch"`, default `"contain"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<String>,
+    /// Target LVGL format (`"rgb565" | "rgb565a8"`, default `"rgb565"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Optional fetch timeout in milliseconds when `url` is provided (clamped via `HttpPolicy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Metadata returned to Lua scripts from `ctx:ui():upload_image(opts)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedImageInfo {
+    /// 32-character lowercase hex `hash16` cache key.
+    pub hash16: String,
+    /// Encoded image width in pixels.
+    pub width: u16,
+    /// Encoded image height in pixels.
+    pub height: u16,
+    /// Total encoded LVGL binary length in bytes.
+    pub byte_len: usize,
+}
+
+/// Live media snapshot returned to Lua scripts from `ctx:get_media()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LuaMediaSnapshot {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    pub source_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_hash16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_src_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_src_h: Option<u32>,
+    pub art_target_dim: u16,
+}
+
 /// Security and resource limits enforced on `ctx:http()` requests before calling the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpPolicy {
@@ -244,6 +311,9 @@ pub struct HttpPolicy {
     /// Explicit host allowlist (exact case-insensitive hostname/IP match).
     /// When non-empty, ONLY listed hosts are permitted (and allowed even if private).
     pub allowed_hosts: Vec<String>,
+    /// Additional hosts permitted to resolve to private/loopback/link-local IPs without
+    /// restricting public internet requests (used by `HubConfig::lua_allowed_http_hosts`).
+    pub allow_private_hosts: Vec<String>,
     /// Maximum outbound request body size in bytes.
     pub max_request_bytes: usize,
     /// Maximum inbound response body size in bytes.
@@ -268,6 +338,7 @@ impl Default for HttpPolicy {
             allow_private_networks: false,
             follow_redirects: false,
             allowed_hosts: Vec::new(),
+            allow_private_hosts: Vec::new(),
             max_request_bytes: DEFAULT_HTTP_MAX_REQUEST_BYTES,
             max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
             max_timeout_ms: DEFAULT_HTTP_MAX_TIMEOUT_MS,
@@ -354,6 +425,10 @@ impl HttpPolicy {
             let trimmed = h.trim().trim_start_matches('[').trim_end_matches(']');
             trimmed.eq_ignore_ascii_case(&host_canonical)
         });
+        let private_host_allowed = self.allow_private_hosts.iter().any(|h| {
+            let trimmed = h.trim().trim_start_matches('[').trim_end_matches(']');
+            trimmed.eq_ignore_ascii_case(&host_canonical)
+        });
 
         if !self.allowed_hosts.is_empty() && !explicitly_allowed {
             return Err(LuaHostErr::permission_denied(format!(
@@ -361,7 +436,7 @@ impl HttpPolicy {
             )));
         }
 
-        if !explicitly_allowed && !self.allow_private_networks {
+        if !explicitly_allowed && !private_host_allowed && !self.allow_private_networks {
             match host {
                 Host::Ipv4(v4) => {
                     if is_blocked_ipv4(v4) {
@@ -660,6 +735,24 @@ pub trait LuaHostBridge: Send + Sync + 'static {
                 "ctx:exec() is disabled by default (configure lua_allowed_exec on openplaten-hub)",
             ))
         })
+    }
+
+    /// Fetches (via SSRF-safe HTTP when `opts.url` is set) or ingests raw bytes and transcodes
+    /// them into the Hub's content-addressed LVGL asset store for `ctx:ui():upload_image(opts)`.
+    fn upload_image(
+        &self,
+        _opts: UploadImageOpts,
+    ) -> BoxFuture<'_, Result<UploadedImageInfo, LuaHostErr>> {
+        Box::pin(async {
+            Err(LuaHostErr::unsupported(
+                "ui:upload_image() is not supported by this host bridge",
+            ))
+        })
+    }
+
+    /// Returns a snapshot of currently active media playback metadata for `ctx:get_media()`.
+    fn get_media(&self) -> BoxFuture<'_, Result<Option<LuaMediaSnapshot>, LuaHostErr>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

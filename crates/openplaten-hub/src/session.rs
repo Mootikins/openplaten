@@ -443,6 +443,10 @@ pub struct LiveMediaState {
     pub duration_ms: Option<u64>,
     pub art_hash16_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_src_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_src_h: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
@@ -9988,6 +9992,99 @@ mod tests {
         match rx_legacy.try_recv().expect("cycle toast sent") {
             SessionControl::SendToast(t) => assert_eq!(t.message, "Media: Spotify"),
             other => panic!("expected SendToast, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lua_ui_patch_media_art_resolves_targets_updates_live_state_and_queues_asset_first() {
+        use openplaten_lua::{LuaErrorCode, LuaHostBridge, UploadImageOpts};
+
+        let state = make_test_hub_state();
+        let mut scene = crate::scene::default_phase1b_scene();
+        scene.revision = 7;
+        let mut art_widget = scene.tabs[0].widgets[0].clone();
+        art_widget.id = "media_art_2".to_owned();
+        art_widget.bind = Some(crate::scene::DataBinding::MediaArt);
+        scene.tabs[0].widgets = vec![art_widget];
+        state.set_scene(scene).expect("set scene");
+
+        let mut rx = register_mock_session(&state, "deck-art");
+        let bridge = crate::lua_bridge::HubLuaBridge::new(Arc::clone(&state));
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="14" fill="#f59e0b"/></svg>"##;
+        let uploaded = bridge
+            .upload_image(UploadImageOpts {
+                url: None,
+                bytes: Some(svg.to_vec()),
+                width: Some(64),
+                height: Some(64),
+                fit: Some("cover".to_owned()),
+                format: Some("rgb565a8".to_owned()),
+                timeout_ms: None,
+            })
+            .await
+            .expect("upload svg art");
+        let expected_hash = crate::assets::parse_hash16_hex(&uploaded.hash16).expect("hash16");
+
+        // Unknown hash must fail cleanly without modifying LiveMediaState or queueing patches
+        let missing_err = bridge
+            .ui_patch(
+                "media.art",
+                serde_json::json!({ "img_hash16": "ff".repeat(16) }),
+            )
+            .await
+            .expect_err("unknown hash rejected");
+        assert_eq!(missing_err.code, LuaErrorCode::ScriptError);
+        assert!(rx.try_recv().is_err());
+
+        // Valid hash updates LiveMediaState and patches media_art_2
+        bridge
+            .ui_patch(
+                "media.art",
+                serde_json::json!({ "img_hash16": uploaded.hash16 }),
+            )
+            .await
+            .expect("patch media.art");
+
+        assert_eq!(
+            state.live_state_snapshot().media.art_hash16_hex.as_deref(),
+            Some(uploaded.hash16.as_str())
+        );
+
+        let mut patch = match rx.try_recv().expect("received patch") {
+            SessionControl::SendWidgetPatch(p) => p,
+            other => panic!("expected SendWidgetPatch, got {other:?}"),
+        };
+        assert!(
+            patch
+                .deltas
+                .iter()
+                .any(|d| d.widget_id == "media_art_2" && d.img_hash16 == Some(expected_hash)),
+            "expected media_art_2 delta with uploaded hash, got {:?}",
+            patch.deltas
+        );
+
+        // Verify queue_missing_patch_assets queues QueueAsset strictly BEFORE WidgetPatch
+        let (writer_tx, mut writer_rx) = mpsc::channel(8);
+        let known_assets = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        queue_missing_patch_assets(&state, &mut patch, &known_assets, &writer_tx).await;
+        writer_tx
+            .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)))
+            .expect("enqueue patch");
+
+        match writer_rx.try_recv().expect("first writer command") {
+            WriterCommand::QueueAsset(asset) => assert_eq!(asset.hash16, expected_hash),
+            other => panic!("expected QueueAsset first, got {other:?}"),
+        }
+        match writer_rx.try_recv().expect("second writer command") {
+            WriterCommand::Enqueue(Payload::WidgetPatch(p)) => {
+                assert!(
+                    p.deltas.iter().any(
+                        |d| d.widget_id == "media_art_2" && d.img_hash16 == Some(expected_hash)
+                    )
+                );
+            }
+            other => panic!("expected WidgetPatch second, got {other:?}"),
         }
     }
 }

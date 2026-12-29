@@ -28,5 +28,5 @@ pub use lvgl::{
 pub use transcode::{
     EncodedAsset, MAX_INPUT_BYTES, MAX_SOURCE_DIM, MAX_SVG_INPUT_BYTES, MAX_SVG_NODES,
     MAX_SVG_SCALE, MAX_SVG_USE_ELEMENTS, MAX_TARGET_H, MAX_TARGET_W, ResizeMode, TranscodeOptions,
-    build_asset_transfer_messages, transcode_raster, transcode_svg,
+    build_asset_transfer_messages, peek_raster_dimensions, transcode_raster, transcode_svg,
 };

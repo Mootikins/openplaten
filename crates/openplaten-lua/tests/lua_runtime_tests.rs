@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use openplaten_agent::{AgentError, Capability};
 use openplaten_lua::{
     BoxFuture, ExecRequest, ExecResponse, HostActionCmd, HttpPolicy, HttpRequestOpts, HttpResponse,
-    InteractionMeta, LuaErrorCode, LuaHostBridge, LuaHostErr, LuaRuntimeConfig, LuaRuntimeError,
-    LuaSupervisor, StateStoreConfig,
+    InteractionMeta, LuaErrorCode, LuaHostBridge, LuaHostErr, LuaMediaSnapshot, LuaRuntimeConfig,
+    LuaRuntimeError, LuaSupervisor, StateStoreConfig, UploadImageOpts, UploadedImageInfo,
 };
 use openplaten_protocol::OverlayShow;
 use tokio::sync::Notify;
@@ -44,6 +44,8 @@ struct MockBridgeState {
     modal_dismisses: Vec<(Option<String>, bool, Option<String>)>,
     modal_show_err: Option<LuaHostErr>,
     http_calls: Vec<HttpRequestOpts>,
+    upload_calls: Vec<UploadImageOpts>,
+    media_snapshot: Option<LuaMediaSnapshot>,
     /// Per-target simulated delay.
     target_delays: HashMap<String, Duration>,
     /// Per-target canned result or error.
@@ -294,6 +296,28 @@ impl LuaHostBridge for MockLuaHostBridge {
                 body: r#"{"ok":true}"#.to_owned(),
             })
         })
+    }
+
+    fn upload_image(
+        &self,
+        opts: UploadImageOpts,
+    ) -> BoxFuture<'_, Result<UploadedImageInfo, LuaHostErr>> {
+        Box::pin(async move {
+            let w = opts.width.unwrap_or(96);
+            let h = opts.height.unwrap_or(96);
+            self.inner.lock().expect("lock").upload_calls.push(opts);
+            Ok(UploadedImageInfo {
+                hash16: "0123456789abcdef0123456789abcdef".to_owned(),
+                width: w,
+                height: h,
+                byte_len: usize::from(w) * usize::from(h) * 2 + 12,
+            })
+        })
+    }
+
+    fn get_media(&self) -> BoxFuture<'_, Result<Option<LuaMediaSnapshot>, LuaHostErr>> {
+        let snap = self.inner.lock().expect("lock").media_snapshot.clone();
+        Box::pin(async move { Ok(snap) })
     }
 }
 
@@ -3932,6 +3956,145 @@ async fn rex_agents_picker_behavioral_suite() {
             .toasts
             .iter()
             .any(|t| t == "Rex offline")
+    );
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn upload_image_ssrf_bytes_and_get_media() {
+    let bridge = MockLuaHostBridge::new();
+    let sup = LuaSupervisor::spawn(
+        LuaRuntimeConfig::default(),
+        Arc::clone(&bridge) as Arc<dyn LuaHostBridge>,
+    )
+    .expect("spawn supervisor");
+
+    let script = r#"
+        return {
+            run = function(ctx)
+                -- SSRF URLs must be rejected before calling bridge.upload_image
+                local u1, e1 = ctx:ui():upload_image({ url = "http://127.0.0.1:4170/art.png" })
+                assert(u1 == nil and e1.code == "permission_denied", "loopback URL must be blocked")
+
+                local u2, e2 = ctx:ui():upload_image({ url = "http://169.254.169.254/meta.png" })
+                assert(u2 == nil and e2.code == "permission_denied", "metadata URL must be blocked")
+
+                local u3, e3 = ctx:ui():upload_image({ url = "file:///etc/passwd" })
+                assert(u3 == nil and e3.code == "permission_denied", "file:// URL must be blocked")
+
+                -- Mutually exclusive / missing source validation
+                local u4, e4 = ctx:ui():upload_image({})
+                assert(u4 == nil and e4.code == "script_error", "empty opts must fail")
+
+                local u5, e5 = ctx:ui():upload_image({ url = "https://example.com/a.jpg", bytes = "abc" })
+                assert(u5 == nil and e5.code == "script_error", "both url and bytes must fail")
+
+                -- Invalid fit / format validation
+                local u6, e6 = ctx:ui():upload_image({ bytes = "<svg/>", fit = "tile" })
+                assert(u6 == nil and e6.code == "script_error", "bad fit must fail")
+
+                local u7, e7 = ctx:ui():upload_image({ bytes = "<svg/>", format = "rgba8888" })
+                assert(u7 == nil and e7.code == "script_error", "bad format must fail")
+
+                -- Valid URL clamps dimensions into 1..=600
+                local ok_url, err_url = ctx:ui():upload_image({
+                    url = "https://example.com/cover.jpg",
+                    width = 999,
+                    height = 0,
+                    fit = "cover",
+                    format = "rgb565",
+                    timeout_ms = 5000,
+                })
+                assert(err_url == nil and ok_url.hash16 == "0123456789abcdef0123456789abcdef")
+                assert(ok_url.width == 600 and ok_url.height == 1)
+
+                -- Raw non-UTF-8 binary bytes work without UTF-8 validation errors
+                local raw_bin = "\x89PNG\r\n\x1a\n\x00\xff\xfe"
+                local ok_bytes, err_bytes = ctx:ui():upload_image({
+                    bytes = raw_bin,
+                    width = 120,
+                    height = 120,
+                    format = "rgb565a8",
+                })
+                assert(err_bytes == nil and ok_bytes.width == 120 and ok_bytes.height == 120)
+
+                -- Idle media returns nil
+                local idle, idle_err = ctx:get_media()
+                assert(idle == nil and idle_err == nil)
+
+                return { passed = true }
+            end,
+            check_media = function(ctx)
+                local m, err = ctx:get_media()
+                assert(err == nil and type(m) == "table")
+                assert(m.title == "Track One" and m.artist == "Artist A" and m.album == "Album Z")
+                assert(m.is_playing == true and m.source_app == "TIDAL.exe")
+                assert(m.art_src_w == 80 and m.art_src_h == 80 and m.art_target_dim == 384)
+                return m
+            end,
+        }
+    "#;
+
+    sup.load_or_reload_script("upload_and_media", script)
+        .await
+        .expect("load script");
+
+    let out = sup
+        .invoke_widget_event(
+            "upload_and_media",
+            "run",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke run");
+    assert!(out.is_ok(), "run failed: {:?}", out.error);
+
+    let uploads = bridge.inner.lock().expect("lock").upload_calls.clone();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(
+        uploads[0].url.as_deref(),
+        Some("https://example.com/cover.jpg")
+    );
+    assert_eq!(uploads[0].width, Some(600));
+    assert_eq!(uploads[0].height, Some(1));
+    assert_eq!(uploads[0].fit.as_deref(), Some("cover"));
+    assert_eq!(uploads[0].format.as_deref(), Some("rgb565"));
+    assert_eq!(uploads[0].timeout_ms, Some(5000));
+    assert_eq!(
+        uploads[1].bytes.as_deref(),
+        Some(b"\x89PNG\r\n\x1a\n\x00\xff\xfe".as_slice())
+    );
+    assert_eq!(uploads[1].format.as_deref(), Some("rgb565a8"));
+
+    bridge.inner.lock().expect("lock").media_snapshot = Some(LuaMediaSnapshot {
+        title: "Track One".to_owned(),
+        artist: "Artist A".to_owned(),
+        album: "Album Z".to_owned(),
+        is_playing: true,
+        source_id: Some("TIDAL.exe#1".to_owned()),
+        source_app: Some("TIDAL.exe".to_owned()),
+        source_label: "TIDAL".to_owned(),
+        art_hash16: Some("abcdef0123456789abcdef0123456789".to_owned()),
+        art_src_w: Some(80),
+        art_src_h: Some(80),
+        art_target_dim: 384,
+    });
+    let media_out = sup
+        .invoke_widget_event(
+            "upload_and_media",
+            "check_media",
+            InteractionMeta::new("deck-1", "pc", 1),
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("invoke check_media");
+    assert!(
+        media_out.is_ok(),
+        "check_media failed: {:?}",
+        media_out.error
     );
 
     sup.shutdown().await;

@@ -27,10 +27,10 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::{
-    DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, HostActionCmd, HttpPolicy,
-    HttpRequestOpts, InteractionMeta, LuaHostBridge, MAX_EXEC_ARG_BYTES, MAX_EXEC_ARGS,
-    MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_PROGRAM_BYTES, MAX_EXEC_TIMEOUT_MS, StateStore,
-    StateStoreConfig,
+    DEFAULT_EXEC_MAX_OUTPUT_BYTES, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_UPLOAD_IMAGE_DIM, ExecRequest,
+    HostActionCmd, HttpPolicy, HttpRequestOpts, InteractionMeta, LuaHostBridge, MAX_EXEC_ARG_BYTES,
+    MAX_EXEC_ARGS, MAX_EXEC_MAX_OUTPUT_BYTES, MAX_EXEC_PROGRAM_BYTES, MAX_EXEC_TIMEOUT_MS,
+    MAX_UPLOAD_IMAGE_BYTES, MAX_UPLOAD_IMAGE_DIM, StateStore, StateStoreConfig, UploadImageOpts,
 };
 use crate::error::{
     LuaErrorCode, LuaErrorObj, LuaHostErr, LuaRuntimeError, extract_budget_exceeded,
@@ -2253,6 +2253,7 @@ impl UserData for ScriptContext {
                 deck_id,
                 guard: this.guard.clone(),
                 bridge: Arc::clone(&this.bridge),
+                http_policy: this.http_policy.clone(),
                 patch_limiter: Rc::clone(&this.patch_limiter),
             })
         });
@@ -2291,6 +2292,49 @@ impl UserData for ScriptContext {
                 tbl.set("event_kind", kind.as_str())?;
             }
             Ok(tbl)
+        });
+
+        methods.add_async_method("get_media", |lua, this, ()| {
+            let guard = this.guard.clone();
+            let bridge = Arc::clone(&this.bridge);
+            async move {
+                if let Err(err) = guard.check_side_effect_allowed("ctx:get_media()") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                let res = bridge.get_media().await;
+                if let Err(err) = guard.check_side_effect_allowed("ctx:get_media()") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                match res {
+                    Ok(Some(snap)) => {
+                        let tbl = lua.create_table()?;
+                        tbl.set("title", snap.title)?;
+                        tbl.set("artist", snap.artist)?;
+                        tbl.set("album", snap.album)?;
+                        tbl.set("is_playing", snap.is_playing)?;
+                        if let Some(ref sid) = snap.source_id {
+                            tbl.set("source_id", sid.as_str())?;
+                        }
+                        if let Some(ref sapp) = snap.source_app {
+                            tbl.set("source_app", sapp.as_str())?;
+                        }
+                        tbl.set("source_label", snap.source_label)?;
+                        if let Some(ref art_hash) = snap.art_hash16 {
+                            tbl.set("art_hash16", art_hash.as_str())?;
+                        }
+                        if let Some(w) = snap.art_src_w {
+                            tbl.set("art_src_w", w)?;
+                        }
+                        if let Some(h) = snap.art_src_h {
+                            tbl.set("art_src_h", h)?;
+                        }
+                        tbl.set("art_target_dim", snap.art_target_dim)?;
+                        Ok((Value::Table(tbl), Value::Nil))
+                    }
+                    Ok(None) => Ok((Value::Nil, Value::Nil)),
+                    Err(err) => lua_err_pair(&lua, err.into_error_obj()),
+                }
+            }
         });
 
         methods.add_async_method(
@@ -2630,6 +2674,7 @@ struct UiHandle {
     deck_id: Option<String>,
     guard: VmExecutionGuard,
     bridge: Arc<dyn LuaHostBridge>,
+    http_policy: HttpPolicy,
     patch_limiter: Rc<RefCell<PatchRateLimiter>>,
 }
 
@@ -2783,6 +2828,41 @@ impl UserData for UiHandle {
                 }
                 match res {
                     Ok(()) => Ok((Value::Boolean(true), Value::Nil)),
+                    Err(err) => lua_err_pair(&lua, err.into_error_obj()),
+                }
+            }
+        });
+
+        methods.add_async_method("upload_image", |lua, this, opts_tbl: Table| {
+            let guard = this.guard.clone();
+            let bridge = Arc::clone(&this.bridge);
+            let policy = this.http_policy.clone();
+            let limiter = Rc::clone(&this.patch_limiter);
+            let parsed = parse_upload_image_opts(&opts_tbl, &policy);
+            async move {
+                if let Err(err) = guard.check_side_effect_allowed("ui:upload_image()") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                let opts = match parsed {
+                    Ok(o) => o,
+                    Err(err) => return lua_err_pair(&lua, err.into_error_obj()),
+                };
+                if let Err(err) = limiter.borrow_mut().check_and_record() {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                let res = bridge.upload_image(opts).await;
+                if let Err(err) = guard.check_side_effect_allowed("ui:upload_image()") {
+                    return lua_err_pair(&lua, err.into_error_obj());
+                }
+                match res {
+                    Ok(info) => {
+                        let tbl = lua.create_table()?;
+                        tbl.set("hash16", info.hash16)?;
+                        tbl.set("width", info.width)?;
+                        tbl.set("height", info.height)?;
+                        tbl.set("byte_len", info.byte_len)?;
+                        Ok((Value::Table(tbl), Value::Nil))
+                    }
                     Err(err) => lua_err_pair(&lua, err.into_error_obj()),
                 }
             }
@@ -3665,6 +3745,128 @@ fn parse_hotkey_args(spec: &Value, mods_opt: Option<&Value>) -> Result<HostActio
             "hotkey expects a string (`\"ctrl+shift+m\"`) or `{ key = ..., mods = ... }` table",
         )),
     }
+}
+
+fn parse_upload_dim(tbl: &Table, key: &str) -> Result<u16, LuaHostErr> {
+    match tbl.raw_get::<Value>(key).unwrap_or(Value::Nil) {
+        Value::Nil => Ok(DEFAULT_UPLOAD_IMAGE_DIM),
+        Value::Integer(i) => {
+            let clamped = i.clamp(1, i64::from(MAX_UPLOAD_IMAGE_DIM));
+            Ok(clamped as u16)
+        }
+        _ => Err(LuaHostErr::script_error(format!(
+            "upload_image `{key}` must be an integer"
+        ))),
+    }
+}
+
+fn parse_upload_source(tbl: &Table) -> Result<(Option<String>, Option<Vec<u8>>), LuaHostErr> {
+    let url = match tbl.raw_get::<Value>("url").unwrap_or(Value::Nil) {
+        Value::Nil => None,
+        Value::String(s) => Some(bounded_lua_string(&s, MAX_HTTP_URL_BYTES, "image URL")?),
+        _ => {
+            return Err(LuaHostErr::script_error(
+                "upload_image `url` must be a string",
+            ));
+        }
+    };
+    let bytes = match tbl.raw_get::<Value>("bytes").unwrap_or(Value::Nil) {
+        Value::Nil => None,
+        Value::String(s) => {
+            let raw = s.as_bytes();
+            if raw.is_empty() {
+                return Err(LuaHostErr::script_error(
+                    "upload_image `bytes` cannot be empty",
+                ));
+            }
+            if raw.len() > MAX_UPLOAD_IMAGE_BYTES {
+                return Err(LuaHostErr::budget_exceeded(format!(
+                    "upload_image `bytes` ({} bytes) exceeds limit ({MAX_UPLOAD_IMAGE_BYTES} bytes)",
+                    raw.len()
+                )));
+            }
+            Some(raw.to_vec())
+        }
+        _ => {
+            return Err(LuaHostErr::script_error(
+                "upload_image `bytes` must be a raw string",
+            ));
+        }
+    };
+    match (&url, &bytes) {
+        (Some(_), Some(_)) => Err(LuaHostErr::script_error(
+            "upload_image accepts either `url` or `bytes`, not both",
+        )),
+        (None, None) => Err(LuaHostErr::script_error(
+            "upload_image requires either `url` or `bytes`",
+        )),
+        _ => Ok((url, bytes)),
+    }
+}
+
+fn parse_upload_image_opts(
+    tbl: &Table,
+    policy: &HttpPolicy,
+) -> Result<UploadImageOpts, LuaHostErr> {
+    let (url, bytes) = parse_upload_source(tbl)?;
+    let width = parse_upload_dim(tbl, "width")?;
+    let height = parse_upload_dim(tbl, "height")?;
+
+    let fit = match raw_get_bounded_string(tbl, "fit", 16, "upload_image `fit`")? {
+        None => "contain".to_owned(),
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "cover" | "contain" | "stretch" => lower,
+                _ => {
+                    return Err(LuaHostErr::script_error(format!(
+                        "unsupported upload_image `fit` `{raw}` (expected cover, contain, or stretch)"
+                    )));
+                }
+            }
+        }
+    };
+
+    let format = match raw_get_bounded_string(tbl, "format", 16, "upload_image `format`")? {
+        None => "rgb565".to_owned(),
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "rgb565" | "rgb565a8" => lower,
+                _ => {
+                    return Err(LuaHostErr::script_error(format!(
+                        "unsupported upload_image `format` `{raw}` (expected rgb565 or rgb565a8)"
+                    )));
+                }
+            }
+        }
+    };
+
+    let raw_timeout_ms = raw_get_u64(tbl, "timeout_ms");
+    let (validated_url, timeout_ms) = if let Some(raw_url) = url {
+        let req = policy.validate_request(HttpRequestOpts {
+            method: "GET".to_owned(),
+            url: raw_url,
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+            timeout_ms: raw_timeout_ms,
+            max_response_bytes: None,
+            follow_redirects: false,
+        })?;
+        (Some(req.url), req.timeout_ms)
+    } else {
+        (None, raw_timeout_ms)
+    };
+
+    Ok(UploadImageOpts {
+        url: validated_url,
+        bytes,
+        width: Some(width),
+        height: Some(height),
+        fit: Some(fit),
+        format: Some(format),
+        timeout_ms,
+    })
 }
 
 fn parse_http_opts(
