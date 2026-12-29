@@ -267,11 +267,27 @@ impl AsyncWrite for UsbSerialStream {
         }
         match tx.try_send(buf.to_vec()) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(unsent)) => {
                 if let Ok(mut guard) = self.write_waker.lock() {
                     *guard = Some(cx.waker().clone());
                 }
-                Poll::Pending
+                // Double-check after registering the waker so a worker drain between the
+                // first try_send and waker registration can NEVER cause a lost wakeup!
+                match tx.try_send(unsent) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = self.write_waker.lock() {
+                            guard.take();
+                        }
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "USB serial worker exited",
+                        )))
+                    }
+                }
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "USB serial worker exited"),

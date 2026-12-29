@@ -5350,7 +5350,7 @@ enum WriterCommand {
 #[derive(Debug)]
 enum WriterPriorityCommand {
     PeerCreditGrant(CreditGrant),
-    SendCreditGrant(CreditGrant),
+    SendExempt(Payload),
     AssetAck {
         ack_seq: Option<u64>,
         ack: AssetAck,
@@ -5617,6 +5617,9 @@ where
             {
                 applied_scene_rev = Some(scene_doc.revision);
                 hub_state.set_session_applied_scene_rev(&device_id, session_id, applied_scene_rev);
+                hub_state.update_device_status(&device_id, |st| {
+                    st.applied_scene_rev = applied_scene_rev;
+                });
                 let power_deltas = hub_state
                     .device_display_power(&device_id)
                     .to_widget_deltas();
@@ -5627,6 +5630,34 @@ where
                     power_deltas,
                     &writer_tx,
                 );
+                let mut live_deltas = hub_state.build_initial_live_deltas_for_scene(&scene_doc);
+                if !live_deltas.is_empty() {
+                    for d in &mut live_deltas {
+                        if d.active.is_some() {
+                            hub_state.apply_declarative_active_styles(&scene_doc, d);
+                        }
+                    }
+                    for chunk in
+                        split_widget_deltas_by_frame_budget(scene_doc.revision, live_deltas)
+                    {
+                        let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+                        let mut patch = WidgetPatch {
+                            base_rev: scene_doc.revision,
+                            patch_seq,
+                            deltas: chunk,
+                            active_tab_id: None,
+                        };
+                        queue_missing_patch_assets(
+                            &hub_state,
+                            &mut patch,
+                            &known_assets,
+                            &writer_tx,
+                        )
+                        .await;
+                        let _ =
+                            writer_tx.try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+                    }
+                }
             } else {
                 queue_missing_scene_assets(&hub_state, &scene_doc, &known_assets, &writer_tx);
                 enqueue_scene_reliable(&writer_tx, payloads).await;
@@ -5895,38 +5926,61 @@ where
             _ = ping_interval.tick() => {
                 // Flush any partial inbound credit remainders losslessly so peer credit
                 // windows can never stall below threshold.
+                let mut writer_closed = false;
                 for lane in [Lane::Control, Lane::Bulk] {
                     if let Some(grant) = inbound_credits.flush_inbound_grant(lane)
                         && ack_credit_tx
-                            .send(WriterPriorityCommand::SendCreditGrant(grant))
+                            .send(WriterPriorityCommand::SendExempt(Payload::CreditGrant(grant)))
                             .await
                             .is_err()
                     {
+                        writer_closed = true;
                         break;
                     }
                 }
-                match writer_tx.try_send(WriterCommand::Enqueue(Payload::Ping(PingPong {
-                    ts_ms: utc_now_ms(),
-                }))) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        break SessionTermination::TransportClosed;
-                    }
+                if writer_closed
+                    || ack_credit_tx
+                        .send(WriterPriorityCommand::SendExempt(Payload::Ping(PingPong {
+                            ts_ms: utc_now_ms(),
+                        })))
+                        .await
+                        .is_err()
+                {
+                    break SessionTermination::TransportClosed;
                 }
             }
 
             frame = framed_read.next_frame() => {
                 match frame {
                     Some(Ok(cbor_bytes)) => {
-                        idle_read_deadline
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + idle_dur);
                         match decode_envelope(&cbor_bytes) {
                             Ok(env) => {
+                                // If the deck dropped back to Discovery ("Waiting for Hub...") or
+                                // rebooted and is probing with `Hello`, NEVER keep a zombie session
+                                // alive by resetting idle_read_deadline — tear down immediately so
+                                // the transport supervisor re-handshakes cleanly in <1 s!
+                                if let Payload::Hello(ref hello) = env.payload {
+                                    tracing::warn!(
+                                        device_id = %device_id,
+                                        session_id,
+                                        hello_device_id = %hello.device_id,
+                                        hello_boot_id = hello.boot_id,
+                                        "received mid-session Hello (device returned to Discovery); closing stale session for immediate reconnect"
+                                    );
+                                    signal_writer_nonblocking(
+                                        &writer_tx,
+                                        &writer_cancel,
+                                        WriterCommand::Shutdown,
+                                    );
+                                    break SessionTermination::TransportClosed;
+                                }
+                                idle_read_deadline
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_dur);
                                 last_rx_seq.store(env.seq, Ordering::Release);
                                 if let Some(grant) = inbound_credits.on_inbound_msg(env.msg_type()) {
                                     let _ = ack_credit_tx
-                                        .send(WriterPriorityCommand::SendCreditGrant(grant))
+                                        .send(WriterPriorityCommand::SendExempt(Payload::CreditGrant(grant)))
                                         .await;
                                 }
                                 handle_inbound_envelope(
@@ -6390,7 +6444,9 @@ async fn handle_inbound_envelope(
     let env_ack = env.ack;
     match env.payload {
         Payload::Ping(ping) => {
-            let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::Pong(ping)));
+            let _ = ack_credit_tx
+                .send(WriterPriorityCommand::SendExempt(Payload::Pong(ping)))
+                .await;
         }
         Payload::Pong(_) => {}
         Payload::CreditGrant(grant) => {
@@ -8164,8 +8220,8 @@ fn handle_priority_cmd(
         WriterPriorityCommand::PeerCreditGrant(grant) => {
             credits.on_credit_grant(grant);
         }
-        WriterPriorityCommand::SendCreditGrant(grant) => {
-            enqueue_payload_to_scheduler(scheduler, Payload::CreditGrant(grant));
+        WriterPriorityCommand::SendExempt(payload) => {
+            enqueue_payload_to_scheduler(scheduler, payload);
         }
         WriterPriorityCommand::AssetAck { ack_seq, ack } => {
             handle_writer_asset_ack(ack_seq, &ack, active_asset, scheduler, known_assets);
