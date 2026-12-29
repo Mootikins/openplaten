@@ -288,8 +288,10 @@ async fn test_2_lua_bridge_executes_timer_and_handler_with_fresh_context_and_emi
     // 1. Timer executes with meta.target_session == 0 -> HubLuaBridge resolves fresh ActionContext
     //    (zero StaleContext!) and pushes WidgetPatch to the connected deck.
     let mut saw_patch = false;
-    for _ in 0..5 {
-        if let Payload::WidgetPatch(patch) = deck.recv_envelope().await.payload {
+    for _ in 0..10 {
+        if let Payload::WidgetPatch(patch) = deck.recv_envelope().await.payload
+            && patch.deltas.iter().any(|d| d.widget_id == "gauge_cpu")
+        {
             assert_eq!(patch.base_rev, 1);
             assert_eq!(patch.deltas[0].widget_id, "gauge_cpu");
             assert_eq!(patch.deltas[0].value, Some(420));
@@ -457,7 +459,9 @@ async fn test_3c_local_clock_ticks_in_hub_mode_with_zero_os_agents() {
     );
 
     let patch = loop {
-        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload
+            && p.deltas.iter().any(|d| d.widget_id == "clock_time")
+        {
             break p;
         }
     };
@@ -500,6 +504,10 @@ async fn test_3b_telemetry_patch_loop_still_patches_legacy_gauge_and_media_card_
             thumbnail_bytes: None,
             position_ms: None,
             duration_ms: None,
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
     targets.register(Arc::clone(&local) as Arc<dyn TargetAgent>);
 

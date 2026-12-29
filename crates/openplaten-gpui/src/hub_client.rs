@@ -46,6 +46,31 @@ pub const DEFAULT_SCREEN_W: u16 = 1024;
 /// Default display height in pixels (`1024x600` primary panel).
 pub const DEFAULT_SCREEN_H: u16 = 600;
 
+/// Built-in default scene profile identifier persisted at `<data_dir>/scene.json`.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Maximum byte length of a named scene profile slug (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub const MAX_PROFILE_ID_LEN: usize = 48;
+
+/// Maximum byte length of a display name for a scene profile.
+pub const MAX_PROFILE_NAME_LEN: usize = 64;
+
+/// Minimum/maximum active display brightness percentage (`10..=100`).
+pub const MIN_BRIGHTNESS_PCT: u8 = 10;
+pub const MAX_BRIGHTNESS_PCT: u8 = 100;
+
+/// Minimum/maximum idle dim brightness percentage accepted by the Hub (`1..=100`).
+pub const MIN_IDLE_DIM_PCT: u8 = 1;
+pub const MAX_IDLE_DIM_PCT: u8 = 100;
+
+/// Minimum/maximum dim inactivity timeout in seconds (`5..=3600`).
+pub const MIN_DIM_TIMEOUT_S: u32 = 5;
+pub const MAX_DIM_TIMEOUT_S: u32 = 3600;
+
+/// Minimum/maximum blank/sleep inactivity timeout in seconds (`10..=7200`).
+pub const MIN_BLANK_TIMEOUT_S: u32 = 10;
+pub const MAX_BLANK_TIMEOUT_S: u32 = 7200;
+
 /// Default long-press threshold in milliseconds.
 pub const DEFAULT_LONG_PRESS_MS: u32 = 500;
 
@@ -118,6 +143,14 @@ pub enum HubClientError {
     /// Invalid relative Lua script path segment.
     #[error("invalid script path: {0}")]
     InvalidScriptPath(&'static str),
+
+    /// Invalid scene profile identifier.
+    #[error("invalid profile id: {0}")]
+    InvalidProfileId(String),
+
+    /// Invalid per-device display power configuration.
+    #[error("invalid display power configuration: {0}")]
+    InvalidDisplayPower(String),
 
     /// Invalid Wi-Fi & WSS provisioning request payload.
     #[error("invalid provision request: {0}")]
@@ -404,6 +437,252 @@ pub struct LatencyStats {
     pub max_us: u64,
 }
 
+fn default_scene_profile() -> String {
+    DEFAULT_PROFILE_ID.to_owned()
+}
+
+/// Per-device idle backlight / display sleep policy matching `openplaten-hub`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplaySleepMode {
+    /// Dim after `dim_timeout_s`, then blank/sleep backlight after `blank_timeout_s`.
+    #[default]
+    Sleep,
+    /// Dim after `dim_timeout_s`, never blank backlight completely.
+    DimOnly,
+    /// Keep backlight at `brightness_pct` continuously.
+    AlwaysOn,
+}
+
+impl DisplaySleepMode {
+    /// All modes in UI segmented-control display order.
+    pub const ALL: [Self; 3] = [Self::Sleep, Self::DimOnly, Self::AlwaysOn];
+
+    /// Concise user-facing label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sleep => "Sleep",
+            Self::DimOnly => "Dim Only",
+            Self::AlwaysOn => "Always On",
+        }
+    }
+
+    /// Plain-language description of what happens when the deck sits idle.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Sleep => "Dims, then turns screen off",
+            Self::DimOnly => "Dims — never turns off",
+            Self::AlwaysOn => "Stays full brightness",
+        }
+    }
+}
+
+/// Persisted per-device display power & backlight policy matching `openplaten-hub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceDisplayPowerConfig {
+    pub mode: DisplaySleepMode,
+    pub brightness_pct: u8,
+    pub idle_dim_pct: u8,
+    pub dim_timeout_s: u32,
+    pub blank_timeout_s: u32,
+}
+
+impl Default for DeviceDisplayPowerConfig {
+    fn default() -> Self {
+        Self {
+            mode: DisplaySleepMode::Sleep,
+            brightness_pct: 100,
+            idle_dim_pct: 25,
+            dim_timeout_s: 30,
+            blank_timeout_s: 60,
+        }
+    }
+}
+
+impl DeviceDisplayPowerConfig {
+    /// Validate numeric bounds matching `crates/openplaten-hub/src/store.rs`.
+    pub fn validate(&self) -> Result<(), HubClientError> {
+        if !(MIN_BRIGHTNESS_PCT..=MAX_BRIGHTNESS_PCT).contains(&self.brightness_pct) {
+            return Err(HubClientError::InvalidDisplayPower(format!(
+                "brightness_pct must be in {MIN_BRIGHTNESS_PCT}..={MAX_BRIGHTNESS_PCT}"
+            )));
+        }
+        if !(MIN_IDLE_DIM_PCT..=MAX_IDLE_DIM_PCT).contains(&self.idle_dim_pct) {
+            return Err(HubClientError::InvalidDisplayPower(format!(
+                "idle_dim_pct must be in {MIN_IDLE_DIM_PCT}..={MAX_IDLE_DIM_PCT}"
+            )));
+        }
+        if !(MIN_DIM_TIMEOUT_S..=MAX_DIM_TIMEOUT_S).contains(&self.dim_timeout_s) {
+            return Err(HubClientError::InvalidDisplayPower(format!(
+                "dim_timeout_s must be in {MIN_DIM_TIMEOUT_S}..={MAX_DIM_TIMEOUT_S}"
+            )));
+        }
+        if !(MIN_BLANK_TIMEOUT_S..=MAX_BLANK_TIMEOUT_S).contains(&self.blank_timeout_s) {
+            return Err(HubClientError::InvalidDisplayPower(format!(
+                "blank_timeout_s must be in {MIN_BLANK_TIMEOUT_S}..={MAX_BLANK_TIMEOUT_S}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Summary of a named scene layout profile returned by `GET /api/v1/profiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub revision: u64,
+    pub screen_w: u16,
+    pub screen_h: u16,
+    pub is_default: bool,
+    #[serde(default)]
+    pub assigned_devices: Vec<String>,
+}
+
+/// Response from `GET /api/v1/profiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilesListResponse {
+    pub profiles: Vec<ProfileSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateProfileRequest<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clone_from: Option<&'a str>,
+}
+
+/// Response from `DELETE /api/v1/profiles/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteProfileResponse {
+    pub deleted: bool,
+    pub id: String,
+    #[serde(default)]
+    pub reassigned_devices: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SetDeviceProfileRequest<'a> {
+    profile: Option<&'a str>,
+}
+
+/// Response from `PUT /api/v1/devices/{id}/profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDeviceProfileResponse {
+    pub device_id: String,
+    pub scene_profile: String,
+}
+
+/// Response from `PUT /api/v1/devices/{id}/display-power`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDeviceDisplayPowerResponse {
+    pub device_id: String,
+    pub display_power: DeviceDisplayPowerConfig,
+    pub pushed: bool,
+}
+
+/// Validate a scene profile slug (`[a-z0-9][a-z0-9_-]{0,47}`) matching `openplaten-hub`.
+pub fn validate_profile_id(id: &str) -> Result<&str, HubClientError> {
+    if id.is_empty() || id.len() > MAX_PROFILE_ID_LEN {
+        return Err(HubClientError::InvalidProfileId(format!(
+            "profile id must be 1..={MAX_PROFILE_ID_LEN} ASCII characters matching [a-z0-9][a-z0-9_-]*"
+        )));
+    }
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(HubClientError::InvalidProfileId(
+            "profile id cannot be empty".to_owned(),
+        ));
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(HubClientError::InvalidProfileId(format!(
+            "profile id `{id}` must start with a lowercase letter or digit"
+        )));
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        return Err(HubClientError::InvalidProfileId(format!(
+            "profile id `{id}` may only contain lowercase letters, digits, `_`, or `-`"
+        )));
+    }
+    Ok(id)
+}
+
+/// Convert arbitrary user text (e.g. `"7B Studio!"` or `"Desk — Left"`) into a valid
+/// `[a-z0-9][a-z0-9_-]{0,47}` profile slug.
+///
+/// Collapses consecutive separators into a single `-`, trims leading/trailing separators, and
+/// returns an empty string when no ASCII alphanumeric characters are present.
+#[must_use]
+pub fn sanitize_profile_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_PROFILE_ID_LEN));
+    let mut pending_sep = false;
+
+    for ch in raw.chars() {
+        if out.len() >= MAX_PROFILE_ID_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            if pending_sep && !out.is_empty() && out.len() < MAX_PROFILE_ID_LEN {
+                out.push('-');
+                if out.len() >= MAX_PROFILE_ID_LEN {
+                    break;
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+            pending_sep = false;
+        } else if ch == '_' && !out.is_empty() {
+            pending_sep = false;
+            out.push('_');
+        } else if !out.is_empty() {
+            pending_sep = true;
+        }
+    }
+
+    while out.ends_with(['-', '_']) {
+        out.pop();
+    }
+    out
+}
+
+/// Derive a unique non-`"default"` profile slug from `base_raw`, appending `-2`, `-3`, etc.
+/// whenever the slug is reserved (`"default"`) or already present in `existing`.
+#[must_use]
+pub fn unique_profile_slug<'a>(
+    base_raw: &str,
+    existing: impl IntoIterator<Item = &'a str>,
+) -> String {
+    use std::collections::HashSet;
+    let taken: HashSet<&str> = existing.into_iter().collect();
+    let mut base = sanitize_profile_slug(base_raw);
+    if base.is_empty() {
+        "layout".clone_into(&mut base);
+    }
+    if base != DEFAULT_PROFILE_ID && !taken.contains(base.as_str()) {
+        return base;
+    }
+    for n in 2..=999 {
+        let suffix = format!("-{n}");
+        let max_prefix = MAX_PROFILE_ID_LEN.saturating_sub(suffix.len());
+        let mut prefix = base.chars().take(max_prefix).collect::<String>();
+        while prefix.ends_with(['-', '_']) {
+            prefix.pop();
+        }
+        if prefix.is_empty() {
+            "layout".clone_into(&mut prefix);
+        }
+        let candidate = format!("{prefix}{suffix}");
+        if candidate != DEFAULT_PROFILE_ID && !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    "layout-copy".to_owned()
+}
+
 /// Device status view exposed by `GET /api/v1/devices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSnapshot {
@@ -417,6 +696,10 @@ pub struct DeviceSnapshot {
     pub screen_w: Option<u16>,
     pub screen_h: Option<u16>,
     pub applied_scene_rev: Option<u64>,
+    #[serde(default = "default_scene_profile")]
+    pub scene_profile: String,
+    #[serde(default)]
+    pub display_power: DeviceDisplayPowerConfig,
     pub serial_released: bool,
     pub latest_telemetry: Option<Telemetry>,
     pub latency: LatencyStats,
@@ -2006,8 +2289,103 @@ impl HubClient {
     }
 
     /// `PUT /api/v1/scene`
+    #[allow(dead_code)]
     pub fn put_scene(&self, scene: &SceneDocument) -> Result<SceneDocument, HubClientError> {
         self.put_json("/api/v1/scene", scene)
+    }
+
+    /// `GET /api/v1/profiles`
+    pub fn list_profiles(&self) -> Result<ProfilesListResponse, HubClientError> {
+        self.get_json("/api/v1/profiles")
+    }
+
+    /// `POST /api/v1/profiles`
+    pub fn create_profile(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        clone_from: Option<&str>,
+    ) -> Result<ProfileSummary, HubClientError> {
+        let valid_id = validate_profile_id(id)?;
+        if valid_id == DEFAULT_PROFILE_ID {
+            return Err(HubClientError::InvalidProfileId(
+                "cannot create a profile named `default`".to_owned(),
+            ));
+        }
+        let valid_clone = match clone_from {
+            Some(c) => Some(validate_profile_id(c)?),
+            None => None,
+        };
+        self.post_json(
+            "/api/v1/profiles",
+            &CreateProfileRequest {
+                id: valid_id,
+                name,
+                clone_from: valid_clone,
+            },
+        )
+    }
+
+    /// `DELETE /api/v1/profiles/{id}`
+    pub fn delete_profile(&self, id: &str) -> Result<DeleteProfileResponse, HubClientError> {
+        let valid_id = validate_profile_id(id)?;
+        if valid_id == DEFAULT_PROFILE_ID {
+            return Err(HubClientError::InvalidProfileId(
+                "cannot delete the built-in `default` profile".to_owned(),
+            ));
+        }
+        let path = format!("/api/v1/profiles/{valid_id}");
+        self.delete_json(&path)
+    }
+
+    /// `GET /api/v1/profiles/{id}/scene`
+    pub fn get_profile_scene(&self, id: &str) -> Result<SceneDocument, HubClientError> {
+        let valid_id = validate_profile_id(id)?;
+        let path = format!("/api/v1/profiles/{valid_id}/scene");
+        self.get_json(&path)
+    }
+
+    /// `PUT /api/v1/profiles/{id}/scene`
+    pub fn put_profile_scene(
+        &self,
+        id: &str,
+        scene: &SceneDocument,
+    ) -> Result<SceneDocument, HubClientError> {
+        let valid_id = validate_profile_id(id)?;
+        let path = format!("/api/v1/profiles/{valid_id}/scene");
+        self.put_json(&path, scene)
+    }
+
+    /// `PUT /api/v1/devices/{id}/profile`
+    pub fn set_device_profile(
+        &self,
+        device_id: &str,
+        profile: Option<&str>,
+    ) -> Result<SetDeviceProfileResponse, HubClientError> {
+        let valid_dev = validate_device_id(device_id)?;
+        let valid_profile = match profile {
+            None | Some(DEFAULT_PROFILE_ID) => None,
+            Some(p) => Some(validate_profile_id(p)?),
+        };
+        let path = format!("/api/v1/devices/{valid_dev}/profile");
+        self.put_json(
+            &path,
+            &SetDeviceProfileRequest {
+                profile: valid_profile,
+            },
+        )
+    }
+
+    /// `PUT /api/v1/devices/{id}/display-power`
+    pub fn set_device_display_power(
+        &self,
+        device_id: &str,
+        cfg: &DeviceDisplayPowerConfig,
+    ) -> Result<SetDeviceDisplayPowerResponse, HubClientError> {
+        let valid_dev = validate_device_id(device_id)?;
+        cfg.validate()?;
+        let path = format!("/api/v1/devices/{valid_dev}/display-power");
+        self.put_json(&path, cfg)
     }
 
     /// `POST /api/v1/toast`
@@ -4424,6 +4802,220 @@ mod tests {
             }
             other => panic!("expected ApiError 422, got {other:?}"),
         }
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn profile_slug_sanitization_validation_and_uniqueness() {
+        assert_eq!(sanitize_profile_slug("7B Studio"), "7b-studio");
+        assert_eq!(sanitize_profile_slug("  ---Desk / Left!! "), "desk-left");
+        assert_eq!(sanitize_profile_slug("studio_v2"), "studio_v2");
+        assert_eq!(sanitize_profile_slug("!!!"), "");
+        assert_eq!(sanitize_profile_slug("a".repeat(80).as_str()).len(), 48);
+
+        assert!(validate_profile_id("default").is_ok());
+        assert!(validate_profile_id("7b-studio").is_ok());
+        assert!(validate_profile_id("desk_left_1").is_ok());
+        assert!(validate_profile_id("").is_err());
+        assert!(validate_profile_id("7B Studio").is_err());
+        assert!(validate_profile_id("-leading").is_err());
+        assert!(validate_profile_id("../etc").is_err());
+
+        assert_eq!(unique_profile_slug("Default", ["default"]), "default-2");
+        assert_eq!(
+            unique_profile_slug("platen-7b", ["default", "platen-7b"]),
+            "platen-7b-2"
+        );
+        assert_eq!(
+            unique_profile_slug("platen-7b", ["default", "platen-7b", "platen-7b-2"]),
+            "platen-7b-3"
+        );
+        assert_eq!(unique_profile_slug("!!!", ["default"]), "layout");
+    }
+
+    #[test]
+    fn display_power_config_serde_and_bounds_validation() {
+        let defaults = DeviceDisplayPowerConfig::default();
+        assert_eq!(defaults.mode, DisplaySleepMode::Sleep);
+        assert_eq!(defaults.brightness_pct, 100);
+        assert_eq!(defaults.idle_dim_pct, 25);
+        assert_eq!(defaults.dim_timeout_s, 30);
+        assert_eq!(defaults.blank_timeout_s, 60);
+        assert!(defaults.validate().is_ok());
+
+        let dim_only: DeviceDisplayPowerConfig = serde_json::from_str(
+            r#"{"mode":"dim_only","brightness_pct":80,"idle_dim_pct":15,"dim_timeout_s":60,"blank_timeout_s":300}"#,
+        )
+        .expect("deserialize dim_only");
+        assert_eq!(dim_only.mode, DisplaySleepMode::DimOnly);
+        assert_eq!(dim_only.brightness_pct, 80);
+        assert!(dim_only.validate().is_ok());
+
+        let always_on_json = serde_json::to_string(&DeviceDisplayPowerConfig {
+            mode: DisplaySleepMode::AlwaysOn,
+            ..defaults
+        })
+        .expect("serialize always_on");
+        assert!(always_on_json.contains(r#""mode":"always_on""#));
+
+        assert!(
+            DeviceDisplayPowerConfig {
+                brightness_pct: 9,
+                ..defaults
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                idle_dim_pct: 0,
+                ..defaults
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                dim_timeout_s: 4,
+                ..defaults
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                blank_timeout_s: 7201,
+                ..defaults
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn profiles_and_device_power_client_endpoints_match_hub_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = thread::spawn(move || {
+            let reply = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write resp");
+            };
+
+            // 1. GET /api/v1/profiles
+            let (mut s1, _) = listener.accept().expect("accept list");
+            let req1 = read_full_http_request(&mut s1);
+            assert!(req1.starts_with("GET /api/v1/profiles HTTP/1.1"));
+            assert!(req1.contains("Bearer tok-prof"));
+            reply(
+                &mut s1,
+                "200 OK",
+                r#"{"profiles":[{"id":"default","name":"Default","revision":3,"screen_w":1024,"screen_h":600,"is_default":true,"assigned_devices":["platen-5b"]}]}"#,
+            );
+
+            // 2. POST /api/v1/profiles
+            let (mut s2, _) = listener.accept().expect("accept create");
+            let req2 = read_full_http_request(&mut s2);
+            assert!(req2.starts_with("POST /api/v1/profiles HTTP/1.1"));
+            assert!(req2.contains(r#""id":"7b-studio""#));
+            assert!(req2.contains(r#""clone_from":"default""#));
+            reply(
+                &mut s2,
+                "201 Created",
+                r#"{"id":"7b-studio","name":"7B Studio","revision":1,"screen_w":1024,"screen_h":600,"is_default":false,"assigned_devices":[]}"#,
+            );
+
+            // 3. PUT /api/v1/devices/platen-7b/profile
+            let (mut s3, _) = listener.accept().expect("accept assign");
+            let req3 = read_full_http_request(&mut s3);
+            assert!(req3.starts_with("PUT /api/v1/devices/platen-7b/profile HTTP/1.1"));
+            assert!(req3.contains(r#""profile":"7b-studio""#));
+            reply(
+                &mut s3,
+                "200 OK",
+                r#"{"device_id":"platen-7b","scene_profile":"7b-studio"}"#,
+            );
+
+            // 4. PUT /api/v1/devices/platen-7b/display-power
+            let (mut s4, _) = listener.accept().expect("accept power");
+            let req4 = read_full_http_request(&mut s4);
+            assert!(req4.starts_with("PUT /api/v1/devices/platen-7b/display-power HTTP/1.1"));
+            assert!(req4.contains(r#""mode":"dim_only""#));
+            assert!(req4.contains(r#""idle_dim_pct":20"#));
+            reply(
+                &mut s4,
+                "200 OK",
+                r#"{"device_id":"platen-7b","display_power":{"mode":"dim_only","brightness_pct":85,"idle_dim_pct":20,"dim_timeout_s":60,"blank_timeout_s":120},"pushed":true}"#,
+            );
+
+            // 5. DELETE /api/v1/profiles/7b-studio
+            let (mut s5, _) = listener.accept().expect("accept delete");
+            let req5 = read_full_http_request(&mut s5);
+            assert!(req5.starts_with("DELETE /api/v1/profiles/7b-studio HTTP/1.1"));
+            reply(
+                &mut s5,
+                "200 OK",
+                r#"{"deleted":true,"id":"7b-studio","reassigned_devices":["platen-7b"]}"#,
+            );
+        });
+
+        let url = LoopbackHubUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+        let token = BearerToken::from_raw("tok-prof".to_owned()).expect("token");
+        let client = HubClient::new(url, token);
+
+        // Client-side guards prevent creating/deleting default or invalid display power
+        assert!(client.create_profile("default", None, None).is_err());
+        assert!(client.delete_profile("default").is_err());
+        assert!(
+            client
+                .set_device_display_power(
+                    "platen-7b",
+                    &DeviceDisplayPowerConfig {
+                        brightness_pct: 5,
+                        ..DeviceDisplayPowerConfig::default()
+                    }
+                )
+                .is_err()
+        );
+
+        let list = client.list_profiles().expect("list profiles");
+        assert_eq!(list.profiles.len(), 1);
+        assert!(list.profiles[0].is_default);
+
+        let created = client
+            .create_profile("7b-studio", Some("7B Studio"), Some("default"))
+            .expect("create profile");
+        assert_eq!(created.id, "7b-studio");
+
+        let assigned = client
+            .set_device_profile("platen-7b", Some("7b-studio"))
+            .expect("assign profile");
+        assert_eq!(assigned.scene_profile, "7b-studio");
+
+        let power = client
+            .set_device_display_power(
+                "platen-7b",
+                &DeviceDisplayPowerConfig {
+                    mode: DisplaySleepMode::DimOnly,
+                    brightness_pct: 85,
+                    idle_dim_pct: 20,
+                    dim_timeout_s: 60,
+                    blank_timeout_s: 120,
+                },
+            )
+            .expect("set display power");
+        assert!(power.pushed);
+        assert_eq!(power.display_power.mode, DisplaySleepMode::DimOnly);
+
+        let deleted = client.delete_profile("7b-studio").expect("delete profile");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.reassigned_devices, vec!["platen-7b"]);
 
         server.join().expect("server thread");
     }

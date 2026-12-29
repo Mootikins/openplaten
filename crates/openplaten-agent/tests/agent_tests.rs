@@ -1807,6 +1807,10 @@ async fn get_now_playing_respects_policy_caps_thumbnail_and_is_stubbed_on_non_wi
         thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
         position_ms: Some(42_500),
         duration_ms: Some(243_000),
+        source_id: None,
+        source_app: None,
+        sessions: Vec::new(),
+        selected_source_id: None,
     };
     backend.set_now_playing(Some(sample.clone()));
 
@@ -1867,6 +1871,10 @@ async fn get_now_playing_respects_policy_caps_thumbnail_and_is_stubbed_on_non_wi
             ]),
             position_ms: None,
             duration_ms: None,
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
     let resp_capped = executor
         .execute(&ctx, AgentCommand::GetNowPlaying)
@@ -1911,6 +1919,10 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
         thumbnail_bytes: Some(vec![0x89, b'P', b'N', b'G']),
         position_ms: Some(12_345),
         duration_ms: Some(243_000),
+        source_id: None,
+        source_app: None,
+        sessions: Vec::new(),
+        selected_source_id: None,
     };
 
     let cmd_json = serde_json::to_string(&AgentCommand::GetNowPlaying).expect("serialize cmd");
@@ -1941,6 +1953,10 @@ fn now_playing_base64_serde_roundtrips_and_rejects_malformed_input() {
             thumbnail_bytes: Some(bytes.clone()),
             position_ms: None,
             duration_ms: None,
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         };
         let encoded = serde_json::to_string(&info).expect("encode");
         assert!(

@@ -72,6 +72,12 @@ public:
     /// Wake display programmatically (e.g., critical alert or host wake).
     void wake_display(uint64_t now_ms) noexcept;
 
+    /// Update display/power timeout configuration live and recompute state immediately.
+    /// Resets inactivity timer to `now_ms` if waking from a state disallowed by `cfg`
+    /// (e.g., Blanked/PanelStopped when `blank_timeout_ms == 0`, PanelStopped when
+    /// `panel_stop_timeout_ms == 0`, or DimCue when `dim_timeout_ms == 0`).
+    void update_config(const PowerDisplayConfig& cfg, uint64_t now_ms) noexcept;
+
     /// Update external power hint (std::nullopt if unknown on stock Rev 1.2).
     void set_external_power(std::optional<bool> external_power) noexcept;
 
@@ -87,6 +93,7 @@ public:
                                                        uint32_t base_ms = 500u,
                                                        uint32_t max_ms = 30'000u) noexcept;
 
+    [[nodiscard]] const PowerDisplayConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] DisplayState display_state() const noexcept { return display_state_; }
     [[nodiscard]] TransportState transport_state() const noexcept { return transport_state_; }
     [[nodiscard]] PowerState power_state() const noexcept { return power_state_; }

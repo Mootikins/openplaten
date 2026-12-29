@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -416,6 +417,11 @@ struct ProtocolRuntimeState {
     bool last_applied_backlight    = true;
     uint8_t last_applied_backlight_pct = 100u;
 
+    // Configurable Display Power Policy (composed across WidgetPatch deltas)
+    uint8_t display_sleep_mode  = 0u;   // 0=Sleep, 1=DimOnly, 2=AlwaysOn
+    uint32_t configured_dim_s   = 30u;  // 5..3600
+    uint32_t configured_blank_s = 60u;  // 10..7200
+
 #if OPENPLATEN_PHASE0A_BENCH_RESPONDER
     uint64_t bench_session_counter = 1;
 #endif
@@ -723,9 +729,14 @@ void sync_hardware_backlight() noexcept {
     if constexpr (board::kHasHardwareBacklightPwm) {
         uint8_t eff_pct = 0u;
         if (want_on) {
-            eff_pct = (g_ui != nullptr) ? g_ui->target_backlight_pct() : 100u;
-            if (dim_cue && eff_pct > 25u) {
-                eff_pct = 25u;
+            const uint8_t active_pct = (g_ui != nullptr) ? g_ui->target_backlight_pct() : 100u;
+            eff_pct                  = active_pct;
+            if (dim_cue) {
+                const uint8_t dim_pct = (g_ui != nullptr) ? g_ui->idle_dim_pct() : 25u;
+                eff_pct               = std::min(active_pct, dim_pct);
+                if (eff_pct < 1u) {
+                    eff_pct = 1u;
+                }
             }
         }
         if (eff_pct != g_proto.last_applied_backlight_pct) {
@@ -741,6 +752,36 @@ void sync_hardware_backlight() noexcept {
             }
         }
     }
+}
+
+void apply_display_power_policy(uint64_t now) noexcept {
+    openplaten::PowerDisplayConfig cfg = g_power_ctrl.config();
+    switch (g_proto.display_sleep_mode) {
+        case 1u:  // DimOnly: dim after timeout, never blank or stop RGB panel
+            cfg.dim_timeout_ms        = g_proto.configured_dim_s * 1000u;
+            cfg.blank_timeout_ms      = 0u;
+            cfg.panel_stop_timeout_ms = 0u;
+            break;
+        case 2u:  // AlwaysOn: never dim, never blank, never stop RGB panel
+            cfg.dim_timeout_ms        = 0u;
+            cfg.blank_timeout_ms      = 0u;
+            cfg.panel_stop_timeout_ms = 0u;
+            break;
+        case 0u:  // Sleep: dim -> blank -> stop RGB panel
+        default:
+            cfg.dim_timeout_ms        = g_proto.configured_dim_s * 1000u;
+            cfg.blank_timeout_ms      = g_proto.configured_blank_s * 1000u;
+            cfg.panel_stop_timeout_ms = g_proto.configured_blank_s * 2000u;
+            break;
+    }
+    g_power_ctrl.update_config(cfg, now);
+    ESP_LOGI(kTag,
+             "Display power policy updated: mode=%u dim=%lus blank=%lus panel_stop=%lus idle_dim=%u%%",
+             static_cast<unsigned>(g_proto.display_sleep_mode),
+             static_cast<unsigned long>(cfg.dim_timeout_ms / 1000u),
+             static_cast<unsigned long>(cfg.blank_timeout_ms / 1000u),
+             static_cast<unsigned long>(cfg.panel_stop_timeout_ms / 1000u),
+             static_cast<unsigned>(g_ui != nullptr ? g_ui->idle_dim_pct() : 25u));
 }
 
 // ============================================================================
@@ -1236,20 +1277,54 @@ void handle_inbound_cbor_frame(LinkKind link, std::span<const uint8_t> cbor_fram
                 (void)send_active_message(openplaten::MsgType::Error, env.header.seq, err);
                 break;
             }
-            // Capture Hub local clock_time delta for the persistent 48px top chrome bar
-            // even if the active scene does not contain a "clock_time" widget.
-            if (g_ui != nullptr) {
-                for (const auto& delta : g_widget_patch_rx->deltas) {
-                    if (delta.widget_id.view() == "clock_time" &&
-                        delta.label.has_value() && !delta.label->empty()) {
+            // Capture Hub local clock_time delta and synthetic "__*" system controls
+            // even if the active scene does not contain those widget IDs.
+            bool power_policy_dirty = false;
+            bool backlight_dirty    = false;
+            for (const auto& delta : g_widget_patch_rx->deltas) {
+                const std::string_view id = delta.widget_id.view();
+                if (id == "clock_time" &&
+                    delta.label.has_value() && !delta.label->empty()) {
+                    if (g_ui != nullptr) {
                         g_ui->notify_clock_text(delta.label->view());
-                    } else if (delta.widget_id.view() == "__brightness" &&
-                               delta.value.has_value()) {
-                        const int32_t v = *delta.value;
-                        const uint8_t pct = (v < 10) ? 10u : (v > 100 ? 100u : static_cast<uint8_t>(v));
+                    }
+                } else if (id == "__brightness" && delta.value.has_value()) {
+                    const int32_t v   = *delta.value;
+                    const uint8_t pct = (v < 10) ? 10u : (v > 100 ? 100u : static_cast<uint8_t>(v));
+                    if (g_ui != nullptr) {
                         g_ui->notify_brightness_pct(pct);
                     }
+                    backlight_dirty = true;
+                } else if (id == "__display_sleep_mode" && delta.value.has_value()) {
+                    const int32_t v = *delta.value;
+                    if (v >= 0 && v <= 2) {
+                        g_proto.display_sleep_mode = static_cast<uint8_t>(v);
+                        power_policy_dirty         = true;
+                    }
+                } else if (id == "__idle_dim_pct" && delta.value.has_value()) {
+                    const int32_t v   = *delta.value;
+                    const uint8_t pct = (v < 1) ? 1u : (v > 100 ? 100u : static_cast<uint8_t>(v));
+                    if (g_ui != nullptr) {
+                        g_ui->notify_idle_dim_pct(pct);
+                    }
+                    backlight_dirty = true;
+                } else if (id == "__dim_timeout_s" && delta.value.has_value()) {
+                    const int32_t v          = *delta.value;
+                    const uint32_t clamped_s = (v < 5) ? 5u : (v > 3600 ? 3600u : static_cast<uint32_t>(v));
+                    g_proto.configured_dim_s = clamped_s;
+                    power_policy_dirty       = true;
+                } else if (id == "__blank_timeout_s" && delta.value.has_value()) {
+                    const int32_t v            = *delta.value;
+                    const uint32_t clamped_s   = (v < 10) ? 10u : (v > 7200 ? 7200u : static_cast<uint32_t>(v));
+                    g_proto.configured_blank_s = clamped_s;
+                    power_policy_dirty         = true;
                 }
+            }
+            if (power_policy_dirty) {
+                apply_display_power_policy(now);
+                sync_hardware_backlight();
+            } else if (backlight_dirty) {
+                sync_hardware_backlight();
             }
             openplaten::SceneResult res = openplaten::SceneResult::InvalidState;
             uint64_t active_rev  = 0;

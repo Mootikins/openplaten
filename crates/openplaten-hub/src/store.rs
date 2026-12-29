@@ -6,13 +6,16 @@
 //! or `devices.json`. Secrets (PSKs, API tokens) are never written to plaintext logs or to
 //! `devices.json`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use openplaten_assets::{EncodedAsset, parse_lvgl_header};
-use openplaten_protocol::{AssetFormat, AssetTarget, MAX_PROVISION_PSK_LEN, MIN_PSK_LEN, Psk};
+use openplaten_protocol::{
+    AssetFormat, AssetTarget, MAX_PROVISION_PSK_LEN, MIN_PSK_LEN, Psk, WidgetDelta,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -26,6 +29,18 @@ use crate::meta_widgets::{
     validate_meta_widget_template,
 };
 use crate::scene::{SceneDocument, SceneError};
+
+/// Built-in default scene profile identifier persisted at `<data_dir>/scene.json`.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Subdirectory under `--data-dir` storing additional named scene profiles (`<id>.json`).
+pub const SCENES_DIR_NAME: &str = "scenes";
+
+/// Maximum byte length of a named scene profile slug (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub const MAX_PROFILE_ID_LEN: usize = 48;
+
+/// Maximum total number of named scene profiles (including `"default"`).
+pub const MAX_PROFILES: usize = 32;
 
 /// Filename for the persisted active scene document inside `--data-dir`.
 pub const SCENE_FILE_NAME: &str = "scene.json";
@@ -94,6 +109,155 @@ pub enum StoreError {
     /// Persisted paired device key entry failed validation.
     #[error("invalid paired device key entry: {0}")]
     InvalidPairedDeviceKey(String),
+
+    /// Named scene profile ID failed validation or violated default-profile rules.
+    #[error("invalid scene profile: {0}")]
+    InvalidProfile(String),
+}
+
+/// Validates a scene profile slug (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn validate_profile_id(id: &str) -> Result<(), StoreError> {
+    if id.is_empty() || id.len() > MAX_PROFILE_ID_LEN {
+        return Err(StoreError::InvalidProfile(format!(
+            "profile id must be 1..={MAX_PROFILE_ID_LEN} ASCII characters matching [a-z0-9][a-z0-9_-]*"
+        )));
+    }
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(StoreError::InvalidProfile(
+            "profile id cannot be empty".to_owned(),
+        ));
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(StoreError::InvalidProfile(format!(
+            "profile id `{id}` must start with ASCII lowercase letter or digit"
+        )));
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        return Err(StoreError::InvalidProfile(format!(
+            "profile id `{id}` may only contain ASCII [a-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalizes an optional device scene profile assignment: `None` or `Some("default")`
+/// becomes `Ok(None)` (meaning the built-in `"default"` profile).
+pub fn normalize_opt_profile_id(profile: Option<&str>) -> Result<Option<String>, StoreError> {
+    match profile {
+        None | Some(DEFAULT_PROFILE_ID) => Ok(None),
+        Some(id) => {
+            validate_profile_id(id)?;
+            Ok(Some(id.to_owned()))
+        }
+    }
+}
+
+/// Per-device idle backlight / display sleep policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplaySleepMode {
+    /// Dim after `dim_timeout_s`, then blank/sleep backlight after `blank_timeout_s`.
+    #[default]
+    Sleep,
+    /// Dim after `dim_timeout_s`, never blank backlight completely.
+    DimOnly,
+    /// Keep backlight at `brightness_pct` continuously.
+    AlwaysOn,
+}
+
+impl DisplaySleepMode {
+    /// Wire integer code matching firmware `__display_sleep_mode` (`0 = sleep`, `1 = dim_only`, `2 = always_on`).
+    #[must_use]
+    pub const fn wire_code(self) -> i32 {
+        match self {
+            Self::Sleep => 0,
+            Self::DimOnly => 1,
+            Self::AlwaysOn => 2,
+        }
+    }
+
+    /// Canonical `snake_case` string label matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::DimOnly => "dim_only",
+            Self::AlwaysOn => "always_on",
+        }
+    }
+}
+
+/// Persisted per-device display power / backlight policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceDisplayPowerConfig {
+    /// Sleep behavior mode (`"sleep"` | `"dim_only"` | `"always_on"`).
+    pub mode: DisplaySleepMode,
+    /// Active backlight brightness percentage (`10..=100`, default `100`).
+    pub brightness_pct: u8,
+    /// Idle dimmed backlight brightness percentage (`1..=100`, default `25`).
+    pub idle_dim_pct: u8,
+    /// Seconds of inactivity before dimming (`5..=3600`, default `30`).
+    pub dim_timeout_s: u32,
+    /// Seconds of inactivity before blanking/sleeping (`10..=7200`, default `60`).
+    pub blank_timeout_s: u32,
+}
+
+impl Default for DeviceDisplayPowerConfig {
+    fn default() -> Self {
+        Self {
+            mode: DisplaySleepMode::Sleep,
+            brightness_pct: 100,
+            idle_dim_pct: 25,
+            dim_timeout_s: 30,
+            blank_timeout_s: 60,
+        }
+    }
+}
+
+impl DeviceDisplayPowerConfig {
+    /// Validate all numeric bounds for display power settings.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(10..=100).contains(&self.brightness_pct) {
+            return Err("brightness_pct must be in 10..=100".to_owned());
+        }
+        if !(1..=100).contains(&self.idle_dim_pct) {
+            return Err("idle_dim_pct must be in 1..=100".to_owned());
+        }
+        if !(5..=3600).contains(&self.dim_timeout_s) {
+            return Err("dim_timeout_s must be in 5..=3600".to_owned());
+        }
+        if !(10..=7200).contains(&self.blank_timeout_s) {
+            return Err("blank_timeout_s must be in 10..=7200".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Encode this policy into the 5 synthetic system [`WidgetDelta`] entries consumed by deck firmware.
+    #[must_use]
+    pub fn to_widget_deltas(&self) -> Vec<WidgetDelta> {
+        let make = |id: &str, val: i32| WidgetDelta {
+            widget_id: id.to_owned(),
+            label: None,
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: Some(val),
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        };
+        vec![
+            make("__brightness", i32::from(self.brightness_pct)),
+            make("__dim_timeout_s", self.dim_timeout_s.cast_signed()),
+            make("__blank_timeout_s", self.blank_timeout_s.cast_signed()),
+            make("__idle_dim_pct", i32::from(self.idle_dim_pct)),
+            make("__display_sleep_mode", self.mode.wire_code()),
+        ]
+    }
 }
 
 /// Non-secret paired device metadata persisted in `devices.json`.
@@ -105,6 +269,12 @@ pub struct PairedDeviceMeta {
     pub device_id: String,
     /// Human-readable device display name.
     pub name: String,
+    /// Optional assigned named scene profile ID (`None` means built-in `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_profile: Option<String>,
+    /// Per-device display backlight / sleep policy.
+    #[serde(default)]
+    pub display_power: DeviceDisplayPowerConfig,
 }
 
 impl From<&PairedDevice> for PairedDeviceMeta {
@@ -112,6 +282,8 @@ impl From<&PairedDevice> for PairedDeviceMeta {
         Self {
             device_id: dev.device_id.clone(),
             name: dev.name.clone(),
+            scene_profile: None,
+            display_power: DeviceDisplayPowerConfig::default(),
         }
     }
 }
@@ -213,6 +385,23 @@ impl HubStore {
     #[must_use]
     pub fn scene_path(&self) -> PathBuf {
         self.data_dir.join(SCENE_FILE_NAME)
+    }
+
+    /// Path to `<data_dir>/scenes/`.
+    #[must_use]
+    pub fn scenes_dir(&self) -> PathBuf {
+        self.data_dir.join(SCENES_DIR_NAME)
+    }
+
+    /// Resolve the on-disk JSON path for `profile_id` (`"default"` -> `scene.json`, others ->
+    /// `scenes/<profile_id>.json`).
+    pub fn profile_scene_path(&self, profile_id: &str) -> Result<PathBuf, StoreError> {
+        validate_profile_id(profile_id)?;
+        if profile_id == DEFAULT_PROFILE_ID {
+            Ok(self.scene_path())
+        } else {
+            Ok(self.scenes_dir().join(format!("{profile_id}.json")))
+        }
     }
 
     /// Path to `devices.json`.
@@ -380,6 +569,105 @@ impl HubStore {
     pub fn save_scene(&self, scene: &SceneDocument) -> Result<(), StoreError> {
         scene.validate()?;
         atomic_write_json(&self.scene_path(), scene)
+    }
+
+    /// Load and validate the scene JSON for `profile_id`, returning `Ok(None)` when absent.
+    pub fn load_profile_scene(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<SceneDocument>, StoreError> {
+        let path = self.profile_scene_path(profile_id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = read_bounded_utf8(&path, MAX_STORE_FILE_BYTES)?;
+        let doc: SceneDocument = serde_json::from_str(&raw)?;
+        doc.validate()?;
+        Ok(Some(doc))
+    }
+
+    /// Validate and atomically persist `scene` for `profile_id` (`"default"` writes `scene.json`,
+    /// named profiles write `scenes/<profile_id>.json`).
+    pub fn save_profile_scene(
+        &self,
+        profile_id: &str,
+        scene: &SceneDocument,
+    ) -> Result<(), StoreError> {
+        let path = self.profile_scene_path(profile_id)?;
+        scene.validate()?;
+        if profile_id != DEFAULT_PROFILE_ID {
+            ensure_private_dir(&self.scenes_dir())?;
+        }
+        atomic_write_json(&path, scene)
+    }
+
+    /// Delete a non-default named profile file `<data_dir>/scenes/<profile_id>.json`.
+    /// Returns `Ok(true)` if the file existed and was removed, `Ok(false)` if absent.
+    pub fn delete_profile_scene(&self, profile_id: &str) -> Result<bool, StoreError> {
+        validate_profile_id(profile_id)?;
+        if profile_id == DEFAULT_PROFILE_ID {
+            return Err(StoreError::InvalidProfile(
+                "cannot delete the built-in `default` profile".to_owned(),
+            ));
+        }
+        let path = self.scenes_dir().join(format!("{profile_id}.json"));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StoreError::Io(err)),
+        }
+    }
+
+    /// Load all valid non-default named profile scenes from `<data_dir>/scenes/*.json`, skipping
+    /// invalid filenames, `"default.json"`, or corrupt scene documents with a warning.
+    pub fn load_all_profile_scenes(&self) -> Result<BTreeMap<String, SceneDocument>, StoreError> {
+        let dir = self.scenes_dir();
+        if !dir.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let mut profiles = BTreeMap::new();
+        for entry in fs::read_dir(&dir)?.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file()
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == DEFAULT_PROFILE_ID || validate_profile_id(stem).is_err() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "skipping invalid named profile filename"
+                );
+                continue;
+            }
+            if profiles.len() >= MAX_PROFILES.saturating_sub(1) {
+                tracing::warn!(
+                    limit = MAX_PROFILES,
+                    "ignoring additional named profiles beyond limit"
+                );
+                break;
+            }
+            match self.load_profile_scene(stem) {
+                Ok(Some(doc)) => {
+                    profiles.insert(stem.to_owned(), doc);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        profile_id = stem,
+                        error = %err,
+                        "skipping invalid persisted profile scene"
+                    );
+                }
+            }
+        }
+        Ok(profiles)
     }
 
     /// Load persisted paired device metadata from `devices.json` if present.
@@ -894,6 +1182,14 @@ mod tests {
         let devices = vec![PairedDeviceMeta {
             device_id: "deck-01".to_owned(),
             name: "Desk Deck".to_owned(),
+            scene_profile: Some("7b-studio".to_owned()),
+            display_power: DeviceDisplayPowerConfig {
+                mode: DisplaySleepMode::DimOnly,
+                brightness_pct: 80,
+                idle_dim_pct: 15,
+                dim_timeout_s: 45,
+                blank_timeout_s: 120,
+            },
         }];
         store.save_paired_devices(&devices).expect("save devices");
         assert_eq!(
@@ -1178,6 +1474,155 @@ mod tests {
             store.load_paired_device_keys(),
             Err(StoreError::InvalidPairedDeviceKey(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_id_validation_and_persistence_roundtrip() {
+        validate_profile_id("default").expect("default valid slug");
+        validate_profile_id("7b-studio").expect("alnum + hyphen valid");
+        validate_profile_id("desk_left_1").expect("underscore valid");
+        assert!(validate_profile_id("").is_err());
+        assert!(validate_profile_id("-bad").is_err());
+        assert!(validate_profile_id("_bad").is_err());
+        assert!(validate_profile_id("Upper").is_err());
+        assert!(validate_profile_id("../escape").is_err());
+        assert!(validate_profile_id(&"a".repeat(MAX_PROFILE_ID_LEN + 1)).is_err());
+        validate_profile_id(&"a".repeat(MAX_PROFILE_ID_LEN)).expect("max len valid");
+
+        let dir =
+            std::env::temp_dir().join(format!("openplaten-hub-store-profiles-{}", Uuid::new_v4()));
+        let store = HubStore::new(dir.clone()).expect("init store");
+
+        let mut def_scene = default_phase1b_scene();
+        def_scene.name = "Default Profile".to_owned();
+        store
+            .save_profile_scene(DEFAULT_PROFILE_ID, &def_scene)
+            .expect("save default");
+        assert!(store.scene_path().exists());
+
+        let mut studio = default_phase1b_scene();
+        studio.name = "7B Studio".to_owned();
+        studio.revision = 2;
+        store
+            .save_profile_scene("7b-studio", &studio)
+            .expect("save studio");
+        assert!(store.scenes_dir().join("7b-studio.json").exists());
+
+        // Plant invalid files that must be skipped cleanly
+        fs::write(store.scenes_dir().join("BAD.json"), "{}").expect("write bad name");
+        fs::write(store.scenes_dir().join("default.json"), "{}").expect("write shadow default");
+        fs::write(store.scenes_dir().join("broken.json"), "{oops").expect("write broken");
+
+        let loaded = store.load_all_profile_scenes().expect("load all profiles");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["7b-studio"].name, "7B Studio");
+        assert_eq!(loaded["7b-studio"].revision, 2);
+
+        // Cannot delete built-in default
+        assert!(matches!(
+            store.delete_profile_scene(DEFAULT_PROFILE_ID),
+            Err(StoreError::InvalidProfile(_))
+        ));
+        assert!(
+            store
+                .delete_profile_scene("7b-studio")
+                .expect("delete studio")
+        );
+        assert!(
+            !store
+                .delete_profile_scene("7b-studio")
+                .expect("delete absent")
+        );
+        assert!(
+            store
+                .load_all_profile_scenes()
+                .expect("empty after delete")
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_devices_json_defaults_profile_and_display_power_and_validates_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "openplaten-hub-store-legacy-dev-{}",
+            Uuid::new_v4()
+        ));
+        let store = HubStore::new(dir.clone()).expect("init store");
+
+        // Legacy devices.json without scene_profile or display_power
+        fs::write(
+            store.devices_path(),
+            r#"{"schema_version":1,"devices":[{"device_id":"deck-legacy","name":"Legacy Deck"}]}"#,
+        )
+        .expect("write legacy devices.json");
+
+        let loaded = store
+            .load_paired_devices()
+            .expect("load legacy")
+            .expect("present");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].scene_profile, None);
+        assert_eq!(loaded[0].display_power, DeviceDisplayPowerConfig::default());
+
+        // Bounds validation
+        assert!(
+            DeviceDisplayPowerConfig {
+                brightness_pct: 9,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                idle_dim_pct: 0,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                dim_timeout_s: 4,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DeviceDisplayPowerConfig {
+                blank_timeout_s: 7201,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Synthetic system deltas contract
+        let cfg = DeviceDisplayPowerConfig {
+            mode: DisplaySleepMode::AlwaysOn,
+            brightness_pct: 75,
+            idle_dim_pct: 12,
+            dim_timeout_s: 20,
+            blank_timeout_s: 90,
+        };
+        cfg.validate().expect("valid power config");
+        let deltas = cfg.to_widget_deltas();
+        assert_eq!(deltas.len(), 5);
+        assert_eq!(deltas[0].widget_id, "__brightness");
+        assert_eq!(deltas[0].value, Some(75));
+        assert_eq!(deltas[1].widget_id, "__dim_timeout_s");
+        assert_eq!(deltas[1].value, Some(20));
+        assert_eq!(deltas[2].widget_id, "__blank_timeout_s");
+        assert_eq!(deltas[2].value, Some(90));
+        assert_eq!(deltas[3].widget_id, "__idle_dim_pct");
+        assert_eq!(deltas[3].value, Some(12));
+        assert_eq!(deltas[4].widget_id, "__display_sleep_mode");
+        assert_eq!(deltas[4].value, Some(2));
 
         let _ = fs::remove_dir_all(&dir);
     }

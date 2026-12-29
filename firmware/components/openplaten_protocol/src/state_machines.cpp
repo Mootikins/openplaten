@@ -17,7 +17,8 @@ void DevicePowerDisplayController::tick(uint64_t now_ms) noexcept {
     }
     const uint64_t idle_ms = current_idle_ms();
 
-    if (cfg_.panel_stop_timeout_ms > 0u && idle_ms >= cfg_.panel_stop_timeout_ms) {
+    if (cfg_.blank_timeout_ms > 0u && cfg_.panel_stop_timeout_ms > 0u &&
+        idle_ms >= cfg_.panel_stop_timeout_ms) {
         display_state_ = DisplayState::PanelStopped;
     } else if (cfg_.blank_timeout_ms > 0u && idle_ms >= cfg_.blank_timeout_ms) {
         display_state_ = DisplayState::Blanked;
@@ -58,6 +59,31 @@ void DevicePowerDisplayController::wake_display(uint64_t now_ms) noexcept {
     last_activity_ms_ = now_ms;
     display_state_    = DisplayState::On;
     recompute_power(0u);
+}
+
+void DevicePowerDisplayController::update_config(const PowerDisplayConfig& cfg,
+                                                 uint64_t now_ms) noexcept {
+    if (now_ms > last_now_ms_) {
+        last_now_ms_ = now_ms;
+    }
+    cfg_ = cfg;
+
+    const bool blank_disallowed =
+        (cfg_.blank_timeout_ms == 0u) &&
+        (display_state_ == DisplayState::Blanked ||
+         display_state_ == DisplayState::PanelStopped);
+    const bool panel_stop_disallowed =
+        (cfg_.panel_stop_timeout_ms == 0u) &&
+        (display_state_ == DisplayState::PanelStopped);
+    const bool dim_disallowed =
+        (cfg_.dim_timeout_ms == 0u) &&
+        (display_state_ == DisplayState::DimCue);
+
+    if (blank_disallowed || panel_stop_disallowed || dim_disallowed) {
+        last_activity_ms_ = now_ms;
+    }
+
+    tick(now_ms);
 }
 
 void DevicePowerDisplayController::set_external_power(std::optional<bool> external_power) noexcept {
@@ -160,10 +186,10 @@ void DevicePowerDisplayController::recompute_power(uint64_t idle_ms) noexcept {
     wifi_ps_     = WifiPsPolicy::MinModem;
     power_state_ = PowerState::ModemSleep;
 
-    // Only allow LightSleep / DeepSleep when on battery (not confirmed externally powered
-    // and no active USB SOF) and light sleep is enabled.
+    // Only allow LightSleep / DeepSleep when blanking is enabled, on battery
+    // (not confirmed externally powered and no active USB SOF), and light sleep is enabled.
     const bool on_confirmed_external = external_power_.value_or(false) || usb_bus_active_;
-    if (!on_confirmed_external && cfg_.allow_battery_light_sleep) {
+    if (cfg_.blank_timeout_ms > 0u && !on_confirmed_external && cfg_.allow_battery_light_sleep) {
         if (cfg_.deep_sleep_timeout_ms > 0u && idle_ms >= cfg_.deep_sleep_timeout_ms) {
             power_state_ = PowerState::DeepSleep;
         } else if (cfg_.light_sleep_timeout_ms > 0u && idle_ms >= cfg_.light_sleep_timeout_ms) {

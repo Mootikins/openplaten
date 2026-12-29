@@ -23,8 +23,9 @@ pub mod lease;
 pub use actions::{
     ActionContext, AgentCommand, AgentResponse, AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo,
     HostStats, HotkeyMode, HotkeySpec, KeyCode, LogicalKey, MAX_NOW_PLAYING_THUMBNAIL_BYTES,
-    MAX_VOLUME_LEVEL, MediaCmd, Modifier, NamedLogicalKey, NowPlayingInfo, PhysicalKey,
-    ResolvedModifier, TargetOs, VolumeState, VolumeTarget, WindowsScancode, resolve_modifiers,
+    MAX_VOLUME_LEVEL, MediaCmd, MediaSessionInfo, Modifier, NamedLogicalKey, NowPlayingInfo,
+    PhysicalKey, ResolvedModifier, TargetOs, VolumeState, VolumeTarget, WindowsScancode,
+    resolve_modifiers,
 };
 pub use backend::{
     MockEvent, MockOsBackend, NativeBackend, OsBackend, OsBackend as AgentBackend,

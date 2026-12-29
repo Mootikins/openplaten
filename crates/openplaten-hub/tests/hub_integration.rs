@@ -427,7 +427,7 @@ async fn test_1_two_round_mutual_handshake_and_transactional_scene_transfer() {
         wire_scene.tabs[0].widgets[0]
             .nodes
             .as_ref()
-            .is_some_and(|n| n.len() == 12)
+            .is_some_and(|n| n.len() == 13)
     );
 
     deck.send_payload(Payload::SceneApplied(SceneApplied {
@@ -1104,7 +1104,13 @@ async fn test_7_stale_scene_revision_rejects_press_with_stale_rev_while_release_
         value: None,
     }))
     .await;
-    match deck.recv_envelope().await.payload {
+    let err_payload = loop {
+        match deck.recv_envelope().await.payload {
+            Payload::CreditGrant(_) => {}
+            other => break other,
+        }
+    };
+    match err_payload {
         Payload::Error(err) => assert_eq!(err.code, ProtoErrorCode::StaleRev),
         other => panic!("expected ProtoError(StaleRev), got {other:?}"),
     }
@@ -1350,7 +1356,9 @@ async fn test_10_switch_tab_button_emits_active_tab_id_patch_and_ignores_unknown
     }))
     .await;
     let patch_utils = loop {
-        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload {
+        if let Payload::WidgetPatch(p) = deck.recv_envelope().await.payload
+            && p.active_tab_id.is_some()
+        {
             break p;
         }
     };

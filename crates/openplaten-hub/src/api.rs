@@ -49,10 +49,12 @@ use crate::serial::{
     DEFAULT_RELEASE_TTL_SECS, MAX_RELEASE_TTL_SECS, MIN_RELEASE_TTL_SECS, SerialError,
 };
 use crate::session::{
-    DeleteMetaWidgetOutcome, DeviceSnapshot, HubPairingInfo, HubState, LiveStateSnapshot,
-    MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PairDeviceError, SceneUpdateError,
-    ScriptApiError, SessionControlError, SyncInstancesError, SyncInstancesRequest,
+    DeleteMetaWidgetOutcome, DeviceConfigError, DeviceSnapshot, HubPairingInfo, HubState,
+    LiveStateSnapshot, MAX_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, PairDeviceError, ProfileError,
+    ProfileSummary, SceneUpdateError, ScriptApiError, SessionControlError, SyncInstancesError,
+    SyncInstancesRequest,
 };
+use crate::store::{DEFAULT_PROFILE_ID, DeviceDisplayPowerConfig, validate_profile_id};
 
 /// Maximum allowed HTTP request body size on standard Control API routes (64 KiB).
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
@@ -117,8 +119,28 @@ pub fn build_router_with_port(state: Arc<HubState>, expected_port: Option<u16>) 
             "/api/v1/devices/{id}/provision-net",
             post(handle_provision_net),
         )
+        .route(
+            "/api/v1/devices/{id}/profile",
+            put(handle_set_device_profile),
+        )
+        .route(
+            "/api/v1/devices/{id}/display-power",
+            put(handle_set_device_display_power),
+        )
         .route("/api/v1/targets", get(handle_list_targets))
         .route("/api/v1/targets/active", post(handle_set_active_target))
+        .route(
+            "/api/v1/profiles",
+            get(handle_list_profiles).post(handle_create_profile),
+        )
+        .route(
+            "/api/v1/profiles/{id}",
+            axum::routing::delete(handle_delete_profile),
+        )
+        .route(
+            "/api/v1/profiles/{id}/scene",
+            get(handle_get_profile_scene).put(handle_put_profile_scene),
+        )
         .route("/api/v1/scene", get(handle_get_scene).put(handle_put_scene))
         .route("/api/v1/live-state", get(handle_get_live_state))
         .route("/api/v1/meta-widgets", get(handle_list_meta_widgets))
@@ -751,15 +773,269 @@ async fn handle_scene_resync(
     }
 }
 
-async fn handle_get_scene(State(state): State<Arc<HubState>>) -> Json<SceneDocument> {
-    let scene = state.scene_snapshot();
-    Json((*scene).clone())
+#[derive(Debug, Default, Deserialize)]
+pub struct SceneProfileQuery {
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProfilesListResponse {
+    pub profiles: Vec<ProfileSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProfileRequest {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub clone_from: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteProfileResponse {
+    pub deleted: bool,
+    pub id: String,
+    pub reassigned_devices: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetDeviceProfileRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetDeviceProfileResponse {
+    pub device_id: String,
+    pub scene_profile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetDeviceDisplayPowerResponse {
+    pub device_id: String,
+    pub display_power: DeviceDisplayPowerConfig,
+    pub pushed: bool,
+}
+
+fn profile_error_response(err: ProfileError) -> Response {
+    match err {
+        ProfileError::InvalidId(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_profile_id", msg)
+        }
+        ProfileError::InvalidName(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_profile_name", msg)
+        }
+        ProfileError::CannotModifyDefault(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "cannot_modify_default", msg)
+        }
+        ProfileError::AlreadyExists(id) => json_error(
+            StatusCode::CONFLICT,
+            "profile_exists",
+            format!("profile `{id}` already exists"),
+        ),
+        ProfileError::NotFound(id) => json_error(
+            StatusCode::NOT_FOUND,
+            "profile_not_found",
+            format!("profile `{id}` not found"),
+        ),
+        ProfileError::TooManyProfiles => json_error(
+            StatusCode::BAD_REQUEST,
+            "too_many_profiles",
+            err.to_string(),
+        ),
+        ProfileError::InvalidScene(err) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_scene", err.to_string())
+        }
+        ProfileError::Persist(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persist_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn device_config_error_response(err: DeviceConfigError) -> Response {
+    match err {
+        DeviceConfigError::DeviceNotFound(id) => json_error(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            format!("device `{id}` not found"),
+        ),
+        DeviceConfigError::InvalidProfileId(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_profile_id", msg)
+        }
+        DeviceConfigError::ProfileNotFound(id) => json_error(
+            StatusCode::NOT_FOUND,
+            "profile_not_found",
+            format!("profile `{id}` not found"),
+        ),
+        DeviceConfigError::InvalidDisplayPower(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_display_power", msg)
+        }
+        DeviceConfigError::Persist(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persist_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_list_profiles(State(state): State<Arc<HubState>>) -> Json<ProfilesListResponse> {
+    Json(ProfilesListResponse {
+        profiles: state.list_profiles(),
+    })
+}
+
+async fn handle_create_profile(
+    State(state): State<Arc<HubState>>,
+    Json(body): Json<CreateProfileRequest>,
+) -> Response {
+    match state
+        .create_profile(&body.id, body.name.as_deref(), body.clone_from.as_deref())
+        .await
+    {
+        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Err(err) => profile_error_response(err),
+    }
+}
+
+async fn handle_delete_profile(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.delete_profile(&id).await {
+        Ok(reassigned_devices) => (
+            StatusCode::OK,
+            Json(DeleteProfileResponse {
+                deleted: true,
+                id,
+                reassigned_devices,
+            }),
+        )
+            .into_response(),
+        Err(err) => profile_error_response(err),
+    }
+}
+
+async fn handle_get_profile_scene(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(err) = validate_profile_id(&id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_profile_id",
+            err.to_string(),
+        );
+    }
+    match state.profile_scene_snapshot(&id) {
+        Some(scene) => (StatusCode::OK, Json((*scene).clone())).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "profile_not_found",
+            format!("profile `{id}` not found"),
+        ),
+    }
+}
+
+async fn handle_put_profile_scene(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(scene): Json<SceneDocument>,
+) -> Response {
+    match state.update_profile_scene_and_broadcast(&id, scene).await {
+        Ok(updated) => (StatusCode::OK, Json((*updated).clone())).into_response(),
+        Err(err) => profile_error_response(err),
+    }
+}
+
+async fn handle_set_device_profile(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SetDeviceProfileRequest>,
+) -> Response {
+    let dev_id = id.clone();
+    let profile = body.profile;
+    match tokio::task::spawn_blocking(move || state.set_device_profile(&dev_id, profile.as_deref()))
+        .await
+    {
+        Ok(Ok(scene_profile)) => (
+            StatusCode::OK,
+            Json(SetDeviceProfileResponse {
+                device_id: id,
+                scene_profile,
+            }),
+        )
+            .into_response(),
+        Ok(Err(err)) => device_config_error_response(err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "device_profile_task_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_set_device_display_power(
+    State(state): State<Arc<HubState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<DeviceDisplayPowerConfig>,
+) -> Response {
+    let dev_id = id.clone();
+    match tokio::task::spawn_blocking(move || state.set_device_display_power(&dev_id, body)).await {
+        Ok(Ok(pushed)) => (
+            StatusCode::OK,
+            Json(SetDeviceDisplayPowerResponse {
+                device_id: id,
+                display_power: body,
+                pushed,
+            }),
+        )
+            .into_response(),
+        Ok(Err(err)) => device_config_error_response(err),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "display_power_task_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_get_scene(
+    State(state): State<Arc<HubState>>,
+    Query(query): Query<SceneProfileQuery>,
+) -> Response {
+    let profile_id = query.profile.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    if let Err(err) = validate_profile_id(profile_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_profile_id",
+            err.to_string(),
+        );
+    }
+    match state.profile_scene_snapshot(profile_id) {
+        Some(scene) => (StatusCode::OK, Json((*scene).clone())).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "profile_not_found",
+            format!("profile `{profile_id}` not found"),
+        ),
+    }
 }
 
 async fn handle_put_scene(
     State(state): State<Arc<HubState>>,
+    Query(query): Query<SceneProfileQuery>,
     Json(scene): Json<SceneDocument>,
 ) -> Response {
+    if let Some(ref pid) = query.profile {
+        return match state.update_profile_scene_and_broadcast(pid, scene).await {
+            Ok(updated) => (StatusCode::OK, Json((*updated).clone())).into_response(),
+            Err(err) => profile_error_response(err),
+        };
+    }
     match state.update_scene_and_broadcast(scene).await {
         Ok(updated) => (StatusCode::OK, Json((*updated).clone())).into_response(),
         Err(SceneUpdateError::Invalid(err)) => {
@@ -2218,5 +2494,245 @@ mod tests {
             .await
             .expect("resp");
         assert_eq!(del_off.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn profiles_and_device_display_power_api_routes_work_end_to_end() {
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "openplaten-hub-api-profiles-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Arc::new(crate::store::HubStore::new(dir.clone()).expect("store"));
+        let token = "test-profiles-api-token-0123456789abcdef";
+        let mut cfg = crate::config::HubConfig::new(crate::config::ApiToken::new(token).unwrap());
+        cfg.paired_devices.push(
+            crate::config::PairedDevice::new(
+                "deck-1",
+                openplaten_protocol::Psk::new(vec![0x55u8; 32]).unwrap(),
+                "Deck One",
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(
+            HubState::with_store(
+                cfg,
+                Arc::new(crate::router::TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+                Some(store),
+            )
+            .expect("hub state"),
+        );
+        let app = build_router_with_port(state, Some(4170));
+
+        let send_json = |method: Method, uri: &str, body: Option<String>| {
+            let app = app.clone();
+            let uri = uri.to_owned();
+            async move {
+                let mut builder = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:4170")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"));
+                let req = if let Some(payload) = body {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    builder.body(Body::from(payload)).unwrap()
+                } else {
+                    builder.body(Body::empty()).unwrap()
+                };
+                app.oneshot(req).await.unwrap()
+            }
+        };
+
+        // 1. GET /api/v1/profiles starts with built-in default
+        let list_resp = send_json(Method::GET, "/api/v1/profiles", None).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body: ProfilesListResponse = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_body.profiles.len(), 1);
+        assert_eq!(list_body.profiles[0].id, "default");
+        assert!(list_body.profiles[0].is_default);
+        assert_eq!(list_body.profiles[0].assigned_devices, vec!["deck-1"]);
+
+        // 2. Reject creating/deleting "default" and invalid slugs
+        let bad_def = send_json(
+            Method::POST,
+            "/api/v1/profiles",
+            Some(r#"{"id":"default"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(bad_def.status(), StatusCode::BAD_REQUEST);
+
+        let bad_slug = send_json(
+            Method::POST,
+            "/api/v1/profiles",
+            Some(r#"{"id":"Bad Slug"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(bad_slug.status(), StatusCode::BAD_REQUEST);
+
+        let del_def = send_json(
+            Method::DELETE,
+            "/api/v1/profiles/default",
+            Some("{}".to_owned()),
+        )
+        .await;
+        assert_eq!(del_def.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create "7b-studio"
+        let create_resp = send_json(
+            Method::POST,
+            "/api/v1/profiles",
+            Some(r#"{"id":"7b-studio","name":"7B Studio","clone_from":"default"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: ProfileSummary = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.id, "7b-studio");
+        assert_eq!(created.name, "7B Studio");
+
+        // Duplicate create -> 409
+        let dup_resp = send_json(
+            Method::POST,
+            "/api/v1/profiles",
+            Some(r#"{"id":"7b-studio"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+
+        // 4. PUT /api/v1/devices/deck-1/profile -> assigns "7b-studio"
+        let assign_resp = send_json(
+            Method::PUT,
+            "/api/v1/devices/deck-1/profile",
+            Some(r#"{"profile":"7b-studio"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(assign_resp.status(), StatusCode::OK);
+
+        // 5. PUT /api/v1/profiles/7b-studio/scene and GET /api/v1/scene?profile=7b-studio
+        let mut studio_scene: SceneDocument = serde_json::from_slice(
+            &axum::body::to_bytes(
+                send_json(Method::GET, "/api/v1/profiles/7b-studio/scene", None)
+                    .await
+                    .into_body(),
+                65536,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        studio_scene.name = "7B Custom".to_owned();
+        let put_scene_resp = send_json(
+            Method::PUT,
+            "/api/v1/profiles/7b-studio/scene",
+            Some(serde_json::to_string(&studio_scene).unwrap()),
+        )
+        .await;
+        assert_eq!(put_scene_resp.status(), StatusCode::OK);
+
+        let via_query: SceneDocument = serde_json::from_slice(
+            &axum::body::to_bytes(
+                send_json(Method::GET, "/api/v1/scene?profile=7b-studio", None)
+                    .await
+                    .into_body(),
+                65536,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(via_query.name, "7B Custom");
+        assert_eq!(via_query.revision, 2);
+
+        // Default scene remains completely independent
+        let def_scene: SceneDocument = serde_json::from_slice(
+            &axum::body::to_bytes(
+                send_json(Method::GET, "/api/v1/scene", None)
+                    .await
+                    .into_body(),
+                65536,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(def_scene.revision, 1);
+
+        // 6. PUT /api/v1/devices/deck-1/display-power validates bounds & persists
+        let bad_power = send_json(
+            Method::PUT,
+            "/api/v1/devices/deck-1/display-power",
+            Some(r#"{"mode":"always_on","brightness_pct":5}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(bad_power.status(), StatusCode::BAD_REQUEST);
+
+        let ok_power = send_json(
+            Method::PUT,
+            "/api/v1/devices/deck-1/display-power",
+            Some(
+                r#"{"mode":"always_on","brightness_pct":80,"idle_dim_pct":30,"dim_timeout_s":15,"blank_timeout_s":90}"#
+                    .to_owned(),
+            ),
+        )
+        .await;
+        assert_eq!(ok_power.status(), StatusCode::OK);
+
+        // Verify GET /api/v1/devices includes scene_profile & display_power
+        let devs_resp: DevicesResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                send_json(Method::GET, "/api/v1/devices", None)
+                    .await
+                    .into_body(),
+                16384,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(devs_resp.devices[0].scene_profile, "7b-studio");
+        assert_eq!(
+            devs_resp.devices[0].display_power.mode,
+            crate::store::DisplaySleepMode::AlwaysOn
+        );
+        assert_eq!(devs_resp.devices[0].display_power.brightness_pct, 80);
+
+        // 7. Reset via {"profile": null}
+        let reset_resp = send_json(
+            Method::PUT,
+            "/api/v1/devices/deck-1/profile",
+            Some(r#"{"profile":null}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        let reset_body: SetDeviceProfileResponse = serde_json::from_slice(
+            &axum::body::to_bytes(reset_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reset_body.scene_profile, "default");
+
+        // 8. Delete "7b-studio"
+        let del_resp = send_json(
+            Method::DELETE,
+            "/api/v1/profiles/7b-studio",
+            Some("{}".to_owned()),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

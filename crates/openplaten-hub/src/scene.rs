@@ -410,6 +410,18 @@ pub struct TabDef {
     pub widgets: Vec<WidgetDef>,
 }
 
+/// Canonical Hub-side binding key for the active media source label (`"media.source"`).
+///
+/// Matches the existing `audio.mic_muted` / `window.app` / `window.title` convention: stored via
+/// `DataBinding::LuaState("media.source")` so `openplaten-lua` remains untouched.
+pub const MEDIA_SOURCE_BINDING_KEY: &str = "media.source";
+
+/// Returns the [`DataBinding`] targeting the active media source label.
+#[must_use]
+pub fn media_source_binding() -> DataBinding {
+    DataBinding::LuaState(MEDIA_SOURCE_BINDING_KEY.to_owned())
+}
+
 /// Hub-side action bound to a widget identifier.
 ///
 /// Retained strictly on the Hub; never transmitted inside the wire scene CBOR.
@@ -433,6 +445,8 @@ pub enum ButtonAction {
     SwitchTarget { target_id: String },
     /// Cycle the Hub's active target to the next registered target.
     CycleTarget,
+    /// Open the native media source picker modal (or cycle sources if unsupported).
+    SelectMediaSource,
     /// Switch the active UI tab on the deck.
     SwitchTab { tab_id: String },
 }
@@ -769,6 +783,52 @@ impl SceneDocument {
             DataBinding::DeckWifiRssi => base == "deck_wifi" || base == "lbl_wifi",
             DataBinding::LuaState(_) => false,
         }
+    }
+
+    /// Return EVERY top-level widget and composite sub-node across ALL tabs targeting
+    /// [`MEDIA_SOURCE_BINDING_KEY`] (explicit `bind = "lua:media.source"` OR legacy fallback
+    /// `bind.is_none()` with base id `"btn_media_source"`).
+    #[must_use]
+    pub fn media_source_targets(&self) -> Vec<BoundTarget<'_>> {
+        let binding = media_source_binding();
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for tab in &self.tabs {
+            for widget in &tab.widgets {
+                let widget_matches = match widget.bind.as_ref() {
+                    Some(explicit) => explicit == &binding,
+                    None => strip_numeric_suffix(&widget.id) == "btn_media_source",
+                };
+                if widget_matches && seen.insert(widget.id.as_str()) {
+                    out.push(BoundTarget {
+                        id: widget.id.as_str(),
+                        tab,
+                        widget,
+                        node: None,
+                        node_index: None,
+                    });
+                }
+                for (node_idx, node) in widget.nodes.iter().enumerate() {
+                    let Some(nid) = node.id.as_deref() else {
+                        continue;
+                    };
+                    let node_matches = match node.bind.as_ref() {
+                        Some(explicit) => explicit == &binding,
+                        None => strip_numeric_suffix(nid) == "btn_media_source",
+                    };
+                    if node_matches && seen.insert(nid) {
+                        out.push(BoundTarget {
+                            id: nid,
+                            tab,
+                            widget,
+                            node: Some(node),
+                            node_index: Some(node_idx),
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Look up the Hub-side [`ButtonAction`] bound to `widget_id`.
@@ -2158,7 +2218,7 @@ mod tests {
         assert_eq!(decoded.tabs[0].widgets[0].kind, WidgetKind::Composite);
         assert_eq!(
             decoded.tabs[0].widgets[0].nodes.as_ref().map(Vec::len),
-            Some(12)
+            Some(13)
         );
 
         // Switching active_tab to "utilities" projects active_tab_index = Some(1) on CBOR key 6.
@@ -2600,5 +2660,35 @@ mod tests {
         // Preserves byte bound safely without panicking on multi-byte boundaries
         let capped = sanitize_lvgl_text("A\u{2026}B", 3);
         assert!(capped.len() <= 3);
+    }
+
+    #[test]
+    fn media_source_binding_and_select_media_source_action_roundtrip() {
+        let scene = default_phase1b_scene();
+        scene
+            .validate()
+            .expect("default scene with media source btn");
+        let targets = scene.media_source_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "btn_media_source");
+        assert_eq!(
+            scene.action_for("btn_media_source"),
+            Some(&ButtonAction::SelectMediaSource)
+        );
+
+        let json = serde_json::to_string(&ButtonAction::SelectMediaSource)
+            .expect("serialize SelectMediaSource");
+        assert_eq!(json, r#"{"action":"select_media_source"}"#);
+        let parsed: ButtonAction =
+            serde_json::from_str(&json).expect("deserialize SelectMediaSource");
+        assert_eq!(parsed, ButtonAction::SelectMediaSource);
+
+        // Legacy fallback without explicit bind matches btn_media_source_2
+        let mut legacy = default_phase1b_scene();
+        legacy.tabs[0].widgets[0].nodes[1].id = Some("btn_media_source_2".to_owned());
+        legacy.tabs[0].widgets[0].nodes[1].bind = None;
+        let legacy_targets = legacy.media_source_targets();
+        assert_eq!(legacy_targets.len(), 1);
+        assert_eq!(legacy_targets[0].id, "btn_media_source_2");
     }
 }

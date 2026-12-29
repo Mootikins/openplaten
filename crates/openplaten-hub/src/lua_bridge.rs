@@ -63,12 +63,11 @@ impl HubLuaBridge {
     }
 
     fn resolve_widget_icon_defaults(
-        &self,
+        scene: &crate::scene::SceneDocument,
         widget_id: &str,
         patch_fg_rgb: Option<u32>,
     ) -> (u32, u16) {
         const FALLBACK_FG: u32 = 0x00F1_F5F9;
-        let scene = self.state.scene_snapshot();
         for tab in &scene.tabs {
             for w in &tab.widgets {
                 if w.id == widget_id {
@@ -163,6 +162,7 @@ impl LuaHostBridge for HubLuaBridge {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn ui_patch<'a>(
         &'a self,
         widget_id: &'a str,
@@ -180,71 +180,111 @@ impl LuaHostBridge for HubLuaBridge {
                     template_delta.active,
                     template_delta.value,
                 );
-                let target_ids: Vec<String> = {
-                    let scene = self.state.scene_snapshot();
-                    scene
+                let active_profiles = self.state.active_profile_ids();
+                for profile_id in active_profiles {
+                    let Some(scene) = self.state.profile_scene_snapshot(&profile_id) else {
+                        continue;
+                    };
+                    let target_ids: Vec<String> = scene
                         .targets_for_binding(&binding)
                         .into_iter()
                         .map(|t| t.id.to_owned())
-                        .collect()
-                };
-                if target_ids.is_empty() {
-                    return Ok(());
-                }
-                let mut deltas = Vec::with_capacity(target_ids.len());
-                for tid in target_ids {
-                    let mut delta = template_delta.clone();
-                    delta.widget_id = tid.clone();
-                    if let Some(ref spec) = icon_spec {
-                        let (default_color, default_size) =
-                            self.resolve_widget_icon_defaults(&tid, delta.fg_rgb);
-                        let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
-                        let size = spec.size_px.unwrap_or(default_size);
-                        let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
-                        let meta = self
-                            .state
-                            .resolve_icon_async(&spec.name, color, size, stroke)
-                            .await
-                            .map_err(|err| {
+                        .collect();
+                    if target_ids.is_empty() {
+                        continue;
+                    }
+                    let mut deltas = Vec::with_capacity(target_ids.len());
+                    for tid in target_ids {
+                        let mut delta = template_delta.clone();
+                        delta.widget_id = tid.clone();
+                        if let Some(ref spec) = icon_spec {
+                            let (default_color, default_size) =
+                                Self::resolve_widget_icon_defaults(&scene, &tid, delta.fg_rgb);
+                            let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
+                            let size = spec.size_px.unwrap_or(default_size);
+                            let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
+                            let meta = self
+                                .state
+                                .resolve_icon_async(&spec.name, color, size, stroke)
+                                .await
+                                .map_err(|err| {
+                                    LuaHostErr::script_error(format!(
+                                        "failed to resolve icon `{}`: {err}",
+                                        spec.name
+                                    ))
+                                })?;
+                            let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
                                 LuaHostErr::script_error(format!(
-                                    "failed to resolve icon `{}`: {err}",
-                                    spec.name
+                                    "invalid resolved icon hash: {err}"
                                 ))
                             })?;
-                        let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
-                            LuaHostErr::script_error(format!("invalid resolved icon hash: {err}"))
-                        })?;
-                        delta.img_hash16 = Some(hash16);
+                            delta.img_hash16 = Some(hash16);
+                        }
+                        deltas.push(delta);
                     }
-                    deltas.push(delta);
+                    let _ = self
+                        .state
+                        .broadcast_widget_patch_for_profile(&profile_id, &deltas);
                 }
-                let _ = self.state.broadcast_widget_patch(&deltas);
                 return Ok(());
             }
 
-            let (mut delta, icon_spec) = parse_widget_delta(widget_id, &patch_json)?;
-            if let Some(spec) = icon_spec {
-                let (default_color, default_size) =
-                    self.resolve_widget_icon_defaults(widget_id, delta.fg_rgb);
-                let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
-                let size = spec.size_px.unwrap_or(default_size);
-                let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
-                let meta = self
-                    .state
-                    .resolve_icon_async(&spec.name, color, size, stroke)
-                    .await
-                    .map_err(|err| {
-                        LuaHostErr::script_error(format!(
-                            "failed to resolve icon `{}`: {err}",
-                            spec.name
-                        ))
-                    })?;
-                let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
-                    LuaHostErr::script_error(format!("invalid resolved icon hash: {err}"))
-                })?;
-                delta.img_hash16 = Some(hash16);
+            let (template_delta, icon_spec) = parse_widget_delta(widget_id, &patch_json)?;
+            let active_profiles = self.state.active_profile_ids();
+            if active_profiles.is_empty() {
+                if let Some(spec) = icon_spec {
+                    let scene = self.state.scene_snapshot();
+                    let (default_color, default_size) = Self::resolve_widget_icon_defaults(
+                        &scene,
+                        widget_id,
+                        template_delta.fg_rgb,
+                    );
+                    let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(default_size);
+                    let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
+                    let _ = self
+                        .state
+                        .resolve_icon_async(&spec.name, color, size, stroke)
+                        .await
+                        .map_err(|err| {
+                            LuaHostErr::script_error(format!(
+                                "failed to resolve icon `{}`: {err}",
+                                spec.name
+                            ))
+                        })?;
+                }
+                return Ok(());
             }
-            let _ = self.state.broadcast_widget_patch(&[delta]);
+            for profile_id in active_profiles {
+                let Some(scene) = self.state.profile_scene_snapshot(&profile_id) else {
+                    continue;
+                };
+                let mut delta = template_delta.clone();
+                if let Some(ref spec) = icon_spec {
+                    let (default_color, default_size) =
+                        Self::resolve_widget_icon_defaults(&scene, widget_id, delta.fg_rgb);
+                    let color = spec.color_rgb.unwrap_or(default_color) & MAX_RGB_COLOR;
+                    let size = spec.size_px.unwrap_or(default_size);
+                    let stroke = spec.stroke_width_x10.unwrap_or(DEFAULT_STROKE_WIDTH_X10);
+                    let meta = self
+                        .state
+                        .resolve_icon_async(&spec.name, color, size, stroke)
+                        .await
+                        .map_err(|err| {
+                            LuaHostErr::script_error(format!(
+                                "failed to resolve icon `{}`: {err}",
+                                spec.name
+                            ))
+                        })?;
+                    let hash16 = parse_hash16_hex(&meta.hash16_hex).map_err(|err| {
+                        LuaHostErr::script_error(format!("invalid resolved icon hash: {err}"))
+                    })?;
+                    delta.img_hash16 = Some(hash16);
+                }
+                let _ = self
+                    .state
+                    .broadcast_widget_patch_for_profile(&profile_id, &[delta]);
+            }
             Ok(())
         })
     }
@@ -262,8 +302,7 @@ impl LuaHostBridge for HubLuaBridge {
 
     fn ui_switch_tab<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), LuaHostErr>> {
         Box::pin(async move {
-            let scene = self.state.scene_snapshot();
-            if !scene.has_tab(tab_id) {
+            if !self.state.any_profile_has_tab(tab_id) {
                 return Err(LuaHostErr::script_error(format!(
                     "unknown tab_id `{tab_id}`"
                 )));

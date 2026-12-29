@@ -21,6 +21,7 @@ mod studio;
 mod theme;
 mod ui;
 mod ui_deck;
+mod ui_displays;
 mod ui_docs;
 mod ui_scripts;
 mod ui_shared;

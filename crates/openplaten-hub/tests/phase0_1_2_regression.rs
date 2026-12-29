@@ -654,23 +654,30 @@ async fn api_json_request(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn wire_cbor_roundtrips_keys_17_to_26_and_15_to_17_with_zero_overhead_when_omitted() {
     let scene = build_9x5_regression_scene();
     scene.validate().expect("9x5 scene must validate");
 
-    // Confirm optimal album art bucket for the 4x5 tall player is 256px!
-    assert_eq!(optimal_album_art_dim_for_scene(&scene), 256);
+    // Confirm optimal album art bucket for the 4x5 tall player is 384px!
+    assert_eq!(optimal_album_art_dim_for_scene(&scene), 384);
 
     // Confirm default 2x2 media_player scene stays at 96px bucket!
     let default_scene = default_phase1b_scene();
     assert_eq!(optimal_album_art_dim_for_scene(&default_scene), 96);
 
-    // Confirm medium 140x140 box maps to 160px bucket!
+    // Confirm medium 140x140 box maps to 160px, 220x220 maps to 256px, and 440x440 maps to 480px!
     let mut med_scene = default_phase1b_scene();
-    med_scene.tabs[0].widgets[0].nodes[2].w_px = Some(140);
-    med_scene.tabs[0].widgets[0].nodes[2].h_px = Some(140);
+    med_scene.tabs[0].widgets[0].nodes[3].w_px = Some(140);
+    med_scene.tabs[0].widgets[0].nodes[3].h_px = Some(140);
     assert_eq!(optimal_album_art_dim_for_scene(&med_scene), 160);
+    med_scene.tabs[0].widgets[0].nodes[3].w_px = Some(220);
+    med_scene.tabs[0].widgets[0].nodes[3].h_px = Some(220);
+    assert_eq!(optimal_album_art_dim_for_scene(&med_scene), 256);
+    med_scene.tabs[0].widgets[0].nodes[3].w_px = Some(440);
+    med_scene.tabs[0].widgets[0].nodes[3].h_px = Some(440);
+    assert_eq!(optimal_album_art_dim_for_scene(&med_scene), 480);
 
     // Encode & decode full 9x5 scene wire CBOR and assert keys 15..17 and 17..26 roundtrip!
     let (cbor, _sha) = encode_scene_cbor(&scene).expect("encode 9x5 scene");
@@ -797,6 +804,10 @@ async fn regression_9x5_live_bindings_dynamic_256_art_live_state_lua_fanout_and_
             thumbnail_bytes: Some(big_cover_png),
             position_ms: Some(95_000),  // 1:35
             duration_ms: Some(243_000), // 4:03
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }),
     ));
     let targets = Arc::new(TargetRegistry::new());
@@ -978,11 +989,11 @@ async fn regression_9x5_live_bindings_dynamic_256_art_live_state_lua_fanout_and_
         Some("64%")
     );
 
-    // Verify transcoded album art is crisp 256×256 RGB565 in HubAssetStore!
+    // Verify transcoded album art is crisp 384×384 RGB565 in HubAssetStore!
     let art_hash = seen_a
         .get("media_art_2")
         .and_then(|d| d.img_hash16)
-        .expect("media_art_2 must receive 256px album art hash");
+        .expect("media_art_2 must receive 384px album art hash");
     assert_eq!(
         seen_a.get("media_art").and_then(|d| d.img_hash16),
         Some(art_hash)
@@ -991,8 +1002,8 @@ async fn regression_9x5_live_bindings_dynamic_256_art_live_state_lua_fanout_and_
         .assets()
         .get_by_hash16(&art_hash)
         .expect("album art cached in HubAssetStore");
-    assert_eq!(encoded_art.width, 256);
-    assert_eq!(encoded_art.height, 256);
+    assert_eq!(encoded_art.width, 384);
+    assert_eq!(encoded_art.height, 384);
 
     // Verify GET /api/v1/live-state returns real live values!
     let (ls_status, ls_body) = api_json_request(
@@ -1125,9 +1136,11 @@ async fn regression_9x5_live_bindings_dynamic_256_art_live_state_lua_fanout_and_
     );
 
     // Stop playback -> verify EACH media.art restores its OWN distinct resolved default icon!
-    let expected_art_1_hex = state.scene_snapshot().tabs[0].widgets[0].nodes[2]
-        .img_hash16
-        .clone()
+    let expected_art_1_hex = state.scene_snapshot().tabs[0].widgets[0]
+        .nodes
+        .iter()
+        .find(|n| n.id.as_deref() == Some("media_art"))
+        .and_then(|n| n.img_hash16.clone())
         .expect("media_art resolved icon");
     let expected_art_2_hex = state.scene_snapshot().tabs[0].widgets[3].nodes[1]
         .img_hash16
@@ -1828,6 +1841,10 @@ async fn target_switch_to_idle_pc_emits_nothing_playing_reset_patch() {
             thumbnail_bytes: Some(cover_svg),
             position_ms: Some(30_000),
             duration_ms: Some(240_000),
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }),
     ));
     let idle_pc = Arc::new(MockTelemetryAgent::new("pc-idle", "Idle PC", None));
@@ -1932,7 +1949,7 @@ async fn target_switch_to_idle_pc_emits_nothing_playing_reset_patch() {
     assert_eq!(sw_st, StatusCode::OK);
 
     // Deck MUST receive `"Nothing Playing"` + fallback art reset patch!
-    let expected_fallback_hex = state.scene_snapshot().tabs[0].widgets[0].nodes[2]
+    let expected_fallback_hex = state.scene_snapshot().tabs[0].widgets[0].nodes[3]
         .img_hash16
         .clone()
         .expect("default fallback icon hash");

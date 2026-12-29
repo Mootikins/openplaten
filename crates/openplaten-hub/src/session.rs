@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::SinkExt;
-use openplaten_agent::{ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL};
+use openplaten_agent::{
+    ActionContext, AgentCommand, AgentError, HotkeyMode, MAX_VOLUME_LEVEL, MediaSessionInfo,
+};
 use openplaten_assets::{
     AssetError, EncodedAsset, IconSpec, MAX_ICON_SIZE_PX, MAX_STROKE_WIDTH_X10, MIN_ICON_SIZE_PX,
     MIN_STROKE_WIDTH_X10, normalize_icon_name, transcode_lucide_icon,
@@ -27,8 +29,8 @@ use openplaten_protocol::{
     InputEvent, InputKind, Lane, MAX_ASSET_CHUNK, MAX_CBOR_PAYLOAD, MAX_DEVICE_ID_LEN,
     MAX_OVERLAY_BADGE_LEN, MAX_OVERLAY_ID_LEN, MAX_OVERLAY_ITEMS, MAX_OVERLAY_SUBTITLE_LEN,
     MAX_OVERLAY_TIMEOUT_MS, MAX_OVERLAY_TITLE_LEN, MAX_PATCHES_PER_FRAME, MAX_PROVISION_PSK_LEN,
-    MAX_WIRE_USB_FRAME, MIN_PSK_LEN, OverlayDismiss, OverlayShow, PROTOCOL_VERSION, Payload,
-    PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet,
+    MAX_WIRE_USB_FRAME, MIN_PSK_LEN, OverlayDismiss, OverlayItem, OverlayShow, PROTOCOL_VERSION,
+    Payload, PingPong, PriorityScheduler, ProtoError, ProtoErrorCode, ProtocolError, ProvisionNet,
     ProvisionNetAck, Psk, ReleaseReason, Superseded, Telemetry, Toast, UsbCobsCodec, WidgetDelta,
     WidgetPatch, compute_transcript_mac, decode_envelope, encode_envelope, verify_transcript_mac,
 };
@@ -37,7 +39,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::codec::{Decoder, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -61,7 +63,10 @@ use crate::scene::{
     TabScope, WidgetKind, build_scene_transfer, encode_scene_cbor, strip_numeric_suffix,
 };
 use crate::serial::{SerialError, SerialLeaseManager, SerialReleaseOutcome, UsbSessionGuard};
-use crate::store::{HubStore, PairedDeviceMeta, StoreError, atomic_write_bytes};
+use crate::store::{
+    DEFAULT_PROFILE_ID, DeviceDisplayPowerConfig, HubStore, MAX_PROFILES, PairedDeviceMeta,
+    StoreError, atomic_write_bytes, normalize_opt_profile_id, validate_profile_id,
+};
 
 /// Bitmask of protocol v1 capabilities supported by this Hub.
 pub const HUB_SUPPORTED_CAPS: u64 = 0x0000_FFFF;
@@ -213,6 +218,84 @@ pub enum SceneUpdateError {
     Persist(#[from] StoreError),
 }
 
+/// Summary metadata for a named scene profile returned by `GET /api/v1/profiles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub revision: u64,
+    pub screen_w: u16,
+    pub screen_h: u16,
+    pub is_default: bool,
+    pub assigned_devices: Vec<String>,
+}
+
+/// Errors returned while creating, updating, querying, or deleting named scene profiles.
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    /// Profile slug failed `[a-z0-9][a-z0-9_-]{0,47}` validation.
+    #[error("invalid profile id: {0}")]
+    InvalidId(String),
+
+    /// Profile display name failed validation.
+    #[error("invalid profile name: {0}")]
+    InvalidName(String),
+
+    /// Attempted to create or delete the built-in `"default"` profile.
+    #[error("{0}")]
+    CannotModifyDefault(&'static str),
+
+    /// Profile ID already exists.
+    #[error("profile `{0}` already exists")]
+    AlreadyExists(String),
+
+    /// Profile ID does not exist.
+    #[error("profile `{0}` not found")]
+    NotFound(String),
+
+    /// Maximum profile limit reached.
+    #[error("maximum profile limit ({MAX_PROFILES}) reached")]
+    TooManyProfiles,
+
+    /// Candidate scene failed validation or wire CBOR size bounds.
+    #[error("invalid scene: {0}")]
+    InvalidScene(#[from] SceneError),
+
+    /// Atomic persistence failed.
+    #[error("failed to persist profile: {0}")]
+    Persist(#[from] StoreError),
+}
+
+/// Errors returned while updating per-device profile or display power settings.
+#[derive(Debug, Error)]
+pub enum DeviceConfigError {
+    /// Device ID is not in the paired device registry.
+    #[error("device `{0}` not found")]
+    DeviceNotFound(String),
+
+    /// Profile slug failed validation.
+    #[error("invalid profile id: {0}")]
+    InvalidProfileId(String),
+
+    /// Referenced profile does not exist.
+    #[error("profile `{0}` not found")]
+    ProfileNotFound(String),
+
+    /// Display power setting failed numeric bounds validation.
+    #[error("invalid display power config: {0}")]
+    InvalidDisplayPower(String),
+
+    /// Atomic persistence to `devices.json` failed.
+    #[error("failed to persist device config: {0}")]
+    Persist(#[from] StoreError),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DevicePrefs {
+    scene_profile: Option<String>,
+    display_power: DeviceDisplayPowerConfig,
+}
+
 /// Errors returned while syncing placed widget instances to a meta-widget template.
 #[derive(Debug, Error)]
 pub enum SyncInstancesError {
@@ -339,6 +422,15 @@ pub enum DeleteMetaWidgetOutcome {
     NotFound,
 }
 
+/// Reserved overlay ID for the Hub's built-in multi-source media picker modal.
+pub const MEDIA_SOURCE_OVERLAY_ID: &str = "__hub_media_source_picker";
+
+/// Reserved overlay item ID selecting Auto (follow the OS current media session).
+pub const MEDIA_SOURCE_AUTO_ITEM_ID: &str = "__auto__";
+
+/// Default idle timeout for the built-in media source picker modal.
+const MEDIA_SOURCE_OVERLAY_TIMEOUT_MS: u32 = 20_000;
+
 /// Live Now-Playing media snapshot returned inside [`LiveStateSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveMediaState {
@@ -350,6 +442,167 @@ pub struct LiveMediaState {
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub art_hash16_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<MediaSessionInfo>,
+}
+
+/// Format a crisp ASCII-safe label for `media.source` widgets (LVGL Montserrat safe).
+#[must_use]
+pub fn format_media_source_label(source_app: Option<&str>, session_count: usize) -> String {
+    if session_count == 0 {
+        return "No Media".to_owned();
+    }
+    let app = source_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Media");
+    let clean_app = crate::scene::sanitize_lvgl_text(app, 28);
+    let label_base = if clean_app.trim().is_empty() {
+        "Media"
+    } else {
+        clean_app.trim()
+    };
+    if session_count == 1 {
+        label_base.to_owned()
+    } else {
+        format!("{label_base} ({session_count})")
+    }
+}
+
+/// Build the native touchscreen [`OverlayShow`] modal listing Auto plus active media sessions.
+#[must_use]
+pub fn build_media_source_overlay(
+    selected_source_id: Option<&str>,
+    sessions: &[MediaSessionInfo],
+) -> OverlayShow {
+    let mut items = Vec::with_capacity(MAX_OVERLAY_ITEMS.min(sessions.len() + 1));
+    let auto_selected = selected_source_id.is_none();
+    items.push(OverlayItem {
+        id: MEDIA_SOURCE_AUTO_ITEM_ID.to_owned(),
+        label: "Auto (Active)".to_owned(),
+        sublabel: Some("Follow system media player".to_owned()),
+        badge: Some(if auto_selected { "ACTIVE" } else { "AUTO" }.to_owned()),
+        accent_rgb: auto_selected.then_some(0x0038_BDF8),
+        disabled: None,
+    });
+
+    let max_sessions = MAX_OVERLAY_ITEMS.saturating_sub(1);
+    let capped_sessions = &sessions[..sessions.len().min(max_sessions)];
+
+    let mut app_totals: HashMap<String, usize> = HashMap::new();
+    for s in capped_sessions {
+        let key = s.app_name.trim().to_ascii_lowercase();
+        *app_totals.entry(key).or_insert(0) += 1;
+    }
+    let mut app_seen: HashMap<String, usize> = HashMap::new();
+
+    for sess in capped_sessions {
+        let safe_id: String = sess
+            .source_id
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if safe_id.is_empty() || safe_id.len() > MAX_OVERLAY_ID_LEN {
+            continue;
+        }
+        let raw_app = crate::scene::sanitize_lvgl_text(&sess.app_name, MAX_OVERLAY_TITLE_LEN);
+        let app_base = if raw_app.trim().is_empty() {
+            "Media".to_owned()
+        } else {
+            raw_app.trim().to_owned()
+        };
+        let app_key = sess.app_name.trim().to_ascii_lowercase();
+        let label = if app_totals.get(&app_key).copied().unwrap_or(1) > 1 {
+            let ord = app_seen.entry(app_key).or_insert(0);
+            *ord += 1;
+            let suffix = format!(" #{ord}");
+            let mut base = app_base;
+            let max_base = MAX_OVERLAY_TITLE_LEN.saturating_sub(suffix.len());
+            if base.len() > max_base {
+                let mut end = max_base;
+                while end > 0 && !base.is_char_boundary(end) {
+                    end -= 1;
+                }
+                base.truncate(end);
+            }
+            format!("{}{suffix}", base.trim_end())
+        } else {
+            app_base
+        };
+
+        let clean_title = crate::scene::sanitize_lvgl_text(&sess.title, MAX_OVERLAY_SUBTITLE_LEN);
+        let clean_artist = crate::scene::sanitize_lvgl_text(&sess.artist, MAX_OVERLAY_SUBTITLE_LEN);
+        let combined_sub = match (clean_title.trim(), clean_artist.trim()) {
+            ("", "") => None,
+            (t, "") => Some(t.to_owned()),
+            ("", a) => Some(a.to_owned()),
+            (t, a) => Some(crate::scene::sanitize_lvgl_text(
+                &format!("{t} - {a}"),
+                MAX_OVERLAY_SUBTITLE_LEN,
+            )),
+        };
+
+        let is_selected = selected_source_id == Some(sess.source_id.as_str());
+        let badge = match (is_selected, sess.is_playing) {
+            (true, true) => "PLAY*",
+            (true, false) => "ACTIVE",
+            (false, true) => "PLAY",
+            (false, false) => "PAUSE",
+        };
+        items.push(OverlayItem {
+            id: safe_id,
+            label,
+            sublabel: combined_sub,
+            badge: Some(badge.to_owned()),
+            accent_rgb: is_selected.then_some(0x0038_BDF8),
+            disabled: None,
+        });
+    }
+
+    let subtitle = if sessions.is_empty() {
+        "No active media sessions found"
+    } else {
+        "Choose active player"
+    };
+    OverlayShow {
+        overlay_id: MEDIA_SOURCE_OVERLAY_ID.to_owned(),
+        title: "Media Source".to_owned(),
+        subtitle: Some(subtitle.to_owned()),
+        items,
+        timeout_ms: Some(MEDIA_SOURCE_OVERLAY_TIMEOUT_MS),
+    }
+}
+
+/// Compute the next media source ID when cycling without overlay modal support:
+/// `Auto (None) -> sessions[0] -> sessions[1] -> ... -> Auto (None)`.
+#[must_use]
+pub fn next_media_source_id(
+    selected_source_id: Option<&str>,
+    sessions: &[MediaSessionInfo],
+) -> Option<String> {
+    if sessions.is_empty() {
+        return None;
+    }
+    match selected_source_id {
+        None => Some(sessions[0].source_id.clone()),
+        Some(sel) => {
+            if let Some(idx) = sessions.iter().position(|s| s.source_id == sel) {
+                sessions.get(idx + 1).map(|s| s.source_id.clone())
+            } else {
+                Some(sessions[0].source_id.clone())
+            }
+        }
+    }
 }
 
 /// Latest cached value published by a userspace Lua script via `ui:patch("lua:<key>", ...)`.
@@ -495,6 +748,24 @@ pub fn eval_binding(snapshot: &LiveStateSnapshot, binding: &str) -> Option<LiveL
             value: Some(snapshot.media.progress_permille.clamp(0, 1000)),
             ..LiveLuaBindingValue::default()
         }),
+        "media.source" => {
+            let label = snapshot.media.source_label.clone().unwrap_or_else(|| {
+                let count = if snapshot.media.sessions.is_empty() {
+                    usize::from(
+                        snapshot.media.source_app.is_some() || !snapshot.media.title.is_empty(),
+                    )
+                } else {
+                    snapshot.media.sessions.len()
+                };
+                format_media_source_label(snapshot.media.source_app.as_deref(), count)
+            });
+            Some(LiveLuaBindingValue {
+                label: Some(label),
+                sublabel: snapshot.media.selected_source_id.clone(),
+                active: Some(snapshot.media.selected_source_id.is_some()),
+                value: Some(i32::try_from(snapshot.media.sessions.len()).unwrap_or(i32::MAX)),
+            })
+        }
         key if key.starts_with("lua:") => snapshot.lua_bindings.get(key).cloned(),
         _ => None,
     }
@@ -529,7 +800,7 @@ pub fn live_bindings(snapshot: &LiveStateSnapshot) -> BTreeMap<String, LiveLuaBi
             out.insert(key.to_owned(), val);
         }
     }
-    for key in ["window.app", "window.title"] {
+    for key in ["media.source", "window.app", "window.title"] {
         if let Some(val) = eval_binding(snapshot, key) {
             out.insert(key.to_owned(), val);
         }
@@ -765,6 +1036,10 @@ enum SessionControl {
     /// Explicit full resync (`POST /api/v1/devices/{id}/scene/resync`): clears `known_assets` LRU
     /// so evicted device assets are cleanly re-probed/re-uploaded.
     ResyncScene,
+    /// Reassign this active session to `profile_id` and push that profile's scene.
+    SetProfile {
+        profile_id: String,
+    },
     SendWidgetPatch(WidgetPatch),
     SendToast(Toast),
     SendOverlayShow(OverlayShow),
@@ -784,6 +1059,7 @@ struct ActiveSessionHandle {
     screen_w: u16,
     screen_h: u16,
     negotiated_caps: u64,
+    scene_profile: String,
     applied_scene_rev: Option<u64>,
     ctrl_tx: mpsc::Sender<SessionControl>,
     cancel: CancellationToken,
@@ -833,6 +1109,10 @@ pub struct DeviceSnapshot {
     pub screen_h: Option<u16>,
     /// Latest committed scene revision acknowledged by the device.
     pub applied_scene_rev: Option<u64>,
+    /// Resolved scene profile ID assigned to this device (e.g. `"default"` or `"7b-studio"`).
+    pub scene_profile: String,
+    /// Persisted per-device display backlight / sleep policy.
+    pub display_power: DeviceDisplayPowerConfig,
     /// Whether serial port ownership is currently released for flashing.
     pub serial_released: bool,
     /// Latest device health and power telemetry, if received.
@@ -1330,7 +1610,10 @@ pub struct HubState {
     store: Option<Arc<HubStore>>,
     pairing_info: RwLock<HubPairingInfo>,
     live_state: RwLock<LiveStateSnapshot>,
-    scene: RwLock<Arc<SceneDocument>>,
+    media_sessions: RwLock<(Option<String>, Vec<MediaSessionInfo>)>,
+    media_refresh_notify: Arc<Notify>,
+    profiles: RwLock<BTreeMap<String, Arc<SceneDocument>>>,
+    device_prefs: RwLock<HashMap<String, DevicePrefs>>,
     scene_mutation_lock: tokio::sync::Mutex<()>,
     user_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
     lua_meta_widgets: RwLock<BTreeMap<String, MetaWidgetTemplate>>,
@@ -1406,6 +1689,7 @@ impl HubState {
     ///
     /// When `store` is `Some`, preloads valid persisted `.lvgl` asset blobs from
     /// `<data_dir>/assets/` into [`HubAssetStore`] so `scene.json` icons survive Hub restarts.
+    #[allow(clippy::too_many_lines)]
     pub fn with_store(
         config: HubConfig,
         targets: Arc<TargetRegistry>,
@@ -1416,6 +1700,8 @@ impl HubState {
         let assets = Arc::new(HubAssetStore::default());
         let icon_cache = Arc::new(Mutex::new(IconLruCache::default()));
         let mut initial_user_meta_widgets = BTreeMap::new();
+        let mut initial_profiles: BTreeMap<String, Arc<SceneDocument>> = BTreeMap::new();
+        let mut initial_device_prefs: HashMap<String, DevicePrefs> = HashMap::new();
         let initial_paired_devices =
             load_merged_paired_devices(&config.paired_devices, store.as_deref());
         if let Some(ref disk_store) = store {
@@ -1464,6 +1750,88 @@ impl HubState {
                     );
                 }
             }
+            match disk_store.load_all_profile_scenes() {
+                Ok(loaded_profiles) => {
+                    for (pid, mut pscene) in loaded_profiles {
+                        if let Err(err) =
+                            resolve_scene_icons_into(&assets, &icon_cache, &mut pscene)
+                        {
+                            tracing::warn!(
+                                profile_id = %pid,
+                                error = %err,
+                                "failed resolving one or more Lucide icons in persisted profile"
+                            );
+                        }
+                        initial_profiles.insert(pid, Arc::new(pscene));
+                    }
+                    if !initial_profiles.is_empty() {
+                        tracing::info!(
+                            count = initial_profiles.len(),
+                            dir = %disk_store.scenes_dir().display(),
+                            "preloaded persisted named scene profiles"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted scenes directory; starting with default profile only"
+                    );
+                }
+            }
+            match disk_store.load_paired_devices() {
+                Ok(Some(metas)) => {
+                    for meta in metas {
+                        let scene_profile = match meta.scene_profile {
+                            Some(ref pid) if pid == DEFAULT_PROFILE_ID => None,
+                            Some(pid) if validate_profile_id(&pid).is_ok() => {
+                                if initial_profiles.contains_key(&pid) {
+                                    Some(pid)
+                                } else {
+                                    tracing::warn!(
+                                        device_id = %meta.device_id,
+                                        profile_id = %pid,
+                                        "device assigned to missing profile; falling back to default"
+                                    );
+                                    None
+                                }
+                            }
+                            Some(bad) => {
+                                tracing::warn!(
+                                    device_id = %meta.device_id,
+                                    profile_id = %bad,
+                                    "device assigned to invalid profile id; falling back to default"
+                                );
+                                None
+                            }
+                            None => None,
+                        };
+                        let display_power = if meta.display_power.validate().is_ok() {
+                            meta.display_power
+                        } else {
+                            tracing::warn!(
+                                device_id = %meta.device_id,
+                                "persisted display_power out of bounds; using defaults"
+                            );
+                            DeviceDisplayPowerConfig::default()
+                        };
+                        initial_device_prefs.insert(
+                            meta.device_id,
+                            DevicePrefs {
+                                scene_profile,
+                                display_power,
+                            },
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading persisted devices.json preferences; using defaults"
+                    );
+                }
+            }
         }
         if let Err(err) = resolve_scene_icons_into(&assets, &icon_cache, &mut scene) {
             tracing::warn!(
@@ -1471,6 +1839,7 @@ impl HubState {
                 "failed resolving one or more Lucide icons in initial scene"
             );
         }
+        initial_profiles.insert(DEFAULT_PROFILE_ID.to_owned(), Arc::new(scene));
         let (clock_time, clock_date) = crate::local_wall_clock_strings();
         let initial_live_state = LiveStateSnapshot {
             clock_time,
@@ -1489,7 +1858,10 @@ impl HubState {
             store,
             pairing_info: RwLock::new(HubPairingInfo::default()),
             live_state: RwLock::new(initial_live_state),
-            scene: RwLock::new(Arc::new(scene)),
+            media_sessions: RwLock::new((None, Vec::new())),
+            media_refresh_notify: Arc::new(Notify::new()),
+            profiles: RwLock::new(initial_profiles),
+            device_prefs: RwLock::new(initial_device_prefs),
             scene_mutation_lock: tokio::sync::Mutex::new(()),
             user_meta_widgets: RwLock::new(initial_user_meta_widgets),
             lua_meta_widgets: RwLock::new(BTreeMap::new()),
@@ -1626,8 +1998,7 @@ impl HubState {
 
         if let Some(ref store) = self.store {
             store.save_paired_device_keys(&next_devices)?;
-            let meta: Vec<PairedDeviceMeta> =
-                next_devices.iter().map(PairedDeviceMeta::from).collect();
+            let meta = self.build_paired_device_metas(&next_devices);
             store.save_paired_devices(&meta)?;
         }
 
@@ -2721,11 +3092,11 @@ impl HubState {
                 })??;
         }
 
-        if let Ok(mut guard) = self.scene.write() {
-            *guard = Arc::clone(&updated);
+        if let Ok(mut guard) = self.profiles.write() {
+            guard.insert(DEFAULT_PROFILE_ID.to_owned(), Arc::clone(&updated));
         }
 
-        let _ = self.broadcast_scene_push();
+        let _ = self.broadcast_scene_push_for_profile(DEFAULT_PROFILE_ID);
 
         Ok(SyncInstancesResponse {
             template_id: template_id.to_owned(),
@@ -2851,6 +3222,35 @@ impl HubState {
         list
     }
 
+    /// Return connected deck sessions grouped by their assigned `scene_profile` ID.
+    #[must_use]
+    pub fn active_applied_sessions_by_profile(&self) -> BTreeMap<String, Vec<(u64, Option<u64>)>> {
+        let mut map: BTreeMap<String, Vec<(u64, Option<u64>)>> = BTreeMap::new();
+        if let Ok(guard) = self.sessions.lock() {
+            for h in guard.active.values() {
+                map.entry(h.scene_profile.clone())
+                    .or_default()
+                    .push((h.session_id, h.applied_scene_rev));
+            }
+        }
+        for sessions in map.values_mut() {
+            sessions.sort_unstable_by_key(|(sid, _)| *sid);
+        }
+        map
+    }
+
+    /// Return sorted unique profile IDs that currently have at least one connected deck session.
+    #[must_use]
+    pub fn active_profile_ids(&self) -> Vec<String> {
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        if let Ok(guard) = self.sessions.lock() {
+            for h in guard.active.values() {
+                ids.insert(h.scene_profile.clone());
+            }
+        }
+        ids.into_iter().collect()
+    }
+
     fn set_session_applied_scene_rev(&self, device_id: &str, session_id: u64, rev: Option<u64>) {
         if let Ok(mut guard) = self.sessions.lock()
             && let Some(handle) = guard.active.get_mut(device_id)
@@ -2925,6 +3325,73 @@ impl HubState {
         }
     }
 
+    /// Replace the cached `(selected_source_id, sessions)` list from the latest `GetNowPlaying`.
+    pub fn set_media_sessions(
+        &self,
+        selected_source_id: Option<String>,
+        sessions: Vec<MediaSessionInfo>,
+    ) {
+        if let Ok(mut guard) = self.media_sessions.write() {
+            *guard = (selected_source_id, sessions);
+        }
+    }
+
+    /// Snapshot the cached `(selected_source_id, sessions)` list.
+    #[must_use]
+    pub fn media_sessions_snapshot(&self) -> (Option<String>, Vec<MediaSessionInfo>) {
+        self.media_sessions
+            .read()
+            .map_or_else(|_| (None, Vec::new()), |g| g.clone())
+    }
+
+    /// Immediately update the cached selected media source ID and matching live state metadata.
+    pub fn set_selected_media_source(&self, selected_source_id: Option<&str>) {
+        let mut active_app_and_count: Option<(Option<String>, usize, Vec<MediaSessionInfo>)> = None;
+        if let Ok(mut guard) = self.media_sessions.write() {
+            guard.0 = selected_source_id.map(str::to_owned);
+            if let Some(sel) = selected_source_id
+                && let Some(matched_idx) = guard.1.iter().position(|s| s.source_id == sel)
+            {
+                for (idx, sess) in guard.1.iter_mut().enumerate() {
+                    sess.is_selected = idx == matched_idx;
+                }
+                active_app_and_count = Some((
+                    Some(guard.1[matched_idx].app_name.clone()),
+                    guard.1.len(),
+                    guard.1.clone(),
+                ));
+            } else {
+                let current_app = guard
+                    .1
+                    .iter()
+                    .find(|s| s.is_selected)
+                    .map(|s| s.app_name.clone());
+                active_app_and_count = Some((current_app, guard.1.len(), guard.1.clone()));
+            }
+        }
+        self.update_live_state(|st| {
+            st.media.selected_source_id = selected_source_id.map(str::to_owned);
+            if let Some((app, count, sessions)) = active_app_and_count {
+                if count > 0 {
+                    st.media.source_label = Some(format_media_source_label(app.as_deref(), count));
+                    st.media.source_app = app;
+                }
+                st.media.sessions = sessions;
+            }
+        });
+    }
+
+    /// Returns the shared [`Notify`] woken whenever a media source change demands an immediate poll.
+    #[must_use]
+    pub fn media_refresh_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.media_refresh_notify)
+    }
+
+    /// Trigger an immediate out-of-band `GetNowPlaying` poll in the telemetry loop.
+    pub fn notify_media_refresh(&self) {
+        self.media_refresh_notify.notify_one();
+    }
+
     /// Record the latest UI patch values published for a userspace `lua:<key>` binding so
     /// desktop/web live preview canvases render custom Lua scripts in real time.
     pub fn update_lua_binding(
@@ -2962,61 +3429,79 @@ impl HubState {
     }
 
     /// Update `live_state.active_target` and broadcast `host.active_target` patches to all
-    /// connected decks whenever the active target changes.
+    /// connected decks grouped by their assigned scene profile.
     pub fn notify_active_target_changed(&self) {
         let active = self.targets.active_target_id();
         self.update_live_state(|st| {
             st.active_target.clone_from(&active);
         });
         let label = active.unwrap_or_else(|| "None".to_owned());
-        let scene = self.scene_snapshot();
-        let deltas: Vec<WidgetDelta> = scene
-            .targets_for_binding(&DataBinding::HostActiveTarget)
-            .into_iter()
-            .map(|t| WidgetDelta {
-                widget_id: t.id.to_owned(),
-                label: Some(label.clone()),
-                sublabel: None,
-                bg_rgb: None,
-                fg_rgb: None,
-                value: None,
-                sparkline_push: None,
-                img_hash16: None,
-                active: None,
-                visible: None,
-                enabled: None,
-            })
-            .collect();
-        if !deltas.is_empty() {
-            let _ = self.broadcast_widget_patch(&deltas);
+        for profile_id in self.active_profile_ids() {
+            let Some(scene) = self.profile_scene_snapshot(&profile_id) else {
+                continue;
+            };
+            let deltas: Vec<WidgetDelta> = scene
+                .targets_for_binding(&DataBinding::HostActiveTarget)
+                .into_iter()
+                .map(|t| WidgetDelta {
+                    widget_id: t.id.to_owned(),
+                    label: Some(label.clone()),
+                    sublabel: None,
+                    bg_rgb: None,
+                    fg_rgb: None,
+                    value: None,
+                    sparkline_push: None,
+                    img_hash16: None,
+                    active: None,
+                    visible: None,
+                    enabled: None,
+                })
+                .collect();
+            if !deltas.is_empty() {
+                let _ = self.broadcast_widget_patch_for_profile(&profile_id, &deltas);
+            }
         }
     }
 
-    /// Automatically switch connected decks to the `TabScope::TargetBound` tab matching
-    /// `new_target_id` (or fall back to the first `TabScope::Global` tab when switching back to
-    /// `"local"` in a scene that contains at least one `TargetBound` tab).
+    /// Automatically switch connected decks (per assigned scene profile) to the
+    /// `TabScope::TargetBound` tab matching `new_target_id` (or fall back to the first
+    /// `TabScope::Global` tab when switching back to `"local"` in a scene containing at least
+    /// one `TargetBound` tab).
     ///
-    /// Returns the switched tab ID if a tab switch was broadcast.
+    /// Returns the first switched tab ID if a tab switch was broadcast.
     pub fn sync_target_bound_tab(&self, new_target_id: &str) -> Option<String> {
-        let scene = self.scene_snapshot();
-        let matched = scene
-            .tabs
-            .iter()
-            .find(|t| {
-                t.scope == TabScope::TargetBound && t.target_id.as_deref() == Some(new_target_id)
-            })
-            .or_else(|| {
-                let has_target_bound = scene.tabs.iter().any(|t| t.scope == TabScope::TargetBound);
-                if new_target_id == "local" && has_target_bound {
-                    scene.tabs.iter().find(|t| t.scope == TabScope::Global)
-                } else {
-                    None
-                }
-            });
+        let active_profiles = self.active_profile_ids();
+        let mut first_switched: Option<String> = None;
 
-        let tab_id = matched?.id.clone();
-        let _ = self.broadcast_active_tab(&tab_id);
-        Some(tab_id)
+        for profile_id in active_profiles {
+            let Some(scene) = self.profile_scene_snapshot(&profile_id) else {
+                continue;
+            };
+            let matched = scene
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.scope == TabScope::TargetBound
+                        && t.target_id.as_deref() == Some(new_target_id)
+                })
+                .or_else(|| {
+                    let has_target_bound =
+                        scene.tabs.iter().any(|t| t.scope == TabScope::TargetBound);
+                    if new_target_id == "local" && has_target_bound {
+                        scene.tabs.iter().find(|t| t.scope == TabScope::Global)
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(tab) = matched {
+                let _ = self.broadcast_switch_tab_for_profile(&profile_id, &tab.id);
+                if first_switched.is_none() {
+                    first_switched = Some(tab.id.clone());
+                }
+            }
+        }
+        first_switched
     }
 
     /// Record that a user actively dragged a master volume slider on a connected deck.
@@ -3036,35 +3521,472 @@ impl HubState {
             .is_some_and(|ts| ts.elapsed() < within)
     }
 
-    /// Return a cheap `Arc` reference to the current authoritative [`SceneDocument`].
-    #[must_use]
-    pub fn scene_snapshot(&self) -> Arc<SceneDocument> {
-        self.scene.read().map_or_else(
-            |_| Arc::new(crate::scene::default_phase1b_scene()),
-            |g| Arc::clone(&g),
-        )
+    fn build_paired_device_metas(&self, paired_devices: &[PairedDevice]) -> Vec<PairedDeviceMeta> {
+        let prefs = self.device_prefs.read().ok();
+        paired_devices
+            .iter()
+            .map(|dev| {
+                let p = prefs
+                    .as_ref()
+                    .and_then(|g| g.get(&dev.device_id))
+                    .cloned()
+                    .unwrap_or_default();
+                PairedDeviceMeta {
+                    device_id: dev.device_id.clone(),
+                    name: dev.name.clone(),
+                    scene_profile: p.scene_profile,
+                    display_power: p.display_power,
+                }
+            })
+            .collect()
     }
 
-    /// Replace the authoritative [`SceneDocument`] after validating it.
+    /// Build a snapshot of persisted non-secret paired device metadata including profile
+    /// assignments and display power policies.
+    #[must_use]
+    pub fn paired_device_metas_snapshot(&self) -> Vec<PairedDeviceMeta> {
+        let paired = self.paired_devices_snapshot();
+        self.build_paired_device_metas(&paired)
+    }
+
+    /// Return a cheap `Arc` reference to the default (`"default"`) authoritative [`SceneDocument`].
+    #[must_use]
+    pub fn scene_snapshot(&self) -> Arc<SceneDocument> {
+        self.profile_scene_snapshot(DEFAULT_PROFILE_ID)
+            .unwrap_or_else(|| Arc::new(crate::scene::default_phase1b_scene()))
+    }
+
+    /// Return a cheap `Arc` reference to the named profile's [`SceneDocument`], if it exists.
+    #[must_use]
+    pub fn profile_scene_snapshot(&self, profile_id: &str) -> Option<Arc<SceneDocument>> {
+        self.profiles
+            .read()
+            .ok()
+            .and_then(|g| g.get(profile_id).cloned())
+    }
+
+    /// Return `true` if `profile_id` exists in the Hub's profile registry.
+    #[must_use]
+    pub fn has_profile(&self, profile_id: &str) -> bool {
+        self.profiles
+            .read()
+            .is_ok_and(|g| g.contains_key(profile_id))
+    }
+
+    /// Return `true` if any active profile (or any profile if no devices are connected) contains `tab_id`.
+    #[must_use]
+    pub fn any_profile_has_tab(&self, tab_id: &str) -> bool {
+        let active = self.active_profile_ids();
+        let Ok(guard) = self.profiles.read() else {
+            return false;
+        };
+        if active.is_empty() {
+            guard.values().any(|scene| scene.has_tab(tab_id))
+        } else {
+            active
+                .iter()
+                .any(|pid| guard.get(pid).is_some_and(|scene| scene.has_tab(tab_id)))
+        }
+    }
+
+    /// Return the resolved profile ID assigned to `device_id` (`"default"` when unassigned or
+    /// referencing a missing profile).
+    #[must_use]
+    pub fn device_profile_id(&self, device_id: &str) -> String {
+        let candidate = self
+            .device_prefs
+            .read()
+            .ok()
+            .and_then(|g| g.get(device_id).and_then(|p| p.scene_profile.clone()));
+        match candidate {
+            Some(pid) if self.has_profile(&pid) => pid,
+            _ => DEFAULT_PROFILE_ID.to_owned(),
+        }
+    }
+
+    /// Return the authoritative [`SceneDocument`] for `device_id`'s assigned profile (falling back
+    /// to `"default"`).
+    #[must_use]
+    pub fn device_scene_snapshot(&self, device_id: &str) -> Arc<SceneDocument> {
+        let pid = self.device_profile_id(device_id);
+        self.profile_scene_snapshot(&pid)
+            .unwrap_or_else(|| self.scene_snapshot())
+    }
+
+    /// Return the persisted display power policy for `device_id` (or defaults if unset).
+    #[must_use]
+    pub fn device_display_power(&self, device_id: &str) -> DeviceDisplayPowerConfig {
+        self.device_prefs
+            .read()
+            .ok()
+            .and_then(|g| g.get(device_id).map(|p| p.display_power))
+            .unwrap_or_default()
+    }
+
+    /// List all scene profiles (`"default"` first, then sorted alphabetically) with their assigned
+    /// device IDs.
+    #[must_use]
+    pub fn list_profiles(&self) -> Vec<ProfileSummary> {
+        let profiles_snap: BTreeMap<String, Arc<SceneDocument>> =
+            self.profiles.read().map_or_default(|g| g.clone());
+        let paired_devices = self.paired_devices_snapshot();
+        let prefs_snap = self.device_prefs.read().map_or_default(|g| g.clone());
+
+        let mut assigned_map: HashMap<String, Vec<String>> = HashMap::new();
+        for dev in &paired_devices {
+            let pid = prefs_snap
+                .get(&dev.device_id)
+                .and_then(|p| p.scene_profile.as_deref())
+                .filter(|p| profiles_snap.contains_key(*p))
+                .unwrap_or(DEFAULT_PROFILE_ID);
+            assigned_map
+                .entry(pid.to_owned())
+                .or_default()
+                .push(dev.device_id.clone());
+        }
+        for list in assigned_map.values_mut() {
+            list.sort();
+        }
+
+        let mut make_summary = |id: &str, scene: &SceneDocument| ProfileSummary {
+            id: id.to_owned(),
+            name: scene.name.clone(),
+            revision: scene.revision,
+            screen_w: scene.screen_w,
+            screen_h: scene.screen_h,
+            is_default: id == DEFAULT_PROFILE_ID,
+            assigned_devices: assigned_map.remove(id).unwrap_or_default(),
+        };
+
+        let mut out = Vec::with_capacity(profiles_snap.len());
+        if let Some(def) = profiles_snap.get(DEFAULT_PROFILE_ID) {
+            out.push(make_summary(DEFAULT_PROFILE_ID, def));
+        }
+        for (id, scene) in &profiles_snap {
+            if id != DEFAULT_PROFILE_ID {
+                out.push(make_summary(id, scene));
+            }
+        }
+        out
+    }
+
+    /// Create a new named scene profile cloned from `clone_from` (defaults to `"default"`),
+    /// persist it atomically to `<data_dir>/scenes/<id>.json`, and return its summary.
+    pub async fn create_profile(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        clone_from: Option<&str>,
+    ) -> Result<ProfileSummary, ProfileError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+
+        validate_profile_id(id).map_err(|err| ProfileError::InvalidId(err.to_string()))?;
+        if id == DEFAULT_PROFILE_ID {
+            return Err(ProfileError::CannotModifyDefault(
+                "cannot create or overwrite the built-in `default` profile",
+            ));
+        }
+
+        let source_id = clone_from.unwrap_or(DEFAULT_PROFILE_ID);
+        validate_profile_id(source_id).map_err(|err| ProfileError::InvalidId(err.to_string()))?;
+
+        let mut cloned_scene = {
+            let guard = self.profiles.read().map_err(|_| {
+                ProfileError::Persist(StoreError::InvalidProfile(
+                    "profile registry poisoned".to_owned(),
+                ))
+            })?;
+            if guard.contains_key(id) {
+                return Err(ProfileError::AlreadyExists(id.to_owned()));
+            }
+            if guard.len() >= MAX_PROFILES {
+                return Err(ProfileError::TooManyProfiles);
+            }
+            let src = guard
+                .get(source_id)
+                .ok_or_else(|| ProfileError::NotFound(source_id.to_owned()))?;
+            (**src).clone()
+        };
+
+        cloned_scene.revision = 1;
+        if let Some(raw_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_name.len() > openplaten_protocol::MAX_LABEL_LEN {
+                return Err(ProfileError::InvalidName(format!(
+                    "profile name exceeds {} bytes",
+                    openplaten_protocol::MAX_LABEL_LEN
+                )));
+            }
+            if raw_name.chars().any(char::is_control) {
+                return Err(ProfileError::InvalidName(
+                    "profile name cannot contain control characters".to_owned(),
+                ));
+            }
+            cloned_scene.name = raw_name.to_owned();
+        }
+        cloned_scene.validate()?;
+
+        if scene_has_any_icons(&cloned_scene) {
+            let permit = self.acquire_transcode_permit().await.map_err(|err| {
+                ProfileError::InvalidScene(SceneError::IconRender(format!(
+                    "icon transcoder unavailable: {err}"
+                )))
+            })?;
+            let assets = Arc::clone(&self.assets);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            cloned_scene = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                resolve_scene_icons_into(&assets, &icon_cache, &mut cloned_scene)?;
+                Ok::<SceneDocument, SceneError>(cloned_scene)
+            })
+            .await
+            .map_err(|err| {
+                ProfileError::InvalidScene(SceneError::IconRender(format!(
+                    "icon resolution task failed: {err}"
+                )))
+            })??;
+        }
+
+        let _ = encode_scene_cbor(&cloned_scene)?;
+        let saved_arc = Arc::new(cloned_scene);
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let pid = id.to_owned();
+            let to_save = Arc::clone(&saved_arc);
+            tokio::task::spawn_blocking(move || store.save_profile_scene(&pid, &to_save))
+                .await
+                .map_err(|err| {
+                    ProfileError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "profile persistence task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.profiles.write() {
+            guard.insert(id.to_owned(), Arc::clone(&saved_arc));
+        }
+
+        Ok(ProfileSummary {
+            id: id.to_owned(),
+            name: saved_arc.name.clone(),
+            revision: saved_arc.revision,
+            screen_w: saved_arc.screen_w,
+            screen_h: saved_arc.screen_h,
+            is_default: false,
+            assigned_devices: Vec::new(),
+        })
+    }
+
+    /// Delete a named scene profile, remove `<data_dir>/scenes/<id>.json`, reassign any devices
+    /// using it back to `"default"`, persist `devices.json`, and push `"default"` scene to those
+    /// connected devices. Returns the sorted list of reassigned `device_id`s.
+    pub async fn delete_profile(&self, id: &str) -> Result<Vec<String>, ProfileError> {
+        let _mutation_guard = self.scene_mutation_lock.lock().await;
+
+        validate_profile_id(id).map_err(|err| ProfileError::InvalidId(err.to_string()))?;
+        if id == DEFAULT_PROFILE_ID {
+            return Err(ProfileError::CannotModifyDefault(
+                "cannot delete the built-in `default` profile",
+            ));
+        }
+        if !self.has_profile(id) {
+            return Err(ProfileError::NotFound(id.to_owned()));
+        }
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let pid = id.to_owned();
+            tokio::task::spawn_blocking(move || store.delete_profile_scene(&pid))
+                .await
+                .map_err(|err| {
+                    ProfileError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "profile delete task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        if let Ok(mut guard) = self.profiles.write() {
+            guard.remove(id);
+        }
+
+        let mut reassigned = Vec::new();
+        if let Ok(mut prefs) = self.device_prefs.write() {
+            for (dev_id, pref) in prefs.iter_mut() {
+                if pref.scene_profile.as_deref() == Some(id) {
+                    pref.scene_profile = None;
+                    reassigned.push(dev_id.clone());
+                }
+            }
+        }
+        reassigned.sort();
+
+        if !reassigned.is_empty()
+            && let Some(store) = self.store.as_ref().map(Arc::clone)
+        {
+            let metas = self.paired_device_metas_snapshot();
+            tokio::task::spawn_blocking(move || store.save_paired_devices(&metas))
+                .await
+                .map_err(|err| {
+                    ProfileError::Persist(StoreError::Io(std::io::Error::other(format!(
+                        "device metadata persist task failed: {err}"
+                    ))))
+                })??;
+        }
+
+        // Update any connected sessions previously assigned to the deleted profile.
+        let switch_senders: Vec<mpsc::Sender<SessionControl>> =
+            self.sessions.lock().map_or_default(|mut g| {
+                let mut txs = Vec::new();
+                for handle in g.active.values_mut() {
+                    if handle.scene_profile == id {
+                        DEFAULT_PROFILE_ID.clone_into(&mut handle.scene_profile);
+                        handle.applied_scene_rev = None;
+                        txs.push(handle.ctrl_tx.clone());
+                    }
+                }
+                txs
+            });
+        for tx in &switch_senders {
+            let _ = tx.try_send(SessionControl::SetProfile {
+                profile_id: DEFAULT_PROFILE_ID.to_owned(),
+            });
+        }
+
+        Ok(reassigned)
+    }
+
+    /// Assign a paired device to `profile` (`None` or `Some("default")` resets to shared
+    /// `"default"`), persist `devices.json`, and immediately trigger a scene sync + live state
+    /// refresh if that device is connected. Returns the resolved profile ID.
+    pub fn set_device_profile(
+        &self,
+        device_id: &str,
+        profile: Option<&str>,
+    ) -> Result<String, DeviceConfigError> {
+        let paired_devices = self.paired_devices_snapshot();
+        if !paired_devices.iter().any(|d| d.device_id == device_id) {
+            return Err(DeviceConfigError::DeviceNotFound(device_id.to_owned()));
+        }
+
+        let stored_opt = normalize_opt_profile_id(profile)
+            .map_err(|err| DeviceConfigError::InvalidProfileId(err.to_string()))?;
+        let resolved = stored_opt
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_owned());
+        if !self.has_profile(&resolved) {
+            return Err(DeviceConfigError::ProfileNotFound(resolved));
+        }
+
+        let prev_opt = self
+            .device_prefs
+            .read()
+            .ok()
+            .and_then(|g| g.get(device_id).and_then(|p| p.scene_profile.clone()));
+        if let Ok(mut prefs) = self.device_prefs.write() {
+            prefs.entry(device_id.to_owned()).or_default().scene_profile = stored_opt;
+        }
+
+        if let Some(ref store) = self.store {
+            let metas = self.build_paired_device_metas(&paired_devices);
+            if let Err(err) = store.save_paired_devices(&metas) {
+                if let Ok(mut prefs) = self.device_prefs.write() {
+                    prefs.entry(device_id.to_owned()).or_default().scene_profile = prev_opt;
+                }
+                return Err(DeviceConfigError::Persist(err));
+            }
+        }
+
+        if let Some(ctrl_tx) = self.sessions.lock().ok().and_then(|mut g| {
+            g.active.get_mut(device_id).map(|h| {
+                h.scene_profile.clone_from(&resolved);
+                h.applied_scene_rev = None;
+                h.ctrl_tx.clone()
+            })
+        }) {
+            let _ = ctrl_tx.try_send(SessionControl::SetProfile {
+                profile_id: resolved.clone(),
+            });
+        }
+
+        Ok(resolved)
+    }
+
+    /// Validate, persist, and immediately push per-device display power settings to `device_id`.
+    /// Returns `true` if a targeted `WidgetPatch` was queued on an active applied session.
+    pub fn set_device_display_power(
+        &self,
+        device_id: &str,
+        power: DeviceDisplayPowerConfig,
+    ) -> Result<bool, DeviceConfigError> {
+        power
+            .validate()
+            .map_err(DeviceConfigError::InvalidDisplayPower)?;
+
+        let paired_devices = self.paired_devices_snapshot();
+        if !paired_devices.iter().any(|d| d.device_id == device_id) {
+            return Err(DeviceConfigError::DeviceNotFound(device_id.to_owned()));
+        }
+
+        let prev_power = self.device_display_power(device_id);
+        if let Ok(mut prefs) = self.device_prefs.write() {
+            prefs.entry(device_id.to_owned()).or_default().display_power = power;
+        }
+
+        if let Some(ref store) = self.store {
+            let metas = self.build_paired_device_metas(&paired_devices);
+            if let Err(err) = store.save_paired_devices(&metas) {
+                if let Ok(mut prefs) = self.device_prefs.write() {
+                    prefs.entry(device_id.to_owned()).or_default().display_power = prev_power;
+                }
+                return Err(DeviceConfigError::Persist(err));
+            }
+        }
+
+        let pushed = if let Some((ctrl_tx, base_rev)) = self.sessions.lock().ok().and_then(|g| {
+            g.active
+                .get(device_id)
+                .and_then(|h| h.applied_scene_rev.map(|rev| (h.ctrl_tx.clone(), rev)))
+        }) {
+            let patch = WidgetPatch {
+                base_rev,
+                patch_seq: self.next_patch_seq.fetch_add(1, Ordering::AcqRel),
+                deltas: power.to_widget_deltas(),
+                active_tab_id: None,
+            };
+            ctrl_tx
+                .try_send(SessionControl::SendWidgetPatch(patch))
+                .is_ok()
+        } else {
+            false
+        };
+
+        Ok(pushed)
+    }
+
+    /// Replace the default (`"default"`) authoritative [`SceneDocument`] after validating it.
     pub fn set_scene(&self, scene: SceneDocument) -> Result<(), SceneError> {
         scene.validate()?;
         let _ = encode_scene_cbor(&scene)?;
-        if let Ok(mut guard) = self.scene.write() {
-            *guard = Arc::new(scene);
+        if let Ok(mut guard) = self.profiles.write() {
+            guard.insert(DEFAULT_PROFILE_ID.to_owned(), Arc::new(scene));
         }
         Ok(())
     }
 
-    /// Validate a candidate scene (including `<= 16 KiB` wire CBOR size), atomically increment
-    /// `revision`, persist to `--data-dir` if configured, publish in-memory, and trigger missing
-    /// asset upload + `SceneBegin/Chunk/Commit` resync across all connected decks.
-    pub async fn update_scene_and_broadcast(
+    /// Validate a candidate scene for `profile_id` (including `<= 16 KiB` wire CBOR size),
+    /// atomically increment `revision`, persist to disk if configured, publish in-memory, and
+    /// broadcast scene update ONLY to connected decks assigned to `profile_id`.
+    pub async fn update_profile_scene_and_broadcast(
         &self,
+        profile_id: &str,
         mut incoming: SceneDocument,
-    ) -> Result<Arc<SceneDocument>, SceneUpdateError> {
+    ) -> Result<Arc<SceneDocument>, ProfileError> {
         let _mutation_guard = self.scene_mutation_lock.lock().await;
-        let next_rev = self.scene_snapshot().revision.saturating_add(1).max(1);
-        incoming.revision = next_rev;
+        validate_profile_id(profile_id).map_err(|err| ProfileError::InvalidId(err.to_string()))?;
+
+        let current_rev = self
+            .profile_scene_snapshot(profile_id)
+            .ok_or_else(|| ProfileError::NotFound(profile_id.to_owned()))?
+            .revision;
+        incoming.revision = current_rev.saturating_add(1).max(1);
 
         // Validate all semantic, grid, icon name, and img_hash16 bounds BEFORE transcoding/persisting.
         incoming.validate()?;
@@ -3072,7 +3994,7 @@ impl HubState {
         // Gate Lucide icon transcoding with `transcode_permits` inside `spawn_blocking`.
         if scene_has_any_icons(&incoming) {
             let permit = self.acquire_transcode_permit().await.map_err(|err| {
-                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                ProfileError::InvalidScene(SceneError::IconRender(format!(
                     "icon transcoder unavailable: {err}"
                 )))
             })?;
@@ -3085,7 +4007,7 @@ impl HubState {
             })
             .await
             .map_err(|err| {
-                SceneUpdateError::Invalid(SceneError::IconRender(format!(
+                ProfileError::InvalidScene(SceneError::IconRender(format!(
                     "icon resolution task failed: {err}"
                 )))
             })??;
@@ -3097,26 +4019,63 @@ impl HubState {
         let updated = Arc::new(incoming);
 
         if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let pid = profile_id.to_owned();
             let scene_to_save = Arc::clone(&updated);
-            tokio::task::spawn_blocking(move || store.save_scene(&scene_to_save))
+            tokio::task::spawn_blocking(move || store.save_profile_scene(&pid, &scene_to_save))
                 .await
                 .map_err(|err| {
-                    SceneUpdateError::Persist(StoreError::Io(std::io::Error::other(format!(
+                    ProfileError::Persist(StoreError::Io(std::io::Error::other(format!(
                         "scene persistence task failed: {err}"
                     ))))
                 })??;
         }
 
-        if let Ok(mut guard) = self.scene.write() {
-            *guard = Arc::clone(&updated);
+        if let Ok(mut guard) = self.profiles.write() {
+            guard.insert(profile_id.to_owned(), Arc::clone(&updated));
         }
 
-        let _ = self.broadcast_scene_push();
+        let _ = self.broadcast_scene_push_for_profile(profile_id);
         Ok(updated)
     }
 
-    /// Push the current scene revision (preserving per-session `known_assets` LRU) to all
-    /// connected decks.
+    /// Validate a candidate scene for the built-in `"default"` profile (including `<= 16 KiB` wire
+    /// CBOR size), atomically increment `revision`, persist to `scene.json` if configured, publish
+    /// in-memory, and push ONLY to decks assigned to `"default"`.
+    pub async fn update_scene_and_broadcast(
+        &self,
+        incoming: SceneDocument,
+    ) -> Result<Arc<SceneDocument>, SceneUpdateError> {
+        self.update_profile_scene_and_broadcast(DEFAULT_PROFILE_ID, incoming)
+            .await
+            .map_err(|err| match err {
+                ProfileError::InvalidScene(s) => SceneUpdateError::Invalid(s),
+                ProfileError::Persist(st) => SceneUpdateError::Persist(st),
+                other => SceneUpdateError::Persist(StoreError::InvalidProfile(other.to_string())),
+            })
+    }
+
+    /// Push the current scene revision (preserving per-session `known_assets` LRU) ONLY to
+    /// connected decks assigned to `profile_id`.
+    #[must_use]
+    pub fn broadcast_scene_push_for_profile(&self, profile_id: &str) -> usize {
+        let senders: Vec<mpsc::Sender<SessionControl>> = self.sessions.lock().map_or_default(|g| {
+            g.active
+                .values()
+                .filter(|h| h.scene_profile == profile_id)
+                .map(|h| h.ctrl_tx.clone())
+                .collect()
+        });
+        let mut count = 0usize;
+        for tx in &senders {
+            if tx.try_send(SessionControl::PushScene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Push each connected deck's current assigned profile scene revision (preserving per-session
+    /// `known_assets` LRU).
     #[must_use]
     pub fn broadcast_scene_push(&self) -> usize {
         let senders: Vec<mpsc::Sender<SessionControl>> = self
@@ -3448,7 +4407,7 @@ impl HubState {
         let Some(dispatch) = self.lua_dispatch_snapshot() else {
             return;
         };
-        let scene_rev = self.scene_snapshot().revision;
+        let scene_rev = self.device_scene_snapshot(device_id).revision;
         let deadline = Some(SystemTime::now() + DEFAULT_ACTION_DEADLINE);
         let (active_target_id, target_session) = self
             .targets
@@ -3643,31 +4602,46 @@ impl HubState {
     }
 
     /// Broadcast a coalesced [`WidgetPatch`] (split into chunks of at most
-    /// [`MAX_PATCHES_PER_FRAME`]) tagged with the Hub's current `scene_revision` to every
-    /// connected authenticated deck session. Automatically applies declarative `active_*`
-    /// icon/label/bg/fg styles for any delta carrying `active: Some(_)`.
-    /// Returns the count of deck sessions queued.
-    pub fn broadcast_widget_patch(&self, deltas: &[WidgetDelta]) -> usize {
+    /// [`MAX_PATCHES_PER_FRAME`]) tagged with `profile_id`'s `scene_revision` ONLY to connected
+    /// decks assigned to `profile_id`. Automatically applies declarative `active_*` styles against
+    /// `profile_id`'s scene. Returns the count of deck sessions queued.
+    pub fn broadcast_widget_patch_for_profile(
+        &self,
+        profile_id: &str,
+        deltas: &[WidgetDelta],
+    ) -> usize {
         if deltas.is_empty() {
             return 0;
         }
-        let scene = self.scene_snapshot();
-        let base_rev = scene.revision;
-        let senders: Vec<mpsc::Sender<SessionControl>> = self
-            .sessions
-            .lock()
-            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let Some(scene) = self.profile_scene_snapshot(profile_id) else {
+            return 0;
+        };
+        let senders: Vec<mpsc::Sender<SessionControl>> = self.sessions.lock().map_or_default(|g| {
+            g.active
+                .values()
+                .filter(|h| h.scene_profile == profile_id)
+                .map(|h| h.ctrl_tx.clone())
+                .collect()
+        });
         if senders.is_empty() {
             return 0;
         }
+        self.send_patch_to_group(&scene, &senders, deltas)
+    }
 
+    fn send_patch_to_group(
+        &self,
+        scene: &SceneDocument,
+        senders: &[mpsc::Sender<SessionControl>],
+        deltas: &[WidgetDelta],
+    ) -> usize {
+        let base_rev = scene.revision;
         let mut resolved_deltas = deltas.to_vec();
         for delta in &mut resolved_deltas {
             if delta.active.is_some() {
-                self.apply_declarative_active_styles(&scene, delta);
+                self.apply_declarative_active_styles(scene, delta);
             }
         }
-
         let mut delivered_sessions = 0usize;
         for chunk in split_widget_deltas_by_frame_budget(base_rev, resolved_deltas) {
             let patch_seq = self.next_patch_seq.fetch_add(1, Ordering::AcqRel);
@@ -3678,7 +4652,7 @@ impl HubState {
                 active_tab_id: None,
             };
             let mut chunk_sent = 0usize;
-            for tx in &senders {
+            for tx in senders {
                 if tx
                     .try_send(SessionControl::SendWidgetPatch(patch.clone()))
                     .is_ok()
@@ -3691,29 +4665,62 @@ impl HubState {
         delivered_sessions
     }
 
+    /// Broadcast a coalesced [`WidgetPatch`] (split into chunks of at most
+    /// [`MAX_PATCHES_PER_FRAME`]) grouped by each connected deck's assigned profile ID so every
+    /// deck receives its own `scene_revision` and declarative `active_*` styles without redundant
+    /// work when multiple decks share a profile. Returns the count of deck sessions queued.
+    pub fn broadcast_widget_patch(&self, deltas: &[WidgetDelta]) -> usize {
+        if deltas.is_empty() {
+            return 0;
+        }
+        let mut by_profile: BTreeMap<String, Vec<mpsc::Sender<SessionControl>>> = BTreeMap::new();
+        if let Ok(guard) = self.sessions.lock() {
+            for h in guard.active.values() {
+                by_profile
+                    .entry(h.scene_profile.clone())
+                    .or_default()
+                    .push(h.ctrl_tx.clone());
+            }
+        }
+        if by_profile.is_empty() {
+            return 0;
+        }
+
+        let mut total_delivered = 0usize;
+        for (profile_id, senders) in by_profile {
+            let scene = self
+                .profile_scene_snapshot(&profile_id)
+                .unwrap_or_else(|| self.scene_snapshot());
+            total_delivered += self.send_patch_to_group(&scene, &senders, deltas);
+        }
+        total_delivered
+    }
+
     /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
-    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
-    /// current scene or no devices are connected.
+    /// connected authenticated deck sessions whose assigned profile contains `tab_id`.
     #[must_use]
     pub fn broadcast_active_tab(&self, tab_id: &str) -> usize {
         self.broadcast_switch_tab(tab_id)
     }
 
-    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` to switch active layers across all
-    /// connected authenticated deck sessions. Returns `0` if `tab_id` does not exist in the
-    /// current scene or no devices are connected.
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` ONLY to connected decks assigned to
+    /// `profile_id` when that profile contains `tab_id`.
     #[must_use]
-    pub fn broadcast_switch_tab(&self, tab_id: &str) -> usize {
-        let scene = self.scene_snapshot();
+    pub fn broadcast_switch_tab_for_profile(&self, profile_id: &str, tab_id: &str) -> usize {
+        let Some(scene) = self.profile_scene_snapshot(profile_id) else {
+            return 0;
+        };
         if !scene.has_tab(tab_id) {
-            tracing::warn!(tab_id, "ignoring broadcast_switch_tab for unknown tab_id");
             return 0;
         }
         let base_rev = scene.revision;
-        let senders: Vec<mpsc::Sender<SessionControl>> = self
-            .sessions
-            .lock()
-            .map_or_default(|g| g.active.values().map(|h| h.ctrl_tx.clone()).collect());
+        let senders: Vec<mpsc::Sender<SessionControl>> = self.sessions.lock().map_or_default(|g| {
+            g.active
+                .values()
+                .filter(|h| h.scene_profile == profile_id)
+                .map(|h| h.ctrl_tx.clone())
+                .collect()
+        });
         if senders.is_empty() {
             return 0;
         }
@@ -3734,6 +4741,259 @@ impl HubState {
             }
         }
         count
+    }
+
+    /// Broadcast a [`WidgetPatch`] carrying `active_tab_id` grouped by assigned scene profile,
+    /// skipping any profile that does not define `tab_id`.
+    #[must_use]
+    pub fn broadcast_switch_tab(&self, tab_id: &str) -> usize {
+        let active_profiles = self.active_profile_ids();
+        let mut total = 0usize;
+        for profile_id in active_profiles {
+            total += self.broadcast_switch_tab_for_profile(&profile_id, tab_id);
+        }
+        if total == 0 && !self.any_profile_has_tab(tab_id) {
+            tracing::warn!(tab_id, "ignoring broadcast_switch_tab for unknown tab_id");
+        }
+        total
+    }
+
+    /// Build initial live state deltas (clock, active target, CPU/RAM, volume/mute, mic/window,
+    /// media now-playing, and cached `lua:*` bindings) resolved against `scene`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn build_initial_live_deltas_for_scene(&self, scene: &SceneDocument) -> Vec<WidgetDelta> {
+        let snap = self.live_state_snapshot();
+        let mut deltas = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+
+        let slot = |deltas: &mut Vec<WidgetDelta>,
+                    index: &mut HashMap<String, usize>,
+                    id: &str|
+         -> usize {
+            if let Some(&pos) = index.get(id) {
+                return pos;
+            }
+            let pos = deltas.len();
+            index.insert(id.to_owned(), pos);
+            deltas.push(WidgetDelta {
+                widget_id: id.to_owned(),
+                label: None,
+                sublabel: None,
+                bg_rgb: None,
+                fg_rgb: None,
+                value: None,
+                sparkline_push: None,
+                img_hash16: None,
+                active: None,
+                visible: None,
+                enabled: None,
+            });
+            pos
+        };
+
+        let target_label = snap.active_target.as_deref().unwrap_or("None").to_owned();
+        for t in scene.targets_for_binding(&DataBinding::HostActiveTarget) {
+            let p = slot(&mut deltas, &mut index, t.id);
+            deltas[p].label = Some(target_label.clone());
+        }
+
+        if !snap.clock_time.is_empty() {
+            let mut emitted_chrome = false;
+            for t in scene.targets_for_binding(&DataBinding::ClockTime) {
+                if t.id == "clock_time" {
+                    emitted_chrome = true;
+                }
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.clock_time.clone());
+            }
+            if !emitted_chrome {
+                let p = slot(&mut deltas, &mut index, "clock_time");
+                deltas[p].label = Some(snap.clock_time.clone());
+            }
+        }
+        if !snap.clock_date.is_empty() {
+            for t in scene.targets_for_binding(&DataBinding::ClockDate) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.clock_date.clone());
+            }
+        }
+
+        if let Some(cpu_pct) = snap.cpu_pct {
+            let cpu_val = ((cpu_pct.clamp(0.0, 100.0) * 10.0).round() as i32).clamp(0, 1000);
+            let cpu_str = format!("{cpu_pct:.0}%");
+            for t in scene.targets_for_binding(&DataBinding::SysCpuPct) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                if t.node.is_none() && t.widget.kind == WidgetKind::Gauge {
+                    deltas[p].sublabel = Some(cpu_str.clone());
+                    deltas[p].value.get_or_insert(cpu_val);
+                } else {
+                    deltas[p].label = Some(cpu_str.clone());
+                }
+            }
+            for t in scene.targets_for_binding(&DataBinding::SysCpuBar) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].value = Some(cpu_val);
+                if t.node.is_none()
+                    && t.widget.kind == WidgetKind::Gauge
+                    && deltas[p].sublabel.is_none()
+                {
+                    deltas[p].sublabel = Some(cpu_str.clone());
+                }
+            }
+        }
+
+        if let Some(ram_pct) = snap.ram_pct {
+            let ram_val = i32::from(ram_pct.min(100)) * 10;
+            let ram_str = format!("{}%", ram_pct.min(100));
+            for t in scene.targets_for_binding(&DataBinding::SysRamPct) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                if t.node.is_none() && t.widget.kind == WidgetKind::Gauge {
+                    deltas[p].sublabel = Some(ram_str.clone());
+                    deltas[p].value.get_or_insert(ram_val);
+                } else {
+                    deltas[p].label = Some(ram_str.clone());
+                }
+            }
+            for t in scene.targets_for_binding(&DataBinding::SysRamBar) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].value = Some(ram_val);
+                if t.node.is_none()
+                    && t.widget.kind == WidgetKind::Gauge
+                    && deltas[p].sublabel.is_none()
+                {
+                    deltas[p].sublabel = Some(ram_str.clone());
+                }
+            }
+        }
+        if let Some(gb) = snap.ram_used_gb {
+            let gb_str = format!("{gb:.1} GB");
+            for t in scene.targets_for_binding(&DataBinding::SysRamUsedGb) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(gb_str.clone());
+            }
+        }
+
+        if let Some(vol_pct) = snap.volume_pct {
+            let val = i32::from(vol_pct.min(100)) * 10;
+            let lbl = format!("{}%", vol_pct.min(100));
+            for t in scene.targets_for_binding(&DataBinding::AudioVolumeLevel) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].sublabel = Some(lbl.clone());
+                deltas[p].value = Some(val);
+            }
+            for t in scene.targets_for_binding(&DataBinding::AudioVolumePct) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(lbl.clone());
+            }
+        }
+        if let Some(muted) = snap.muted {
+            for t in scene.targets_for_binding(&DataBinding::AudioMuted) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].active = Some(muted);
+            }
+        }
+        if let Some(mic_muted) = snap.mic_muted {
+            let mic_lbl = if mic_muted { "Muted" } else { "Live" }.to_owned();
+            for t in scene.targets_for_binding(&DataBinding::LuaState("audio.mic_muted".to_owned()))
+            {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].active = Some(mic_muted);
+                deltas[p].label = Some(mic_lbl.clone());
+            }
+        }
+        if let Some(ref app) = snap.foreground_app {
+            for t in scene.targets_for_binding(&DataBinding::LuaState("window.app".to_owned())) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(app.clone());
+            }
+        }
+        if let Some(ref title) = snap.foreground_title {
+            for t in scene.targets_for_binding(&DataBinding::LuaState("window.title".to_owned())) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(title.clone());
+            }
+        }
+
+        let media_source_label = snap.media.source_label.clone().unwrap_or_else(|| {
+            let count = if snap.media.sessions.is_empty() {
+                usize::from(snap.media.source_app.is_some() || !snap.media.title.is_empty())
+            } else {
+                snap.media.sessions.len()
+            };
+            format_media_source_label(snap.media.source_app.as_deref(), count)
+        });
+        for t in scene.media_source_targets() {
+            let p = slot(&mut deltas, &mut index, t.id);
+            deltas[p].label = Some(media_source_label.clone());
+        }
+
+        if !snap.media.title.is_empty() {
+            let art_hash = snap
+                .media
+                .art_hash16_hex
+                .as_deref()
+                .and_then(|s| parse_hash16_hex(s).ok())
+                .filter(|h| self.assets.get_by_hash16(h).is_some());
+            for t in scene.targets_for_binding(&DataBinding::MediaCard) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.media.title.clone());
+                deltas[p].sublabel = Some(snap.media.artist.clone());
+                deltas[p].active = Some(snap.media.is_playing);
+                if art_hash.is_some() {
+                    deltas[p].img_hash16 = art_hash;
+                }
+            }
+            for t in scene.targets_for_binding(&DataBinding::MediaTitle) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.media.title.clone());
+            }
+            for t in scene.targets_for_binding(&DataBinding::MediaArtist) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.media.artist.clone());
+            }
+            for t in scene.targets_for_binding(&DataBinding::MediaAlbum) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].label = Some(snap.media.album.clone());
+            }
+            if let Some(h) = art_hash {
+                for t in scene.targets_for_binding(&DataBinding::MediaArt) {
+                    let p = slot(&mut deltas, &mut index, t.id);
+                    deltas[p].img_hash16 = Some(h);
+                }
+            }
+            for t in scene.targets_for_binding(&DataBinding::MediaProgress) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].value = Some(snap.media.progress_permille.clamp(0, 1000));
+                deltas[p].active = Some(snap.media.is_playing);
+            }
+            for t in scene.targets_for_binding(&DataBinding::MediaIsPlaying) {
+                let p = slot(&mut deltas, &mut index, t.id);
+                deltas[p].active = Some(snap.media.is_playing);
+            }
+        }
+
+        for (binding_key, val) in &snap.lua_bindings {
+            if let Ok(binding) = DataBinding::parse_str(binding_key) {
+                for t in scene.targets_for_binding(&binding) {
+                    let p = slot(&mut deltas, &mut index, t.id);
+                    if val.label.is_some() {
+                        deltas[p].label.clone_from(&val.label);
+                    }
+                    if val.sublabel.is_some() {
+                        deltas[p].sublabel.clone_from(&val.sublabel);
+                    }
+                    if val.active.is_some() {
+                        deltas[p].active = val.active;
+                    }
+                    if val.value.is_some() {
+                        deltas[p].value = val.value;
+                    }
+                }
+            }
+        }
+
+        deltas
     }
 
     /// Broadcast a transient [`Toast`] notification to every connected authenticated deck session.
@@ -3778,7 +5038,7 @@ impl HubState {
             .try_send(SessionControl::ResyncScene)
             .map_err(|_| SessionControlError::ChannelUnavailable(device_id.to_owned()))?;
 
-        Ok(self.scene_snapshot().revision)
+        Ok(self.device_scene_snapshot(device_id).revision)
     }
 
     /// Execute (or safely simulate) a [`ButtonAction`] from the Control API (`POST /api/v1/actions/test`).
@@ -3840,6 +5100,18 @@ impl HubState {
                 }
                 None => Err("no targets configured to cycle".to_string()),
             },
+            ButtonAction::SelectMediaSource => {
+                let (selected, sessions) = self.media_sessions_snapshot();
+                let active_label = selected.as_deref().unwrap_or("Auto");
+                Ok(TestActionOutcome {
+                    ok: true,
+                    simulated: true,
+                    message: format!(
+                        "Media source picker ({} active session(s), current: {active_label})",
+                        sessions.len()
+                    ),
+                })
+            }
             ButtonAction::SwitchTab { tab_id } => {
                 if !scene.has_tab(tab_id) {
                     return Err(format!(
@@ -4013,6 +5285,12 @@ impl HubState {
                 .serial_leases
                 .is_released(Some(&paired.device_id), port_name.as_deref());
 
+            let scene_profile = active.map_or_else(
+                || self.device_profile_id(&paired.device_id),
+                |a| a.scene_profile.clone(),
+            );
+            let display_power = self.device_display_power(&paired.device_id);
+
             snapshots.push(DeviceSnapshot {
                 device_id: paired.device_id.clone(),
                 name: paired.name.clone(),
@@ -4024,6 +5302,8 @@ impl HubState {
                 screen_w: active.map(|a| a.screen_w),
                 screen_h: active.map(|a| a.screen_h),
                 applied_scene_rev,
+                scene_profile,
+                display_power,
                 serial_released,
                 latest_telemetry,
                 latency,
@@ -4236,6 +5516,7 @@ where
     }
 
     // Phase 2: Authoritative monotonic single-owner session registration.
+    let mut active_profile_id = hub_state.device_profile_id(&device_id);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<SessionControl>(SESSION_CTRL_CHANNEL_CAPACITY);
     let handle = ActiveSessionHandle {
         session_id,
@@ -4245,6 +5526,7 @@ where
         screen_w: authenticated.hello.screen_w,
         screen_h: authenticated.hello.screen_h,
         negotiated_caps: authenticated.negotiated_caps,
+        scene_profile: active_profile_id.clone(),
         applied_scene_rev: None,
         ctrl_tx,
         cancel: session_cancel.clone(),
@@ -4316,10 +5598,12 @@ where
     });
     let _ = writer_tx.try_send(WriterCommand::Enqueue(hello_ack));
 
-    // Push initial transactional scene if device revision/hash differs from Hub's authoritative scene.
-    // Track `applied_scene_rev` separately so Control-lane `WidgetPatch` frames are gated until
-    // the device confirms `SceneApplied { rev, ok: true }` (or already matched hash in `Hello`).
-    let scene_doc = hub_state.scene_snapshot();
+    // Push initial transactional scene if device revision/hash differs from this device's assigned
+    // profile scene. Track `applied_scene_rev` separately so Control-lane `WidgetPatch` frames are
+    // gated until the device confirms `SceneApplied { rev, ok: true }` (or already matched hash in `Hello`).
+    let scene_doc = hub_state
+        .profile_scene_snapshot(&active_profile_id)
+        .unwrap_or_else(|| hub_state.scene_snapshot());
     let mut active_scene_rev = scene_doc.revision;
     let mut applied_scene_rev: Option<u64> = None;
     match build_scene_transfer(&scene_doc) {
@@ -4329,6 +5613,16 @@ where
             {
                 applied_scene_rev = Some(scene_doc.revision);
                 hub_state.set_session_applied_scene_rev(&device_id, session_id, applied_scene_rev);
+                let power_deltas = hub_state
+                    .device_display_power(&device_id)
+                    .to_widget_deltas();
+                send_direct_session_deltas(
+                    &hub_state,
+                    &scene_doc,
+                    scene_doc.revision,
+                    power_deltas,
+                    &writer_tx,
+                );
             } else {
                 queue_missing_scene_assets(&hub_state, &scene_doc, &known_assets, &writer_tx);
                 enqueue_scene_reliable(&writer_tx, payloads).await;
@@ -4381,7 +5675,9 @@ where
                         break SessionTermination::Superseded(new_session_id);
                     }
                     Some(SessionControl::PushScene) => {
-                        let doc = hub_state.scene_snapshot();
+                        let doc = hub_state
+                            .profile_scene_snapshot(&active_profile_id)
+                            .unwrap_or_else(|| hub_state.scene_snapshot());
                         match build_scene_transfer(&doc) {
                             Ok((_hash, payloads)) => {
                                 active_scene_rev = doc.revision;
@@ -4406,11 +5702,49 @@ where
                             }
                         }
                     }
+                    Some(SessionControl::SetProfile { profile_id }) => {
+                        active_profile_id = if hub_state.has_profile(&profile_id) {
+                            profile_id
+                        } else {
+                            DEFAULT_PROFILE_ID.to_owned()
+                        };
+                        let doc = hub_state
+                            .profile_scene_snapshot(&active_profile_id)
+                            .unwrap_or_else(|| hub_state.scene_snapshot());
+                        match build_scene_transfer(&doc) {
+                            Ok((_hash, payloads)) => {
+                                active_scene_rev = doc.revision;
+                                applied_scene_rev = None;
+                                hub_state.set_session_applied_scene_rev(
+                                    &device_id,
+                                    session_id,
+                                    None,
+                                );
+                                queue_missing_scene_assets(
+                                    &hub_state,
+                                    &doc,
+                                    &known_assets,
+                                    &writer_tx,
+                                );
+                                enqueue_scene_reliable(&writer_tx, payloads).await;
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    device_id = %device_id,
+                                    profile_id = %active_profile_id,
+                                    error = %err,
+                                    "profile switch scene encode failed"
+                                );
+                            }
+                        }
+                    }
                     Some(SessionControl::ResyncScene) => {
                         if let Ok(mut guard) = known_assets.lock() {
                             guard.clear();
                         }
-                        let doc = hub_state.scene_snapshot();
+                        let doc = hub_state
+                            .profile_scene_snapshot(&active_profile_id)
+                            .unwrap_or_else(|| hub_state.scene_snapshot());
                         match build_scene_transfer(&doc) {
                             Ok((_hash, payloads)) => {
                                 active_scene_rev = doc.revision;
@@ -4595,6 +5929,7 @@ where
                                     &hub_state,
                                     &device_id,
                                     session_id,
+                                    &active_profile_id,
                                     env,
                                     &writer_tx,
                                     &ack_credit_tx,
@@ -5037,6 +6372,7 @@ async fn handle_inbound_envelope(
     hub_state: &Arc<HubState>,
     device_id: &str,
     session_id: u64,
+    active_profile_id: &str,
     env: Envelope,
     writer_tx: &mpsc::Sender<WriterCommand>,
     ack_credit_tx: &mpsc::Sender<WriterPriorityCommand>,
@@ -5079,7 +6415,9 @@ async fn handle_inbound_envelope(
                 st.latest_telemetry = Some(telemetry.clone());
             });
             if *applied_scene_rev == Some(*active_scene_rev) {
-                let scene = hub_state.scene_snapshot();
+                let scene = hub_state
+                    .profile_scene_snapshot(active_profile_id)
+                    .unwrap_or_else(|| hub_state.scene_snapshot());
                 if scene.revision == *active_scene_rev {
                     let deltas = build_per_deck_telemetry_deltas(&scene, &telemetry);
                     if !deltas.is_empty() {
@@ -5101,42 +6439,49 @@ async fn handle_inbound_envelope(
                 hub_state.update_device_status(device_id, |st| {
                     st.applied_scene_rev = Some(applied.rev);
                 });
-                let scene = hub_state.scene_snapshot();
+                let scene = hub_state
+                    .profile_scene_snapshot(active_profile_id)
+                    .unwrap_or_else(|| hub_state.scene_snapshot());
                 if applied.rev == scene.revision {
-                    let target_label = hub_state
-                        .targets()
-                        .active_target_id()
-                        .unwrap_or_else(|| "None".to_owned());
-                    let target_deltas: Vec<WidgetDelta> = scene
-                        .targets_for_binding(&DataBinding::HostActiveTarget)
-                        .into_iter()
-                        .map(|t| WidgetDelta {
-                            widget_id: t.id.to_owned(),
-                            label: Some(target_label.clone()),
-                            sublabel: None,
-                            bg_rgb: None,
-                            fg_rgb: None,
-                            value: None,
-                            sparkline_push: None,
-                            img_hash16: None,
-                            active: None,
-                            visible: None,
-                            enabled: None,
-                        })
-                        .collect();
-                    if !target_deltas.is_empty() {
-                        send_direct_session_deltas(
-                            hub_state,
-                            &scene,
-                            applied.rev,
-                            target_deltas,
-                            writer_tx,
-                        );
+                    let power_deltas = hub_state.device_display_power(device_id).to_widget_deltas();
+                    send_direct_session_deltas(
+                        hub_state,
+                        &scene,
+                        applied.rev,
+                        power_deltas,
+                        writer_tx,
+                    );
+                    let mut live_deltas = hub_state.build_initial_live_deltas_for_scene(&scene);
+                    if !live_deltas.is_empty() {
+                        for d in &mut live_deltas {
+                            if d.active.is_some() {
+                                hub_state.apply_declarative_active_styles(&scene, d);
+                            }
+                        }
+                        for chunk in split_widget_deltas_by_frame_budget(applied.rev, live_deltas) {
+                            let patch_seq = hub_state.next_patch_seq.fetch_add(1, Ordering::AcqRel);
+                            let mut patch = WidgetPatch {
+                                base_rev: applied.rev,
+                                patch_seq,
+                                deltas: chunk,
+                                active_tab_id: None,
+                            };
+                            queue_missing_patch_assets(
+                                hub_state,
+                                &mut patch,
+                                known_assets,
+                                writer_tx,
+                            )
+                            .await;
+                            let _ = writer_tx
+                                .try_send(WriterCommand::Enqueue(Payload::WidgetPatch(patch)));
+                        }
                     }
                 }
                 tracing::info!(
                     device_id,
                     session_id,
+                    profile = active_profile_id,
                     rev = applied.rev,
                     "device applied scene"
                 );
@@ -5154,13 +6499,16 @@ async fn handle_inbound_envelope(
             tracing::info!(
                 device_id,
                 session_id,
+                profile = active_profile_id,
                 device_rev = req.cur_rev,
                 "device requested scene resync"
             );
             if let Ok(mut guard) = known_assets.lock() {
                 guard.clear();
             }
-            let doc = hub_state.scene_snapshot();
+            let doc = hub_state
+                .profile_scene_snapshot(active_profile_id)
+                .unwrap_or_else(|| hub_state.scene_snapshot());
             if let Ok((_hash, payloads)) = build_scene_transfer(&doc) {
                 *active_scene_rev = doc.revision;
                 *applied_scene_rev = None;
@@ -5192,6 +6540,7 @@ async fn handle_inbound_envelope(
                 hub_state,
                 device_id,
                 session_id,
+                active_profile_id,
                 env_seq,
                 event,
                 *applied_scene_rev,
@@ -5219,6 +6568,16 @@ async fn handle_inbound_envelope(
                 index = sel.index,
                 "received overlay selection"
             );
+            if sel.overlay_id == MEDIA_SOURCE_OVERLAY_ID {
+                let selected = (sel.item_id != MEDIA_SOURCE_AUTO_ITEM_ID).then_some(sel.item_id);
+                let rev = applied_scene_rev.unwrap_or_else(|| {
+                    hub_state
+                        .profile_scene_snapshot(active_profile_id)
+                        .map_or_else(|| hub_state.scene_snapshot().revision, |s| s.revision)
+                });
+                apply_media_source_selection(hub_state, device_id, rev, selected).await;
+                return;
+            }
             hub_state.dispatch_lua_overlay_select(
                 device_id,
                 sel.overlay_id,
@@ -5251,6 +6610,7 @@ async fn handle_input_event(
     hub_state: &Arc<HubState>,
     device_id: &str,
     session_id: u64,
+    active_profile_id: &str,
     env_seq: u64,
     event: InputEvent,
     applied_scene_rev: Option<u64>,
@@ -5284,8 +6644,10 @@ async fn handle_input_event(
         return;
     }
 
-    // Cheap Arc clone (zero allocation).
-    let scene = hub_state.scene_snapshot();
+    // Cheap Arc clone (zero allocation) of this device's assigned profile scene.
+    let scene = hub_state
+        .profile_scene_snapshot(active_profile_id)
+        .unwrap_or_else(|| hub_state.scene_snapshot());
 
     // Validate scene_revision for new interactions; keep `Release` exempt so active holds
     // always release cleanly across a scene swap!
@@ -5621,6 +6983,26 @@ async fn handle_press_action(
                 let _ = hub_state.sync_target_bound_tab(&active_id);
             }
         }
+        ButtonAction::SelectMediaSource => {
+            let (selected, sessions) = hub_state.media_sessions_snapshot();
+            let overlay = build_media_source_overlay(selected.as_deref(), &sessions);
+            match hub_state.send_overlay_show_to_device(device_id, overlay) {
+                Ok(()) => record_latency(hub_state, device_id, started),
+                Err(SessionControlError::Unsupported(_)) => {
+                    let next = next_media_source_id(selected.as_deref(), &sessions);
+                    apply_media_source_selection(hub_state, device_id, event.scene_revision, next)
+                        .await;
+                    record_latency(hub_state, device_id, started);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        device_id,
+                        error = %err,
+                        "failed presenting media source picker overlay"
+                    );
+                }
+            }
+        }
         ButtonAction::SwitchTab { tab_id } => {
             if !scene.has_tab(tab_id) {
                 tracing::warn!(
@@ -5642,6 +7024,52 @@ async fn handle_press_action(
             record_latency(hub_state, device_id, started);
         }
         ButtonAction::VolumeSlider { .. } => {}
+    }
+}
+
+async fn apply_media_source_selection(
+    hub_state: &Arc<HubState>,
+    device_id: &str,
+    scene_revision: u64,
+    source_id: Option<String>,
+) {
+    let deadline = SystemTime::now() + DEFAULT_ACTION_DEADLINE;
+    let ctx = match hub_state.targets.resolve_action_context(
+        device_id,
+        scene_revision,
+        None,
+        Some(deadline),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(device_id, error = %err, "failed resolving target for media source switch");
+            let _ = hub_state.send_toast_to_device(device_id, "Media switch failed", 1800);
+            return;
+        }
+    };
+
+    let cmd = AgentCommand::SelectMediaSource {
+        source_id: source_id.clone(),
+    };
+    match hub_state.targets.dispatch(&ctx, cmd).await {
+        Ok(_) => {
+            let (_, sessions) = hub_state.media_sessions_snapshot();
+            let toast_label = match source_id.as_deref() {
+                None => "Auto".to_owned(),
+                Some(sel) => sessions
+                    .iter()
+                    .find(|s| s.source_id == sel)
+                    .map_or_else(|| sel.to_owned(), |s| s.app_name.clone()),
+            };
+            hub_state.set_selected_media_source(source_id.as_deref());
+            hub_state.notify_media_refresh();
+            let _ =
+                hub_state.send_toast_to_device(device_id, format!("Media: {toast_label}"), 1800);
+        }
+        Err(err) => {
+            tracing::warn!(device_id, error = %err, "SelectMediaSource command failed");
+            let _ = hub_state.send_toast_to_device(device_id, "Media switch failed", 1800);
+        }
     }
 }
 
@@ -7592,6 +9020,7 @@ mod tests {
                 screen_w: 800,
                 screen_h: 480,
                 negotiated_caps,
+                scene_profile: DEFAULT_PROFILE_ID.to_owned(),
                 applied_scene_rev: Some(1),
                 ctrl_tx,
                 cancel: CancellationToken::new(),
@@ -7875,6 +9304,7 @@ mod tests {
             &state,
             "deck-lua",
             session_id,
+            DEFAULT_PROFILE_ID,
             sel_env,
             &writer_tx,
             &ack_tx,
@@ -7902,6 +9332,7 @@ mod tests {
             &state,
             "deck-lua",
             session_id,
+            DEFAULT_PROFILE_ID,
             lp_env,
             &writer_tx,
             &ack_tx,
@@ -7929,6 +9360,7 @@ mod tests {
             &state,
             "deck-lua",
             session_id,
+            DEFAULT_PROFILE_ID,
             sc_env,
             &writer_tx,
             &ack_tx,
@@ -7973,5 +9405,589 @@ mod tests {
             .expect("unique sup arc")
             .shutdown()
             .await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn profiles_isolation_reassignment_display_power_and_restart_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "openplaten-hub-profiles-session-{}",
+            Uuid::new_v4()
+        ));
+        let store = Arc::new(HubStore::new(dir.clone()).expect("store"));
+        let psk_a = Psk::new(vec![0x21u8; 32]).expect("psk_a");
+        let psk_b = Psk::new(vec![0x22u8; 32]).expect("psk_b");
+        let psk_c = Psk::new(vec![0x23u8; 32]).expect("psk_c");
+        let mut cfg = HubConfig::new(crate::config::ApiToken::generate());
+        cfg.paired_devices = vec![
+            PairedDevice::new("deck-a", psk_a, "Deck A").expect("a"),
+            PairedDevice::new("deck-b", psk_b, "Deck B").expect("b"),
+            PairedDevice::new("deck-c", psk_c, "Deck C").expect("c"),
+        ];
+
+        let state = Arc::new(
+            HubState::with_store(
+                cfg.clone(),
+                Arc::new(TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+                Some(Arc::clone(&store)),
+            )
+            .expect("hub state"),
+        );
+
+        // Create profile "7b-studio" cloned from "default"
+        let created = state
+            .create_profile("7b-studio", Some("7B Studio"), None)
+            .await
+            .expect("create profile");
+        assert_eq!(created.id, "7b-studio");
+        assert_eq!(created.name, "7B Studio");
+        assert_eq!(created.revision, 1);
+        assert!(!created.is_default);
+        assert!(store.scenes_dir().join("7b-studio.json").exists());
+
+        // Assign deck-a and deck-b to "7b-studio", keep deck-c on "default"
+        assert_eq!(
+            state
+                .set_device_profile("deck-a", Some("7b-studio"))
+                .expect("assign a"),
+            "7b-studio"
+        );
+        assert_eq!(
+            state
+                .set_device_profile("deck-b", Some("7b-studio"))
+                .expect("assign b"),
+            "7b-studio"
+        );
+
+        // Configure custom display power on deck-a
+        let power_a = DeviceDisplayPowerConfig {
+            mode: crate::store::DisplaySleepMode::DimOnly,
+            brightness_pct: 70,
+            idle_dim_pct: 15,
+            dim_timeout_s: 20,
+            blank_timeout_s: 180,
+        };
+        assert!(
+            !state
+                .set_device_display_power("deck-a", power_a)
+                .expect("set power offline")
+        );
+
+        // Calling pair_device to rename deck-a must preserve scene_profile and display_power!
+        state
+            .pair_device("deck-a", Some("Studio Deck A"), None)
+            .expect("rename deck-a");
+        assert_eq!(state.device_profile_id("deck-a"), "7b-studio");
+        assert_eq!(state.device_display_power("deck-a"), power_a);
+
+        // Simulate reload from disk into a fresh HubState
+        let reloaded = Arc::new(
+            HubState::with_store(
+                cfg,
+                Arc::new(TargetRegistry::new()),
+                crate::scene::default_phase1b_scene(),
+                Some(Arc::clone(&store)),
+            )
+            .expect("reloaded state"),
+        );
+        assert!(reloaded.has_profile("7b-studio"));
+        assert_eq!(reloaded.device_profile_id("deck-a"), "7b-studio");
+        assert_eq!(reloaded.device_profile_id("deck-b"), "7b-studio");
+        assert_eq!(reloaded.device_profile_id("deck-c"), "default");
+        assert_eq!(reloaded.device_display_power("deck-a"), power_a);
+
+        // Register mock active sessions: deck-a & deck-b share "7b-studio", deck-c on "default"
+        let (tx_a, mut rx_a) = mpsc::channel(16);
+        let (tx_b, mut rx_b) = mpsc::channel(16);
+        let (tx_c, mut rx_c) = mpsc::channel(16);
+        for (dev, sid, prof, tx) in [
+            ("deck-a", 1, "7b-studio", tx_a),
+            ("deck-b", 2, "7b-studio", tx_b),
+            ("deck-c", 3, "default", tx_c),
+        ] {
+            let _ = reloaded.register_active_session(
+                dev,
+                ActiveSessionHandle {
+                    session_id: sid,
+                    transport: ActiveTransport::Wifi,
+                    port_name: None,
+                    fw_version: "1.0.0".to_owned(),
+                    screen_w: 1024,
+                    screen_h: 600,
+                    negotiated_caps: HUB_SUPPORTED_CAPS,
+                    scene_profile: prof.to_owned(),
+                    applied_scene_rev: Some(1),
+                    ctrl_tx: tx,
+                    cancel: CancellationToken::new(),
+                },
+            );
+        }
+
+        // Grouping check: 2 decks sharing "7b-studio", 1 deck on "default"
+        let by_prof = reloaded.active_applied_sessions_by_profile();
+        assert_eq!(by_prof.len(), 2);
+        assert_eq!(by_prof["7b-studio"].len(), 2);
+        assert_eq!(by_prof["default"].len(), 1);
+
+        // Editing "7b-studio" bumps its revision to 2 and notifies ONLY deck-a & deck-b!
+        let mut studio_scene = (*reloaded
+            .profile_scene_snapshot("7b-studio")
+            .expect("studio scene"))
+        .clone();
+        studio_scene.name = "7B Studio v2".to_owned();
+        let updated_studio = reloaded
+            .update_profile_scene_and_broadcast("7b-studio", studio_scene)
+            .await
+            .expect("update studio");
+        assert_eq!(updated_studio.revision, 2);
+        assert_eq!(reloaded.scene_snapshot().revision, 1);
+        assert!(matches!(rx_a.try_recv(), Ok(SessionControl::PushScene)));
+        assert!(matches!(rx_b.try_recv(), Ok(SessionControl::PushScene)));
+        assert!(
+            rx_c.try_recv().is_err(),
+            "deck-c on default must NOT get studio push"
+        );
+
+        // broadcast_widget_patch tags each profile group with its own scene revision!
+        let sent = reloaded.broadcast_widget_patch(&[WidgetDelta {
+            widget_id: "clock_time".to_owned(),
+            label: Some("12:34".to_owned()),
+            sublabel: None,
+            bg_rgb: None,
+            fg_rgb: None,
+            value: None,
+            sparkline_push: None,
+            img_hash16: None,
+            active: None,
+            visible: None,
+            enabled: None,
+        }]);
+        assert_eq!(sent, 3);
+        match rx_a.try_recv() {
+            Ok(SessionControl::SendWidgetPatch(p)) => assert_eq!(p.base_rev, 2),
+            other => panic!("expected studio patch rev 2, got {other:?}"),
+        }
+        match rx_b.try_recv() {
+            Ok(SessionControl::SendWidgetPatch(p)) => assert_eq!(p.base_rev, 2),
+            other => panic!("expected studio patch rev 2, got {other:?}"),
+        }
+        match rx_c.try_recv() {
+            Ok(SessionControl::SendWidgetPatch(p)) => assert_eq!(p.base_rev, 1),
+            other => panic!("expected default patch rev 1, got {other:?}"),
+        }
+
+        // Updating display power on connected deck-a pushes exact 5 synthetic deltas immediately!
+        let pushed = reloaded
+            .set_device_display_power("deck-a", power_a)
+            .expect("push power online");
+        assert!(pushed);
+        match rx_a.try_recv() {
+            Ok(SessionControl::SendWidgetPatch(p)) => {
+                let pairs: Vec<(&str, Option<i32>)> = p
+                    .deltas
+                    .iter()
+                    .map(|d| (d.widget_id.as_str(), d.value))
+                    .collect();
+                assert_eq!(
+                    pairs,
+                    vec![
+                        ("__brightness", Some(70)),
+                        ("__dim_timeout_s", Some(20)),
+                        ("__blank_timeout_s", Some(180)),
+                        ("__idle_dim_pct", Some(15)),
+                        ("__display_sleep_mode", Some(1)),
+                    ]
+                );
+            }
+            other => panic!("expected display power WidgetPatch, got {other:?}"),
+        }
+
+        // SceneApplied automatically pushes persisted display_power right after apply!
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let (ack_tx, _ack_rx) = mpsc::channel(16);
+        let known_assets = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let mut active_rev = 2u64;
+        let mut applied_rev = None;
+        let mut dedup = EventDeduplicator::new(16);
+        let mut active_interactions = HashMap::new();
+        handle_inbound_envelope(
+            &reloaded,
+            "deck-a",
+            1,
+            "7b-studio",
+            Envelope::new(
+                9,
+                None,
+                Payload::SceneApplied(openplaten_protocol::SceneApplied {
+                    rev: 2,
+                    ok: true,
+                    err: None,
+                }),
+            ),
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+        match writer_rx.try_recv() {
+            Ok(WriterCommand::Enqueue(Payload::WidgetPatch(p))) => {
+                let ids: Vec<&str> = p.deltas.iter().map(|d| d.widget_id.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    vec![
+                        "__brightness",
+                        "__dim_timeout_s",
+                        "__blank_timeout_s",
+                        "__idle_dim_pct",
+                        "__display_sleep_mode",
+                    ]
+                );
+            }
+            other => panic!("expected display_power WidgetPatch after SceneApplied, got {other:?}"),
+        }
+
+        // Deleting "7b-studio" reassigns deck-a & deck-b to "default" and sends SetProfile!
+        let reassigned = reloaded
+            .delete_profile("7b-studio")
+            .await
+            .expect("delete profile");
+        assert_eq!(reassigned, vec!["deck-a".to_owned(), "deck-b".to_owned()]);
+        assert!(!store.scenes_dir().join("7b-studio.json").exists());
+        assert!(matches!(
+            rx_a.try_recv(),
+            Ok(SessionControl::SetProfile { ref profile_id }) if profile_id == "default"
+        ));
+        assert!(matches!(
+            rx_b.try_recv(),
+            Ok(SessionControl::SetProfile { ref profile_id }) if profile_id == "default"
+        ));
+        assert!(rx_c.try_recv().is_err());
+        assert_eq!(reloaded.device_profile_id("deck-a"), "default");
+        assert_eq!(reloaded.device_profile_id("deck-b"), "default");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_source_label_overlay_and_cycle_helpers_handle_multi_session_cases() {
+        assert_eq!(format_media_source_label(None, 0), "No Media");
+        assert_eq!(format_media_source_label(Some("Spotify"), 1), "Spotify");
+        assert_eq!(format_media_source_label(Some("Spotify"), 3), "Spotify (3)");
+        assert_eq!(format_media_source_label(Some("  "), 2), "Media (2)");
+
+        let sessions = vec![
+            MediaSessionInfo {
+                source_id: "Spotify.exe".to_owned(),
+                app_name: "Spotify".to_owned(),
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                is_playing: false,
+                is_selected: false,
+            },
+            MediaSessionInfo {
+                source_id: "chrome.exe#1".to_owned(),
+                app_name: "Chrome".to_owned(),
+                title: "Lo\u{2019}Fi Beats".to_owned(),
+                artist: "Radio".to_owned(),
+                is_playing: true,
+                is_selected: true,
+            },
+            MediaSessionInfo {
+                source_id: "chrome.exe#2".to_owned(),
+                app_name: "Chrome".to_owned(),
+                title: "Podcast".to_owned(),
+                artist: String::new(),
+                is_playing: false,
+                is_selected: false,
+            },
+        ];
+
+        // Overlay when pinned to chrome.exe#1
+        let ov = build_media_source_overlay(Some("chrome.exe#1"), &sessions);
+        assert_eq!(ov.overlay_id, MEDIA_SOURCE_OVERLAY_ID);
+        assert_eq!(ov.items.len(), 4);
+        assert_eq!(ov.items[0].id, MEDIA_SOURCE_AUTO_ITEM_ID);
+        assert_eq!(ov.items[0].badge.as_deref(), Some("AUTO"));
+        assert_eq!(ov.items[0].accent_rgb, None);
+        assert_eq!(ov.items[1].id, "Spotify.exe");
+        assert_eq!(ov.items[1].label, "Spotify");
+        assert_eq!(ov.items[1].sublabel.as_deref(), Some("Midnight City - M83"));
+        assert_eq!(ov.items[1].badge.as_deref(), Some("PAUSE"));
+        assert_eq!(ov.items[2].id, "chrome.exe#1");
+        assert_eq!(ov.items[2].label, "Chrome #1");
+        assert_eq!(ov.items[2].sublabel.as_deref(), Some("Lo'Fi Beats - Radio"));
+        assert_eq!(ov.items[2].badge.as_deref(), Some("PLAY*"));
+        assert_eq!(ov.items[2].accent_rgb, Some(0x0038_BDF8));
+        assert_eq!(ov.items[3].label, "Chrome #2");
+        assert_eq!(ov.items[3].sublabel.as_deref(), Some("Podcast"));
+
+        // Sanitizer accepts generated overlay cleanly
+        HubState::sanitize_overlay_show(ov).expect("media source overlay passes sanitization");
+
+        // Empty sessions overlay still provides Auto + helpful subtitle
+        let empty_ov = build_media_source_overlay(None, &[]);
+        assert_eq!(empty_ov.items.len(), 1);
+        assert_eq!(empty_ov.items[0].badge.as_deref(), Some("ACTIVE"));
+        assert_eq!(
+            empty_ov.subtitle.as_deref(),
+            Some("No active media sessions found")
+        );
+
+        // Cap at MAX_OVERLAY_ITEMS (12 = 1 Auto + 11 sessions)
+        let many: Vec<MediaSessionInfo> = (0..15)
+            .map(|i| MediaSessionInfo {
+                source_id: format!("app{i}.exe"),
+                app_name: format!("App{i}"),
+                title: "T".to_owned(),
+                artist: "A".to_owned(),
+                is_playing: false,
+                is_selected: false,
+            })
+            .collect();
+        let capped = build_media_source_overlay(None, &many);
+        assert_eq!(capped.items.len(), MAX_OVERLAY_ITEMS);
+
+        // Cycling order: Auto -> s0 -> s1 -> s2 -> Auto
+        assert_eq!(
+            next_media_source_id(None, &sessions),
+            Some("Spotify.exe".to_owned())
+        );
+        assert_eq!(
+            next_media_source_id(Some("Spotify.exe"), &sessions),
+            Some("chrome.exe#1".to_owned())
+        );
+        assert_eq!(next_media_source_id(Some("chrome.exe#2"), &sessions), None);
+        assert_eq!(
+            next_media_source_id(Some("gone.exe"), &sessions),
+            Some("Spotify.exe".to_owned())
+        );
+        assert_eq!(next_media_source_id(None, &[]), None);
+
+        // eval_binding & live_bindings expose media.source
+        let snap = LiveStateSnapshot {
+            media: LiveMediaState {
+                source_app: Some("Chrome".to_owned()),
+                source_label: Some("Chrome (3)".to_owned()),
+                selected_source_id: Some("chrome.exe#1".to_owned()),
+                sessions,
+                ..LiveMediaState::default()
+            },
+            ..LiveStateSnapshot::default()
+        };
+        let b = eval_binding(&snap, "media.source").expect("media.source binding");
+        assert_eq!(b.label.as_deref(), Some("Chrome (3)"));
+        assert_eq!(b.active, Some(true));
+        assert_eq!(b.value, Some(3));
+        assert!(live_bindings(&snap).contains_key("media.source"));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn select_media_source_action_and_overlay_select_dispatch_to_agent() {
+        let state = make_test_hub_state();
+        let policy = openplaten_agent::CapabilityPolicy {
+            media_control: true,
+            ..Default::default()
+        };
+        let mock_backend =
+            openplaten_agent::MockOsBackend::new(openplaten_agent::TargetOs::Windows);
+        let executor = openplaten_agent::AgentExecutor::new(mock_backend, policy);
+        let target = Arc::new(crate::router::LocalAgentTarget::new("local-pc", executor));
+        state
+            .targets
+            .register(Arc::clone(&target) as Arc<dyn crate::router::TargetAgent>);
+        let _ = state.targets.set_active_target("local-pc");
+
+        let sessions = vec![
+            MediaSessionInfo {
+                source_id: "Spotify.exe".to_owned(),
+                app_name: "Spotify".to_owned(),
+                title: "Song 1".to_owned(),
+                artist: "Artist 1".to_owned(),
+                is_playing: true,
+                is_selected: true,
+            },
+            MediaSessionInfo {
+                source_id: "TIDAL.exe".to_owned(),
+                app_name: "Tidal".to_owned(),
+                title: "Song 2".to_owned(),
+                artist: "Artist 2".to_owned(),
+                is_playing: false,
+                is_selected: false,
+            },
+        ];
+        state.set_media_sessions(None, sessions.clone());
+
+        let mut rx_cap = register_mock_session(&state, "deck-cap");
+        let (session_cap_id, _) = {
+            let mut g = state.sessions.lock().expect("lock");
+            let h = g.active.get_mut("deck-cap").expect("deck-cap");
+            h.negotiated_caps |= CAP_OVERLAY_MODAL as u64;
+            (h.session_id, h.negotiated_caps)
+        };
+
+        let (writer_tx, _writer_rx) = mpsc::channel(16);
+        let (ack_tx, _ack_rx) = mpsc::channel(16);
+        let known_assets = Arc::new(Mutex::new(KnownAssetsLru::default()));
+        let rev = state.scene_snapshot().revision;
+        let mut active_rev = rev;
+        let mut applied_rev = Some(rev);
+        let mut dedup = EventDeduplicator::new(16);
+        let mut active_interactions = HashMap::new();
+
+        // 1. Capable deck tapping btn_media_source receives OverlayShow
+        let press_env = Envelope::new(
+            1,
+            None,
+            Payload::InputEvent(InputEvent {
+                widget_id: "btn_media_source".to_owned(),
+                kind: InputKind::Press,
+                event_id: 101,
+                scene_revision: rev,
+                value: None,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-cap",
+            session_cap_id,
+            DEFAULT_PROFILE_ID,
+            press_env,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+        match rx_cap.try_recv().expect("OverlayShow sent to deck-cap") {
+            SessionControl::SendOverlayShow(ov) => {
+                assert_eq!(ov.overlay_id, MEDIA_SOURCE_OVERLAY_ID);
+                assert_eq!(ov.items.len(), 3);
+                assert_eq!(ov.items[1].id, "Spotify.exe");
+                assert_eq!(ov.items[2].id, "TIDAL.exe");
+            }
+            other => panic!("expected SendOverlayShow, got {other:?}"),
+        }
+
+        // 2. OverlaySelect pins TIDAL.exe, updates HubState, and emits toast
+        let sel_env = Envelope::new(
+            2,
+            None,
+            Payload::OverlaySelect(openplaten_protocol::OverlaySelect {
+                overlay_id: MEDIA_SOURCE_OVERLAY_ID.to_owned(),
+                item_id: "TIDAL.exe".to_owned(),
+                index: 2,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-cap",
+            session_cap_id,
+            DEFAULT_PROFILE_ID,
+            sel_env,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+        assert_eq!(
+            target.executor().backend().selected_media_source(),
+            Some("TIDAL.exe".to_owned())
+        );
+        assert_eq!(
+            state.media_sessions_snapshot().0.as_deref(),
+            Some("TIDAL.exe")
+        );
+        match rx_cap.try_recv().expect("confirmation toast sent") {
+            SessionControl::SendToast(t) => assert_eq!(t.message, "Media: Tidal"),
+            other => panic!("expected SendToast, got {other:?}"),
+        }
+
+        // 3. OverlaySelect "__auto__" clears pin back to None
+        let auto_env = Envelope::new(
+            3,
+            None,
+            Payload::OverlaySelect(openplaten_protocol::OverlaySelect {
+                overlay_id: MEDIA_SOURCE_OVERLAY_ID.to_owned(),
+                item_id: MEDIA_SOURCE_AUTO_ITEM_ID.to_owned(),
+                index: 0,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-cap",
+            session_cap_id,
+            DEFAULT_PROFILE_ID,
+            auto_env,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+        assert_eq!(target.executor().backend().selected_media_source(), None);
+        assert_eq!(state.media_sessions_snapshot().0, None);
+        match rx_cap.try_recv().expect("auto toast sent") {
+            SessionControl::SendToast(t) => assert_eq!(t.message, "Media: Auto"),
+            other => panic!("expected SendToast, got {other:?}"),
+        }
+
+        // 4. Deck WITHOUT CAP_OVERLAY_MODAL falls back to cycling to sessions[0]
+        let mut rx_legacy = register_mock_session(&state, "deck-legacy");
+        let session_legacy_id = {
+            let mut g = state.sessions.lock().expect("lock");
+            let h = g.active.get_mut("deck-legacy").expect("deck-legacy");
+            h.negotiated_caps &= !(CAP_OVERLAY_MODAL as u64);
+            h.session_id
+        };
+        let legacy_press = Envelope::new(
+            1,
+            None,
+            Payload::InputEvent(InputEvent {
+                widget_id: "btn_media_source".to_owned(),
+                kind: InputKind::Press,
+                event_id: 202,
+                scene_revision: rev,
+                value: None,
+            }),
+        );
+        handle_inbound_envelope(
+            &state,
+            "deck-legacy",
+            session_legacy_id,
+            DEFAULT_PROFILE_ID,
+            legacy_press,
+            &writer_tx,
+            &ack_tx,
+            &known_assets,
+            &mut active_rev,
+            &mut applied_rev,
+            &mut dedup,
+            &mut active_interactions,
+        )
+        .await;
+        assert_eq!(
+            target.executor().backend().selected_media_source(),
+            Some("Spotify.exe".to_owned())
+        );
+        match rx_legacy.try_recv().expect("cycle toast sent") {
+            SessionControl::SendToast(t) => assert_eq!(t.message, "Media: Spotify"),
+            other => panic!("expected SendToast, got {other:?}"),
+        }
     }
 }

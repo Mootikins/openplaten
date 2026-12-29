@@ -1309,6 +1309,8 @@ impl ControlConsole {
                             .items_center()
                             .flex_wrap()
                             .gap_1()
+                            .child(self.render_deck_profile_switcher(cx))
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER_SUBTLE)))
                             .children(tab_pills)
                             .child(
                                 icon_action_btn("deck-tab-add", IconName::Plus, None, true)

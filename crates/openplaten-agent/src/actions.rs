@@ -880,6 +880,12 @@ pub enum AgentCommand {
     RunShell { command: String },
     /// Media transport control (requires `Capability::MediaControl`).
     Media(MediaCmd),
+    /// Pin media queries and transport controls to a specific active media session
+    /// (`None` = Auto / follow system current session; requires `Capability::MediaControl`).
+    SelectMediaSource {
+        #[serde(default)]
+        source_id: Option<String>,
+    },
     /// Set absolute volume on the `0..=1000` scale (requires `Capability::VolumeControl`).
     VolumeSet {
         target: VolumeTarget,
@@ -1064,6 +1070,23 @@ mod opt_bytes_base64 {
     }
 }
 
+/// Lightweight summary of an active OS media session (SMTC / MPRIS / `MediaRemote`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSessionInfo {
+    /// Stable identifier within the current session list (e.g. `"Spotify.exe"` or `"chrome.exe#1"`).
+    pub source_id: String,
+    /// Clean human-readable application label (e.g. `"Spotify"`, `"Tidal"`, `"Chrome"`).
+    pub app_name: String,
+    /// Current track title (empty if unavailable).
+    pub title: String,
+    /// Current track artist (empty if unavailable).
+    pub artist: String,
+    /// Whether this session is currently playing.
+    pub is_playing: bool,
+    /// Whether this session is the currently selected/displayed session.
+    pub is_selected: bool,
+}
+
 /// Snapshot of the host's currently active media session (SMTC / MPRIS / `MediaRemote`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NowPlayingInfo {
@@ -1089,6 +1112,18 @@ pub struct NowPlayingInfo {
     /// Total track duration in milliseconds (if reported and > 0; `None` for live streams).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Stable source identifier of the currently displayed media session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// Clean human-readable application label for the currently displayed media session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    /// All active OS media sessions available for selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<MediaSessionInfo>,
+    /// Currently pinned media `source_id` (`None` = Auto / follow system current session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_source_id: Option<String>,
 }
 
 /// Typed result payload returned by [`crate::AgentExecutor::execute`].
@@ -1111,4 +1146,78 @@ pub enum AgentResponse {
     IdleMs(u64),
     /// Active foreground application metadata, or `None` if no window is focused.
     ForegroundApp(Option<ForegroundAppInfo>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_playing_backcompat_deserialization_and_multi_session_roundtrip() {
+        let legacy_json = r#"{
+            "title": "Midnight City",
+            "artist": "M83",
+            "album": "Hurry Up, We're Dreaming",
+            "is_playing": true
+        }"#;
+        let legacy: NowPlayingInfo =
+            serde_json::from_str(legacy_json).expect("legacy NowPlayingInfo must deserialize");
+        assert_eq!(legacy.title, "Midnight City");
+        assert_eq!(legacy.source_id, None);
+        assert_eq!(legacy.source_app, None);
+        assert_eq!(legacy.sessions, Vec::<MediaSessionInfo>::new());
+        assert_eq!(legacy.selected_source_id, None);
+
+        let full = NowPlayingInfo {
+            title: "Starlight".to_owned(),
+            artist: "Muse".to_owned(),
+            album: "Black Holes".to_owned(),
+            is_playing: true,
+            thumbnail_bytes: None,
+            position_ms: Some(15_000),
+            duration_ms: Some(240_000),
+            source_id: Some("chrome.exe#2".to_owned()),
+            source_app: Some("Chrome".to_owned()),
+            sessions: vec![
+                MediaSessionInfo {
+                    source_id: "Spotify.exe".to_owned(),
+                    app_name: "Spotify".to_owned(),
+                    title: "Track A".to_owned(),
+                    artist: "Artist A".to_owned(),
+                    is_playing: false,
+                    is_selected: false,
+                },
+                MediaSessionInfo {
+                    source_id: "chrome.exe#2".to_owned(),
+                    app_name: "Chrome".to_owned(),
+                    title: "Starlight".to_owned(),
+                    artist: "Muse".to_owned(),
+                    is_playing: true,
+                    is_selected: true,
+                },
+            ],
+            selected_source_id: Some("chrome.exe#2".to_owned()),
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize full NowPlayingInfo");
+        let decoded: NowPlayingInfo =
+            serde_json::from_str(&encoded).expect("deserialize full NowPlayingInfo");
+        assert_eq!(decoded, full);
+
+        let select_cmd = AgentCommand::SelectMediaSource {
+            source_id: Some("Spotify.exe".to_owned()),
+        };
+        let cmd_json = serde_json::to_string(&select_cmd).expect("serialize SelectMediaSource");
+        assert_eq!(
+            serde_json::from_str::<AgentCommand>(&cmd_json).expect("roundtrip cmd"),
+            select_cmd
+        );
+
+        let auto_cmd: AgentCommand =
+            serde_json::from_str(r#"{"type":"select_media_source","data":{}}"#)
+                .expect("auto SelectMediaSource with omitted source_id");
+        assert_eq!(
+            auto_cmd,
+            AgentCommand::SelectMediaSource { source_id: None }
+        );
+    }
 }

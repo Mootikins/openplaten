@@ -40,13 +40,14 @@ use crate::flasher::{
 };
 use crate::history::UndoHistory;
 use crate::hub_client::{
-    ActiveTransport, CompositeNode, CompositeNodeKind, DeviceSnapshot, HealthResponse, HubClient,
-    HubClientError, HubPairingInfo, IconSpec, LatencyStats, LiveStateSnapshot, MAX_NODE_GAP_PX,
-    MAX_NODE_GROW, MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE,
+    ActiveTransport, CompositeNode, CompositeNodeKind, DEFAULT_PROFILE_ID,
+    DeviceDisplayPowerConfig, DeviceSnapshot, HealthResponse, HubClient, HubClientError,
+    HubPairingInfo, IconSpec, LatencyStats, LiveStateSnapshot, MAX_NODE_GAP_PX, MAX_NODE_GROW,
+    MAX_NODE_H_PX, MAX_NODE_PAD_PX, MAX_NODE_W_PX, MAX_NODES_PER_COMPOSITE, MAX_PROFILE_NAME_LEN,
     MAX_RGB_COLOR, MAX_WIFI_PASS_LEN, MAX_WIFI_SSID_LEN, MetaWidgetSource, MetaWidgetTemplate,
-    PowerTelemetry, ProvisionNetRequest, SceneDocument, SyncInstancesRequest, TabDef, TargetInfo,
-    WidgetDef, WidgetKind, generate_lua_preview, validate_hub_wss_url,
-    validate_provision_net_request,
+    PowerTelemetry, ProfileSummary, ProvisionNetRequest, SceneDocument, SyncInstancesRequest,
+    TabDef, TargetInfo, WidgetDef, WidgetKind, generate_lua_preview, sanitize_profile_slug,
+    unique_profile_slug, validate_hub_wss_url, validate_profile_id, validate_provision_net_request,
 };
 use crate::icons::{
     HubIconAssetSource, ICON_DEFAULT_SIZE_PX, ICON_FETCH_BATCH_SIZE, ICON_MAX_SIZE_PX,
@@ -70,6 +71,7 @@ use crate::theme::{
     ACCENT, BG_VOID, BORDER_SUBTLE, SEMANTIC_DANGER, SEMANTIC_LUA, SEMANTIC_SUCCESS, SEMANTIC_WARN,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, apply_scene_theme_preset, parse_hex_rgb,
 };
+use crate::ui_displays::{DeviceSaveFeedback, profile_assignment_summary, profile_display_label};
 use crate::ui_docs::DocsModalState;
 use crate::ui_scripts::ScriptsModalState;
 use crate::ui_updates::UpdatesModalState;
@@ -459,6 +461,7 @@ impl ConnectionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivePage {
     DeckConsole,
+    Displays,
     MetaWidgetStudio,
 }
 
@@ -473,8 +476,10 @@ pub(crate) enum BannerTone {
 /// Snapshot produced on a background executor thread during each poll cycle.
 #[derive(Debug)]
 struct PollSnapshot {
+    editing_profile_id: String,
     health: Result<HealthResponse, HubClientError>,
     devices: Option<Vec<DeviceSnapshot>>,
+    profiles: Option<Vec<ProfileSummary>>,
     targets: Option<(Option<String>, Vec<TargetInfo>)>,
     scene: Option<SceneDocument>,
     pairing: Option<HubPairingInfo>,
@@ -761,11 +766,22 @@ pub struct ControlConsole {
     pub(crate) deck_history: UndoHistory<SceneDocument>,
     pub(crate) studio_history: UndoHistory<MetaWidgetTemplate>,
     pub(crate) icon_picker: IconPickerState,
-    pane_layout: PaneLayout,
+    pub(crate) pane_layout: PaneLayout,
     pointer_drag: Option<PointerDrag>,
     pub(crate) deck_sidebar_scroll: ScrollHandle,
     pub(crate) deck_inspector_scroll: ScrollHandle,
     pub(crate) deck_devices_scroll: ScrollHandle,
+    pub(crate) displays_scroll: ScrollHandle,
+    pub(crate) profiles: Vec<ProfileSummary>,
+    pub(crate) editing_profile_id: String,
+    pub(crate) profile_popover_open: bool,
+    pub(crate) pending_profile_switch: Option<String>,
+    pub(crate) new_profile_form_open: bool,
+    pub(crate) new_profile_name: String,
+    pub(crate) new_profile_clone_from: String,
+    pub(crate) new_profile_error: Option<String>,
+    pub(crate) confirm_delete_profile_id: Option<String>,
+    pub(crate) device_save_feedback: BTreeMap<String, DeviceSaveFeedback>,
     pub(crate) studio: StudioState,
     studio_edit_gen: u64,
     pub(crate) workspace_ui: WorkspaceUiState,
@@ -803,18 +819,18 @@ impl ControlConsole {
                         return None;
                     }
                     view.in_flight.periodic_poll = true;
-                    Some(view.poll_epoch)
+                    Some((view.poll_epoch, view.editing_profile_id.clone()))
                 });
 
-                let Ok(maybe_epoch) = start_info else {
+                let Ok(maybe_start) = start_info else {
                     break;
                 };
 
-                if let Some(started_epoch) = maybe_epoch {
+                if let Some((started_epoch, profile_id)) = maybe_start {
                     let c = poll_client.clone();
                     let snapshot = cx
                         .background_executor()
-                        .spawn(async move { fetch_poll_snapshot(&c) })
+                        .spawn(async move { fetch_poll_snapshot(&c, &profile_id) })
                         .await;
 
                     let keep_running = this
@@ -921,6 +937,17 @@ impl ControlConsole {
             deck_sidebar_scroll: ScrollHandle::new(),
             deck_inspector_scroll: ScrollHandle::new(),
             deck_devices_scroll: ScrollHandle::new(),
+            displays_scroll: ScrollHandle::new(),
+            profiles: Vec::new(),
+            editing_profile_id: DEFAULT_PROFILE_ID.to_owned(),
+            profile_popover_open: false,
+            pending_profile_switch: None,
+            new_profile_form_open: false,
+            new_profile_name: String::new(),
+            new_profile_clone_from: DEFAULT_PROFILE_ID.to_owned(),
+            new_profile_error: None,
+            confirm_delete_profile_id: None,
+            device_save_feedback: BTreeMap::new(),
             studio: StudioState::new(),
             studio_edit_gen: 0,
             workspace_ui: WorkspaceUiState::default(),
@@ -2192,6 +2219,27 @@ impl ControlConsole {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &inputs.profile_name,
+            window,
+            |view, state, ev: &InputEvent, window, cx| {
+                if view.syncing_inputs {
+                    return;
+                }
+                match ev {
+                    InputEvent::Change => {
+                        view.new_profile_name = state.read(cx).value().to_string();
+                        view.new_profile_error = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        view.submit_new_profile_form(window, cx);
+                    }
+                    _ => {}
+                }
+            },
+        ));
+
         subs
     }
 
@@ -2289,12 +2337,14 @@ impl ControlConsole {
                 .get(self.studio.selected_node_idx)
                 .and_then(|n| n.id.as_deref())
                 .and_then(|id| self.studio.draft.default_actions.get(id)),
+            ActivePage::Displays => None,
         };
         self.action_draft = ActionDraft::from_json(act);
     }
 
     // --- Background Polling Snapshot Application ---
 
+    #[allow(clippy::too_many_lines)]
     fn apply_poll_snapshot(
         &mut self,
         snapshot: PollSnapshot,
@@ -2333,11 +2383,29 @@ impl ControlConsole {
                         );
                         self.refresh_update_evaluation();
                     }
+                    if let Some(profiles) = snapshot.profiles {
+                        let editing_still_exists =
+                            profiles.iter().any(|p| p.id == self.editing_profile_id);
+                        self.profiles = profiles;
+                        if !editing_still_exists && self.editing_profile_id != DEFAULT_PROFILE_ID {
+                            DEFAULT_PROFILE_ID.clone_into(&mut self.editing_profile_id);
+                            self.scene_dirty = false;
+                            self.auto_sync_task = None;
+                            self.auto_sync_pending = false;
+                            self.set_banner(
+                                BannerTone::Info,
+                                "Active layout profile was removed — switched back to Default",
+                            );
+                            self.trigger_refresh(cx);
+                        }
+                    }
                     if let Some((active_target, targets)) = snapshot.targets {
                         self.active_target = active_target;
                         self.targets = targets;
                     }
-                    if let Some(scene) = snapshot.scene {
+                    if snapshot.editing_profile_id == self.editing_profile_id
+                        && let Some(scene) = snapshot.scene
+                    {
                         self.server_scene = Some(scene.clone());
                         if (!self.scene_dirty || self.scene.is_none())
                             && self.scene.as_ref() != Some(&scene)
@@ -2490,6 +2558,7 @@ impl ControlConsole {
                     cx.notify();
                 }
             }
+            ActivePage::Displays => {}
         }
     }
 
@@ -2518,6 +2587,7 @@ impl ControlConsole {
                     cx.notify();
                 }
             }
+            ActivePage::Displays => {}
         }
     }
 
@@ -2648,6 +2718,7 @@ impl ControlConsole {
             match self.active_page {
                 ActivePage::DeckConsole => self.push_scene(cx),
                 ActivePage::MetaWidgetStudio => self.studio_save_meta_widget(cx),
+                ActivePage::Displays => {}
             }
             return;
         }
@@ -2656,6 +2727,7 @@ impl ControlConsole {
             match self.active_page {
                 ActivePage::DeckConsole => self.deck_duplicate_selected_widget(window, cx),
                 ActivePage::MetaWidgetStudio => self.studio_duplicate_selected(window, cx),
+                ActivePage::Displays => {}
             }
             return;
         }
@@ -2672,6 +2744,7 @@ impl ControlConsole {
                     ActivePage::MetaWidgetStudio => {
                         self.studio_copy_node_style(self.studio.selected_node_idx, cx);
                     }
+                    ActivePage::Displays => {}
                 }
             } else if self.active_page == ActivePage::DeckConsole {
                 self.deck_copy_selected_widget(cx);
@@ -2690,6 +2763,7 @@ impl ControlConsole {
                     ActivePage::MetaWidgetStudio => {
                         self.studio_paste_node_style(self.studio.selected_node_idx, window, cx);
                     }
+                    ActivePage::Displays => {}
                 }
             } else if self.active_page == ActivePage::DeckConsole {
                 self.deck_paste_widget(window, cx);
@@ -2709,6 +2783,7 @@ impl ControlConsole {
                                 self.studio_delete_node(idx, window, cx);
                             }
                         }
+                        ActivePage::Displays => {}
                     }
                 }
                 "escape" => {
@@ -2716,9 +2791,18 @@ impl ControlConsole {
                     if self.context_menu.is_some() {
                         self.context_menu = None;
                         cx.notify();
+                    } else if self.profile_popover_open {
+                        self.profile_popover_open = false;
+                        self.pending_profile_switch = None;
+                        cx.notify();
                     } else if self.theme_popover_open {
                         self.theme_popover_open = false;
                         cx.notify();
+                    } else if self.confirm_delete_profile_id.is_some() {
+                        self.confirm_delete_profile_id = None;
+                        cx.notify();
+                    } else if self.new_profile_form_open {
+                        self.close_new_profile_form(window, cx);
                     } else if self.workspace_ui.grid_popover_open {
                         self.workspace_ui.grid_popover_open = false;
                         cx.notify();
@@ -3149,6 +3233,9 @@ impl ControlConsole {
             self.pointer_drag = None;
             self.context_menu = None;
             self.theme_popover_open = false;
+            self.profile_popover_open = false;
+            self.pending_profile_switch = None;
+            self.confirm_delete_profile_id = None;
             self.hotkey_capture_active = false;
             self.workspace_ui.grid_popover_open = false;
             self.deck_hover_cell = None;
@@ -3170,11 +3257,12 @@ impl ControlConsole {
         }
         self.in_flight.manual_refresh = true;
         let started_epoch = self.poll_epoch;
+        let profile_id = self.editing_profile_id.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let snapshot = cx
                 .background_executor()
-                .spawn(async move { fetch_poll_snapshot(&client) })
+                .spawn(async move { fetch_poll_snapshot(&client, &profile_id) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.apply_poll_snapshot(snapshot, started_epoch, true, cx);
@@ -5029,6 +5117,7 @@ impl ControlConsole {
                     }
                 }
             }
+            ActivePage::Displays => return,
         }
         self.sync_all_inputs_now(true, window, cx);
         let msg = bind.map_or_else(
@@ -5191,6 +5280,7 @@ impl ControlConsole {
                     );
                 }
             }
+            ActivePage::Displays => return,
         }
         cx.notify();
     }
@@ -5281,6 +5371,7 @@ impl ControlConsole {
                     }
                 }
             }
+            ActivePage::Displays => false,
         };
         if changed {
             self.prefetch_visible_icons(cx);
@@ -5366,6 +5457,7 @@ impl ControlConsole {
                     }
                 }
             }
+            ActivePage::Displays => {}
         }
     }
 
@@ -5402,6 +5494,7 @@ impl ControlConsole {
                     }
                 }
             }
+            ActivePage::Displays => {}
         }
     }
 
@@ -5568,18 +5661,36 @@ impl ControlConsole {
         }
         self.in_flight.mutation = true;
         let pushed_gen = self.scene_edit_gen;
+        let profile_id = self.editing_profile_id.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.put_scene(&scene_to_push) })
+                .spawn(async move { client.put_profile_scene(&profile_id, &scene_to_push) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.in_flight.mutation = false;
                 match res {
                     Ok(updated) => {
                         let rev = updated.revision;
+                        let prof_name =
+                            profile_display_label(&view.editing_profile_id, &view.profiles);
+                        let deck_summary = view
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == view.editing_profile_id)
+                            .map_or_else(
+                                || "decks".to_owned(),
+                                |p| profile_assignment_summary(p, &view.devices),
+                            );
                         view.bump_poll_epoch();
+                        if let Some(prof) = view
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.id == view.editing_profile_id)
+                        {
+                            prof.revision = rev;
+                        }
                         view.server_scene = Some(updated.clone());
                         if view.scene_edit_gen == pushed_gen {
                             view.scene = Some(updated);
@@ -5590,16 +5701,541 @@ impl ControlConsole {
                             view.inputs_sync_needed = true;
                             view.set_banner(
                                 BannerTone::Success,
-                                format!("Scene pushed & broadcast to decks (rev {rev})"),
+                                format!("Saved {prof_name} (rev {rev}) · {deck_summary}"),
                             );
                         } else {
                             view.set_banner(
                                 BannerTone::Info,
-                                format!("Scene rev {rev} pushed; newer local edits remain unsaved"),
+                                format!(
+                                    "Saved {prof_name} rev {rev}; newer local edits remain unsaved"
+                                ),
                             );
                         }
                     }
                     Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- Multi-Display Profiles & Per-Device Display Power Actions ---
+
+    pub(crate) fn open_new_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_profile_form_open = true;
+        self.new_profile_name.clear();
+        self.new_profile_error = None;
+        self.new_profile_clone_from
+            .clone_from(&self.editing_profile_id);
+        self.syncing_inputs = true;
+        self.inputs.profile_name.update(cx, |s, cx| {
+            s.set_value(String::new(), window, cx);
+        });
+        self.syncing_inputs = false;
+        let fh = self.inputs.profile_name.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_new_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_profile_form_open = false;
+        self.new_profile_name.clear();
+        self.new_profile_error = None;
+        self.syncing_inputs = true;
+        self.inputs.profile_name.update(cx, |s, cx| {
+            s.set_value(String::new(), window, cx);
+        });
+        self.syncing_inputs = false;
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_new_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_name = self.inputs.profile_name.read(cx).value().trim().to_owned();
+        if raw_name.is_empty() {
+            self.new_profile_error = Some("Enter a profile name first.".to_owned());
+            cx.notify();
+            return;
+        }
+        let mut display_name = String::new();
+        push_bounded_utf8(&mut display_name, &raw_name, MAX_PROFILE_NAME_LEN, false);
+        let slug = sanitize_profile_slug(&display_name);
+        if validate_profile_id(&slug).is_err() {
+            self.new_profile_error =
+                Some("Name must include at least one letter or number.".to_owned());
+            cx.notify();
+            return;
+        }
+        if slug == DEFAULT_PROFILE_ID {
+            self.new_profile_error =
+                Some("`default` is reserved — choose another name.".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.profiles.iter().any(|p| p.id == slug) {
+            self.new_profile_error = Some(format!("Layout `{slug}` already exists."));
+            cx.notify();
+            return;
+        }
+        let clone_from = self.new_profile_clone_from.clone();
+        let client = self.client.clone();
+        self.new_profile_error = None;
+        self.close_new_profile_form(window, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let created =
+                        client.create_profile(&slug, Some(&display_name), Some(&clone_from))?;
+                    let profiles = client.list_profiles().ok().map(|r| r.profiles);
+                    Ok::<_, HubClientError>((created, profiles))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((created, profiles)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = profiles {
+                            view.profiles = list;
+                        } else {
+                            view.profiles.push(created.clone());
+                        }
+                        view.set_banner(
+                            BannerTone::Success,
+                            format!("Created layout profile `{}`", created.name),
+                        );
+                    }
+                    Err(err) => {
+                        view.new_profile_form_open = true;
+                        view.new_profile_error = Some(err.to_string());
+                        view.handle_mutation_error(&err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_switch_editing_profile(
+        &mut self,
+        target_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target_id == self.editing_profile_id {
+            self.profile_popover_open = false;
+            self.pending_profile_switch = None;
+            cx.notify();
+            return;
+        }
+        if self.scene_dirty {
+            self.pending_profile_switch = Some(target_id);
+            cx.notify();
+            return;
+        }
+        self.switch_editing_profile(target_id, window, cx);
+    }
+
+    pub(crate) fn save_and_switch_editing_profile(
+        &mut self,
+        target_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene_to_push) = self.scene.clone() else {
+            self.switch_editing_profile(target_id, window, cx);
+            return;
+        };
+        let current_id = self.editing_profile_id.clone();
+        let client = self.client.clone();
+        self.profile_popover_open = false;
+        self.pending_profile_switch = None;
+        self.auto_sync_task = None;
+        self.auto_sync_pending = false;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = client.put_profile_scene(&current_id, &scene_to_push)?;
+                    let next_scene = client.get_profile_scene(&target_id)?;
+                    Ok::<_, HubClientError>((target_id, next_scene))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((next_id, next_scene)) => {
+                        view.apply_switched_profile_scene(next_id, next_scene, cx);
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_profile_in_designer(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_page(ActivePage::DeckConsole, cx);
+        if profile_id != self.editing_profile_id {
+            self.switch_editing_profile(profile_id, window, cx);
+        }
+    }
+
+    pub(crate) fn switch_editing_profile(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_popover_open = false;
+        self.pending_profile_switch = None;
+        self.auto_sync_task = None;
+        self.auto_sync_pending = false;
+        self.scene_dirty = false;
+        self.bump_poll_epoch();
+        self.deck_history = UndoHistory::default();
+        self.shrink_blockers.clear();
+        self.syncing_inputs = false;
+
+        let client = self.client.clone();
+        let req_id = profile_id.clone();
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.get_profile_scene(&req_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(scene) => view.apply_switched_profile_scene(profile_id, scene, cx),
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_switched_profile_scene(
+        &mut self,
+        profile_id: String,
+        scene: SceneDocument,
+        cx: &mut Context<Self>,
+    ) {
+        self.bump_poll_epoch();
+        self.editing_profile_id = profile_id;
+        self.scene = Some(scene.clone());
+        self.server_scene = Some(scene);
+        self.scene_dirty = false;
+        self.auto_sync_task = None;
+        self.auto_sync_pending = false;
+        self.active_tab_id = None;
+        self.selected_widget_id = None;
+        self.deck_history = UndoHistory::default();
+        self.reconcile_selection();
+        self.inputs_sync_needed = true;
+        self.inputs_force_sync_needed = true;
+        self.prefetch_visible_icons(cx);
+        let label = profile_display_label(&self.editing_profile_id, &self.profiles);
+        self.set_banner(BannerTone::Info, format!("Editing layout: {label}"));
+    }
+
+    pub(crate) fn delete_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        if profile_id == DEFAULT_PROFILE_ID {
+            return;
+        }
+        self.confirm_delete_profile_id = None;
+        let client = self.client.clone();
+        let was_editing = self.editing_profile_id == profile_id;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let del = client.delete_profile(&profile_id)?;
+                    let profiles = client.list_profiles().ok().map(|r| r.profiles);
+                    let devices = client.devices().ok().map(|r| r.devices);
+                    let default_scene = if was_editing {
+                        client.get_profile_scene(DEFAULT_PROFILE_ID).ok()
+                    } else {
+                        None
+                    };
+                    Ok::<_, HubClientError>((del, profiles, devices, default_scene))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((del, profiles, devices, default_scene)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = profiles {
+                            view.profiles = list;
+                        } else {
+                            view.profiles.retain(|p| p.id != del.id);
+                        }
+                        if let Some(devs) = devices {
+                            view.devices = devs;
+                        }
+                        if was_editing {
+                            if let Some(scene) = default_scene {
+                                view.apply_switched_profile_scene(
+                                    DEFAULT_PROFILE_ID.to_owned(),
+                                    scene,
+                                    cx,
+                                );
+                            } else {
+                                DEFAULT_PROFILE_ID.clone_into(&mut view.editing_profile_id);
+                            }
+                        }
+                        let msg = if del.reassigned_devices.is_empty() {
+                            format!("Deleted layout profile `{}`", del.id)
+                        } else {
+                            format!(
+                                "Deleted `{}` — {} deck(s) reverted to Default",
+                                del.id,
+                                del.reassigned_devices.len()
+                            )
+                        };
+                        view.set_banner(BannerTone::Success, msg);
+                    }
+                    Err(err) => view.handle_mutation_error(&err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn assign_device_profile(
+        &mut self,
+        device_id: String,
+        profile: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_id = profile
+            .filter(|p| !p.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_ID)
+            .to_owned();
+        if self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .is_some_and(|d| d.scene_profile == target_id)
+        {
+            return;
+        }
+        let prev_profile = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.scene_profile.clone());
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.device_id == device_id) {
+            dev.scene_profile.clone_from(&target_id);
+        }
+        self.device_save_feedback
+            .insert(device_id.clone(), DeviceSaveFeedback::Saving);
+        cx.notify();
+
+        let client = self.client.clone();
+        let req_dev = device_id.clone();
+        let req_prof = (target_id != DEFAULT_PROFILE_ID).then_some(target_id.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let resp = client.set_device_profile(&req_dev, req_prof.as_deref())?;
+                    let profiles = client.list_profiles().ok().map(|r| r.profiles);
+                    Ok::<_, HubClientError>((resp, profiles))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((resp, profiles)) => {
+                        view.bump_poll_epoch();
+                        if let Some(dev) = view
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == resp.device_id)
+                        {
+                            dev.scene_profile.clone_from(&resp.scene_profile);
+                        }
+                        if let Some(list) = profiles {
+                            view.profiles = list;
+                        }
+                        view.device_save_feedback.insert(
+                            resp.device_id,
+                            DeviceSaveFeedback::Saved {
+                                at: std::time::Instant::now(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(prev) = prev_profile
+                            && let Some(dev) =
+                                view.devices.iter_mut().find(|d| d.device_id == device_id)
+                        {
+                            dev.scene_profile = prev;
+                        }
+                        view.device_save_feedback.insert(
+                            device_id,
+                            DeviceSaveFeedback::Error {
+                                message: "Failed".to_owned(),
+                            },
+                        );
+                        view.handle_mutation_error(&err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn make_independent_profile_copy(
+        &mut self,
+        device_id: String,
+        device_name: &str,
+        clone_from: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_ids: Vec<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
+        let slug = unique_profile_slug(&device_id, existing_ids.iter().map(String::as_str));
+        let mut display_name = String::new();
+        push_bounded_utf8(&mut display_name, device_name, MAX_PROFILE_NAME_LEN, false);
+        if display_name.trim().is_empty() {
+            display_name.clone_from(&slug);
+        }
+        self.device_save_feedback
+            .insert(device_id.clone(), DeviceSaveFeedback::Saving);
+        let client = self.client.clone();
+        let fb_device_id = device_id.clone();
+        let dev_display_name = display_name.clone();
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let created =
+                        client.create_profile(&slug, Some(&display_name), Some(&clone_from))?;
+                    let _ = client.set_device_profile(&device_id, Some(&created.id))?;
+                    let scene = client.get_profile_scene(&created.id)?;
+                    let profiles = client.list_profiles().ok().map(|r| r.profiles);
+                    let devices = client.devices().ok().map(|r| r.devices);
+                    Ok::<_, HubClientError>((device_id, created, scene, profiles, devices))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((dev_id, created, scene, profiles, devices)) => {
+                        view.bump_poll_epoch();
+                        if let Some(list) = profiles {
+                            view.profiles = list;
+                        } else {
+                            view.profiles.push(created.clone());
+                        }
+                        if let Some(devs) = devices {
+                            view.devices = devs;
+                        }
+                        view.device_save_feedback.insert(
+                            dev_id,
+                            DeviceSaveFeedback::Saved {
+                                at: std::time::Instant::now(),
+                            },
+                        );
+                        view.set_active_page(ActivePage::DeckConsole, cx);
+                        view.apply_switched_profile_scene(created.id.clone(), scene, cx);
+                        view.set_banner(
+                            BannerTone::Success,
+                            format!(
+                                "Created independent layout `{}` for {dev_display_name}",
+                                created.name
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        view.device_save_feedback.insert(
+                            fb_device_id,
+                            DeviceSaveFeedback::Error {
+                                message: "Failed".to_owned(),
+                            },
+                        );
+                        view.handle_mutation_error(&err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_device_display_power(
+        &mut self,
+        device_id: String,
+        cfg: DeviceDisplayPowerConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = cfg.validate() {
+            self.handle_mutation_error(&err);
+            cx.notify();
+            return;
+        }
+        let prev_cfg = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.display_power);
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.device_id == device_id) {
+            dev.display_power = cfg;
+        }
+        self.device_save_feedback
+            .insert(device_id.clone(), DeviceSaveFeedback::Saving);
+        cx.notify();
+
+        let client = self.client.clone();
+        let req_dev = device_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.set_device_display_power(&req_dev, &cfg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(resp) => {
+                        if let Some(dev) = view
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == resp.device_id)
+                        {
+                            dev.display_power = resp.display_power;
+                        }
+                        view.device_save_feedback.insert(
+                            resp.device_id,
+                            DeviceSaveFeedback::Saved {
+                                at: std::time::Instant::now(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(prev) = prev_cfg
+                            && let Some(dev) =
+                                view.devices.iter_mut().find(|d| d.device_id == device_id)
+                        {
+                            dev.display_power = prev;
+                        }
+                        view.device_save_feedback.insert(
+                            device_id,
+                            DeviceSaveFeedback::Error {
+                                message: "Failed".to_owned(),
+                            },
+                        );
+                        view.handle_mutation_error(&err);
+                    }
                 }
                 cx.notify();
             });
@@ -7033,6 +7669,7 @@ impl Render for ControlConsole {
                     )
                 })
                 .into_any_element(),
+            ActivePage::Displays => self.render_displays_page(cx).into_any_element(),
             ActivePage::MetaWidgetStudio => self.render_studio_page(layout, cx).into_any_element(),
         };
 
@@ -7073,6 +7710,7 @@ impl Render for ControlConsole {
             .children(self.render_banner(cx))
             .child(body)
             .children(self.render_theme_popover_overlay(cx))
+            .children(self.render_profile_popover_overlay(cx))
             .children(self.render_context_menu_overlay(vp, cx))
             .children(self.render_flash_modal(cx))
             .children(self.render_scripts_modal(cx))
@@ -7083,12 +7721,14 @@ impl Render for ControlConsole {
 
 // --- Background Polling Helper ---
 
-fn fetch_poll_snapshot(client: &HubClient) -> PollSnapshot {
+fn fetch_poll_snapshot(client: &HubClient, editing_profile_id: &str) -> PollSnapshot {
     let health = client.health();
     if health.is_err() {
         return PollSnapshot {
+            editing_profile_id: editing_profile_id.to_owned(),
             health,
             devices: None,
+            profiles: None,
             targets: None,
             scene: None,
             pairing: None,
@@ -7098,15 +7738,25 @@ fn fetch_poll_snapshot(client: &HubClient) -> PollSnapshot {
     }
 
     let devices = client.devices().ok().map(|r| r.devices);
+    let profiles = client.list_profiles().ok().map(|r| r.profiles);
     let targets = client.targets().ok().map(|r| (r.active_target, r.targets));
-    let scene = client.get_scene().ok();
+    let scene = client
+        .get_profile_scene(editing_profile_id)
+        .ok()
+        .or_else(|| {
+            (editing_profile_id == DEFAULT_PROFILE_ID)
+                .then(|| client.get_scene().ok())
+                .flatten()
+        });
     let pairing = client.hub_pairing().ok();
     let meta_widgets = client.list_meta_widgets().ok().map(|r| r.templates);
     let live_state = client.live_state().ok();
 
     PollSnapshot {
+        editing_profile_id: editing_profile_id.to_owned(),
         health,
         devices,
+        profiles,
         targets,
         scene,
         pairing,
@@ -7967,6 +8617,8 @@ mod tests {
             screen_w: Some(1024),
             screen_h: Some(600),
             applied_scene_rev: Some(1),
+            scene_profile: DEFAULT_PROFILE_ID.to_owned(),
+            display_power: DeviceDisplayPowerConfig::default(),
             serial_released: false,
             latest_telemetry: None,
             latency: LatencyStats::default(),

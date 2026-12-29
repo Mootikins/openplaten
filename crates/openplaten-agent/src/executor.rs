@@ -619,6 +619,28 @@ impl<B: OsBackend> AgentExecutor<B> {
                 reason: "run_shell command cannot be empty".to_owned(),
             }),
             AgentCommand::Media(media) => Ok(PreparedCommand::Media(media)),
+            AgentCommand::SelectMediaSource { source_id } => {
+                let normalized = source_id.and_then(|s| {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                });
+                if normalized
+                    .as_deref()
+                    .is_some_and(|s| s.len() > 128 || s.chars().any(char::is_control))
+                {
+                    return Err(AgentError::StaleContext {
+                        reason: "media source_id must be <= 128 bytes without control characters"
+                            .to_owned(),
+                    });
+                }
+                Ok(PreparedCommand::SelectMediaSource {
+                    source_id: normalized,
+                })
+            }
             AgentCommand::VolumeSet {
                 target,
                 level_0_to_1000,
@@ -766,6 +788,13 @@ impl<B: OsBackend> AgentExecutor<B> {
             PreparedCommand::Media(cmd) => {
                 self.run_blocking_checked("media_command", req, started, move |b| {
                     b.media_command(cmd)
+                })
+                .await?;
+                Ok(AgentResponse::Ack)
+            }
+            PreparedCommand::SelectMediaSource { source_id } => {
+                self.run_blocking_checked("select_media_source", req, started, move |b| {
+                    b.select_media_source(source_id.as_deref())
                 })
                 .await?;
                 Ok(AgentResponse::Ack)
@@ -1266,6 +1295,9 @@ enum PreparedCommand {
         command: String,
     },
     Media(crate::actions::MediaCmd),
+    SelectMediaSource {
+        source_id: Option<String>,
+    },
     VolumeSet {
         target: crate::actions::VolumeTarget,
         level_0_to_1000: u16,
@@ -1341,7 +1373,9 @@ const fn policy_requirement(cmd: &AgentCommand) -> PolicyRequirement {
         AgentCommand::LaunchApp { .. } => PolicyRequirement::Single(Capability::ApprovedAppLaunch),
         AgentCommand::RunProcess { .. } => PolicyRequirement::Single(Capability::ArbitraryProcess),
         AgentCommand::RunShell { .. } => PolicyRequirement::Single(Capability::ShellExecution),
-        AgentCommand::Media(_) => PolicyRequirement::Single(Capability::MediaControl),
+        AgentCommand::Media(_) | AgentCommand::SelectMediaSource { .. } => {
+            PolicyRequirement::Single(Capability::MediaControl)
+        }
         AgentCommand::VolumeSet { .. } | AgentCommand::VolumeStep { .. } => {
             PolicyRequirement::Single(Capability::VolumeControl)
         }

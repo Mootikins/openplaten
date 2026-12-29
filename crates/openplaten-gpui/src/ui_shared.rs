@@ -94,7 +94,10 @@ impl ControlConsole {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_console = self.active_page == ActivePage::DeckConsole;
+        let is_displays = self.active_page == ActivePage::Displays;
         let is_studio = self.active_page == ActivePage::MetaWidgetStudio;
+        let displays_count = self.devices.len();
+        let connected_displays = self.devices.iter().filter(|d| d.connected).count();
         let studio_badge = if self.studio.dirty {
             format!("{}*", self.studio.library.len())
         } else {
@@ -271,6 +274,50 @@ impl ControlConsole {
                             )
                             .child(
                                 div()
+                                    .id("nav-displays")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if is_displays {
+                                        rgb(ACCENT_CTA)
+                                    } else {
+                                        rgb(BG_INSET)
+                                    })
+                                    .text_color(if is_displays {
+                                        rgb(TEXT_PRIMARY)
+                                    } else {
+                                        rgb(TEXT_SECONDARY)
+                                    })
+                                    .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_active_page(ActivePage::Displays, cx);
+                                    }))
+                                    .child("Displays")
+                                    .when(displays_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgba(0x090d_1366))
+                                                .text_size(px(9.5))
+                                                .text_color(if connected_displays > 0 {
+                                                    rgb(SEMANTIC_SUCCESS)
+                                                } else {
+                                                    rgb(TEXT_SECONDARY)
+                                                })
+                                                .child(displays_count.to_string()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .id("nav-meta-studio")
                                     .flex()
                                     .items_center()
@@ -312,40 +359,40 @@ impl ControlConsole {
                                     ),
                             ),
                     )
-                    // Undo / Redo toolbar buttons (Ctrl+Z / Ctrl+Y)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                icon_action_btn(
-                                    "hdr-undo",
-                                    IconName::Undo2,
-                                    if undo_n > 0 {
-                                        Some(format!("{undo_n}"))
-                                    } else {
-                                        None
-                                    },
-                                    can_undo,
-                                )
-                                .when(can_undo, |el| {
-                                    el.on_click(cx.listener(|view, _, window, cx| {
-                                        view.trigger_undo(window, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                icon_action_btn("hdr-redo", IconName::Redo2, None, can_redo).when(
-                                    can_redo,
-                                    |el| {
+                    // Undo / Redo toolbar buttons (Ctrl+Z / Ctrl+Y) — shown on editors only
+                    .when(!is_displays, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    icon_action_btn(
+                                        "hdr-undo",
+                                        IconName::Undo2,
+                                        if undo_n > 0 {
+                                            Some(format!("{undo_n}"))
+                                        } else {
+                                            None
+                                        },
+                                        can_undo,
+                                    )
+                                    .when(can_undo, |el| {
                                         el.on_click(cx.listener(|view, _, window, cx| {
-                                            view.trigger_redo(window, cx);
+                                            view.trigger_undo(window, cx);
                                         }))
-                                    },
+                                    }),
+                                )
+                                .child(
+                                    icon_action_btn("hdr-redo", IconName::Redo2, None, can_redo)
+                                        .when(can_redo, |el| {
+                                            el.on_click(cx.listener(|view, _, window, cx| {
+                                                view.trigger_redo(window, cx);
+                                            }))
+                                        }),
                                 ),
-                            ),
-                    )
+                        )
+                    })
                     // Inline Targets on Deck Console
                     .when(is_console, |el| {
                         el.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(BORDER_SUBTLE)))
@@ -403,6 +450,10 @@ impl ControlConsole {
                                 .hover(|s| s.border_color(rgb(BORDER_STRONG)))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.theme_popover_open = !view.theme_popover_open;
+                                    if view.theme_popover_open {
+                                        view.profile_popover_open = false;
+                                        view.pending_profile_switch = None;
+                                    }
                                     cx.notify();
                                 }))
                                 .child(

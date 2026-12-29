@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -52,6 +52,12 @@ enum Command {
     Devices {
         #[command(subcommand)]
         action: DevicesCommand,
+    },
+
+    /// Manage named multi-display scene profiles.
+    Profiles {
+        #[command(subcommand)]
+        action: ProfilesCommand,
     },
 
     /// List or switch active multi-computer OS agent targets.
@@ -100,10 +106,79 @@ enum Command {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DisplayPowerModeArg {
+    /// Dim after dim timeout, then sleep/blank backlight after blank timeout.
+    Sleep,
+    /// Dim after dim timeout and keep backlight dimly lit.
+    DimOnly,
+    /// Keep backlight continuously on at full brightness.
+    AlwaysOn,
+}
+
+impl DisplayPowerModeArg {
+    const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::DimOnly => "dim_only",
+            Self::AlwaysOn => "always_on",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfilesCommand {
+    /// List all scene profiles (`default` and named profiles) with assigned devices.
+    List,
+    /// Create a new named scene profile cloned from an existing profile (default: `default`).
+    Create {
+        /// Profile slug (`[a-z0-9][a-z0-9_-]{0,47}`, cannot be `default`).
+        id: String,
+        /// Optional human-readable display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Existing profile ID to clone from (defaults to `default`).
+        #[arg(long)]
+        clone_from: Option<String>,
+    },
+    /// Delete a named scene profile and reassign its devices back to `default`.
+    Delete {
+        /// Profile ID to delete (cannot be `default`).
+        id: String,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum DevicesCommand {
     /// List paired and connected devices.
     List,
+    /// Assign a device to a named scene profile (use `default` for shared default).
+    SetProfile {
+        /// Device ID.
+        device_id: String,
+        /// Profile ID (`default` resets to shared default).
+        profile: String,
+    },
+    /// Configure and push per-device display sleep / backlight policy.
+    DisplayPower {
+        /// Device ID.
+        device_id: String,
+        /// Sleep mode (`sleep`, `dim-only`, or `always-on`).
+        #[arg(long, value_enum)]
+        mode: Option<DisplayPowerModeArg>,
+        /// Active brightness percentage (`10..=100`).
+        #[arg(long)]
+        brightness: Option<u8>,
+        /// Idle dimmed brightness percentage (`1..=100`).
+        #[arg(long)]
+        dim_level: Option<u8>,
+        /// Seconds before dimming (`5..=3600`).
+        #[arg(long)]
+        dim_timeout: Option<u32>,
+        /// Seconds before blanking/sleeping (`10..=7200`).
+        #[arg(long)]
+        blank_timeout: Option<u32>,
+    },
     /// Live-pair a device without restarting platen-hub.
     Pair {
         /// Device ID (e.g. platen-e8f60aa641e0).
@@ -338,6 +413,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Status => cmd_status(&hub, cli.json),
         Command::Devices { action } => cmd_devices(&hub, action, cli.json),
+        Command::Profiles { action } => cmd_profiles(&hub, action, cli.json),
         Command::Targets { action } => cmd_targets(&hub, action, cli.json),
         Command::Scene { action } => cmd_scene(&hub, action, cli.json),
         Command::Scripts { action } => cmd_scripts(&hub, action, cli.json),
@@ -528,37 +604,27 @@ fn cmd_status(hub: &HubClient, as_json: bool) -> Result<(), String> {
 
 fn cmd_devices(hub: &HubClient, action: DevicesCommand, as_json: bool) -> Result<(), String> {
     match action {
-        DevicesCommand::List => {
-            let resp = hub.get_json("/api/v1/devices")?;
-            if as_json {
-                return print_json(&resp);
-            }
-            let list = extract_list(&resp, "devices");
-            if list.is_empty() {
-                println!("No paired devices.");
-                return Ok(());
-            }
-            for dev in list {
-                let id = dev.get("device_id").and_then(Value::as_str).unwrap_or("?");
-                let name = dev.get("name").and_then(Value::as_str).unwrap_or("-");
-                let transport = dev
-                    .get("transport")
-                    .and_then(Value::as_str)
-                    .unwrap_or("offline");
-                let port = dev
-                    .get("port_name")
-                    .or_else(|| dev.get("serial_port"))
-                    .and_then(Value::as_str)
-                    .map_or_else(String::new, |p| format!(" ({p})"));
-                let fw = dev
-                    .get("fw_version")
-                    .or_else(|| dev.get("firmware_version"))
-                    .and_then(Value::as_str)
-                    .map_or_else(String::new, |v| format!(" fw={v}"));
-                println!("{id:<22} {name:<18} {transport}{port}{fw}");
-            }
-            Ok(())
+        DevicesCommand::List => cmd_devices_list(hub, as_json),
+        DevicesCommand::SetProfile { device_id, profile } => {
+            cmd_device_set_profile(hub, &device_id, &profile, as_json)
         }
+        DevicesCommand::DisplayPower {
+            device_id,
+            mode,
+            brightness,
+            dim_level,
+            dim_timeout,
+            blank_timeout,
+        } => cmd_device_display_power(
+            hub,
+            &device_id,
+            mode,
+            brightness,
+            dim_level,
+            dim_timeout,
+            blank_timeout,
+            as_json,
+        ),
         DevicesCommand::Pair {
             device_id,
             name,
@@ -616,6 +682,148 @@ fn cmd_devices(hub: &HubClient, action: DevicesCommand, as_json: bool) -> Result
             as_json,
         ),
     }
+}
+
+fn cmd_devices_list(hub: &HubClient, as_json: bool) -> Result<(), String> {
+    let resp = hub.get_json("/api/v1/devices")?;
+    if as_json {
+        return print_json(&resp);
+    }
+    let list = extract_list(&resp, "devices");
+    if list.is_empty() {
+        println!("No paired devices.");
+        return Ok(());
+    }
+    for dev in list {
+        let id = dev.get("device_id").and_then(Value::as_str).unwrap_or("?");
+        let name = dev.get("name").and_then(Value::as_str).unwrap_or("-");
+        let transport = dev
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or("offline");
+        let port = dev
+            .get("port_name")
+            .or_else(|| dev.get("serial_port"))
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |p| format!(" ({p})"));
+        let fw = dev
+            .get("fw_version")
+            .or_else(|| dev.get("firmware_version"))
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |v| format!(" fw={v}"));
+        let profile = dev
+            .get("scene_profile")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |p| format!(" profile={p}"));
+        let power_mode = dev
+            .get("display_power")
+            .and_then(|p| p.get("mode"))
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |m| format!(" power={m}"));
+        println!("{id:<22} {name:<18} {transport}{port}{fw}{profile}{power_mode}");
+    }
+    Ok(())
+}
+
+fn cmd_device_set_profile(
+    hub: &HubClient,
+    device_id: &str,
+    profile: &str,
+    as_json: bool,
+) -> Result<(), String> {
+    let path = format!("/api/v1/devices/{}/profile", encode_component(device_id));
+    let body = if profile == "default" {
+        json!({ "profile": Value::Null })
+    } else {
+        json!({ "profile": profile })
+    };
+    let resp = hub.put_json(&path, &body)?;
+    if as_json {
+        return print_json(&resp);
+    }
+    let assigned = resp
+        .get("scene_profile")
+        .and_then(Value::as_str)
+        .unwrap_or(profile);
+    println!("Assigned device '{device_id}' to profile '{assigned}'.");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_device_display_power(
+    hub: &HubClient,
+    device_id: &str,
+    mode: Option<DisplayPowerModeArg>,
+    brightness: Option<u8>,
+    dim_level: Option<u8>,
+    dim_timeout: Option<u32>,
+    blank_timeout: Option<u32>,
+    as_json: bool,
+) -> Result<(), String> {
+    let mut merged = json!({
+        "mode": "sleep",
+        "brightness_pct": 100,
+        "idle_dim_pct": 25,
+        "dim_timeout_s": 30,
+        "blank_timeout_s": 60,
+    });
+    if let Ok(devices_resp) = hub.get_json("/api/v1/devices")
+        && let Some(existing) = extract_list(&devices_resp, "devices")
+            .iter()
+            .find(|d| d.get("device_id").and_then(Value::as_str) == Some(device_id))
+            .and_then(|d| d.get("display_power"))
+            .and_then(Value::as_object)
+        && let Some(obj) = merged.as_object_mut()
+    {
+        for (k, v) in existing {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(obj) = merged.as_object_mut() {
+        if let Some(m) = mode {
+            obj.insert("mode".to_string(), json!(m.as_wire_str()));
+        }
+        if let Some(b) = brightness {
+            obj.insert("brightness_pct".to_string(), json!(b));
+        }
+        if let Some(dl) = dim_level {
+            obj.insert("idle_dim_pct".to_string(), json!(dl));
+        }
+        if let Some(dt) = dim_timeout {
+            obj.insert("dim_timeout_s".to_string(), json!(dt));
+        }
+        if let Some(bt) = blank_timeout {
+            obj.insert("blank_timeout_s".to_string(), json!(bt));
+        }
+    }
+    let path = format!(
+        "/api/v1/devices/{}/display-power",
+        encode_component(device_id)
+    );
+    let resp = hub.put_json(&path, &merged)?;
+    if as_json {
+        return print_json(&resp);
+    }
+    let pushed = resp.get("pushed").and_then(Value::as_bool).unwrap_or(false);
+    let dp = resp.get("display_power").unwrap_or(&merged);
+    let mode_s = dp.get("mode").and_then(Value::as_str).unwrap_or("sleep");
+    let bri = dp
+        .get("brightness_pct")
+        .and_then(Value::as_u64)
+        .unwrap_or(100);
+    let dim = dp.get("idle_dim_pct").and_then(Value::as_u64).unwrap_or(25);
+    let dt = dp
+        .get("dim_timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(30);
+    let bt = dp
+        .get("blank_timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(60);
+    println!(
+        "Updated display power for '{device_id}': mode={mode_s} brightness={bri}% dim={dim}% dim_timeout={dt}s blank_timeout={bt}s (pushed={pushed})."
+    );
+    Ok(())
 }
 
 fn cmd_device_pair(
@@ -713,6 +921,86 @@ fn cmd_device_provision_net(
     }
     println!("Provisioned Wi-Fi '{ssid}' and WSS '{resolved_url}' to '{device_id}'.");
     Ok(())
+}
+
+fn cmd_profiles(hub: &HubClient, action: ProfilesCommand, as_json: bool) -> Result<(), String> {
+    match action {
+        ProfilesCommand::List => {
+            let resp = hub.get_json("/api/v1/profiles")?;
+            if as_json {
+                return print_json(&resp);
+            }
+            let list = extract_list(&resp, "profiles");
+            if list.is_empty() {
+                println!("No profiles found.");
+                return Ok(());
+            }
+            for item in list {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
+                let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+                let rev = item.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                let w = item.get("screen_w").and_then(Value::as_u64).unwrap_or(0);
+                let h = item.get("screen_h").and_then(Value::as_u64).unwrap_or(0);
+                let is_def = item
+                    .get("is_default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let marker = if is_def { "*" } else { " " };
+                let devs = item
+                    .get("assigned_devices")
+                    .and_then(Value::as_array)
+                    .map_or_else(String::new, |arr| {
+                        let names: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                        if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" devices={}", names.join(","))
+                        }
+                    });
+                println!("{marker} {id:<20} {name:<24} {w}x{h} rev={rev}{devs}");
+            }
+            Ok(())
+        }
+        ProfilesCommand::Create {
+            id,
+            name,
+            clone_from,
+        } => {
+            let mut body = json!({ "id": id });
+            if let Some(obj) = body.as_object_mut() {
+                if let Some(n) = name {
+                    obj.insert("name".to_string(), json!(n));
+                }
+                if let Some(src) = clone_from {
+                    obj.insert("clone_from".to_string(), json!(src));
+                }
+            }
+            let resp = hub.post_json("/api/v1/profiles", &body)?;
+            if as_json {
+                return print_json(&resp);
+            }
+            let created_id = resp.get("id").and_then(Value::as_str).unwrap_or(&id);
+            let created_name = resp
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(created_id);
+            println!("Created profile '{created_id}' ({created_name}).");
+            Ok(())
+        }
+        ProfilesCommand::Delete { id } => {
+            let path = format!("/api/v1/profiles/{}", encode_component(&id));
+            let resp = hub.delete_json(&path)?;
+            if as_json {
+                return print_json(&resp);
+            }
+            let reassigned = resp
+                .get("reassigned_devices")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            println!("Deleted profile '{id}' (reassigned {reassigned} device(s) to 'default').");
+            Ok(())
+        }
+    }
 }
 
 fn cmd_targets(hub: &HubClient, action: TargetsCommand, as_json: bool) -> Result<(), String> {
@@ -988,6 +1276,99 @@ mod tests {
         let cli =
             Cli::try_parse_from(["platen-cli", "toast", "Build passed", "--ms", "3000"]).unwrap();
         assert!(matches!(cli.command, Command::Toast { ms: 3000, .. }));
+    }
+
+    #[test]
+    fn cli_parses_profiles_and_device_power_commands() {
+        let cli = Cli::try_parse_from(["platen-cli", "profiles", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Profiles {
+                action: ProfilesCommand::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "platen-cli",
+            "profiles",
+            "create",
+            "7b-studio",
+            "--name",
+            "7B Studio",
+            "--clone-from",
+            "default",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Profiles {
+                action: ProfilesCommand::Create {
+                    ref id,
+                    name: Some(ref n),
+                    clone_from: Some(ref src),
+                }
+            } if id == "7b-studio" && n == "7B Studio" && src == "default"
+        ));
+
+        let cli = Cli::try_parse_from(["platen-cli", "profiles", "delete", "7b-studio"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Profiles {
+                action: ProfilesCommand::Delete { ref id }
+            } if id == "7b-studio"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "platen-cli",
+            "devices",
+            "set-profile",
+            "deck-a",
+            "7b-studio",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Devices {
+                action: DevicesCommand::SetProfile {
+                    ref device_id,
+                    ref profile,
+                }
+            } if device_id == "deck-a" && profile == "7b-studio"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "platen-cli",
+            "devices",
+            "display-power",
+            "deck-a",
+            "--mode",
+            "dim-only",
+            "--brightness",
+            "85",
+            "--dim-level",
+            "20",
+            "--dim-timeout",
+            "45",
+            "--blank-timeout",
+            "120",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Devices {
+                action: DevicesCommand::DisplayPower {
+                    ref device_id,
+                    mode: Some(DisplayPowerModeArg::DimOnly),
+                    brightness: Some(85),
+                    dim_level: Some(20),
+                    dim_timeout: Some(45),
+                    blank_timeout: Some(120),
+                }
+            } if device_id == "deck-a"
+        ));
+        assert_eq!(DisplayPowerModeArg::DimOnly.as_wire_str(), "dim_only");
+        assert_eq!(DisplayPowerModeArg::AlwaysOn.as_wire_str(), "always_on");
+        assert_eq!(DisplayPowerModeArg::Sleep.as_wire_str(), "sleep");
     }
 
     #[test]

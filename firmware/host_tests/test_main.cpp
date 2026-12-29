@@ -920,6 +920,93 @@ void test_state_machines() noexcept {
         CHECK(ctrl.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
     }
 
+    // 5A-2. Display Power Policy: DimOnly, AlwaysOn, skip-DimCue, and live update_config
+    {
+        // DimOnly: blank_timeout_ms == 0 never blanks, stops panel, or light-sleeps
+        openplaten::PowerDisplayConfig dim_only{};
+        dim_only.dim_timeout_ms         = 10'000u;
+        dim_only.blank_timeout_ms       = 0u;
+        dim_only.panel_stop_timeout_ms  = 40'000u;  // Ignored when blank_timeout_ms == 0
+        dim_only.light_sleep_timeout_ms = 60'000u;  // Ignored when blank_timeout_ms == 0
+        dim_only.deep_sleep_timeout_ms  = 90'000u;
+
+        openplaten::DevicePowerDisplayController ctrl(dim_only);
+        ctrl.set_usb_bus_active(false);
+        ctrl.set_external_power(false);
+        CHECK(ctrl.transition_transport(openplaten::TransportState::ActiveWifi, 0u));
+
+        ctrl.tick(9'999u);
+        CHECK(ctrl.display_state() == openplaten::DisplayState::On);
+        CHECK(ctrl.is_backlight_on());
+        ctrl.tick(10'000u);
+        CHECK(ctrl.display_state() == openplaten::DisplayState::DimCue);
+        CHECK(ctrl.is_backlight_on());
+        CHECK(ctrl.power_state() == openplaten::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
+        ctrl.tick(500'000u);
+        CHECK(ctrl.display_state() == openplaten::DisplayState::DimCue);
+        CHECK(ctrl.is_backlight_on());
+        CHECK(ctrl.power_state() == openplaten::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
+
+        // Live update_config from DimCue -> AlwaysOn wakes immediately to On
+        openplaten::PowerDisplayConfig always_on = dim_only;
+        always_on.dim_timeout_ms                 = 0u;
+        always_on.blank_timeout_ms               = 0u;
+        always_on.panel_stop_timeout_ms          = 0u;
+        ctrl.update_config(always_on, 500'100u);
+        CHECK(ctrl.config().dim_timeout_ms == 0u);
+        CHECK(ctrl.config().blank_timeout_ms == 0u);
+        CHECK(ctrl.display_state() == openplaten::DisplayState::On);
+        CHECK(ctrl.power_state() == openplaten::PowerState::Run);
+        ctrl.tick(1'000'000u);
+        CHECK(ctrl.display_state() == openplaten::DisplayState::On);
+        CHECK(ctrl.is_backlight_on());
+        CHECK(ctrl.power_state() == openplaten::PowerState::Run);
+        CHECK(ctrl.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
+
+        // Skip DimCue: dim_timeout_ms == 0 with blank_timeout_ms > 0 goes straight to Blanked
+        openplaten::PowerDisplayConfig no_dim{};
+        no_dim.dim_timeout_ms         = 0u;
+        no_dim.blank_timeout_ms       = 20'000u;
+        no_dim.panel_stop_timeout_ms  = 40'000u;
+        no_dim.light_sleep_timeout_ms = 60'000u;
+        openplaten::DevicePowerDisplayController ctrl2(no_dim);
+        ctrl2.set_usb_bus_active(false);
+        ctrl2.set_external_power(false);
+        CHECK(ctrl2.transition_transport(openplaten::TransportState::ActiveWifi, 0u));
+
+        ctrl2.tick(19'999u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::On);
+        ctrl2.tick(20'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::Blanked);
+        CHECK(!ctrl2.is_backlight_on());
+        CHECK(ctrl2.power_state() == openplaten::PowerState::ModemSleep);
+
+        // Live update_config from Blanked -> DimOnly wakes to On and resets idle timer
+        ctrl2.update_config(dim_only, 25'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::On);
+        CHECK(ctrl2.is_backlight_on());
+        CHECK(ctrl2.power_state() == openplaten::PowerState::Run);
+        CHECK(ctrl2.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
+        ctrl2.tick(34'999u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::On);
+        ctrl2.tick(35'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::DimCue);
+        ctrl2.tick(500'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::DimCue);
+
+        // Live update_config from PanelStopped -> AlwaysOn wakes to On immediately
+        ctrl2.update_config(no_dim, 500'100u);
+        ctrl2.tick(541'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::PanelStopped);
+        ctrl2.update_config(always_on, 542'000u);
+        CHECK(ctrl2.display_state() == openplaten::DisplayState::On);
+        CHECK(ctrl2.is_backlight_on());
+        CHECK(ctrl2.power_state() == openplaten::PowerState::Run);
+        CHECK(ctrl2.recommended_wifi_ps() == openplaten::WifiPsPolicy::None);
+    }
+
     // 5B. CreditWindow dual-lane isolation
     {
         openplaten::CreditWindow cw(2u, 1u, 16u);

@@ -40,7 +40,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
@@ -80,13 +81,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow,
 };
-use windows::core::{BOOL, Interface as _, PCWSTR, PWSTR, Ref, w};
+use windows::core::{BOOL, IUnknown, Interface as _, PCWSTR, PWSTR, Ref, w};
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 use crate::actions::{
     AudioAppInfo, AudioDeviceInfo, ForegroundAppInfo, HostStats, KeyCode, LogicalKey,
-    MAX_NOW_PLAYING_THUMBNAIL_BYTES, MAX_VOLUME_LEVEL, MediaCmd, NowPlayingInfo, PhysicalKey,
-    TargetOs, VolumeState, VolumeTarget, WindowsScancode,
+    MAX_NOW_PLAYING_THUMBNAIL_BYTES, MAX_VOLUME_LEVEL, MediaCmd, MediaSessionInfo, NowPlayingInfo,
+    PhysicalKey, TargetOs, VolumeState, VolumeTarget, WindowsScancode,
 };
 use crate::backend::{OsBackend, SysinfoCollector};
 use crate::capabilities::{AgentError, ApprovedApp, Capability, CapabilityMap, CapabilityState};
@@ -117,6 +118,20 @@ const TYPE_TEXT_BATCH_INPUTS: usize = 64;
 /// slow album artwork never exceeds the Hub's 2 s deadline or loses track title/artist.
 const SMTC_TOTAL_TIMEOUT: Duration = Duration::from_millis(1200);
 
+/// Bounded wait budget for a direct per-session `WinRT` SMTC transport command.
+const SMTC_CONTROL_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Per-session metadata budget while enumerating non-selected sessions so a single stalled
+/// browser tab can never starve the selected session's metadata or album art.
+const SMTC_ENUM_PER_SESSION_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Defensive cap on enumerated SMTC sessions in a single poll.
+const MAX_SMTC_SESSIONS: usize = 16;
+
+/// Maximum byte length of a normalized SMTC `source_id` base before any `#N` disambiguator so
+/// full IDs always fit inside `openplaten_protocol::MAX_OVERLAY_ID_LEN` (`64` bytes).
+const MAX_SMTC_SOURCE_BASE_BYTES: usize = 56;
+
 /// Number of Windows 100-nanosecond ticks per millisecond.
 const TICKS_PER_MS: i64 = 10_000;
 
@@ -124,6 +139,7 @@ const TICKS_PER_MS: i64 = 10_000;
 #[derive(Debug)]
 pub struct WindowsBackend {
     sysinfo: SysinfoCollector,
+    selected_source_id: Mutex<Option<String>>,
 }
 
 impl Default for WindowsBackend {
@@ -138,7 +154,15 @@ impl WindowsBackend {
     pub fn new() -> Self {
         Self {
             sysinfo: SysinfoCollector::new(),
+            selected_source_id: Mutex::new(None),
         }
+    }
+
+    fn selected_source_snapshot(&self) -> Option<String> {
+        self.selected_source_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 }
 
@@ -1405,8 +1429,302 @@ fn compute_smtc_timeline_ms(
     (Some(rel_ms), Some(dur_ms))
 }
 
-fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
-    run_in_mta(|| {
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn title_case_word(word: &str) -> String {
+    if word.is_empty() {
+        return String::new();
+    }
+    if word.len() <= 4
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return word.to_owned();
+    }
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    out.extend(first.to_uppercase());
+    out.extend(chars.flat_map(char::to_lowercase));
+    out
+}
+
+/// Strips UWP publisher hash suffixes such as `_8wekyb3d8bbwe` from package family names.
+fn strip_uwp_publisher_suffix(raw: &str) -> &str {
+    let Some((prefix, suffix)) = raw.rsplit_once('_') else {
+        return raw;
+    };
+    if !prefix.is_empty()
+        && suffix.len() >= 8
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        && suffix.bytes().any(|b| b.is_ascii_digit())
+    {
+        prefix
+    } else {
+        raw
+    }
+}
+
+/// Converts a raw Windows SMTC `SourceAppUserModelId` or executable name into a crisp,
+/// human-readable application label (e.g. `"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"` ->
+/// `"Spotify"`, `"msedge.exe"` -> `"Edge"`, `"vlc.exe"` -> `"VLC"`).
+#[must_use]
+pub fn format_smtc_app_name(aumid: &str) -> String {
+    let cleaned = sanitize_window_text(aumid, 256).unwrap_or_default();
+    if cleaned.is_empty() {
+        return "Media".to_owned();
+    }
+    let base = cleaned
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&cleaned)
+        .trim();
+    let lower = base.to_ascii_lowercase();
+
+    if lower.contains("spotify") {
+        return "Spotify".to_owned();
+    }
+    if lower.contains("tidal") {
+        return "Tidal".to_owned();
+    }
+    if lower.contains("applemusic") || lower.contains("apple.music") {
+        return "Apple Music".to_owned();
+    }
+    if lower.contains("amazonmusic") || lower.contains("amazon music") {
+        return "Amazon Music".to_owned();
+    }
+    if lower.contains("msedge") || lower.contains("microsoftedge") {
+        return "Edge".to_owned();
+    }
+    if lower.contains("chrome") {
+        return "Chrome".to_owned();
+    }
+    if lower.contains("firefox") {
+        return "Firefox".to_owned();
+    }
+    if lower.contains("brave") {
+        return "Brave".to_owned();
+    }
+    if lower.contains("vivaldi") {
+        return "Vivaldi".to_owned();
+    }
+    if lower.contains("opera") {
+        return "Opera".to_owned();
+    }
+    if lower.contains("youtube") {
+        return "YouTube".to_owned();
+    }
+    if lower.contains("soundcloud") {
+        return "SoundCloud".to_owned();
+    }
+    if lower.contains("deezer") {
+        return "Deezer".to_owned();
+    }
+    if lower.contains("foobar") {
+        return "Foobar2000".to_owned();
+    }
+    if lower.contains("musicbee") {
+        return "MusicBee".to_owned();
+    }
+    if lower.contains("plex") {
+        return "Plex".to_owned();
+    }
+    if lower.contains("discord") {
+        return "Discord".to_owned();
+    }
+    if lower.contains("zunemusic")
+        || lower.contains("windowsmediaplayer")
+        || lower.contains("mediaplayer")
+    {
+        return "Media Player".to_owned();
+    }
+
+    let without_bang = base.split('!').next().unwrap_or(base).trim();
+    let without_pub = strip_uwp_publisher_suffix(without_bang);
+    let stem = display_app_name_from_exe(without_pub);
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem_lower == "vlc" {
+        return "VLC".to_owned();
+    }
+    if stem_lower == "edge" {
+        return "Edge".to_owned();
+    }
+
+    let segment = stem
+        .rsplit('.')
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(&stem)
+        .trim();
+    let formatted: Vec<String> = segment
+        .split(['_', '-', ' '])
+        .filter(|w| !w.is_empty())
+        .map(title_case_word)
+        .collect();
+    let joined = formatted.join(" ");
+    if joined.is_empty() {
+        "Media".to_owned()
+    } else {
+        truncate_utf8_bytes(&joined, 32).trim_end().to_owned()
+    }
+}
+
+fn normalize_smtc_source_base(aumid: &str) -> String {
+    let cleaned = sanitize_window_text(aumid, 256).unwrap_or_default();
+    let base = cleaned
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&cleaned)
+        .trim();
+    if base.is_empty() {
+        return "media".to_owned();
+    }
+    truncate_utf8_bytes(base, MAX_SMTC_SOURCE_BASE_BYTES)
+        .trim_end()
+        .to_owned()
+}
+
+/// Assigns deterministic, unique `source_id` strings (`<= 64` bytes) for an ordered slice of
+/// Windows SMTC AUMIDs: unique entries keep their normalized AUMID, while duplicates receive
+/// `#1`, `#2`, ... suffixes in session order.
+fn assign_smtc_source_ids(aumids: &[String]) -> Vec<String> {
+    let bases: Vec<String> = aumids
+        .iter()
+        .map(|a| normalize_smtc_source_base(a))
+        .collect();
+    let mut totals = std::collections::HashMap::<&str, usize>::with_capacity(bases.len());
+    for base in &bases {
+        *totals.entry(base.as_str()).or_insert(0) += 1;
+    }
+    let mut seen = std::collections::HashMap::<&str, usize>::with_capacity(bases.len());
+    bases
+        .iter()
+        .map(|base| {
+            let total = totals.get(base.as_str()).copied().unwrap_or(1);
+            if total <= 1 {
+                base.clone()
+            } else {
+                let ord = seen.entry(base.as_str()).or_insert(0);
+                *ord += 1;
+                format!("{base}#{ord}")
+            }
+        })
+        .collect()
+}
+
+fn select_smtc_session_index(
+    source_ids: &[String],
+    selected_source_id: Option<&str>,
+    current_idx: Option<usize>,
+    playing_flags: &[bool],
+) -> Option<usize> {
+    if source_ids.is_empty() {
+        return None;
+    }
+    if let Some(sel) = selected_source_id
+        && let Some(idx) = source_ids.iter().position(|id| id == sel)
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = current_idx
+        && idx < source_ids.len()
+    {
+        return Some(idx);
+    }
+    playing_flags
+        .iter()
+        .position(|&playing| playing)
+        .or(Some(0))
+}
+
+fn collect_smtc_sessions(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Vec<(GlobalSystemMediaTransportControlsSession, String)> {
+    let Ok(list) = manager.GetSessions() else {
+        return Vec::new();
+    };
+    let Ok(size) = list.Size() else {
+        return Vec::new();
+    };
+    let count = usize::try_from(size)
+        .unwrap_or(MAX_SMTC_SESSIONS)
+        .min(MAX_SMTC_SESSIONS);
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            break;
+        };
+        let Ok(session) = list.GetAt(idx_u32) else {
+            continue;
+        };
+        let aumid = session
+            .SourceAppUserModelId()
+            .map_or_default(|s| s.to_string_lossy());
+        out.push((session, aumid));
+    }
+    out
+}
+
+fn find_current_session_index(
+    sessions: &[(GlobalSystemMediaTransportControlsSession, String)],
+    current: &GlobalSystemMediaTransportControlsSession,
+) -> Option<usize> {
+    if let Ok(cur_unk) = current.cast::<IUnknown>() {
+        let cur_ptr = cur_unk.as_raw();
+        if let Some(idx) = sessions
+            .iter()
+            .position(|(s, _)| s.cast::<IUnknown>().is_ok_and(|u| u.as_raw() == cur_ptr))
+        {
+            return Some(idx);
+        }
+    }
+    let cur_aumid = current
+        .SourceAppUserModelId()
+        .map_or_default(|s| s.to_string_lossy());
+    if cur_aumid.is_empty() {
+        return None;
+    }
+    sessions
+        .iter()
+        .position(|(_, aumid)| aumid.eq_ignore_ascii_case(&cur_aumid))
+}
+
+fn session_is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    session
+        .GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .is_ok_and(|status| {
+            status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+        })
+}
+
+fn fetch_session_props(
+    session: &GlobalSystemMediaTransportControlsSession,
+    deadline: Instant,
+    max_wait: Duration,
+) -> Option<GlobalSystemMediaTransportControlsSessionMediaProperties> {
+    let props_op = session.TryGetMediaPropertiesAsync().ok()?;
+    let budget = remaining_smtc_budget(deadline)?.min(max_wait);
+    await_winrt_op(&props_op, budget).ok()
+}
+
+#[allow(clippy::too_many_lines)]
+fn read_now_playing_smtc(
+    selected_source_id: Option<&str>,
+) -> Result<Option<NowPlayingInfo>, AgentError> {
+    let selected_owned = selected_source_id.map(str::to_owned);
+    run_in_mta(move || {
         // Share one overall budget across all WinRT SMTC steps so slow artwork
         // never blows the Hub's 2 s deadline or loses track title/artist.
         let deadline = std::time::Instant::now() + SMTC_TOTAL_TIMEOUT;
@@ -1420,45 +1738,94 @@ fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
         let Ok(manager) = await_winrt_op(&manager_op, budget) else {
             return Ok(None);
         };
-        let Ok(session) = manager.GetCurrentSession() else {
+
+        let mut sessions_raw = collect_smtc_sessions(&manager);
+        let current_session = manager.GetCurrentSession().ok();
+        if sessions_raw.is_empty() {
+            let Some(ref cur) = current_session else {
+                return Ok(None);
+            };
+            let aumid = cur
+                .SourceAppUserModelId()
+                .map_or_default(|s| s.to_string_lossy());
+            sessions_raw.push((cur.clone(), aumid));
+        }
+
+        let aumids: Vec<String> = sessions_raw.iter().map(|(_, a)| a.clone()).collect();
+        let source_ids = assign_smtc_source_ids(&aumids);
+        let app_names: Vec<String> = aumids.iter().map(|a| format_smtc_app_name(a)).collect();
+        let playing_flags: Vec<bool> = sessions_raw
+            .iter()
+            .map(|(s, _)| session_is_playing(s))
+            .collect();
+        let current_idx = current_session
+            .as_ref()
+            .and_then(|cur| find_current_session_index(&sessions_raw, cur));
+
+        let Some(active_idx) = select_smtc_session_index(
+            &source_ids,
+            selected_owned.as_deref(),
+            current_idx,
+            &playing_flags,
+        ) else {
             return Ok(None);
         };
 
-        let is_playing = session
-            .GetPlaybackInfo()
-            .and_then(|info| info.PlaybackStatus())
-            .is_ok_and(|status| {
-                status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+        let mut active_props: Option<GlobalSystemMediaTransportControlsSessionMediaProperties> =
+            None;
+        let mut session_infos = Vec::with_capacity(sessions_raw.len());
+        let mut any_non_empty = false;
+
+        for (idx, (session, _)) in sessions_raw.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let max_wait = if is_active {
+                SMTC_TOTAL_TIMEOUT
+            } else {
+                SMTC_ENUM_PER_SESSION_TIMEOUT
+            };
+            let props = fetch_session_props(session, deadline, max_wait);
+            let title = props
+                .as_ref()
+                .and_then(|p| p.Title().ok())
+                .map_or_default(|s| s.to_string_lossy());
+            let artist = props
+                .as_ref()
+                .and_then(|p| p.Artist().ok())
+                .map_or_default(|s| s.to_string_lossy());
+            let is_playing = playing_flags[idx];
+            if !title.trim().is_empty() || !artist.trim().is_empty() || is_playing {
+                any_non_empty = true;
+            }
+            if is_active {
+                active_props = props;
+            }
+            session_infos.push(MediaSessionInfo {
+                source_id: source_ids[idx].clone(),
+                app_name: app_names[idx].clone(),
+                title,
+                artist,
+                is_playing,
+                is_selected: is_active,
             });
+        }
 
-        let Ok(props_op) = session.TryGetMediaPropertiesAsync() else {
-            return Ok(None);
-        };
-        let Some(budget) = remaining_smtc_budget(deadline) else {
-            return Ok(None);
-        };
-        let Ok(props) = await_winrt_op(&props_op, budget) else {
-            return Ok(None);
-        };
+        let active_session = &sessions_raw[active_idx].0;
+        let active_info = &session_infos[active_idx];
+        let album = active_props
+            .as_ref()
+            .and_then(|p| p.AlbumTitle().ok())
+            .map_or_default(|s| s.to_string_lossy());
 
-        let title = props.Title().map_or_default(|s| s.to_string_lossy());
-        let artist = props.Artist().map_or_default(|s| s.to_string_lossy());
-        let album = props.AlbumTitle().map_or_default(|s| s.to_string_lossy());
-
-        if title.trim().is_empty()
-            && artist.trim().is_empty()
-            && album.trim().is_empty()
-            && !is_playing
-        {
+        if !any_non_empty && album.trim().is_empty() {
             return Ok(None);
         }
 
-        let thumbnail_bytes = props
-            .Thumbnail()
-            .ok()
+        let thumbnail_bytes = active_props
+            .as_ref()
+            .and_then(|p| p.Thumbnail().ok())
             .and_then(|thumb_ref| read_smtc_thumbnail(&thumb_ref, deadline));
 
-        let (position_ms, duration_ms) = session
+        let (position_ms, duration_ms) = active_session
             .GetTimelineProperties()
             .ok()
             .and_then(|timeline| {
@@ -1473,21 +1840,66 @@ fn read_now_playing_smtc() -> Result<Option<NowPlayingInfo>, AgentError> {
                     pos,
                     last_updated,
                     now_ft,
-                    is_playing,
+                    active_info.is_playing,
                 ))
             })
             .unwrap_or((None, None));
 
         Ok(Some(NowPlayingInfo {
-            title,
-            artist,
+            title: active_info.title.clone(),
+            artist: active_info.artist.clone(),
             album,
-            is_playing,
+            is_playing: active_info.is_playing,
             thumbnail_bytes,
             position_ms,
             duration_ms,
+            source_id: Some(active_info.source_id.clone()),
+            source_app: Some(active_info.app_name.clone()),
+            sessions: session_infos,
+            selected_source_id: selected_owned,
         }))
     })
+}
+
+fn try_send_smtc_media_command(source_id: &str, cmd: MediaCmd) -> bool {
+    let target_id = source_id.to_owned();
+    run_in_mta(move || {
+        let deadline = Instant::now() + SMTC_CONTROL_TIMEOUT;
+        let Ok(manager_op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        else {
+            return Ok(false);
+        };
+        let Some(budget) = remaining_smtc_budget(deadline) else {
+            return Ok(false);
+        };
+        let Ok(manager) = await_winrt_op(&manager_op, budget) else {
+            return Ok(false);
+        };
+        let sessions_raw = collect_smtc_sessions(&manager);
+        let aumids: Vec<String> = sessions_raw.iter().map(|(_, a)| a.clone()).collect();
+        let source_ids = assign_smtc_source_ids(&aumids);
+        let Some(idx) = source_ids.iter().position(|id| id == &target_id) else {
+            return Ok(false);
+        };
+        let session = &sessions_raw[idx].0;
+        let Some(budget) = remaining_smtc_budget(deadline) else {
+            return Ok(false);
+        };
+        let op = match cmd {
+            MediaCmd::PlayPause => session.TryTogglePlayPauseAsync(),
+            MediaCmd::Play => session.TryPlayAsync(),
+            MediaCmd::Pause => session.TryPauseAsync(),
+            MediaCmd::Stop => session.TryStopAsync(),
+            MediaCmd::Next => session.TrySkipNextAsync(),
+            MediaCmd::Previous => session.TrySkipPreviousAsync(),
+            MediaCmd::MuteToggle | MediaCmd::MicMuteToggle => return Ok(false),
+        };
+        let Ok(op) = op else {
+            return Ok(false);
+        };
+        Ok(await_winrt_op(&op, budget).unwrap_or(false))
+    })
+    .unwrap_or(false)
 }
 
 impl OsBackend for WindowsBackend {
@@ -1572,6 +1984,12 @@ impl OsBackend for WindowsBackend {
                     .map_err(|err| AgentError::Platform(format!("mic SetMute failed: {err}")))?;
                 Ok(())
             });
+        }
+        if cmd != MediaCmd::MuteToggle
+            && let Some(selected_id) = self.selected_source_snapshot()
+            && try_send_smtc_media_command(&selected_id, cmd)
+        {
+            return Ok(());
         }
         let key = match cmd {
             MediaCmd::PlayPause => PhysicalKey::MediaPlayPause,
@@ -1687,7 +2105,21 @@ impl OsBackend for WindowsBackend {
     }
 
     fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError> {
-        read_now_playing_smtc()
+        let selected = self.selected_source_snapshot();
+        read_now_playing_smtc(selected.as_deref())
+    }
+
+    fn select_media_source(&self, source_id: Option<&str>) -> Result<(), AgentError> {
+        let normalized = source_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut guard = self
+            .selected_source_id
+            .lock()
+            .map_err(|_| AgentError::Platform("selected_source_id mutex poisoned".to_owned()))?;
+        *guard = normalized;
+        Ok(())
     }
 
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {
@@ -2002,5 +2434,79 @@ mod tests {
         assert_eq!(legacy.mic_muted, None);
         assert_eq!(legacy.foreground_app, None);
         assert_eq!(legacy.foreground_title, None);
+    }
+
+    #[test]
+    fn format_smtc_app_name_maps_known_players_and_cleans_generic_aumids() {
+        assert_eq!(
+            format_smtc_app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "Spotify"
+        );
+        assert_eq!(format_smtc_app_name("Spotify.exe"), "Spotify");
+        assert_eq!(format_smtc_app_name("TIDAL.exe"), "Tidal");
+        assert_eq!(format_smtc_app_name("com.squirrel.TIDAL.TIDAL"), "Tidal");
+        assert_eq!(format_smtc_app_name("chrome.exe"), "Chrome");
+        assert_eq!(format_smtc_app_name("Chrome"), "Chrome");
+        assert_eq!(format_smtc_app_name("msedge.exe"), "Edge");
+        assert_eq!(format_smtc_app_name("MSEdge"), "Edge");
+        assert_eq!(format_smtc_app_name("firefox.exe"), "Firefox");
+        assert_eq!(format_smtc_app_name("vlc.exe"), "VLC");
+        assert_eq!(
+            format_smtc_app_name("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),
+            "Apple Music"
+        );
+        assert_eq!(
+            format_smtc_app_name("AcmeCorp.pocket_player_8wekyb3d8bbwe!App"),
+            "Pocket Player"
+        );
+        assert_eq!(format_smtc_app_name("  \n  "), "Media");
+    }
+
+    #[test]
+    fn assign_smtc_source_ids_disambiguates_duplicates_and_caps_length() {
+        let aumids = vec![
+            "Spotify.exe".to_owned(),
+            "chrome.exe".to_owned(),
+            "chrome.exe".to_owned(),
+            format!("{}_8wekyb3d8bbwe!App", "VeryLongAppName".repeat(5)),
+            format!("{}_8wekyb3d8bbwe!App", "VeryLongAppName".repeat(5)),
+        ];
+        let ids = assign_smtc_source_ids(&aumids);
+        assert_eq!(ids[0], "Spotify.exe");
+        assert_eq!(ids[1], "chrome.exe#1");
+        assert_eq!(ids[2], "chrome.exe#2");
+        assert_ne!(ids[3], ids[4]);
+        assert!(ids[3].ends_with("#1"));
+        assert!(ids[4].ends_with("#2"));
+        assert!(ids.iter().all(|id| id.len() <= 64));
+    }
+
+    #[test]
+    fn select_smtc_session_index_honors_pin_and_fallbacks() {
+        let ids = vec![
+            "Spotify.exe".to_owned(),
+            "chrome.exe#1".to_owned(),
+            "chrome.exe#2".to_owned(),
+        ];
+        let flags = [false, true, false];
+        // Pinned session found
+        assert_eq!(
+            select_smtc_session_index(&ids, Some("chrome.exe#2"), Some(0), &flags),
+            Some(2)
+        );
+        // Pinned session gone -> falls back to system current_idx
+        assert_eq!(
+            select_smtc_session_index(&ids, Some("missing.exe"), Some(0), &flags),
+            Some(0)
+        );
+        // Auto without current_idx -> first playing session
+        assert_eq!(select_smtc_session_index(&ids, None, None, &flags), Some(1));
+        // Auto without current_idx or playing -> first session
+        assert_eq!(
+            select_smtc_session_index(&ids, None, None, &[false, false, false]),
+            Some(0)
+        );
+        // Empty
+        assert_eq!(select_smtc_session_index(&[], None, None, &[]), None);
     }
 }

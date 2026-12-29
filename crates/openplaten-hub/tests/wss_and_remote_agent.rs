@@ -686,7 +686,13 @@ async fn test_4_one_esp32_controls_two_computers_via_outbound_remote_agent() {
     }))
     .await;
 
-    match deck.recv_envelope().await.payload {
+    let err_payload = loop {
+        match deck.recv_envelope().await.payload {
+            Payload::CreditGrant(_) => {}
+            other => break other,
+        }
+    };
+    match err_payload {
         Payload::Error(proto_err) => {
             assert_eq!(proto_err.code, ProtoErrorCode::Busy);
             assert!(

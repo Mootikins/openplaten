@@ -114,6 +114,12 @@ pub trait OsBackend: Send + Sync + 'static {
     /// Read-only query of the currently active media session and optional album art bytes.
     fn get_now_playing(&self) -> Result<Option<NowPlayingInfo>, AgentError>;
 
+    /// Pins media queries and transport controls to a specific active session identifier
+    /// (`None` = Auto / follow system current session).
+    fn select_media_source(&self, _source_id: Option<&str>) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Spawns an approved application directly without shell interpolation.
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError>;
 
@@ -197,6 +203,7 @@ pub enum MockEvent {
     KeyUp(KeyCode),
     TypeText(String),
     Media(MediaCmd),
+    SelectMediaSource(Option<String>),
     VolumeSet {
         target: VolumeTarget,
         level_0_to_1000: u16,
@@ -227,6 +234,7 @@ struct MockState {
     mic_muted: bool,
     audio_apps: Vec<AudioAppInfo>,
     now_playing: Option<NowPlayingInfo>,
+    selected_media_source: Option<String>,
     idle_ms: u64,
     foreground_app: Option<ForegroundAppInfo>,
     stats: HostStats,
@@ -271,6 +279,7 @@ impl MockOsBackend {
                 mic_muted: false,
                 audio_apps: Vec::new(),
                 now_playing: None,
+                selected_media_source: None,
                 idle_ms: 1_250,
                 foreground_app: Some(ForegroundAppInfo {
                     process_name: "Code.exe".to_owned(),
@@ -338,6 +347,15 @@ impl MockOsBackend {
         if let Ok(mut guard) = self.state.lock() {
             guard.now_playing = info;
         }
+    }
+
+    /// Returns the currently selected mock media `source_id` (`None` = Auto).
+    #[must_use]
+    pub fn selected_media_source(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.selected_media_source.clone())
     }
 
     /// Overrides the raw backend state for a single capability.
@@ -610,7 +628,38 @@ impl OsBackend for MockOsBackend {
             .state
             .lock()
             .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
-        Ok(guard.now_playing.clone())
+        let Some(mut np) = guard.now_playing.clone() else {
+            return Ok(None);
+        };
+        if let Some(ref sel) = guard.selected_media_source {
+            np.selected_source_id = Some(sel.clone());
+            if let Some(matched_idx) = np.sessions.iter().position(|s| s.source_id == *sel) {
+                for (idx, sess) in np.sessions.iter_mut().enumerate() {
+                    sess.is_selected = idx == matched_idx;
+                }
+                let matched = &np.sessions[matched_idx];
+                np.source_id = Some(matched.source_id.clone());
+                np.source_app = Some(matched.app_name.clone());
+                np.title = matched.title.clone();
+                np.artist = matched.artist.clone();
+                np.is_playing = matched.is_playing;
+            }
+        }
+        Ok(Some(np))
+    }
+
+    fn select_media_source(&self, source_id: Option<&str>) -> Result<(), AgentError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Platform("mock lock poisoned".to_owned()))?;
+        let normalized = source_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        guard.selected_media_source.clone_from(&normalized);
+        guard.events.push(MockEvent::SelectMediaSource(normalized));
+        Ok(())
     }
 
     fn launch_app(&self, app: &ApprovedApp) -> Result<(), AgentError> {

@@ -453,11 +453,15 @@ async fn test_1_asset_upload_paced_bulk_sync_control_preemption_and_known_assets
     );
 
     // 3. On deck: AssetPutStart MUST arrive BEFORE SceneBegin!
-    let start_env = deck.recv_envelope().await;
-    let start_seq = start_env.seq;
-    let start = match start_env.payload {
-        Payload::AssetPutStart(s) => s,
-        other => panic!("expected AssetPutStart before SceneBegin, got {other:?}"),
+    // Skip any initial system display-power / live-state WidgetPatch sent right after SceneApplied.
+    let (start_seq, start) = loop {
+        let start_env = deck.recv_envelope().await;
+        let seq = start_env.seq;
+        match start_env.payload {
+            Payload::AssetPutStart(s) => break (seq, s),
+            Payload::WidgetPatch(p) if p.base_rev == 1 => {}
+            other => panic!("expected AssetPutStart before SceneBegin, got {other:?}"),
+        }
     };
     assert_eq!(hex::encode(start.hash16), meta.hash16_hex);
     assert_eq!(start.total_len as usize, meta.byte_len);
@@ -842,6 +846,12 @@ async fn test_2_asset_ack_partial_resume_already_cached_fast_path_and_widget_pat
         let seq = env.seq;
         match env.payload {
             Payload::WidgetPatch(p) => {
+                if p.deltas.iter().any(|d| d.widget_id == "__brightness")
+                    || (p.deltas.iter().any(|d| d.widget_id == "clock_time")
+                        && p.deltas.iter().all(|d| d.widget_id != "btn_play_pause"))
+                {
+                    continue;
+                }
                 assert_eq!(p.deltas[0].img_hash16, Some(hash_resume));
                 saw_patch = true;
             }
@@ -1830,6 +1840,10 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             thumbnail_bytes: Some(png_thumb),
             position_ms: None,
             duration_ms: None,
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
 
     let (hub_stream, dev_stream) = tokio::io::duplex(64 * 1024);
@@ -1975,6 +1989,10 @@ async fn test_6_smtc_now_playing_transcodes_album_art_uploads_asset_and_resets_w
             thumbnail_bytes: None,
             position_ms: None,
             duration_ms: None,
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
 
     let mut saw_no_art_fallback = false;
@@ -2086,6 +2104,10 @@ async fn test_7_remote_wss_agent_transfers_large_base64_now_playing_thumbnail_wi
         thumbnail_bytes: Some(large_thumb.clone()),
         position_ms: None,
         duration_ms: None,
+        source_id: None,
+        source_app: None,
+        sessions: Vec::new(),
+        selected_source_id: None,
     }));
     let executor = AgentExecutor::new(backend, policy);
 
@@ -3007,6 +3029,10 @@ async fn test_10_smtc_live_timeline_progress_and_declarative_active_state_styles
             thumbnail_bytes: None,
             position_ms: Some(50_000),
             duration_ms: Some(200_000), // 250 permille
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
 
     let telemetry_task = spawn_telemetry_patch_loop(
@@ -3049,6 +3075,10 @@ async fn test_10_smtc_live_timeline_progress_and_declarative_active_state_styles
             thumbnail_bytes: None,
             position_ms: Some(150_000),
             duration_ms: Some(200_000), // 750 permille
+            source_id: None,
+            source_app: None,
+            sessions: Vec::new(),
+            selected_source_id: None,
         }));
 
     let mut saw_updated_750 = false;

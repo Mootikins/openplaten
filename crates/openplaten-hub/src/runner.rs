@@ -27,7 +27,7 @@ use crate::config::{
 use crate::lua_bridge::{HubLuaBridge, load_scripts_from_dir_with_errors};
 use crate::scene::{SceneDocument, default_phase1b_scene};
 use crate::session::{HubPairingInfo, HubState};
-use crate::store::{HubStore, PairedDeviceMeta, atomic_write_bytes};
+use crate::store::{HubStore, atomic_write_bytes};
 use crate::tls::HubTlsIdentity;
 use crate::{
     DEFAULT_TELEMETRY_PATCH_INTERVAL, DEV_BENCH_PSK, LocalAgentTarget, TargetAgent, TargetRegistry,
@@ -680,11 +680,7 @@ pub(crate) async fn run_hub_with_menubar_state(
             .map_err(|err| err.to_string())?,
     );
 
-    let device_meta: Vec<PairedDeviceMeta> = state
-        .paired_devices_snapshot()
-        .iter()
-        .map(PairedDeviceMeta::from)
-        .collect();
+    let device_meta = state.paired_device_metas_snapshot();
     if let Err(err) = store.save_paired_devices(&device_meta) {
         tracing::warn!(error = %err, "failed persisting paired devices metadata");
     }

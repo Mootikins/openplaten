@@ -99,13 +99,18 @@ public:
                             uint8_t soc_pct,
                             bool charging) noexcept;
     void notify_brightness_pct(uint8_t pct) noexcept;
+    void notify_idle_dim_pct(uint8_t pct) noexcept;
     void set_idle_dim_cue(bool dimmed) noexcept {
         idle_dim_cue_.store(dimmed, std::memory_order_release);
     }
     /// Desired user backlight brightness percentage (10..100). Core 0 applies
-    /// DimCue clamping (<=25%) and Blanked/PanelStopped (0%) on hardware-PWM boards.
+    /// DimCue clamping (<= idle_dim_pct) and Blanked/PanelStopped (0%) on hardware-PWM boards.
     [[nodiscard]] uint8_t target_backlight_pct() const noexcept {
         return target_backlight_pct_.load(std::memory_order_acquire);
+    }
+    /// Target brightness percentage while in DisplayState::DimCue (1..100, default 25).
+    [[nodiscard]] uint8_t idle_dim_pct() const noexcept {
+        return idle_dim_pct_.load(std::memory_order_acquire);
     }
 
     // --- Core 0 Safe Queue Consumers (Non-blocking) ---
@@ -312,6 +317,7 @@ private:
     uint32_t applied_power_state_    = 0;
     std::atomic<uint8_t> pending_brightness_pct_{0};
     std::atomic<uint8_t> target_backlight_pct_{100u};
+    std::atomic<uint8_t> idle_dim_pct_{25u};
     std::atomic<bool> idle_dim_cue_{false};
     uint8_t user_brightness_pct_     = 100u;
     uint8_t applied_eff_brightness_  = 100u;

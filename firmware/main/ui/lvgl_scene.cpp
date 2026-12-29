@@ -676,6 +676,11 @@ void LvglSceneUi::notify_brightness_pct(uint8_t pct) noexcept {
     pending_brightness_pct_.store(clamped, std::memory_order_release);
 }
 
+void LvglSceneUi::notify_idle_dim_pct(uint8_t pct) noexcept {
+    const uint8_t clamped = (pct < 1u) ? 1u : (pct > 100u ? 100u : pct);
+    idle_dim_pct_.store(clamped, std::memory_order_release);
+}
+
 bool LvglSceneUi::poll_input_event(UiInputItem& out) noexcept {
     if (input_queue_ == nullptr) return false;
     return xQueueReceive(input_queue_, &out, 0) == pdTRUE;
@@ -3570,8 +3575,11 @@ void LvglSceneUi::apply_dim_scrim_locked() noexcept {
     } else {
         const bool idle_dim = idle_dim_cue_.load(std::memory_order_acquire);
         uint8_t eff_pct     = user_brightness_pct_;
-        if (idle_dim && eff_pct > 35u) {
-            eff_pct = 35u;
+        if (idle_dim) {
+            const uint8_t dim_pct = idle_dim_pct_.load(std::memory_order_acquire);
+            if (eff_pct > dim_pct) {
+                eff_pct = dim_pct;
+            }
         }
 
         if (dim_scrim_ == nullptr || eff_pct == applied_eff_brightness_) {
@@ -3583,9 +3591,13 @@ void LvglSceneUi::apply_dim_scrim_locked() noexcept {
             lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
         } else {
-            // Map 10..99% brightness -> ~212..2/255 black scrim opacity (never fully blacked out)
+            // Map 1..99% effective brightness -> clamped 0..220/255 black scrim opacity
             const uint32_t dark_pct = 100u - static_cast<uint32_t>(eff_pct);
-            const lv_opa_t opa      = static_cast<lv_opa_t>((dark_pct * 235u) / 100u);
+            uint32_t raw_opa        = (dark_pct * 255u) / 100u;
+            if (raw_opa > 220u) {
+                raw_opa = 220u;
+            }
+            const lv_opa_t opa = static_cast<lv_opa_t>(raw_opa);
             lv_obj_set_style_bg_opa(dim_scrim_, opa, 0);
             lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(dim_scrim_);

@@ -1490,6 +1490,8 @@ mod tests {
             screen_w: Some(w),
             screen_h: Some(h),
             applied_scene_rev: None,
+            scene_profile: "default".to_owned(),
+            display_power: crate::hub_client::DeviceDisplayPowerConfig::default(),
             serial_released: false,
             latest_telemetry: None,
             latency: LatencyStats::default(),

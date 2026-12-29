@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::scene::{
-    ButtonAction, CompositeNode, CompositeNodeKind, DataBinding, ImageFit, MAX_COLS_PER_TAB,
-    MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_ROWS_PER_TAB, SceneError, WidgetDef, WidgetKind,
-    validate_action_no_nul, validate_composite_nodes,
+    ButtonAction, CompositeNode, CompositeNodeKind, DataBinding, IconPos, ImageFit,
+    MAX_COLS_PER_TAB, MAX_NODES_PER_COMPOSITE, MAX_RGB_COLOR, MAX_ROWS_PER_TAB, SceneError,
+    WidgetDef, WidgetKind, media_source_binding, validate_action_no_nul, validate_composite_nodes,
 };
 
 /// Maximum number of user-created meta-widget templates persisted in `meta_widgets.json`.
@@ -417,17 +417,31 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
     let nodes = vec![
         // 0: root Col
         CompositeNode {
-            gap_px: Some(8),
-            pad_px: Some(10),
+            gap_px: Some(6),
+            pad_px: Some(8),
             ..node_base(CompositeNodeKind::Col, None)
         },
-        // 1: top Row (album art + metadata)
+        // 1: slim top media source selector pill Button
+        CompositeNode {
+            id: Some("btn_media_source".to_owned()),
+            text: Some("No Media".to_owned()),
+            h_px: Some(30),
+            bg_rgb: Some(0x001E_293B),
+            fg_rgb: Some(0x00CB_D5E1),
+            font_size: Some(14),
+            radius_px: Some(8),
+            icon: Some(IconSpec::with_style("list-music", 0x0038_BDF8, 16)),
+            icon_pos: Some(IconPos::Left),
+            bind: Some(media_source_binding()),
+            ..node_base(CompositeNodeKind::Button, Some(0))
+        },
+        // 2: middle Row (album art + metadata)
         CompositeNode {
             gap_px: Some(10),
             grow: Some(1),
             ..node_base(CompositeNodeKind::Row, Some(0))
         },
-        // 2: Album art Image (96x96)
+        // 3: Album art Image (96x96)
         CompositeNode {
             id: Some("media_art".to_owned()),
             w_px: Some(96),
@@ -437,15 +451,15 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             image_fit: Some(ImageFit::Cover),
             square: Some(true),
             bind: Some(DataBinding::MediaArt),
-            ..node_base(CompositeNodeKind::Image, Some(1))
+            ..node_base(CompositeNodeKind::Image, Some(2))
         },
-        // 3: right metadata Col (title, artist, spacer, progress bar)
+        // 4: right metadata Col (title, artist, spacer, progress bar)
         CompositeNode {
             gap_px: Some(4),
             grow: Some(1),
-            ..node_base(CompositeNodeKind::Col, Some(1))
+            ..node_base(CompositeNodeKind::Col, Some(2))
         },
-        // 4: Track title Label (20px)
+        // 5: Track title Label (20px)
         CompositeNode {
             id: Some("media_title".to_owned()),
             text: Some("Nothing Playing".to_owned()),
@@ -453,23 +467,23 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             fg_rgb: Some(0x00F8_FAFC),
             scroll_text: Some(true),
             bind: Some(DataBinding::MediaTitle),
-            ..node_base(CompositeNodeKind::Label, Some(3))
+            ..node_base(CompositeNodeKind::Label, Some(4))
         },
-        // 5: Artist Label (14px)
+        // 6: Artist Label (14px)
         CompositeNode {
             id: Some("media_artist".to_owned()),
             text: Some("Windows Media".to_owned()),
             font_size: Some(14),
             fg_rgb: Some(0x0094_A3B8),
             bind: Some(DataBinding::MediaArtist),
-            ..node_base(CompositeNodeKind::Label, Some(3))
+            ..node_base(CompositeNodeKind::Label, Some(4))
         },
-        // 6: Flex spacer pushing progress bar to bottom of metadata column
+        // 7: Flex spacer pushing progress bar to bottom of metadata column
         CompositeNode {
             grow: Some(1),
-            ..node_base(CompositeNodeKind::Spacer, Some(3))
+            ..node_base(CompositeNodeKind::Spacer, Some(4))
         },
-        // 7: Playback progress Bar
+        // 8: Playback progress Bar
         CompositeNode {
             id: Some("media_prog".to_owned()),
             h_px: Some(8),
@@ -479,15 +493,15 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             min_value: Some(0),
             max_value: Some(1000),
             bind: Some(DataBinding::MediaProgress),
-            ..node_base(CompositeNodeKind::Bar, Some(3))
+            ..node_base(CompositeNodeKind::Bar, Some(4))
         },
-        // 8: bottom transport Row
+        // 9: bottom transport Row
         CompositeNode {
             gap_px: Some(8),
             h_px: Some(44),
             ..node_base(CompositeNodeKind::Row, Some(0))
         },
-        // 9: Previous track button
+        // 10: Previous track button
         CompositeNode {
             id: Some("btn_prev".to_owned()),
             text: Some(String::new()),
@@ -496,9 +510,9 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(16),
             icon: Some(IconSpec::with_style("skip-back", 0x00E2_E8F0, 24)),
-            ..node_base(CompositeNodeKind::Button, Some(8))
+            ..node_base(CompositeNodeKind::Button, Some(9))
         },
-        // 10: Play / Pause button
+        // 11: Play / Pause button
         CompositeNode {
             id: Some("btn_play_pause".to_owned()),
             text: Some(String::new()),
@@ -509,9 +523,9 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             icon: Some(IconSpec::with_style("play", 0x00F8_FAFC, 26)),
             active_icon: Some(IconSpec::with_style("pause", 0x00F8_FAFC, 26)),
             bind: Some(DataBinding::MediaIsPlaying),
-            ..node_base(CompositeNodeKind::Button, Some(8))
+            ..node_base(CompositeNodeKind::Button, Some(9))
         },
-        // 11: Next track button
+        // 12: Next track button
         CompositeNode {
             id: Some("btn_next".to_owned()),
             text: Some(String::new()),
@@ -520,11 +534,15 @@ pub fn builtin_media_player_template() -> MetaWidgetTemplate {
             fg_rgb: Some(0x00F8_FAFC),
             font_size: Some(16),
             icon: Some(IconSpec::with_style("skip-forward", 0x00E2_E8F0, 24)),
-            ..node_base(CompositeNodeKind::Button, Some(8))
+            ..node_base(CompositeNodeKind::Button, Some(9))
         },
     ];
 
     let mut default_actions = BTreeMap::new();
+    default_actions.insert(
+        "btn_media_source".to_owned(),
+        ButtonAction::SelectMediaSource,
+    );
     default_actions.insert(
         "btn_prev".to_owned(),
         ButtonAction::Agent(AgentCommand::Media(MediaCmd::Previous)),

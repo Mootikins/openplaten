@@ -80,6 +80,9 @@ pub struct ConsoleInputs {
 
     // In-app Docs Reference modal live search (T1-8b)
     pub docs_search: Entity<InputState>,
+
+    // New layout profile name input (Displays & Profiles view)
+    pub profile_name: Entity<InputState>,
 }
 
 fn make_input<V: 'static>(
@@ -166,6 +169,8 @@ impl ConsoleInputs {
             script_new_name: make_input("new_component", window, cx),
 
             docs_search: make_input("Search docs, endpoints, bindings...", window, cx),
+
+            profile_name: make_input("e.g. 7B Studio", window, cx),
         }
     }
 
@@ -217,6 +222,7 @@ impl ConsoleInputs {
             &self.flash_path,
             &self.script_new_name,
             &self.docs_search,
+            &self.profile_name,
         ];
         all.iter()
             .any(|ent| ent.read(cx).focus_handle(cx).is_focused(window))
