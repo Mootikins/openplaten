@@ -10,6 +10,7 @@
 #include "esp_rom_sys.h"
 
 #include "board_profile.hpp"
+#include "hal/io_expander.hpp"
 #include "openplaten/state_machines.hpp"
 
 namespace openplaten::hal {
@@ -29,8 +30,9 @@ constexpr uint8_t  kLc709203fRegIte         = 0x0Fu;  // 0.1% units (0..1000)
 constexpr uint8_t  kLc709203fRegPowerMode   = 0x15u;  // 0x0001 = Operational, 0x0002 = Sleep
 constexpr uint16_t kLc709203fModeActive     = 0x0001u;
 
-constexpr uint64_t kMaxStaleCacheMs = 60'000u;
-constexpr int      kAdcAvgSamples   = 8;
+constexpr uint64_t kMaxStaleCacheMs   = 60'000u;
+constexpr int      kAdcAvgSamples     = 8;
+constexpr int      kCh32AdcAvgSamples = 4;
 
 /// Reject any GPIO owned by RGB LCD, shared I2C, touch IRQ, USB, CAN, or microSD.
 [[nodiscard]] bool is_board_reserved_gpio(int gpio) noexcept {
@@ -168,12 +170,14 @@ void CompositeBatterySource::deinit() noexcept {
         (void)adc_oneshot_del_unit(adc_handle_);
         adc_handle_ = nullptr;
     }
+    io_expander_    = nullptr;
     backend_        = BatteryBackend::PowerStateOnly;
     has_last_valid_ = false;
     last_valid_ms_  = 0u;
 }
 
 void CompositeBatterySource::init(i2c_master_bus_handle_t i2c_bus,
+                                  IoExpander* io_expander,
                                   int adc_gpio,
                                   int divider_x100) noexcept {
     deinit();
@@ -191,13 +195,21 @@ void CompositeBatterySource::init(i2c_master_bus_handle_t i2c_bus,
         }
     }
 
-    // 2. Opt-in Kconfig VBAT resistor-divider ADC (disabled by default on stock Waveshare PCB)
+    // 2. CH32V003 onboard battery ADC (Waveshare ESP32-S3-Touch-LCD-7B @ 0x24 reg 0x06)
+    if constexpr (board::active::kHasCh32v003BatteryAdc) {
+        if (probe_and_init_ch32v003_adc(io_expander)) {
+            backend_ = BatteryBackend::Ch32v003Adc;
+            return;
+        }
+    }
+
+    // 3. Opt-in Kconfig VBAT resistor-divider ADC (disabled by default on stock Waveshare PCB)
     if (adc_gpio >= 0 && init_adc_divider(adc_gpio, divider_x100)) {
         backend_ = BatteryBackend::AdcDivider;
         return;
     }
 
-    // 3. Honest fallback: no sensor present -> never fake battery percentage!
+    // 4. Honest fallback: no sensor present -> never fake battery percentage!
     backend_ = BatteryBackend::PowerStateOnly;
     ESP_LOGI(kTag,
              "No external I2C fuel gauge (0x55/0x0B) or VBAT ADC configured; "
@@ -418,6 +430,79 @@ bool CompositeBatterySource::sample_lc709203f(PowerTelemetry& out) const noexcep
 }
 
 // ============================================================================
+// CH32V003 Onboard Battery ADC (LCD-7B @ 0x24 reg 0x06, 10-bit 3.3V ref 3:1)
+// ============================================================================
+
+bool CompositeBatterySource::probe_and_init_ch32v003_adc(IoExpander* io_expander) noexcept {
+    if (io_expander == nullptr || !io_expander->is_initialized()) {
+        return false;
+    }
+    uint16_t raw = 0u;
+    if (io_expander->read_adc_raw(raw) != ESP_OK) {
+        ESP_LOGW(kTag, "CH32V003 battery ADC probe read failed; falling back");
+        return false;
+    }
+    io_expander_ = io_expander;
+
+    PowerTelemetry probe_sample{};
+    if (sample_ch32v003_adc(probe_sample)) {
+        if (probe_sample.state_of_charge.has_value()) {
+            ESP_LOGI(kTag,
+                     "CH32V003 onboard battery ADC enabled (%u mV, %u%%)",
+                     static_cast<unsigned>(probe_sample.voltage_mv.value_or(0u)),
+                     static_cast<unsigned>(*probe_sample.state_of_charge));
+        } else {
+            ESP_LOGI(kTag,
+                     "CH32V003 onboard battery ADC enabled (%u mV, no battery in 2.5..4.5V range)",
+                     static_cast<unsigned>(probe_sample.voltage_mv.value_or(0u)));
+        }
+    }
+    return true;
+}
+
+bool CompositeBatterySource::sample_ch32v003_adc(PowerTelemetry& out) const noexcept {
+    if (io_expander_ == nullptr || !io_expander_->is_initialized()) {
+        return false;
+    }
+
+    uint32_t raw_sum = 0u;
+    int valid_reads  = 0;
+    for (int i = 0; i < kCh32AdcAvgSamples; ++i) {
+        uint16_t raw = 0u;
+        if (io_expander_->read_adc_raw(raw) == ESP_OK) {
+            if (raw > 1023u) {
+                raw = 1023u;
+            }
+            raw_sum += raw;
+            ++valid_reads;
+        }
+    }
+    if (valid_reads == 0) {
+        return false;
+    }
+
+    const uint32_t avg_raw =
+        (raw_sum + static_cast<uint32_t>(valid_reads) / 2u) / static_cast<uint32_t>(valid_reads);
+    const uint16_t voltage_mv = static_cast<uint16_t>((avg_raw * 9900u) / 1023u);
+
+    out                    = PowerTelemetry{};
+    out.usb_bus_active     = usb_serial_jtag_is_connected();
+    out.external_power     = std::nullopt;
+    out.charging           = std::nullopt;  // Voltage ADC alone cannot measure charge current
+    out.current_ma         = std::nullopt;
+    out.measurement_source = MeasurementSource::AdcDivider;
+    out.sample_age_ms      = 0u;
+    out.battery_present    = (voltage_mv >= 2500u);
+    out.voltage_mv         = voltage_mv;
+    if (voltage_mv >= 2500u && voltage_mv <= 4500u) {
+        out.state_of_charge = liion_1s_mv_to_soc_pct(voltage_mv);
+    } else {
+        out.state_of_charge = std::nullopt;
+    }
+    return true;
+}
+
+// ============================================================================
 // Opt-in Calibrated VBAT ADC Divider (`CONFIG_OPENPLATEN_BAT_ADC_GPIO >= 0`)
 // ============================================================================
 
@@ -599,6 +684,9 @@ PowerTelemetry CompositeBatterySource::sample(uint64_t now_ms) noexcept {
             break;
         case BatteryBackend::AdcDivider:
             ok = sample_adc_divider(fresh);
+            break;
+        case BatteryBackend::Ch32v003Adc:
+            ok = sample_ch32v003_adc(fresh);
             break;
         case BatteryBackend::PowerStateOnly:
             break;

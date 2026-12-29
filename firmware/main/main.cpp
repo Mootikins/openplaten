@@ -411,9 +411,10 @@ struct ProtocolRuntimeState {
     }
 
     // UI status & backlight sync cache
-    bool last_notified_usb      = false;
-    bool last_notified_wifi     = false;
-    bool last_applied_backlight = true;
+    bool last_notified_usb         = false;
+    bool last_notified_wifi        = false;
+    bool last_applied_backlight    = true;
+    uint8_t last_applied_backlight_pct = 100u;
 
 #if OPENPLATEN_PHASE0A_BENCH_RESPONDER
     uint64_t bench_session_counter = 1;
@@ -674,40 +675,70 @@ void drop_active_session(uint64_t now,
     notify_ui_transport_status(0u);
 }
 
+void flush_pending_peer_credits(bool force) noexcept {
+    if (g_proto.active_link == LinkKind::None) {
+        return;
+    }
+    if (g_proto.rx_bulk_since_grant > 0u &&
+        (force || g_proto.rx_bulk_since_grant >= kRxBulkGrantThresh)) {
+        openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Bulk),
+                                      g_proto.rx_bulk_since_grant};
+        if (send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant)) {
+            g_proto.rx_bulk_since_grant = 0u;
+        }
+    }
+    if (g_proto.rx_control_since_grant > 0u &&
+        (force || g_proto.rx_control_since_grant >= kRxControlGrantThresh)) {
+        openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Control),
+                                      g_proto.rx_control_since_grant};
+        if (send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant)) {
+            g_proto.rx_control_since_grant = 0u;
+        }
+    }
+}
+
 void maybe_replenish_peer_credits(LinkKind link, openplaten::MsgType received_type) noexcept {
     if (link != g_proto.active_link || g_proto.active_link == LinkKind::None ||
         is_credit_exempt(received_type)) {
         return;
     }
     if (lane_for_msg(received_type) == openplaten::CreditLane::Bulk) {
-        if (++g_proto.rx_bulk_since_grant >= kRxBulkGrantThresh) {
-            openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Bulk),
-                                   g_proto.rx_bulk_since_grant};
-            g_proto.rx_bulk_since_grant = 0;
-            (void)send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant);
-        }
+        ++g_proto.rx_bulk_since_grant;
     } else {
-        if (++g_proto.rx_control_since_grant >= kRxControlGrantThresh) {
-            openplaten::CreditGrant grant{static_cast<uint8_t>(openplaten::CreditLane::Control),
-                                   g_proto.rx_control_since_grant};
-            g_proto.rx_control_since_grant = 0;
-            (void)send_active_message(openplaten::MsgType::CreditGrant, std::nullopt, grant);
-        }
+        ++g_proto.rx_control_since_grant;
     }
+    flush_pending_peer_credits(false);
 }
 
 void sync_hardware_backlight() noexcept {
     const bool want_on = g_power_ctrl.is_backlight_on();
+    const bool dim_cue = (g_power_ctrl.display_state() == openplaten::DisplayState::DimCue);
     if (g_ui != nullptr) {
         g_ui->set_display_blanked(!want_on);
-        g_ui->set_idle_dim_cue(g_power_ctrl.display_state() == openplaten::DisplayState::DimCue);
+        g_ui->set_idle_dim_cue(dim_cue);
     }
     if (!g_ioexp_ready.load(std::memory_order_relaxed)) {
         return;
     }
-    if (want_on != g_proto.last_applied_backlight) {
-        if (g_io_expander.set_backlight(want_on) == ESP_OK) {
-            g_proto.last_applied_backlight = want_on;
+    if constexpr (board::kHasHardwareBacklightPwm) {
+        uint8_t eff_pct = 0u;
+        if (want_on) {
+            eff_pct = (g_ui != nullptr) ? g_ui->target_backlight_pct() : 100u;
+            if (dim_cue && eff_pct > 25u) {
+                eff_pct = 25u;
+            }
+        }
+        if (eff_pct != g_proto.last_applied_backlight_pct) {
+            if (g_io_expander.set_backlight_brightness_pct(eff_pct) == ESP_OK) {
+                g_proto.last_applied_backlight_pct = eff_pct;
+                g_proto.last_applied_backlight     = (eff_pct > 0u);
+            }
+        }
+    } else {
+        if (want_on != g_proto.last_applied_backlight) {
+            if (g_io_expander.set_backlight(want_on) == ESP_OK) {
+                g_proto.last_applied_backlight = want_on;
+            }
         }
     }
 }
@@ -1654,8 +1685,9 @@ void transport_protocol_task(void* /*arg*/) {
     ESP_LOGI(kTag, "Unified USB + Wi-Fi WSS + Improv protocol task active on Core %d (USJ=%u B)",
              xPortGetCoreID(), static_cast<unsigned>(kUsjRingSize));
 
-    uint64_t last_telemetry_ms  = monotonic_ms();
-    uint64_t last_power_poll_ms = 0u;
+    uint64_t last_telemetry_ms     = monotonic_ms();
+    uint64_t last_credit_flush_ms  = last_telemetry_ms;
+    uint64_t last_power_poll_ms    = 0u;
     bool power_ui_synced        = false;
     bool last_power_usb         = false;
 
@@ -1901,6 +1933,20 @@ void transport_protocol_task(void* /*arg*/) {
             }
         }
 
+        // 8b. Periodically flush any pending/retried peer CreditGrants so transient USB/WSS
+        //     TX stalls or partial (<threshold) credit remainders can never deadlock the Hub.
+        if (g_proto.active_link != LinkKind::None) {
+            const bool overdue_retry =
+                (g_proto.rx_control_since_grant >= kRxControlGrantThresh) ||
+                (g_proto.rx_bulk_since_grant >= kRxBulkGrantThresh);
+            if (overdue_retry ||
+                (now_post_rx >= last_credit_flush_ms &&
+                 (now_post_rx - last_credit_flush_ms) >= 2000u)) {
+                last_credit_flush_ms = now_post_rx;
+                flush_pending_peer_credits(!overdue_retry);
+            }
+        }
+
         // 9. Periodic telemetry every 5 s while connected (populates live Wi-Fi RSSI!)
         if (g_proto.active_link != LinkKind::None &&
             now_post_rx >= last_telemetry_ms &&
@@ -1970,14 +2016,15 @@ extern "C" void app_main(void) {
     i2c_master_bus_handle_t i2c_bus = nullptr;
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_cfg, &i2c_bus));
 
-    // 4. CH422G single-owner shadow expander (forces SD_CS=1, LCD_BL=0)
+    // 4. Single-owner I/O expander (CH422G on LCD-5/5B, CH32V003 on LCD-7B: SD_CS=1, LCD_BL=0, USB_SEL=0)
     const bool ioexp_ok = (g_io_expander.init(i2c_bus) == ESP_OK);
     g_ioexp_ready.store(ioexp_ok, std::memory_order_relaxed);
 
-    // 4B. Auto-detect optional external battery sensor once at boot:
+    // 4B. Auto-detect optional battery sensor once at boot:
     //     safe I2C fuel gauges (0x55 BQ27441, 0x0B LC709203F — never 0x20..0x3F!),
+    //     CH32V003 onboard battery ADC (LCD-7B @ 0x24 reg 0x06),
     //     or opt-in CONFIG_OPENPLATEN_BAT_ADC_GPIO divider, else honest PowerStateOnlySource.
-    g_power_source.init(i2c_bus);
+    g_power_source.init(i2c_bus, &g_io_expander);
 
     // 5. Phase 0A whitelisted I2C probe (disabled by default for ~1.5s fast boot;
     //    enable -DOPENPLATEN_PHASE0A_I2C_PROBE=1 for initial board bring-up scans)
@@ -2020,7 +2067,8 @@ extern "C" void app_main(void) {
 #endif
         if (ioexp_ok) {
             (void)g_io_expander.set_backlight(true);
-            g_proto.last_applied_backlight = true;
+            g_proto.last_applied_backlight     = true;
+            g_proto.last_applied_backlight_pct = 100u;
         }
     }
     log_heap_report("post-rgb-lvgl");

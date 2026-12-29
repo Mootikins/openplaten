@@ -69,6 +69,9 @@ pub const BOARD_LCD5B_1024X600: &str = "waveshare-lcd5b-1024x600";
 /// Canonical manifest board profile key for the Waveshare ESP32-S3-Touch-LCD-5 (`800x480`).
 pub const BOARD_LCD5_800X480: &str = "waveshare-lcd5-800x480";
 
+/// Canonical manifest board profile key for the Waveshare ESP32-S3-Touch-LCD-7B (`1024x600`).
+pub const BOARD_LCD7B_1024X600: &str = "waveshare-lcd7b-1024x600";
+
 /// Default app partition flash offset matching `firmware/partitions.csv`.
 pub const DEFAULT_FIRMWARE_APP_OFFSET: u32 = 0x20000;
 
@@ -517,6 +520,7 @@ pub fn board_profile_label(
     match profile {
         Some(BOARD_LCD5B_1024X600) => "LCD-5B 1024×600".to_owned(),
         Some(BOARD_LCD5_800X480) => "LCD-5 800×480".to_owned(),
+        Some(BOARD_LCD7B_1024X600) => "LCD-7B 1024×600".to_owned(),
         Some(other) => other.to_owned(),
         None => match (screen_w, screen_h) {
             (Some(w), Some(h)) => format!("Unknown ({w}×{h})"),
@@ -907,6 +911,12 @@ fn resolve_assets_from_fallback(
             "waveshare_lcd5_r12",
             "openplaten-fw-lcd5-800x480-app.bin",
             "openplaten-fw-lcd5-800x480-full.zip",
+        ),
+        (
+            BOARD_LCD7B_1024X600,
+            "waveshare_lcd7b_1024x600",
+            "openplaten-fw-lcd7b-1024x600-app.bin",
+            "openplaten-fw-lcd7b-1024x600-full.zip",
         ),
     ];
     for (profile_key, board, app_name, full_name) in fw_patterns {

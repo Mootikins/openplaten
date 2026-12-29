@@ -4066,6 +4066,7 @@ enum WriterCommand {
 #[derive(Debug)]
 enum WriterPriorityCommand {
     PeerCreditGrant(CreditGrant),
+    SendCreditGrant(CreditGrant),
     AssetAck {
         ack_seq: Option<u64>,
         ack: AssetAck,
@@ -4554,6 +4555,18 @@ where
             }
 
             _ = ping_interval.tick() => {
+                // Flush any partial inbound credit remainders losslessly so peer credit
+                // windows can never stall below threshold.
+                for lane in [Lane::Control, Lane::Bulk] {
+                    if let Some(grant) = inbound_credits.flush_inbound_grant(lane)
+                        && ack_credit_tx
+                            .send(WriterPriorityCommand::SendCreditGrant(grant))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
                 match writer_tx.try_send(WriterCommand::Enqueue(Payload::Ping(PingPong {
                     ts_ms: utc_now_ms(),
                 }))) {
@@ -4574,7 +4587,9 @@ where
                             Ok(env) => {
                                 last_rx_seq.store(env.seq, Ordering::Release);
                                 if let Some(grant) = inbound_credits.on_inbound_msg(env.msg_type()) {
-                                    let _ = writer_tx.try_send(WriterCommand::Enqueue(Payload::CreditGrant(grant)));
+                                    let _ = ack_credit_tx
+                                        .send(WriterPriorityCommand::SendCreditGrant(grant))
+                                        .await;
                                 }
                                 handle_inbound_envelope(
                                     &hub_state,
@@ -6716,6 +6731,9 @@ fn handle_priority_cmd(
     match cmd {
         WriterPriorityCommand::PeerCreditGrant(grant) => {
             credits.on_credit_grant(grant);
+        }
+        WriterPriorityCommand::SendCreditGrant(grant) => {
+            enqueue_payload_to_scheduler(scheduler, Payload::CreditGrant(grant));
         }
         WriterPriorityCommand::AssetAck { ack_seq, ack } => {
             handle_writer_asset_ack(ack_seq, &ack, active_asset, scheduler, known_assets);

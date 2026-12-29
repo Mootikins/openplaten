@@ -25,6 +25,8 @@ class GenerateReleaseManifestTests(unittest.TestCase):
             "openplaten-fw-lcd5b-1024x600-full.zip": b"PK\x03\x04lcd5b-full-bundle",
             "openplaten-fw-lcd5-800x480-app.bin": b"\xe9lcd5-app-binary-payload",
             "openplaten-fw-lcd5-800x480-full.zip": b"PK\x03\x04lcd5-full-bundle",
+            "openplaten-fw-lcd7b-1024x600-app.bin": b"\xe9lcd7b-app-binary-payload",
+            "openplaten-fw-lcd7b-1024x600-full.zip": b"PK\x03\x04lcd7b-full-bundle",
         }
         for name, data in payloads.items():
             (root / name).write_bytes(data)
@@ -106,6 +108,19 @@ class GenerateReleaseManifestTests(unittest.TestCase):
                         "full_asset": "openplaten-fw-lcd5-800x480-full.zip",
                         "full_sha256": hashlib.sha256(
                             payloads["openplaten-fw-lcd5-800x480-full.zip"]
+                        ).hexdigest(),
+                    },
+                    "waveshare-lcd7b-1024x600": {
+                        "version": "0.2.0",
+                        "board": "waveshare_lcd7b_1024x600",
+                        "app_asset": "openplaten-fw-lcd7b-1024x600-app.bin",
+                        "app_offset": "0x20000",
+                        "app_sha256": hashlib.sha256(
+                            payloads["openplaten-fw-lcd7b-1024x600-app.bin"]
+                        ).hexdigest(),
+                        "full_asset": "openplaten-fw-lcd7b-1024x600-full.zip",
+                        "full_sha256": hashlib.sha256(
+                            payloads["openplaten-fw-lcd7b-1024x600-full.zip"]
                         ).hexdigest(),
                     },
                 },

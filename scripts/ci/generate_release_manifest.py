@@ -60,6 +60,12 @@ FIRMWARE_SPECS: tuple[FirmwareSpec, ...] = (
         app_asset="openplaten-fw-lcd5-800x480-app.bin",
         full_asset="openplaten-fw-lcd5-800x480-full.zip",
     ),
+    FirmwareSpec(
+        profile="waveshare-lcd7b-1024x600",
+        board="waveshare_lcd7b_1024x600",
+        app_asset="openplaten-fw-lcd7b-1024x600-app.bin",
+        full_asset="openplaten-fw-lcd7b-1024x600-full.zip",
+    ),
 )
 
 

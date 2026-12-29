@@ -20,6 +20,8 @@
 
 namespace openplaten::hal {
 
+class IoExpander;
+
 /// Pluggable battery/power telemetry interface (ARCHITECTURE.md Section 3.4).
 /// Implementations MUST report honest std::nullopt fields when hardware cannot
 /// directly measure a property (never synthesize fake 100% SOC or VBAT readings).
@@ -52,6 +54,7 @@ enum class BatteryBackend : uint8_t {
     Bq27441,
     Lc709203f,
     AdcDivider,
+    Ch32v003Adc,
 };
 
 /// Auto-detecting battery telemetry source (ARCHITECTURE.md Section 3.4).
@@ -59,8 +62,9 @@ enum class BatteryBackend : uint8_t {
 /// Boot probe order (strictly non-intrusive; NEVER probes CH422G range 0x20..0x3F):
 ///   1. TI BQ27441 fuel gauge @ 0x55 (Voltage 0x04, AverageCurrent 0x10, SOC 0x1C)
 ///   2. ON Semi LC709203F fuel gauge @ 0x0B (Wake 0x15=0x0001, CellVoltage 0x09, ITE 0x0F + PEC)
-///   3. Opt-in Kconfig ADC resistor divider (`CONFIG_OPENPLATEN_BAT_ADC_GPIO >= 0`, e.g. GPIO6 / AD)
-///   4. Fallback to `PowerStateOnlySource` (`usb_bus_active`, honest `std::nullopt` SOC)
+///   3. CH32V003 onboard battery ADC @ 0x24 reg 0x06 (on boards with `kHasCh32v003BatteryAdc`)
+///   4. Opt-in Kconfig ADC resistor divider (`CONFIG_OPENPLATEN_BAT_ADC_GPIO >= 0`, e.g. GPIO6 / AD)
+///   5. Fallback to `PowerStateOnlySource` (`usb_bus_active`, honest `std::nullopt` SOC)
 class CompositeBatterySource final : public BatterySource {
 public:
     CompositeBatterySource() noexcept = default;
@@ -69,10 +73,11 @@ public:
     CompositeBatterySource(const CompositeBatterySource&)            = delete;
     CompositeBatterySource& operator=(const CompositeBatterySource&) = delete;
 
-    /// Probe safe external fuel gauges once at boot (and optional VBAT ADC GPIO).
+    /// Probe safe external fuel gauges once at boot (plus CH32V003 ADC on 7B or optional VBAT ADC GPIO).
     void init(i2c_master_bus_handle_t i2c_bus,
-              int adc_gpio     = CONFIG_OPENPLATEN_BAT_ADC_GPIO,
-              int divider_x100 = CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100) noexcept;
+              IoExpander* io_expander = nullptr,
+              int adc_gpio            = CONFIG_OPENPLATEN_BAT_ADC_GPIO,
+              int divider_x100        = CONFIG_OPENPLATEN_BAT_ADC_DIVIDER_X100) noexcept;
 
     /// Release any I2C / ADC driver handles.
     void deinit() noexcept;
@@ -89,6 +94,7 @@ public:
 private:
     [[nodiscard]] bool probe_and_init_bq27441(i2c_master_bus_handle_t i2c_bus) noexcept;
     [[nodiscard]] bool probe_and_init_lc709203f(i2c_master_bus_handle_t i2c_bus) noexcept;
+    [[nodiscard]] bool probe_and_init_ch32v003_adc(IoExpander* io_expander) noexcept;
     [[nodiscard]] bool init_adc_divider(int adc_gpio, int divider_x100) noexcept;
 
     [[nodiscard]] bool bq27441_read_u16(uint8_t cmd, uint16_t& out) const noexcept;
@@ -97,6 +103,7 @@ private:
 
     [[nodiscard]] bool sample_bq27441(PowerTelemetry& out) const noexcept;
     [[nodiscard]] bool sample_lc709203f(PowerTelemetry& out) const noexcept;
+    [[nodiscard]] bool sample_ch32v003_adc(PowerTelemetry& out) const noexcept;
     [[nodiscard]] bool sample_adc_divider(PowerTelemetry& out) const noexcept;
 
     PowerStateOnlySource fallback_{};
@@ -104,6 +111,9 @@ private:
 
     // I2C fuel gauge handle (shared IDF 5.5 i2c_master bus)
     i2c_master_dev_handle_t i2c_dev_ = nullptr;
+
+    // Non-owning CH32V003 IO expander pointer (LCD-7B onboard battery ADC @ reg 0x06)
+    IoExpander* io_expander_ = nullptr;
 
     // Optional VBAT ADC oneshot + calibration handles
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;

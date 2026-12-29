@@ -133,7 +133,7 @@ esp_err_t DisplayRgb::init_on_current_core() noexcept {
     namespace b = board::active;
 
     constexpr uint32_t kMinSafePclkHz = 12'000'000u;
-    constexpr uint32_t kMaxSafePclkHz = 24'000'000u;
+    constexpr uint32_t kMaxSafePclkHz = 32'000'000u;
     if (cfg_.pclk_hz < kMinSafePclkHz || cfg_.pclk_hz > kMaxSafePclkHz) {
         ESP_LOGE(kTag, "Invalid LCD PCLK=%lu Hz (valid range: %lu..%lu Hz)",
                  static_cast<unsigned long>(cfg_.pclk_hz),
@@ -180,7 +180,7 @@ esp_err_t DisplayRgb::init_on_current_core() noexcept {
     panel_cfg.timings.vsync_pulse_width = b::kLcdVsyncPulseWidth;
     panel_cfg.timings.vsync_back_porch  = b::kLcdVsyncBackPorch;
     panel_cfg.timings.vsync_front_porch = b::kLcdVsyncFrontPorch;
-    panel_cfg.timings.flags.pclk_active_neg = 1;
+    panel_cfg.timings.flags.pclk_active_neg = b::kLcdPclkActiveNeg ? 1 : 0;
 
     panel_cfg.data_width             = b::kLcdBitsPerPixel;
     panel_cfg.bits_per_pixel         = b::kLcdBitsPerPixel;

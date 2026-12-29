@@ -1,0 +1,18 @@
+# Waveshare ESP32-S3-Touch-LCD-7B (1024x600) High-Bandwidth Memory Overlay
+# Matches Waveshare's official 7B 16_LVGL_UI / 17_lvgl_v9_demo defaults & Issue #4:
+# 120 MHz QIO Flash + 120 MHz OPI PSRAM provides headroom for 30 MHz PCLK (~32.75 Hz)
+# without RGB DMA starvation or low-refresh-rate flicker.
+#
+# Usage:
+#   idf.py -B build_lcd7b_1024x600 -DSDKCONFIG=build_lcd7b_1024x600/sdkconfig \
+#     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.waveshare_lcd7b_1024x600" \
+#     -DCMAKE_C_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD7B_1024X600=1" \
+#     -DCMAKE_CXX_FLAGS="-DOPENPLATEN_BOARD_WAVESHARE_LCD7B_1024X600=1" build
+
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+CONFIG_BOOTLOADER_FLASH_DC_AWARE=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_120M=y
+CONFIG_SPI_FLASH_HPM_ENA=y
+CONFIG_SPIRAM_SPEED_120M=y
+CONFIG_SPIRAM_TIMING_MEASURE_TEMPERATURE_INTERVAL_SECOND=5

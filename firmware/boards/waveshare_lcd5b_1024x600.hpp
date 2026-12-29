@@ -42,6 +42,11 @@ namespace openplaten::board::waveshare_lcd5b_1024x600 {
 inline constexpr const char* kBoardName         = "waveshare_lcd5b_1024x600";
 inline constexpr bool kHardwareVerifiedPhase0A  = true;   // Bench-verified on DeskOS LCD-5B 2026-12-24
 
+// --- Board Hardware Capabilities ---
+inline constexpr bool kUsesCh32v003Expander     = false;
+inline constexpr bool kHasHardwareBacklightPwm  = false;
+inline constexpr bool kHasCh32v003BatteryAdc    = false;
+
 // --- Shared I2C Bus (IDF 5.5 driver/i2c_master.h ONLY) ---
 inline constexpr int      kI2cPort          = 0;
 inline constexpr int      kPinI2cSda        = 8;   // GPIO8
@@ -114,6 +119,7 @@ inline constexpr uint32_t kLcdHsyncFrontPorch = 160u;
 inline constexpr uint32_t kLcdVsyncPulseWidth = 10u;
 inline constexpr uint32_t kLcdVsyncBackPorch  = 23u;
 inline constexpr uint32_t kLcdVsyncFrontPorch = 12u;
+inline constexpr bool     kLcdPclkActiveNeg   = true;
 
 // Internal SRAM Bounce Buffer: 1024 * 15 px = 15,360 px * 2 B = 30,720 B (30 KiB) per buffer
 // (2 bounce buffers = 60 KiB internal DMA SRAM, allocated BEFORE Wi-Fi init!)

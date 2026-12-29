@@ -27,6 +27,11 @@ namespace openplaten::board::waveshare_lcd5_r12 {
 inline constexpr const char* kBoardName         = "waveshare_lcd5_r12_800x480";
 inline constexpr bool kHardwareVerifiedPhase0A  = false;  // Flip to true after Phase 0A bench sign-off
 
+// --- Board Hardware Capabilities ---
+inline constexpr bool kUsesCh32v003Expander     = false;
+inline constexpr bool kHasHardwareBacklightPwm  = false;
+inline constexpr bool kHasCh32v003BatteryAdc    = false;
+
 // --- Shared I2C Bus (IDF 5.5 driver/i2c_master.h ONLY) ---
 inline constexpr int      kI2cPort          = 0;
 inline constexpr int      kPinI2cSda        = 8;   // GPIO8
@@ -99,6 +104,7 @@ inline constexpr uint32_t kLcdHsyncFrontPorch = 8u;
 inline constexpr uint32_t kLcdVsyncPulseWidth = 4u;
 inline constexpr uint32_t kLcdVsyncBackPorch  = 8u;
 inline constexpr uint32_t kLcdVsyncFrontPorch = 8u;
+inline constexpr bool     kLcdPclkActiveNeg   = true;
 
 // Internal SRAM Bounce Buffer: 800 * 20 px = 16,000 px * 2B = 32,000 B per buffer
 // (2 buffers = ~62.5 KiB internal DMA SRAM, allocated BEFORE Wi-Fi init!)

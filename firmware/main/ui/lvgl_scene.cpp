@@ -672,6 +672,7 @@ void LvglSceneUi::notify_power_state(bool usb_bus_active,
 
 void LvglSceneUi::notify_brightness_pct(uint8_t pct) noexcept {
     const uint8_t clamped = (pct < 10u) ? 10u : (pct > 100u ? 100u : pct);
+    target_backlight_pct_.store(clamped, std::memory_order_release);
     pending_brightness_pct_.store(clamped, std::memory_order_release);
 }
 
@@ -3400,9 +3401,11 @@ void LvglSceneUi::show_overlay_locked(const OverlayShow& overlay) noexcept {
         }
     }
 
-    // Keep software brightness dimming scrim uniformly over the modal.
-    if (dim_scrim_ != nullptr) {
-        lv_obj_move_foreground(dim_scrim_);
+    // Keep software brightness dimming scrim uniformly over the modal (non-PWM boards only).
+    if constexpr (!board::active::kHasHardwareBacklightPwm) {
+        if (dim_scrim_ != nullptr) {
+            lv_obj_move_foreground(dim_scrim_);
+        }
     }
 
     // Auto-dismiss timer: absent -> 15000ms, 0 -> stay open, else clamp <= kMaxOverlayTimeoutMs.
@@ -3489,6 +3492,10 @@ void LvglSceneUi::update_power_pill_locked(uint32_t packed_state) noexcept {
             std::snprintf(txt, sizeof(txt), "CHG %u%%", static_cast<unsigned>(soc_pct));
             bg_hex     = 0x0D2926u;
             accent_hex = 0x10B981u;
+        } else if (usb_bus_active) {
+            std::snprintf(txt, sizeof(txt), "USB %u%%", static_cast<unsigned>(soc_pct));
+            bg_hex     = 0x0E2338u;
+            accent_hex = 0x38BDF8u;
         } else {
             std::snprintf(txt, sizeof(txt), "BAT %u%%", static_cast<unsigned>(soc_pct));
             if (soc_pct >= 50u) {
@@ -3535,11 +3542,7 @@ void LvglSceneUi::dim_pill_cb(lv_event_t* e) {
 }
 
 void LvglSceneUi::apply_dim_scrim_locked() noexcept {
-    const bool idle_dim = idle_dim_cue_.load(std::memory_order_acquire);
-    uint8_t eff_pct     = user_brightness_pct_;
-    if (idle_dim && eff_pct > 35u) {
-        eff_pct = 35u;
-    }
+    target_backlight_pct_.store(user_brightness_pct_, std::memory_order_release);
 
     if (chrome_dim_lbl_ != nullptr && chrome_dim_pill_ != nullptr) {
         char txt[12]{};
@@ -3556,21 +3559,37 @@ void LvglSceneUi::apply_dim_scrim_locked() noexcept {
             0);
     }
 
-    if (dim_scrim_ == nullptr || eff_pct == applied_eff_brightness_) {
-        return;
-    }
-    applied_eff_brightness_ = eff_pct;
-
-    if (eff_pct >= 100u) {
-        lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
+    // Hardware PWM boards (e.g. Waveshare 7B CH32V003) dim via backlight PWM on Core 0;
+    // keep the software scrim permanently hidden and transparent.
+    if constexpr (board::active::kHasHardwareBacklightPwm) {
+        if (dim_scrim_ != nullptr && applied_eff_brightness_ != 100u) {
+            lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
+        }
+        applied_eff_brightness_ = 100u;
     } else {
-        // Map 10..99% brightness -> ~212..2/255 black scrim opacity (never fully blacked out)
-        const uint32_t dark_pct = 100u - static_cast<uint32_t>(eff_pct);
-        const lv_opa_t opa      = static_cast<lv_opa_t>((dark_pct * 235u) / 100u);
-        lv_obj_set_style_bg_opa(dim_scrim_, opa, 0);
-        lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(dim_scrim_);
+        const bool idle_dim = idle_dim_cue_.load(std::memory_order_acquire);
+        uint8_t eff_pct     = user_brightness_pct_;
+        if (idle_dim && eff_pct > 35u) {
+            eff_pct = 35u;
+        }
+
+        if (dim_scrim_ == nullptr || eff_pct == applied_eff_brightness_) {
+            return;
+        }
+        applied_eff_brightness_ = eff_pct;
+
+        if (eff_pct >= 100u) {
+            lv_obj_add_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_opa(dim_scrim_, LV_OPA_TRANSP, 0);
+        } else {
+            // Map 10..99% brightness -> ~212..2/255 black scrim opacity (never fully blacked out)
+            const uint32_t dark_pct = 100u - static_cast<uint32_t>(eff_pct);
+            const lv_opa_t opa      = static_cast<lv_opa_t>((dark_pct * 235u) / 100u);
+            lv_obj_set_style_bg_opa(dim_scrim_, opa, 0);
+            lv_obj_remove_flag(dim_scrim_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(dim_scrim_);
+        }
     }
 }
 
